@@ -68,6 +68,10 @@ export default defineGadgetsWorker({
 
 export const wrangler = {
   build: { command: "pnpm run build:worker", watch_dir: "src" },
+  // OpenCode is imported lazily (see opencode-harness.ts), and a module esbuild wraps for that
+  // reads `import.meta.url` as undefined, which @effect/platform-node passes to createRequire()
+  // as it loads. Nothing else in the Worker reads it.
+  define: { "import.meta.url": JSON.stringify("file:///server.js") },
   kvPreviewIds: { BLUEPRINTS: "gadgets-blueprint-metadata", AVATARS: "gadgets-avatars" },
 } satisfies WranglerExtras;
 
@@ -80,4 +84,6 @@ export const migrations: DurableObjectMigration[] = [
   { tag: "v3", new_sqlite_classes: ["UserDirectoryDurableObject"] },
   // The deployment-wide admin audit log (admin-audit.ts).
   { tag: "v4", new_sqlite_classes: ["AdminAuditDurableObject"] },
+  // A chat turn's OpenCode host (opencode-harness.ts), one per chat, wiped around each pass.
+  { tag: "v5", new_sqlite_classes: ["OpenCodeHarness"] },
 ];

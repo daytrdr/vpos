@@ -40,6 +40,24 @@ belongs to the invocation that opened it, and once a Durable Object invocation h
 event the object receives ends its trace. So a turn keeps all its spans only while the request that
 started it (usually the browser session) stays open.
 
+## Agent harnesses
+
+A turn runs in one of `AGENT_HARNESSES`, picked per message (`ChatMessageOptions.harness`) among
+the ones the admin offers (`AdminConfig.agentHarnesses`; Pi is always offered). The harness is
+resolved with the model in `getChatContext` and kept on the turn's `ActiveAgentRecord`, so a
+resumed turn, including one resumed after a decision, stays on it. Turns gadgets start run on Pi.
+
+`runAgent` takes the loop to run: pi-agent-core's `runAgentLoopContinue`, or `openCodeLoop`
+(`src/opencode-loop.ts`), which stands in for it with the same events, so persistence, streaming,
+step commits and tracing don't know which harness ran. OpenCode runs in the `OpenCodeHarness`
+Durable Object (`src/opencode-harness.ts`), one per chat, wiped around each pass. It decides when
+to ask the model again and when to run the tools the model called; the kernel answers its every
+model request from its own transcript through the turn's `streamFn` (so routing, billing and
+caching are Pi's), and runs each step's tool calls in the model's order with pi's `runToolCall`.
+OpenCode is imported lazily, so only that object loads it, which is why the backend defines
+`import.meta.url` (see `cloudflare.config.ts`). Test it in `packages/integration-tests`
+(`workshop-opencode-harness.test.ts`).
+
 ## Auto-provisioned gatekeepers
 
 A gatekeeper may declare `VendorDescription.autoProvisionsAccount`: it can mint a connected account

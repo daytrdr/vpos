@@ -276,6 +276,9 @@ export interface WorkerBuild {
 // on a deployable worker needs an explicit decision about how customer instances get it.
 const HANDLED_CONFIG_KEYS = new Set([
   "$schema", "name", "main", "build", "compatibility_date", "compatibility_flags", "rules",
+  // Build-time substitutions, applied by the dry-run bundle like `build` and `rules`, so the
+  // released modules already carry them.
+  "define",
   "migrations", "observability", "kv_namespaces", "r2_buckets", "worker_loaders", "services",
   "assets", "vars",
   // What one invocation may use (pdf-renderer's CPU time). Carried verbatim, like observability:

@@ -92,6 +92,7 @@ import {
 } from "./storage-schema/blueprints-kv";
 import { WebFetchEnv, validateWebFetchUrl } from "./web-fetch";
 import { UserDurableObject, type ChatAiModel, type UserChatContext } from "./user";
+import { openCodeLoop } from "./opencode-loop";
 import type {
   AgentSpawnerBinding, CallableAgent, SpawnCallableOptions, SpawnedAgent,
 } from "./agent-spawner-binding";
@@ -8561,7 +8562,11 @@ class OverseerImpl implements AgentHooks {
 
         await this.#migrateChatAttachments(chatId);
         lastRequest = await runAgent(
-            this, chosenModel, chatId, aiModel.profile, controller.signal, initiator, aiModel.config);
+            this, chosenModel, chatId, aiModel.profile, controller.signal, initiator, aiModel.config,
+            aiModel.harness === "opencode"
+              ? openCodeLoop(this.ctx.exports.OpenCodeHarness.getByName(
+                  `${this.ctx.id.toString()}:${chatId}`))
+              : undefined);
         finished = true;
         turnLogger.debug("agent run finished", {
           event: "agent.run.finished", outcome: "ok",
