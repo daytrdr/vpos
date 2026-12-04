@@ -52,6 +52,8 @@ export interface WranglerExtras {
   kvPreviewIds?: Record<string, string>;
   /** Emitted as `define`: identifiers or expressions the bundler replaces with these JSON values. */
   define?: Record<string, string>;
+  /** Emitted as `upload_source_maps`. Wrangler uploads them unless this is false. */
+  uploadSourceMaps?: boolean;
 }
 
 /** The `wrangler` export of a gatekeeper validated by capnweb-validate that imports .txt/.svg. */
