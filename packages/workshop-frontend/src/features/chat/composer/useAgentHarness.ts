@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import type { RpcStub } from "capnweb";
-import type { AgentHarness, AuthenticatedApi } from "@gadgets/workshop-shared/api";
+import {
+  AGENT_HARNESSES, type AgentHarness, type AuthenticatedApi,
+} from "@gadgets/workshop-shared/api";
 import { logRpcFailure } from "../../../rpcErrors";
 
 /** The harnesses a turn may run in, and the one the composer's next message runs in. */
@@ -16,17 +18,20 @@ export type AgentHarnessChoice = {
 // browsers, and Pi, which every deployment offers, stands in for a pick no longer offered.
 const STORAGE_KEY = "agentHarness";
 
-const readPick = (): string | null => {
+const readPick = (): AgentHarness | undefined => {
   try {
-    return localStorage.getItem(STORAGE_KEY);
+    const stored = localStorage.getItem(STORAGE_KEY);
+    return AGENT_HARNESSES.find((harness) => harness === stored);
   } catch {
-    return null;
+    return undefined;
   }
 };
 
 /** The harnesses the deployment offers, and the pick among them. */
 export const useAgentHarness = (api: RpcStub<AuthenticatedApi>): AgentHarnessChoice => {
-  const [offered, setOffered] = useState<readonly AgentHarness[]>(["pi"]);
+  // Null until the server first answers. The pick stands meanwhile, so that a message sent before
+  // then runs where the user asked, or is refused, rather than quietly running on Pi.
+  const [offered, setOffered] = useState<readonly AgentHarness[] | null>(null);
   const [pick, setPick] = useState(readPick);
   const [revision, setRevision] = useState(0);
   // Stable, so that the send callbacks that call it keep theirs.
@@ -50,8 +55,8 @@ export const useAgentHarness = (api: RpcStub<AuthenticatedApi>): AgentHarnessCho
   }, [api, revision]);
 
   return {
-    offered,
-    selected: offered.find((harness) => harness === pick) ?? "pi",
+    offered: offered ?? ["pi"],
+    selected: (offered === null ? pick : offered.find((harness) => harness === pick)) ?? "pi",
     onChange: (harness) => {
       setPick(harness);
       try {

@@ -26,6 +26,7 @@ afterEach(() => {
 async function renderChoice(
     offered: Promise<AgentHarness[]>,
     later: () => Promise<AgentHarness[]> = () => offered,
+    { settle = true } = {},
 ): Promise<() => AgentHarnessChoice> {
   let calls = 0;
   const api = {
@@ -41,7 +42,7 @@ async function renderChoice(
   root = createRoot(container);
   await act(async () => {
     root!.render(<Probe />);
-    await offered.catch(() => {});
+    if (settle) await offered.catch(() => {});
   });
   return () => latest!;
 }
@@ -58,6 +59,13 @@ describe("useAgentHarness", () => {
     root = null;
 
     expect((await renderChoice(Promise.resolve(["pi", "opencode"])))().selected).toBe("opencode");
+  });
+
+  it("keeps the pick while the server has yet to answer", async () => {
+    localStorage.setItem("agentHarness", "opencode");
+    const never = new Promise<AgentHarness[]>(() => {});
+    const choice = await renderChoice(never, () => never, { settle: false });
+    expect(choice().selected).toBe("opencode");
   });
 
   it("runs Pi when the pick is no longer offered", async () => {

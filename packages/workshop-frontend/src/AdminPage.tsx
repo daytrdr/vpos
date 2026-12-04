@@ -60,7 +60,8 @@ export default function AdminPage() {
   // What a workspace that has observed restricted data may still fetch.
   const [restrictedWebFetchHosts, setRestrictedWebFetchHosts] = useState<string[]>([])
   const [restrictedWebFetchApprovals, setRestrictedWebFetchApprovals] = useState(false)
-  const [agentHarnesses, setAgentHarnesses] = useState<AgentHarness[]>(['pi'])
+  // Undefined while a backend that predates harnesses answers, mid-rollout: its card is hidden.
+  const [agentHarnesses, setAgentHarnesses] = useState<AgentHarness[] | undefined>()
 
   // Top-bar notice: last-saved value + current editor draft.
   const [savedAnnouncement, setSavedAnnouncement] = useState('')
@@ -961,7 +962,7 @@ export default function AdminPage() {
         />
       )}
 
-      {activeTab === 'general' && (
+      {activeTab === 'general' && agentHarnesses !== undefined && (
         <AgentHarnessesCard
           admin={admin.api}
           harnesses={agentHarnesses}
