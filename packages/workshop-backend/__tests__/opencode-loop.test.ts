@@ -55,3 +55,45 @@ it("ends a stopped turn only once the tool batch running in it has", async () =>
   expect(await turn.model()).toMatchObject({end: true});
   expect(await turn.idle()).toBe(false);
 });
+
+/** A turn with a `hold` tool that counts its runs, recording the events it emits. */
+function turnWith(emit: (type: string) => Promise<void> | void, signal?: AbortSignal) {
+  let runs = 0;
+  let hold: AgentTool = {
+    name: "hold", label: "hold", description: "Counts.",
+    parameters: {type: "object", properties: {}} as AgentTool["parameters"],
+    execute: async () => {
+      runs++;
+      return {content: [{type: "text", text: "ran"}], details: {}};
+    },
+  };
+  let turn = new OpenCodeTurn({systemPrompt: "", messages: [], tools: [hold]}, config,
+                              async event => { await emit(event.type); }, signal, streamFn);
+  return {turn, runs: () => runs};
+}
+
+it("ends the turn when a step fails to commit, however OpenCode carries on", async () => {
+  let commit = new Error("commit failed");
+  let {turn} = turnWith(type => { if (type === "turn_end") throw commit; });
+  await turn.model();
+  await expect(turn.tool()).rejects.toBe(commit);
+
+  // OpenCode treats the failed call as the tool's, and asks the model again: nothing happens.
+  expect(await turn.model()).toEqual({end: true, toolCalls: []});
+  expect(await turn.idle()).toBe(false);
+  await expect(turn.finish()).rejects.toBe(commit);
+});
+
+it("records a response stopped before its calls ran, and runs none of them", async () => {
+  let events: string[] = [];
+  let stop = new AbortController();
+  let {turn, runs} = turnWith(type => { events.push(type); }, stop.signal);
+  expect((await turn.model()).toolCalls).toHaveLength(1);
+  stop.abort();
+  expect(await turn.tool()).toEqual({end: true});
+  await turn.finish();
+
+  expect(runs()).toBe(0);
+  expect(events.slice(events.lastIndexOf("message_end") + 1)).toEqual(["turn_end", "agent_end"]);
+  expect(turn.newMessages.map(message => message.role)).toEqual(["assistant"]);
+});

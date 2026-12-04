@@ -95,9 +95,10 @@ export class OpenCodeHarness extends DurableObject<Cloudflare.Env> {
     await pass.interrupt?.();
   }
 
-  /** Wipes what a pass the object reset during left behind. */
+  /** Wipes what a pass the object reset during left behind, or waits out a pass still running. */
   override async alarm(): Promise<void> {
-    if (this.#passes.size === 0) await this.ctx.storage.deleteAll();
+    if (this.#passes.size > 0) await this.ctx.storage.setAlarm(Date.now() + CLEANUP_DELAY_MS);
+    else await this.ctx.storage.deleteAll();
   }
 
   async #run(previous: Promise<void>, pass: Pass, tools: HarnessTool[], turn: OpenCodeTurn) {
@@ -153,6 +154,7 @@ async function runSession(opencode: OpenCodeWorkerd.Interface, turn: OpenCodeTur
     // The stream opens with `server.connected`: wait for it, so no execution's end is missed.
     await events.next();
     do {
+      if (pass.interrupted) return;
       await opencode.sessions.prompt({sessionID, text: "Continue."});
       while (true) {
         let next = await events.next();
