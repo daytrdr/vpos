@@ -19,7 +19,7 @@ const QUICK_MODEL_ID = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
  * Ollama has none, so a model added under it could never run.
  */
 const GATEWAY_PROVIDERS: ReadonlySet<string> = new Set<AiModelProvider>([
-  "anthropic", "openai", "google", "cloudflare", "cloudflare-auto-router",
+  "anthropic", "openai", "google", "cloudflare", "openrouter", "cloudflare-auto-router",
 ]);
 
 /** The providers a model may be added under: the gateway's, less Auto Router's, which has one. */

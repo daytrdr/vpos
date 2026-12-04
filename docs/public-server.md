@@ -109,6 +109,16 @@ account's Cloudflare credits (Unified Billing) unless the Gateway requires provi
 Auto Router routes to Anthropic, OpenAI and Workers AI models; while none of those providers is
 on, Auto is not offered.
 
+The **OpenRouter** provider (`openrouter`) reaches [OpenRouter](https://openrouter.ai/) through the
+Gateway's `openrouter` route, so its requests are logged and priced with the rest. It needs an
+OpenRouter API key stored in the Gateway (**Provider Keys**). Its built-in model is **OpenRouter
+Auto** (`openrouter/auto`), which has OpenRouter pick the model; add any other model under it by
+OpenRouter's name for it (`anthropic/claude-sonnet-5.5`, `deepseek/deepseek-chat`). A model pi's
+OpenRouter catalog lists takes its API, limits and prices from there: most Claude models speak
+Anthropic's Messages API, and the rest Chat Completions. A model pi doesn't list speaks Chat
+Completions and is taken to read text alone, with no reasoning levels, until its added settings
+say otherwise.
+
 Disabling a model or turning a provider off is not a spend control while **Users may add their
 own models** is on: a user can still add a model under any provider that is on, and it runs
 through the deployment's Gateway. Turn that switch off to make the listed models the only ones.
