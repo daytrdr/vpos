@@ -479,8 +479,9 @@ describe("getModel OpenRouter", () => {
 
   it("rides the binding's openrouter route", () => {
     const binding = { fetch: vi.fn() } as unknown as Ai;
-    const bound = getModel(env({ WORKERS_AI: binding, CF_AI_GATEWAY_API_TOKEN: undefined }),
-        GPT, INITIATOR);
+    const bound = getModel(env({
+      WORKERS_AI: binding, CF_AI_GATEWAY_API_TOKEN: undefined, CF_AI_GATEWAY_PROVIDERS: "anthropic",
+    }), GPT, INITIATOR);
     expect(bound.model.baseUrl)
         .toBe("https://workers-binding.ai/ai-gateway/gateways/platform-gateway/openrouter");
   });
