@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AiChatAuthorInfo } from "@gadgets/workshop-shared/api";
 import { ComposerModelSelector, type SelectedModel } from "./ComposerModelSelector";
+import type { AgentHarnessChoice } from "./useAgentHarness";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -23,7 +24,8 @@ afterEach(() => {
   container = null;
 });
 
-function render(selectedModel: SelectedModel, loading = false): HTMLDivElement {
+function render(
+    selectedModel: SelectedModel, loading = false, harness?: AgentHarnessChoice): HTMLDivElement {
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -33,6 +35,7 @@ function render(selectedModel: SelectedModel, loading = false): HTMLDivElement {
       selectedModel={selectedModel}
       loading={loading}
       onModelChange={() => {}}
+      harness={harness}
     />,
   ));
   return container;
@@ -69,5 +72,19 @@ describe("ComposerModelSelector", () => {
 
   it("shows \"No agent\" once the models have loaded and none is selected", () => {
     expect(renderTriggerLabel(null)).toBe("No agent");
+  });
+
+  // The harness is picked in this menu, so its trigger is where a turn's harness shows.
+  it("names a harness other than Pi beside the model, and Pi not at all", () => {
+    const harness = (selected: "pi" | "opencode"): AgentHarnessChoice => ({
+      offered: ["pi", "opencode"], selected, onChange: () => {}, reload: () => {},
+      options: () => undefined,
+    });
+    const label = (selected: "pi" | "opencode") => render(
+      { id: "claude-opus-5-5" }, false, harness(selected),
+    ).querySelector('[aria-label="Select model"]')!.textContent;
+    expect(label("opencode")).toBe("Claude Opus 5.5 · OpenCode");
+    act(() => root?.unmount());
+    expect(label("pi")).toBe("Claude Opus 5.5");
   });
 });

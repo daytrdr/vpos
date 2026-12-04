@@ -1,6 +1,8 @@
 import { DropdownMenu } from "@cloudflare/kumo";
 import { CaretDown, Check } from "@phosphor-icons/react";
 import type { AiChatAuthorInfo } from "@gadgets/workshop-shared/api";
+import { ComposerHarnessOptions, harnessName } from "./ComposerHarnessOptions";
+import type { AgentHarnessChoice } from "./useAgentHarness";
 
 /**
  * The composer's model, or null for "No agent". `name` labels it when `models` doesn't offer it,
@@ -17,6 +19,8 @@ type ComposerModelSelectorProps = {
    */
   loading?: boolean;
   onModelChange: (modelId: string | null) => void;
+  /** The harnesses to pick among in this menu, when the deployment offers more than Pi. */
+  harness?: AgentHarnessChoice;
 };
 
 export const ComposerModelSelector = ({
@@ -24,6 +28,7 @@ export const ComposerModelSelector = ({
   selectedModel,
   loading = false,
   onModelChange,
+  harness,
 }: ComposerModelSelectorProps) => {
   if (loading && selectedModel == null) {
     return (
@@ -44,6 +49,10 @@ export const ComposerModelSelector = ({
     ? "No agent"
     : models.find((model) => model.id === selectedModel.id)?.name ??
       selectedModel.name ?? selectedModel.id;
+  // Pi, the default, goes unnamed; another harness is named after the model.
+  const label = selectedModel != null && harness && harness.selected !== "pi"
+    ? `${selectedModelLabel} · ${harnessName(harness.selected)}`
+    : selectedModelLabel;
 
   return (
     <DropdownMenu>
@@ -54,7 +63,7 @@ export const ComposerModelSelector = ({
             className="group inline-flex h-10 min-w-0 max-w-[110px] cursor-pointer items-center gap-1.5 rounded-lg px-2 text-[14px] leading-5 text-kumo-subtle transition-[background-color,color,transform] duration-150 ease-out hover:bg-kumo-tint hover:text-kumo-default focus-visible:bg-kumo-tint focus-visible:text-kumo-default focus-visible:outline-none active:scale-[0.97] data-[popup-open]:bg-kumo-tint data-[popup-open]:text-kumo-default sm:h-8 sm:max-w-[180px] sm:text-[13px]"
             aria-label="Select model"
           >
-            <span className="min-w-0 truncate">{selectedModelLabel}</span>
+            <span className="min-w-0 truncate">{label}</span>
             <CaretDown
               size={12}
               weight="bold"
@@ -104,6 +113,12 @@ export const ComposerModelSelector = ({
             />
           )}
         </DropdownMenu.Item>
+        {harness && selectedModel != null && (
+          <>
+            <div className="my-1 border-t border-kumo-line/70" />
+            <ComposerHarnessOptions choice={harness} />
+          </>
+        )}
       </DropdownMenu.Content>
     </DropdownMenu>
   );
