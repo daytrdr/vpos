@@ -56,6 +56,7 @@ const GATEWAY_ROUTES: Readonly<Partial<Record<AiModelProvider, string>>> = {
   anthropic: "anthropic",
   openai: "openai",
   google: "google-ai-studio",
+  openrouter: "openrouter",
 };
 
 export type LocalEvalTarget = AsyncDisposable & { session: WorkshopAgentSession };

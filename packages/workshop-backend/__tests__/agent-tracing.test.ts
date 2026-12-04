@@ -379,7 +379,7 @@ describe("agent tracing", () => {
       errors = [...impl.storage.chats.list()].filter(msg => msg.type === "error");
     });
     expect(errors).toHaveLength(1);
-    expect(errors[0]).toMatchObject({ message: expect.stringContaining("another provider") });
+    expect(errors[0]).toMatchObject({ message: expect.stringContaining("allowance resets") });
     expect(errors[0]).not.toHaveProperty("code");
   });
 

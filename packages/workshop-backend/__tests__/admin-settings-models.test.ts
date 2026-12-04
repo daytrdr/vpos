@@ -201,6 +201,18 @@ describe("AdminSettings added gateway models", () => {
     expect(put).not.toHaveBeenCalled();
   });
 
+  // The Messages API requires a response cap, so an OpenRouter model that borrows it is reserved
+  // one even with no output limit of its own.
+  it("refuses an OpenRouter model whose borrowed Messages API cap fills its window", async () => {
+    const { inDo, stored } =
+        adminSettings({ ...GATEWAY, CF_AI_GATEWAY_PROVIDERS: "anthropic,openrouter" });
+    const model: GatewayModel = { provider: "openrouter", id: "example-lab/claude-like",
+      name: "Claude Like", contextWindow: 4096, behavesLike: "anthropic/claude-sonnet-4.5" };
+    await expect(inDo(admin => admin.addGatewayModel(model, ACTOR))).rejects.toThrow(
+        'The "Claude Like" model\'s context window leaves no room for a prompt: 4096 tokens');
+    expect((await stored()).addedModels).toEqual([]);
+  });
+
   it("adds a model whose reservation leaves a prompt a token", async () => {
     const { inDo, stored } = adminSettings();
     const models = [

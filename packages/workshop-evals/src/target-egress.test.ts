@@ -81,6 +81,9 @@ const GEMINI_INFERENCE_URL =
     "https://gateway.ai.cloudflare.com/v1/account-id/gateway/google-ai-studio/v1beta/models/gemini-3.6-flash:streamGenerateContent";
 const CLAUDE_INFERENCE_URL =
     "https://gateway.ai.cloudflare.com/v1/account-id/gateway/anthropic/v1/messages";
+const OPENROUTER: EvalModel = { provider: "openrouter", model: "openrouter/auto" };
+const OPENROUTER_INFERENCE_URL =
+    "https://gateway.ai.cloudflare.com/v1/account-id/gateway/openrouter/chat/completions";
 const COST_LOG_URL =
     "https://api.cloudflare.com/client/v4/accounts/account-id/ai-gateway/gateways/gateway/logs/log-id";
 
@@ -125,6 +128,12 @@ it("scopes HTTPS inference to the gateway routes of the models in the matrix", a
   const urls = [CLAUDE_INFERENCE_URL, WORKERS_AI_INFERENCE_URL, GEMINI_INFERENCE_URL];
   expect(await egress(HTTPS, [CLAUDE], urls)).toEqual([204, 403, 403]);
   expect(await egress(HTTPS, [CLAUDE, WORKERS_AI_MODEL], urls)).toEqual([204, 204, 403]);
+});
+
+it("opens the openrouter route to an OpenRouter model, and only to one", async () => {
+  expect(await egress(HTTPS, [OPENROUTER], [OPENROUTER_INFERENCE_URL, CLAUDE_INFERENCE_URL]))
+    .toEqual([204, 403]);
+  expect(await egress(HTTPS, [CLAUDE], [OPENROUTER_INFERENCE_URL])).toEqual([403]);
 });
 
 it("returns a deterministic denial for every other route, loopback included", async () => {
