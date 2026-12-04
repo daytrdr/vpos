@@ -142,3 +142,18 @@ it("shows a file that ran no trials beside the trials of the others", () => {
   ]);
   expect(markdown).toContain("Cannot find module './verifier.js'");
 });
+
+it("numbers each harness's trials apart, naming any harness but Pi", () => {
+  const pi = JSON.parse(report([])) as { testResults: { assertionResults: unknown[] }[] };
+  const [trial] = pi.testResults[0].assertionResults as {
+    meta: { harness: { run: { session: { metadata: Record<string, string> } } } };
+  }[];
+  const opencode = structuredClone(trial);
+  opencode.meta.harness.run.session.metadata.harness = "opencode";
+  pi.testResults[0].assertionResults.push(opencode);
+
+  expect(headings(renderTrajectories(JSON.stringify(pi)))).toEqual([
+    "## project-doc · @cf/zai-org/glm-5.3-flash · trial 1 — failed (1.5 min)",
+    "## project-doc · @cf/zai-org/glm-5.3-flash · opencode · trial 1 — failed (1.5 min)",
+  ]);
+});

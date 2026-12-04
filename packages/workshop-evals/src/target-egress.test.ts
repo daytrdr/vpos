@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { GatewayModelSettings } from "@gadgets/workshop-shared/api";
 import type { EvalModel } from "./config.js";
 import type { LocalModelAccess } from "./target.js";
 
@@ -23,6 +24,39 @@ const fakes = vi.hoisted(() => {
   };
 });
 
+// The eval Workshop's accounts, as its public API holds them: a username signs up once.
+const accounts = vi.hoisted(() => {
+  const users = new Set<string>();
+  const changes: unknown[][] = [];
+  const authenticated = () => ({
+    getAdminApi: () => Promise.resolve({
+      setGatewayModelSettings: (...args: unknown[]) => { changes.push(["settings", ...args]); },
+      setAgentHarnessEnabled: (...args: unknown[]) => { changes.push(["harness", ...args]); },
+      [Symbol.dispose]: () => {},
+    }),
+    [Symbol.dispose]: () => {},
+  });
+  return {
+    users, changes,
+    signUp: vi.fn((_api: unknown, username: string) => {
+      if (users.has(username)) {
+        return Promise.reject(new Error(`Signup failed for "${username}"`));
+      }
+      users.add(username);
+      return Promise.resolve(authenticated());
+    }),
+    logIn: vi.fn((_api: unknown, username: string) => users.has(username)
+      ? Promise.resolve(authenticated())
+      : Promise.reject(new Error(`Login failed for "${username}"`))),
+  };
+});
+
+vi.mock("@gadgets/integration-tests/rpc-client", () => ({
+  connect: () => ({ [Symbol.dispose]: () => {} }),
+  signUp: accounts.signUp,
+  logIn: accounts.logIn,
+}));
+
 vi.mock("@gadgets/integration-tests/agent-session", () => ({
   openAgentSession: fakes.openSession,
 }));
@@ -37,6 +71,7 @@ vi.mock("@gadgets/integration-tests/harness", () => ({
       server: fakes.server,
     });
   }),
+  ADMIN_USERNAME: "admin",
 }));
 
 import {
@@ -47,6 +82,8 @@ const realFetch = globalThis.fetch;
 
 beforeEach(() => {
   fakes.configs.splice(0);
+  accounts.users.clear();
+  accounts.changes.splice(0);
   fakes.openSession.mockImplementation(() => Promise.resolve(fakes.session));
   fakes.session.close.mockImplementation(() => Promise.resolve());
   fakes.server.close.mockImplementation(() => Promise.resolve());
@@ -200,6 +237,23 @@ it("gives a model's concurrent trials one Workshop with a session each", async (
   expect(fakes.server.close).not.toHaveBeenCalled();
   await closeLocalEvalRuntimes();
   expect(fakes.server.close).toHaveBeenCalledOnce();
+});
+
+it("sets a model's settings and offers OpenCode as one admin, for Pi and OpenCode trials", async () => {
+  const settings = { maxInputTokens: 1000 } as unknown as GatewayModelSettings;
+  const trials = await Promise.all([
+    openLocalEvalTarget(DIRECT, WORKERS_AI_MODEL, "pi", 25, settings),
+    openLocalEvalTarget(DIRECT, WORKERS_AI_MODEL, "opencode", 25, settings),
+    openLocalEvalTarget(DIRECT, WORKERS_AI_MODEL, "opencode", 25, settings),
+  ]);
+
+  expect(trials).toHaveLength(3);
+  expect(fakes.configs).toHaveLength(1);
+  expect(accounts.changes).toEqual([
+    ["settings", WORKERS_AI_MODEL.model, settings],
+    ["harness", "opencode", true],
+  ]);
+  expect(accounts.signUp).toHaveBeenCalledOnce();
 });
 
 it("keeps counting a Workshop that failed to stop", async () => {

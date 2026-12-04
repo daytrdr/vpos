@@ -8,7 +8,7 @@ import {
   ADMIN_USERNAME, startHarness, type Harness, type WorkerConfig,
 } from "@gadgets/integration-tests/harness";
 import { NetworkInterceptor } from "@gadgets/integration-tests/network-interceptor";
-import { connect, signUp } from "@gadgets/integration-tests/rpc-client";
+import { connect, logIn, signUp } from "@gadgets/integration-tests/rpc-client";
 import {
   HTTPS_ONLY_PROVIDERS, type AdminApi, type AgentHarness, type AiModelProvider, type GatewayModelSettings,
 } from "@gadgets/workshop-shared/api";
@@ -229,13 +229,25 @@ const workshops = new Map<string, Promise<Harness>>();
 // Offering one more harness leaves the trials on the others as they were.
 const offeredHarnesses = new Map<string, Promise<void>>();
 
-/** Runs `change` as the Workshop's deployment admin. */
-async function asAdmin(workshop: Harness, change: (admin: RpcStub<AdminApi>) => Promise<void>) {
-  using publicApi = connect(workshop.url);
-  using user = await signUp(publicApi, ADMIN_USERNAME);
-  using admin = await user.getAdminApi();
-  if (admin === null) throw new Error("The eval Workshop's admin API was unavailable");
-  await change(admin);
+// Each Workshop's admin changes, run one at a time: the first signs the admin up, later ones log
+// in as it.
+const adminChanges = new WeakMap<Harness, Promise<void>>();
+const adminSignedUp = new WeakSet<Harness>();
+
+/** Runs `change` as the Workshop's deployment admin, after any change already asked of it. */
+function asAdmin(workshop: Harness, change: (admin: RpcStub<AdminApi>) => Promise<void>) {
+  const run = (adminChanges.get(workshop) ?? Promise.resolve()).catch(() => {}).then(async () => {
+    using publicApi = connect(workshop.url);
+    using user = adminSignedUp.has(workshop)
+      ? await logIn(publicApi, ADMIN_USERNAME)
+      : await signUp(publicApi, ADMIN_USERNAME);
+    adminSignedUp.add(workshop);
+    using admin = await user.getAdminApi();
+    if (admin === null) throw new Error("The eval Workshop's admin API was unavailable");
+    await change(admin);
+  });
+  adminChanges.set(workshop, run);
+  return run;
 }
 
 // Settings are applied before the Workshop is handed to any trial, so none runs without them.
