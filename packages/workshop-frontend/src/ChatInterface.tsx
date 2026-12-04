@@ -4124,6 +4124,7 @@ function ChatInterface({
         );
       }
     } catch (err) {
+      harness.reload();
       if (!logRpcFailure("Failed to send message:", err, { reportSite: "chat.send" })) {
         toasts.add({
           title: "Failed to send message",
@@ -4151,6 +4152,7 @@ function ChatInterface({
           message, model, capsules, attachments, formats, { harness: harness.selected });
       onNavigateToChatRef.current(newChatId);
     } catch (err) {
+      harness.reload();
       if (!logRpcFailure("Failed to create new chat:", err, { reportSite: "chat.new" })) {
         toasts.add({
           title: "Failed to start conversation",
@@ -4875,6 +4877,7 @@ function ChatInterface({
       await overseer.retryAgent(selectedChatId, selectedModel, { harness: harness.selected });
     } catch (err) {
       console.error("Failed to retry agent:", err);
+      harness.reload();
       toasts.add({
         title: "Failed to retry agent",
         description: rpcFailureDescription(err),

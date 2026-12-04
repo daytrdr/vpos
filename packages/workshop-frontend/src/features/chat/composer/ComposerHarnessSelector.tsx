@@ -1,6 +1,6 @@
 import { DropdownMenu } from "@cloudflare/kumo";
-import { CaretDown, Check } from "@phosphor-icons/react";
-import type { AgentHarness } from "@gadgets/workshop-shared/api";
+import { CaretDown } from "@phosphor-icons/react";
+import { AGENT_HARNESSES, type AgentHarness } from "@gadgets/workshop-shared/api";
 import type { AgentHarnessChoice } from "./useAgentHarness";
 
 const HARNESSES: Record<AgentHarness, { name: string; description: string }> = {
@@ -28,23 +28,30 @@ export const ComposerHarnessSelector = ({ choice }: { choice: AgentHarnessChoice
       }
     />
     <DropdownMenu.Content className="themed-floating-shadow-lg !z-[1100] !min-w-[190px] rounded-2xl border border-kumo-line/70 bg-kumo-base p-1">
-      {choice.offered.map((harness) => (
-        <DropdownMenu.Item
-          key={harness}
-          onClick={() => choice.onChange(harness)}
-          className="!h-auto rounded-xl !px-2 !py-1.5 text-[12px] leading-4 font-normal tracking-[-0.15px] text-kumo-subtle transition-colors data-highlighted:bg-kumo-tint/70 data-highlighted:text-kumo-default"
-        >
-          <span className="min-w-0 flex-1">
-            <span className="block truncate">{HARNESSES[harness].name}</span>
-            <span className="block truncate text-[11px] text-kumo-inactive">
-              {HARNESSES[harness].description}
+      <DropdownMenu.RadioGroup
+        value={choice.selected}
+        onValueChange={(value) => {
+          const harness = AGENT_HARNESSES.find((candidate) => candidate === value);
+          if (harness) choice.onChange(harness);
+        }}
+      >
+        {choice.offered.map((harness) => (
+          <DropdownMenu.RadioItem
+            key={harness}
+            value={harness}
+            closeOnClick
+            className="!h-auto rounded-xl !px-2 !py-1.5 text-[12px] leading-4 font-normal tracking-[-0.15px] text-kumo-subtle transition-colors data-highlighted:bg-kumo-tint/70 data-highlighted:text-kumo-default"
+          >
+            <span className="min-w-0 flex-1">
+              <span className="block truncate">{HARNESSES[harness].name}</span>
+              <span className="block truncate text-[11px] text-kumo-inactive">
+                {HARNESSES[harness].description}
+              </span>
             </span>
-          </span>
-          {choice.selected === harness && (
-            <Check size={12} weight="bold" className="ml-1 flex-shrink-0 text-kumo-inactive" />
-          )}
-        </DropdownMenu.Item>
-      ))}
+            <DropdownMenu.RadioItemIndicator />
+          </DropdownMenu.RadioItem>
+        ))}
+      </DropdownMenu.RadioGroup>
     </DropdownMenu.Content>
   </DropdownMenu>
 );

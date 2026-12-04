@@ -146,6 +146,7 @@ export function HomePageContent({ prompt }: HomeSearch) {
         // Open the conversation we just started.
         navigate({ to: "/workspace/$id", params: { id }, search: { chat } });
       } catch (err) {
+        harness.reload();
         const transient = logRpcFailure("Failed to create gadget:", err,
             { reportSite: "workspace.create" });
         // A retry reuses the provisional gadget while the draft contains gadget-scoped references.
@@ -163,7 +164,7 @@ export function HomePageContent({ prompt }: HomeSearch) {
         throw err;
       }
     },
-    [ensureProvisionalGadget, harness.selected, navigate, toasts],
+    [ensureProvisionalGadget, harness.selected, harness.reload, navigate, toasts],
   );
 
   const getOverseer = useCallback((): RpcStub<Overseer> => {

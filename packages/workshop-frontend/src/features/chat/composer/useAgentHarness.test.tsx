@@ -23,8 +23,14 @@ afterEach(() => {
 });
 
 /** Renders the hook against a server offering `offered`, and returns its latest choice. */
-async function renderChoice(offered: Promise<AgentHarness[]>): Promise<() => AgentHarnessChoice> {
-  const api = { listAgentHarnesses: () => offered } as unknown as RpcStub<AuthenticatedApi>;
+async function renderChoice(
+    offered: Promise<AgentHarness[]>,
+    later: () => Promise<AgentHarness[]> = () => offered,
+): Promise<() => AgentHarnessChoice> {
+  let calls = 0;
+  const api = {
+    listAgentHarnesses: () => calls++ === 0 ? offered : later(),
+  } as unknown as RpcStub<AuthenticatedApi>;
   let latest: AgentHarnessChoice | undefined;
   const Probe = () => {
     latest = useAgentHarness(api);
@@ -58,6 +64,27 @@ describe("useAgentHarness", () => {
     localStorage.setItem("agentHarness", "opencode");
     const choice = await renderChoice(Promise.resolve(["pi"]));
     expect(choice().selected).toBe("pi");
+  });
+
+  it("drops a withdrawn harness when asked again, and Pi alone if the server can't say", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let next: Promise<AgentHarness[]> = Promise.resolve(["pi", "opencode"]);
+    const choice = await renderChoice(next, () => next);
+    act(() => choice().onChange("opencode"));
+
+    next = Promise.resolve(["pi"]);
+    await act(async () => {
+      choice().reload();
+      await next;
+    });
+    expect(choice().selected).toBe("pi");
+
+    next = Promise.reject(new Error("boom"));
+    await act(async () => {
+      choice().reload();
+      await next.catch(() => {});
+    });
+    expect(choice().offered).toEqual(["pi"]);
   });
 
   it("offers Pi alone when the server can't say", async () => {

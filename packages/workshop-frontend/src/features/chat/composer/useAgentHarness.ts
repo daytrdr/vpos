@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { RpcStub } from "capnweb";
 import type { AgentHarness, AuthenticatedApi } from "@gadgets/workshop-shared/api";
 import { logRpcFailure } from "../../../rpcErrors";
@@ -8,6 +8,8 @@ export type AgentHarnessChoice = {
   offered: readonly AgentHarness[];
   selected: AgentHarness;
   onChange: (harness: AgentHarness) => void;
+  /** Asks the server again, as after a send it refused: the admin may have withdrawn a harness. */
+  reload: () => void;
 };
 
 // This browser's pick, kept across chats and reloads. It isn't the user's to carry between
@@ -26,21 +28,26 @@ const readPick = (): string | null => {
 export const useAgentHarness = (api: RpcStub<AuthenticatedApi>): AgentHarnessChoice => {
   const [offered, setOffered] = useState<readonly AgentHarness[]>(["pi"]);
   const [pick, setPick] = useState(readPick);
+  const [revision, setRevision] = useState(0);
+  // Stable, so that the send callbacks that call it keep theirs.
+  const reload = useCallback(() => setRevision((value) => value + 1), []);
 
   useEffect(() => {
     let cancelled = false;
-    // Called inside the chain, so that a failure however thrown leaves Pi alone on offer.
+    // Called inside the chain, so that a failure however thrown leaves Pi alone on offer: an
+    // older list could still hold a harness since withdrawn.
     Promise.resolve()
       .then(() => api.listAgentHarnesses())
       .then((list) => {
         if (!cancelled) setOffered(list);
       }, (err: unknown) => {
         logRpcFailure("Failed to load the agent harnesses:", err);
+        if (!cancelled) setOffered(["pi"]);
       });
     return () => {
       cancelled = true;
     };
-  }, [api]);
+  }, [api, revision]);
 
   return {
     offered,
@@ -53,5 +60,6 @@ export const useAgentHarness = (api: RpcStub<AuthenticatedApi>): AgentHarnessCho
         // The pick then lasts as long as the page.
       }
     },
+    reload,
   };
 };
