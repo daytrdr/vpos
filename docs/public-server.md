@@ -114,7 +114,10 @@ OpenRouter's name for it (`anthropic/claude-sonnet-5.5`, `deepseek/deepseek-chat
 OpenRouter catalog lists takes its API, limits and prices from there: most Claude models speak
 Anthropic's Messages API, and the rest Chat Completions. A model pi doesn't list speaks Chat
 Completions and is taken to read text alone, with no reasoning levels, until its added settings
-say otherwise.
+say otherwise. OpenRouter bills its own key, not Cloudflare credits, so a user whose usage runs
+on their own Cloudflare account (see the top-up flow above) can't use OpenRouter models: their
+requests go to their account's gateway, which has no part in the deployment's key, and they are
+refused rather than sent to the deployment's gateway.
 
 Disabling a model or turning a provider off is not a spend control while **Users may add their
 own models** is on: a user can still add a model under any provider that is on, and it runs

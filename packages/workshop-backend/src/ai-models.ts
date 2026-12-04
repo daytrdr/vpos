@@ -275,8 +275,9 @@ function gatewayCatalogModel(config: AiModelConfig): CatalogEntry | undefined {
 }
 
 // Token limits for a synthesized model. The model config's own overrides come first, then
-// SUGGESTED_MODELS (compaction budgets in agent-compaction.ts are computed from the same two); pi's
-// catalog fills gaps for models we don't list, and unknown models get conservative defaults.
+// SUGGESTED_MODELS (compaction budgets in agent-compaction.ts are computed from the same two, and
+// for OpenRouter from pi's catalog too); pi's catalog fills gaps for models we don't list, and
+// unknown models get conservative defaults.
 function modelTokenWindow(config: AiModelConfig, catalog: CatalogEntry | undefined)
     : { contextWindow: number, maxTokens: number } {
   const suggested = SUGGESTED_MODELS[config.provider]?.[config.model];
@@ -587,6 +588,13 @@ function makeHandle(args: HandleArgs): ModelHandle {
   const apiExtras: Record<string, unknown> =
       builtIn === "adaptive" ? { thinkingEnabled: true } :
       builtIn !== null ? { reasoningEffort: builtIn } : {};
+  // pi sends an OpenRouter Chat Completions model its "off" effort on any request that names no
+  // effort, so a turn with no level would turn reasoning off rather than leave the model its
+  // default. Such turns get a descriptor that maps "off" to nothing, for which pi sends no
+  // reasoning; a level of "off" and a quick request still send it.
+  const leavesDefault = (model: Model<Api>): Model<Api> =>
+      model.provider === "openrouter" && model.api === "openai-completions"
+          ? { ...model, thinkingLevelMap: { ...model.thinkingLevelMap, off: null } } : model;
 
   const handle: ModelHandle = {
     model: args.model,
@@ -675,7 +683,8 @@ function makeHandle(args: HandleArgs): ModelHandle {
         },
       };
       const stream = traceChat(model, () => received,
-          () => streamFn(model, transcript, merged));
+          () => streamFn(thinking && args.reasoning === undefined ? leavesDefault(model) : model,
+              transcript, merged));
       // Kept once the response ends, which is before its caller can start another request.
       void stream.result().then(message => {
         if (sent === undefined) return;
@@ -896,8 +905,9 @@ export function getModel(env: Cloudflare.Env, config: AiModelConfig,
 }
 
 // Route inference through the user's own account (unified billing) via their account's default AI
-// Gateway. Supports every provider AI Gateway serves, including Workers AI. Billed to the
-// user's Cloudflare credits; no provider API key required.
+// Gateway. Supports every provider unified billing covers, including Workers AI, and needs no
+// provider API key for them. Billed to the user's Cloudflare credits. OpenRouter is refused: it
+// bills an OpenRouter key, and the deployment's is stored on the deployment's gateway, not this one.
 function getModelViaUserGateway(
   config: AiModelConfig,
   metadata: GatewayMetadata,
@@ -909,6 +919,11 @@ function getModelViaUserGateway(
   // Cloudflare token via `cf-aig-authorization` (authorized by its `aig.run` scope); the
   // account-level `/ai/v1` REST endpoint rejects that token. We always use the account's
   // auto-created "default" gateway.
+  if (config.provider === "openrouter") {
+    throw new Error("OpenRouter models can't run on your Cloudflare credits: OpenRouter bills " +
+        "its own API key, and this deployment's is stored on its AI Gateway, not on your " +
+        "account's. Pick a model from another provider.");
+  }
   const model = gatewayNativeModel(
       config, `https://gateway.ai.cloudflare.com/v1/${userGateway.accountId}/default`);
   if (!model) {
