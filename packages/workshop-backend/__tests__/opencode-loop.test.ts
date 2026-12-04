@@ -1,6 +1,7 @@
 import {expect, it, vi} from "vitest";
 import type {AgentLoopConfig, AgentTool, StreamFn} from "@earendil-works/pi-agent-core";
 import type {AssistantMessage} from "@earendil-works/pi-ai";
+import {obsContext} from "../src/observability";
 import {OpenCodeTurn} from "../src/opencode-loop";
 
 // A model response calling the `hold` tool once.
@@ -96,4 +97,22 @@ it("records a response stopped before its calls ran, and runs none of them", asy
   expect(runs()).toBe(0);
   expect(events.slice(events.lastIndexOf("message_end") + 1)).toEqual(["turn_end", "agent_end"]);
   expect(turn.newMessages.map(message => message.role)).toEqual(["assistant"]);
+});
+
+it("runs OpenCode's calls in the turn's observability context, which RPC doesn't carry", async () => {
+  let seen: unknown;
+  let probe: AgentTool = {
+    name: "hold", label: "probe", description: "Reads the context.",
+    parameters: {type: "object", properties: {}} as AgentTool["parameters"],
+    execute: async () => {
+      seen = obsContext.get();
+      return {content: [{type: "text", text: "seen"}], details: {}};
+    },
+  };
+  let turn = obsContext.with({agentName: "workshop-agent", gadgetId: "gadget", chatId: 7}, () =>
+      new OpenCodeTurn({systemPrompt: "", messages: [], tools: [probe]}, config, async () => {},
+                       undefined, streamFn));
+  await turn.model();
+  await turn.tool();
+  expect(seen).toMatchObject({agentName: "workshop-agent", gadgetId: "gadget", chatId: 7});
 });

@@ -19,6 +19,7 @@ import {
   mergeClientIdentity, normalizeContext, type AssistantMessage, type ToolCall,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
+import { obsContext } from "./observability";
 import type { OpenCodeHarness } from "./opencode-harness.js";
 
 /** An agent loop: pi-agent-core's `runAgentLoopContinue`, or `openCodeLoop`'s stand-in for it. */
@@ -121,6 +122,8 @@ export class OpenCodeTurn extends RpcTarget {
   #calls = new Set<Promise<unknown>>();
   // What failed one of OpenCode's calls, which fails the turn.
   #failure?: {error: unknown};
+  // The turn's observability context, which OpenCode's calls arrive without: they come over RPC.
+  #observed = obsContext.get();
 
   constructor(context: AgentContext, config: AgentLoopConfig, emit: AgentEventSink,
               signal: AbortSignal | undefined, streamFn: StreamFn) {
@@ -171,7 +174,7 @@ export class OpenCodeTurn extends RpcTarget {
   // OpenCode may carry on past a failed call, but no call after it does anything.
   #call<T>(work: () => Promise<T>, ended: T): Promise<T> {
     if (this.#failure) return Promise.resolve(ended);
-    let call = work().catch((error: unknown) => {
+    let call = obsContext.with(this.#observed, work).catch((error: unknown) => {
       this.#failure ??= {error};
       throw error;
     });
