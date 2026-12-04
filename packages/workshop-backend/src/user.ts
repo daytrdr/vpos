@@ -1,6 +1,6 @@
 import { RpcStub } from "capnweb";
 import type { ChatReadState, ChatTimelineHead, UnreadStateScope, UnreadStateSubscriber, UserUnreadState, UnreadThread, UserUnreadSummary, WorkspaceUnreadSummary } from "@gadgets/workshop-shared/api";
-import { ADMIN_ACCESS_ERROR_CODES, createAdminAccessError, type AdminUserView } from "@gadgets/workshop-shared/api";
+import { ADMIN_ACCESS_ERROR_CODES, createAdminAccessError, type AdminUserView, type AgentHarness } from "@gadgets/workshop-shared/api";
 import { WorkspaceMetadataWithTimestamps, AiChatAuthorInfo, AiModelConfig, RedactedAiModelConfig, ModelKind, modelKind, CollaboratorRole, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, BlueprintMetadata, BlueprintLibrarySummary, BlueprintSource, BlueprintUserSummary, BLUEPRINT_SCREENSHOT_R2_PREFIX, GatekeeperVendorInfo, OutputSummary, ListOutputsResult, AUTH_ERROR_CODES, createAuthError, ConnectFlowStart, validateCommitEmail, NotificationSubscriber, NotificationMute, UserNotification, type DeviceSessionHandoffStart, type WebPushSubscription } from '@gadgets/workshop-shared/api';
 import { ActionDescription, Gatekeeper, GatekeeperUser, GatekeeperUserVerifier, GatekeeperVendor, AccountDescription, VendorDescription, GatekeeperConnectCallback, ConnectHandoff, SupportedResource, ResourceConfiguratorFrame, AppUiContext, GatekeeperUiFrame, GatekeeperUserSelection, GatekeeperUserSelectionExchange, RedeemedGatekeeperUserSelection, getResourceTypeId, findResourceType } from "@gadgets/workshop-shared/gatekeeper";
 import { shouldAutoProvisionAccount, ambientGatekeeperMode } from "./provisioning-policy.js";
@@ -249,9 +249,15 @@ function resolveWithheldSecrets(
   };
 }
 
+/** A chat context's model, with the agent harness its turn runs in. */
+export type ChatAiModel = UserAiModelRecord & {
+  /** The harness the turn runs in; absent runs Pi. Chosen per turn, never stored with the model. */
+  harness?: AgentHarness;
+};
+
 export type UserChatContext = {
   profile: AiChatAuthorInfo;
-  aiModel?: UserAiModelRecord;
+  aiModel?: ChatAiModel;
   quickModel?: AiModelConfig;
 }
 
@@ -1696,8 +1702,19 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
   /** DO NOT MAKE PUBLIC -- returns API keys. Pure read: call sites replay it across DO resets
    * via retryOnDoReset, so it must stay free of writes and side effects. */
-  async getChatContext(modelId: string | null): Promise<UserChatContext> {
-    return this.#getChatContext(modelId, await getGatewayModels(this.env));
+  /**
+   * Resolve `modelId` for a turn, run in `harness`. Throws for a harness the deployment does not
+   * offer (see AdminConfig.agentHarnesses), which a resumed turn checks again.
+   */
+  async getChatContext(modelId: string | null, harness?: AgentHarness): Promise<UserChatContext> {
+    let context = this.#getChatContext(modelId, await getGatewayModels(this.env));
+    if (context.aiModel && harness && harness !== "pi") {
+      if (!(await readAdminConfig(this.env)).agentHarnesses.includes(harness)) {
+        throw new Error(`This deployment does not offer the ${harness} agent harness.`);
+      }
+      context.aiModel = {...context.aiModel, harness};
+    }
+    return context;
   }
 
   #getChatContext(modelId: string | null, models: GatewayModels | null): UserChatContext {

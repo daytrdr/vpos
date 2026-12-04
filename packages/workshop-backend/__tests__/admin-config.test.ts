@@ -427,6 +427,20 @@ describe("admin config gateway models", () => {
         { ...DEFAULT_ADMIN_CONFIG, userModelsEnabled: false })).userModelsEnabled).toBe(false);
   });
 
+  it("offers Pi always, and another harness only once it is stored as on", () => {
+    expect(DEFAULT_ADMIN_CONFIG.agentHarnesses).toEqual(["pi"]);
+    for (let stored of [null, "{}", '{"agentHarnesses":null}', '{"agentHarnesses":"opencode"}',
+        '{"agentHarnesses":[]}', '{"agentHarnesses":["claude"]}']) {
+      expect(parseAdminConfig(stored).agentHarnesses, String(stored)).toEqual(["pi"]);
+    }
+    // Stored order and duplicates don't matter, and Pi can't be stored away.
+    expect(parseAdminConfig('{"agentHarnesses":["opencode","opencode"]}').agentHarnesses)
+        .toEqual(["pi", "opencode"]);
+    expect(parseAdminConfig(serializeAdminConfig(
+        { ...DEFAULT_ADMIN_CONFIG, agentHarnesses: ["pi", "opencode"] })).agentHarnesses)
+        .toEqual(["pi", "opencode"]);
+  });
+
   it("suggests models from models.dev only when that is stored as on", () => {
     expect(DEFAULT_ADMIN_CONFIG.modelsDevSuggestions).toBe(false);
     expect(parseAdminConfig(null).modelsDevSuggestions).toBe(false);

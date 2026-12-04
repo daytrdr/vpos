@@ -361,6 +361,31 @@ describe("AdminSettings users' own models", () => {
   });
 });
 
+describe("AdminSettings agent harnesses", () => {
+  it("offers Pi alone until another is turned on, storing and mirroring each change", async () => {
+    const { inDo, mirror } = adminSettings();
+    const harnesses = () => inDo(async admin => ({
+      stored: admin.getAdminConfig().agentHarnesses,
+      view: (await admin.getSettings("admin")).agentHarnesses,
+    }));
+    expect(await harnesses()).toEqual({ stored: ["pi"], view: ["pi"] });
+
+    await inDo(admin => admin.setAgentHarnessEnabled("opencode", true, ACTOR));
+    expect(await harnesses()).toEqual({ stored: ["pi", "opencode"], view: ["pi", "opencode"] });
+    expect(JSON.parse(mirror.current!).agentHarnesses).toEqual(["pi", "opencode"]);
+
+    await inDo(admin => admin.setAgentHarnessEnabled("opencode", false, ACTOR));
+    expect(await harnesses()).toEqual({ stored: ["pi"], view: ["pi"] });
+  });
+
+  it("refuses to turn Pi off", async () => {
+    const { inDo } = adminSettings();
+    await expect(inDo(admin => admin.setAgentHarnessEnabled("pi", false, ACTOR)))
+        .rejects.toThrow("always offered");
+    expect(await inDo(async admin => admin.getAdminConfig().agentHarnesses)).toEqual(["pi"]);
+  });
+});
+
 // Whether the admin UI may suggest models from models.dev, as stored and as the admin panel is
 // shown it.
 const suggestions = (inDo: ReturnType<typeof adminSettings>["inDo"]) => inDo(async admin => ({

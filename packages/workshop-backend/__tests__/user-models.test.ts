@@ -197,6 +197,25 @@ describe("UserDurableObject gateway model modes", () => {
     });
   }
 
+  it("runs a turn in a harness only while the deployment offers it", async () => {
+    const { inDo } = await userWithModel();
+    // Pi needs no admin config, which this pool can't read.
+    await inDo(async user => {
+      expect((await user.getChatContext(PROFILE.id, "pi")).aiModel).toEqual(
+          { profile: PROFILE, config: CONFIG });
+    });
+    await inGatewayUser(async user => {
+      await expect(user.getChatContext(ENABLED_ID, "opencode")).rejects.toThrow("does not offer");
+    });
+    await inGatewayUser(async user => {
+      let { aiModel } = await user.getChatContext(ENABLED_ID, "opencode");
+      expect(aiModel?.harness).toBe("opencode");
+      // The harness belongs to the turn: the model resolves without it next time.
+      expect((await user.getChatContext(ENABLED_ID)).aiModel)
+          .toEqual({ profile: aiModel!.profile, config: aiModel!.config });
+    }, { agentHarnesses: ["pi", "opencode"] });
+  });
+
   // A model stored under a gateway model's ID, as one added before the deployment provided that
   // model would be.
   function storeModel(user: UserDurableObject, id: string) {

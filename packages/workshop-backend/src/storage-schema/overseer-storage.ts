@@ -21,7 +21,8 @@ import type {
 import { createTypedStorage, collection, singleton, keyString } from "@gadgets/typed-storage";
 import {
   actionChangeTime,
-  type ActionState, type AgentSpawnerConfig, type AiChatAuthorInfo, type AiChatMessage,
+  type ActionState, type AgentHarness, type AgentSpawnerConfig, type AiChatAuthorInfo,
+  type AiChatMessage,
   type AlwaysAvailableResource,
   type AiChatMetadata, type BlueprintBindingAnnotation, type BlueprintMetadata,
   type BlueprintOutput, type ChatGadgetPinRecord, type CollaboratorRole, type GadgetUpstream,
@@ -879,6 +880,8 @@ export type ActiveAgentRecord = {
   initiatorUserId: string;
   /** Model ID, used to re-resolve the model config (matches `chatMeta.activeAgent.id`). */
   modelId: string;
+  /** The agent harness the turn runs in, re-resolved with the model; absent for Pi. */
+  harness?: AgentHarness;
   /** Who initiated this turn (a user, or a gadget for spawner/callback turns). */
   initiator: AiChatAuthorInfo;
   /** Whether this turn was initiated by a gadget callback (vs. a chat message). */
