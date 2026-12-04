@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
-  SUGGESTED_MODELS, type AiModelProvider, type SuggestedModelId,
+  AGENT_HARNESSES, SUGGESTED_MODELS, type AgentHarness, type AiModelProvider, type SuggestedModelId,
 } from "@gadgets/workshop-shared/api";
 import type { JsonValue } from "vitest-evals";
 import { z } from "zod";
@@ -17,10 +17,11 @@ export const DEFAULT_MODEL: SuggestedModelId = "gpt-6-luna";
 const GIT_SHA_PATTERN = /^[a-f0-9]{40}$/;
 
 export type EvalIdentity = { gitCommit: string; taskVersion: string };
-export type EvalMatrix = { models: SuggestedModelId[]; trials: number };
+export type EvalMatrix = { models: SuggestedModelId[]; harnesses: AgentHarness[]; trials: number };
 
 const TaskOverridesSchema = z.record(z.string(), z.strictObject({
   models: z.array(z.string()).min(1).optional(),
+  harnesses: z.array(z.string()).min(1).optional(),
   trials: z.int().positive().optional(),
 }));
 
@@ -64,15 +65,31 @@ export function resolveEvalModel(modelId: string): EvalModel {
     `Unknown eval model ${JSON.stringify(modelId)}: eval models must be listed in SUGGESTED_MODELS`);
 }
 
+/** Check a harness name against the harnesses the Workshop runs. */
+export function resolveEvalHarness(name: string): AgentHarness {
+  const harness = AGENT_HARNESSES.find(candidate => candidate === name);
+  if (harness === undefined) {
+    throw new Error(`Unknown eval harness ${JSON.stringify(name)}: ` +
+      `eval harnesses are ${AGENT_HARNESSES.join(", ")}`);
+  }
+  return harness;
+}
+
 function runMatrix(environment: NodeJS.ProcessEnv): EvalMatrix {
   const models = commaList(environment.WORKSHOP_EVAL_MODELS ?? "")
       .map(modelId => resolveEvalModel(modelId).model);
+  const harnesses = [...new Set(commaList(environment.WORKSHOP_EVAL_HARNESSES ?? "")
+      .map(resolveEvalHarness))];
   const rawTrials = environment.WORKSHOP_EVAL_TRIALS?.trim();
   const trials = rawTrials === undefined || rawTrials === "" ? 1 : Number(rawTrials);
   if (!Number.isInteger(trials) || trials < 1) {
     throw new Error("WORKSHOP_EVAL_TRIALS must be a positive integer");
   }
-  return { models: models.length > 0 ? models : [DEFAULT_MODEL], trials };
+  return {
+    models: models.length > 0 ? models : [DEFAULT_MODEL],
+    harnesses: harnesses.length > 0 ? harnesses : ["pi"],
+    trials,
+  };
 }
 
 function taskOverrides(environment: NodeJS.ProcessEnv): Map<string, Partial<EvalMatrix>> {
@@ -90,20 +107,26 @@ function taskOverrides(environment: NodeJS.ProcessEnv): Map<string, Partial<Eval
   }
   return new Map(Object.entries(parsed.data).map(([taskId, override]) => [taskId, {
     models: override.models?.map(modelId => resolveEvalModel(modelId).model),
+    harnesses: override.harnesses && [...new Set(override.harnesses.map(resolveEvalHarness))],
     trials: override.trials,
   }]));
 }
 
 /**
- * Parse a task's models and trials before a trial can spend inference. WORKSHOP_EVAL_MODELS and
- * WORKSHOP_EVAL_TRIALS apply to every task; WORKSHOP_EVAL_TASK_OVERRIDES, a JSON object from task
- * id to `{ models?, trials? }`, replaces either for the tasks it names.
+ * Parse a task's models, harnesses and trials before a trial can spend inference.
+ * WORKSHOP_EVAL_MODELS, WORKSHOP_EVAL_HARNESSES (default Pi alone) and WORKSHOP_EVAL_TRIALS apply
+ * to every task; WORKSHOP_EVAL_TASK_OVERRIDES, a JSON object from task id to
+ * `{ models?, harnesses?, trials? }`, replaces any of them for the tasks it names.
  */
 export function evalMatrix(
     taskId: string, environment: NodeJS.ProcessEnv = process.env): EvalMatrix {
   const run = runMatrix(environment);
   const override = taskOverrides(environment).get(taskId);
-  return { models: override?.models ?? run.models, trials: override?.trials ?? run.trials };
+  return {
+    models: override?.models ?? run.models,
+    harnesses: override?.harnesses ?? run.harnesses,
+    trials: override?.trials ?? run.trials,
+  };
 }
 
 /** Every model the run-wide matrix or any task override names, validating both. */

@@ -1,8 +1,8 @@
 import type { RpcPromise, RpcStub } from "capnweb";
 import type {
   ActionHistoryFilter, ActionHistoryPage, AiChatAuthorInfo, AiChatHistoryPage, AiChatMessage,
-  AiChatMetadata, AiChatStreamEvent, AiChatSubscriber, AiModelConfig, AuthenticatedApi, GadgetClient,
-  Overseer, PublicApi, WorkpieceId, WorkpieceSummary, WorkpiecesSubscriber,
+  AiChatMetadata, AiChatStreamEvent, AiChatSubscriber, AiModelConfig, AuthenticatedApi,
+  ChatMessageOptions, GadgetClient, Overseer, PublicApi, WorkpieceId, WorkpieceSummary, WorkpiecesSubscriber,
 } from "@gadgets/workshop-shared/api";
 import type { CodeChange } from "@gadgets/workshop-shared/code-change";
 import type { GatekeeperUiFrame } from "@gadgets/workshop-shared/gatekeeper";
@@ -29,6 +29,8 @@ export type AgentTurnOptions = {
 /** Configuration for one fresh local Workshop account and workspace. */
 export type AgentSessionOptions = {
   modelId: string;
+  /** The harness every turn runs in; the Workshop's default (Pi) when absent. */
+  harness?: ChatMessageOptions["harness"];
   userModel?: UserModel;
   ambientVendorIds?: readonly string[];
   usernamePrefix?: string;
@@ -444,6 +446,7 @@ class WorkshopAgentSessionImpl implements WorkshopAgentSession {
   readonly #workspaceId: string;
   readonly #openedAt = new Date(Date.now() - 1_000);
   readonly #modelId: string;
+  readonly #messageOptions: ChatMessageOptions | undefined;
   #publicApi: RpcStub<PublicApi>;
   #authenticatedApi: RpcStub<AuthenticatedApi>;
   #workspace: RpcStub<Overseer>;
@@ -474,6 +477,7 @@ class WorkshopAgentSessionImpl implements WorkshopAgentSession {
     baseUrl: URL;
     workspaceId: string;
     modelId: string;
+    harness: ChatMessageOptions["harness"];
     publicApi: RpcStub<PublicApi>;
     authenticatedApi: RpcStub<AuthenticatedApi>;
     workspace: RpcStub<Overseer>;
@@ -485,6 +489,7 @@ class WorkshopAgentSessionImpl implements WorkshopAgentSession {
     this.#baseUrl = options.baseUrl;
     this.#workspaceId = options.workspaceId;
     this.#modelId = options.modelId;
+    this.#messageOptions = options.harness && { harness: options.harness };
     this.#publicApi = options.publicApi;
     this.#authenticatedApi = options.authenticatedApi;
     this.#workspace = options.workspace;
@@ -603,7 +608,8 @@ class WorkshopAgentSessionImpl implements WorkshopAgentSession {
     const operation = chatId === undefined
       ? () => this.#startChat(prompt, observer)
       : () => this.#awaitRpc(
-          this.#workspace.sendChatMessage(chatId, prompt, this.#modelId), chatId, observer);
+          this.#workspace.sendChatMessage(chatId, prompt, this.#modelId, undefined, undefined,
+                                          undefined, this.#messageOptions), chatId, observer);
     return this.#observeOperation(observer, operation);
   }
 
@@ -755,7 +761,8 @@ class WorkshopAgentSessionImpl implements WorkshopAgentSession {
   }
 
   async #startChat(prompt: string, observer: TurnObserver): Promise<void> {
-    const creating = this.#workspace.newChat(prompt, this.#modelId);
+    const creating = this.#workspace.newChat(prompt, this.#modelId, undefined, undefined, undefined,
+                                             this.#messageOptions);
     this.#pendingRpcs.add(creating);
     creating.then(chatId => {
       const status = observer.outcome?.status;
@@ -1103,6 +1110,7 @@ export async function openAgentSession(
       baseUrl,
       workspaceId,
       modelId: options.modelId,
+      harness: options.harness,
       publicApi,
       authenticatedApi,
       workspace,

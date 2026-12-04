@@ -14,7 +14,17 @@ it("accepts model and trial overrides", () => {
   expect(evalMatrix("one", {
     WORKSHOP_EVAL_MODELS: " @cf/zai-org/glm-5.2, claude-sonnet-5 ",
     WORKSHOP_EVAL_TRIALS: "3",
-  })).toEqual({ models: ["@cf/zai-org/glm-5.2", "claude-sonnet-5"], trials: 3 });
+  })).toEqual({ models: ["@cf/zai-org/glm-5.2", "claude-sonnet-5"], harnesses: ["pi"], trials: 3 });
+});
+
+it("runs Pi unless told which harnesses to run", () => {
+  expect(evalMatrix("one", { WORKSHOP_EVAL_HARNESSES: " opencode, pi, opencode " }).harnesses)
+    .toEqual(["opencode", "pi"]);
+  expect(() => evalMatrix("one", { WORKSHOP_EVAL_HARNESSES: "pi, codex" }))
+    .toThrow('Unknown eval harness "codex"');
+  expect(evalMatrix("one", {
+    WORKSHOP_EVAL_TASK_OVERRIDES: JSON.stringify({ one: { harnesses: ["opencode"] } }),
+  }).harnesses).toEqual(["opencode"]);
 });
 
 it("rejects a model that is not in the catalog", () => {
@@ -38,11 +48,15 @@ it("replaces only the fields a task override gives", () => {
     trials: { trials: 7 },
     both: { models: ["@cf/zai-org/glm-5.2"], trials: 2 },
   });
+  const pi = { harnesses: ["pi"] };
   expect(evalMatrix("models", environment))
-    .toEqual({ models: ["@cf/zai-org/glm-5.2", "gpt-6-luna"], trials: 3 });
-  expect(evalMatrix("trials", environment)).toEqual({ models: ["claude-sonnet-5"], trials: 7 });
-  expect(evalMatrix("both", environment)).toEqual({ models: ["@cf/zai-org/glm-5.2"], trials: 2 });
-  expect(evalMatrix("other", environment)).toEqual({ models: ["claude-sonnet-5"], trials: 3 });
+    .toEqual({ models: ["@cf/zai-org/glm-5.2", "gpt-6-luna"], ...pi, trials: 3 });
+  expect(evalMatrix("trials", environment))
+    .toEqual({ models: ["claude-sonnet-5"], ...pi, trials: 7 });
+  expect(evalMatrix("both", environment))
+    .toEqual({ models: ["@cf/zai-org/glm-5.2"], ...pi, trials: 2 });
+  expect(evalMatrix("other", environment))
+    .toEqual({ models: ["claude-sonnet-5"], ...pi, trials: 3 });
 });
 
 it("lists every model the run or an override names", () => {

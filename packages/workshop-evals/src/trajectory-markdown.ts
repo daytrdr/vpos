@@ -65,11 +65,13 @@ function stepTokens(step: StepUsage): string {
 
 function trial(assertion: Assertion, index: number): string {
   const run = assertion.meta.harness.run;
-  const { taskId } = run.session.metadata;
+  const { taskId, harness } = run.session.metadata;
+  // Pi, the harness of every trial before harnesses were recorded, goes unnamed.
+  const cohort = harness === "pi" ? run.usage.model : `${run.usage.model} · ${harness}`;
   const minutes = (assertion.duration / 60_000).toFixed(1);
   const cost = run.usage.metadata.observedCumulativeChatCostUsd;
   const lines = [
-    `## ${taskId} · ${run.usage.model} · trial ${index} — ${assertion.status} (${minutes} min)`,
+    `## ${taskId} · ${cohort} · trial ${index} — ${assertion.status} (${minutes} min)`,
     "",
     `Model turns ${run.output.metrics.modelTurns} · tool calls ${run.output.metrics.toolCalls} · ` +
       `tool errors ${run.output.metrics.toolErrors}` +
@@ -120,7 +122,8 @@ export function renderTrajectories(text: string): string {
   const perCohort = new Map<string, number>();
   for (const assertion of trials(files)) {
     const run = assertion.meta.harness.run;
-    const key = `${run.session.metadata.taskId}\0${run.usage.model}`;
+    const { taskId, harness } = run.session.metadata;
+    const key = JSON.stringify([taskId, run.usage.model, harness]);
     const index = (perCohort.get(key) ?? 0) + 1;
     perCohort.set(key, index);
     sections.push(trial(assertion, index));

@@ -59,6 +59,8 @@ export const AssertionSchema = z.object({
         session: z.object({
           metadata: z.object({
             taskId: z.string().min(1),
+            // Absent from trials run before harnesses were a dimension, which all ran Pi.
+            harness: z.string().min(1).default("pi"),
             taskVersion: z.string().min(1),
             gitCommit: z.string().min(1),
           }).loose(),
@@ -142,29 +144,30 @@ export function trials(files: EvalFile[]): Assertion[] {
   return files.flatMap(file => file.assertionResults);
 }
 
-/** One task's trials on one model. */
+/** One task's trials on one model in one harness. */
 export type Cohort = {
   taskId: string;
   model: string;
+  harness: string;
   taskVersion: string;
   assertions: Assertion[];
 };
 
-function cohortKey(taskId: string, model: string): string {
-  return JSON.stringify([taskId, model]);
+function cohortKey(taskId: string, model: string, harness: string): string {
+  return JSON.stringify([taskId, model, harness]);
 }
 
-/** Trials grouped by task and model, keyed by both. */
+/** Trials grouped by task, model and harness, keyed by all three. */
 export function group(assertions: Assertion[]): Map<string, Cohort> {
   const cohorts = new Map<string, Cohort>();
   for (const assertion of assertions) {
     const run = assertion.meta.harness.run;
-    const { taskId, taskVersion } = run.session.metadata;
+    const { taskId, harness, taskVersion } = run.session.metadata;
     const { model } = run.usage;
-    const key = cohortKey(taskId, model);
+    const key = cohortKey(taskId, model, harness);
     const cohort = cohorts.get(key);
     if (cohort === undefined) {
-      cohorts.set(key, { taskId, model, taskVersion, assertions: [assertion] });
+      cohorts.set(key, { taskId, model, harness, taskVersion, assertions: [assertion] });
     } else {
       if (cohort.taskVersion !== taskVersion) {
         throw new Error(`${taskId} has inconsistent task versions`);
@@ -182,6 +185,10 @@ function singleCommit(name: string, assertions: Assertion[]): string {
   const commit = commits.values().next().value;
   if (commit === undefined) throw new Error(`${name} results have no commit`);
   return commit;
+}
+
+function cohortName({ taskId, model, harness }: Cohort): string {
+  return `${taskId} on ${model}${harness === "pi" ? "" : ` in ${harness}`}`;
 }
 
 /** Whether a trial failed for infrastructure reasons rather than because of the agent's work. */
@@ -212,11 +219,11 @@ export function validateEvalResults(text: string, expectedTrials: number): void 
   for (const cohort of group(assertions).values()) {
     if (cohort.assertions.length !== expectedTrials) {
       throw new Error(
-        `${cohort.taskId} on ${cohort.model} has ${cohort.assertions.length} trials, ` +
+        `${cohortName(cohort)} has ${cohort.assertions.length} trials, ` +
         `expected ${expectedTrials}`);
     }
     if (cohort.assertions.some(hasInfrastructureFailure)) {
-      throw new Error(`${cohort.taskId} on ${cohort.model} has infrastructure failures`);
+      throw new Error(`${cohortName(cohort)} has infrastructure failures`);
     }
   }
 }

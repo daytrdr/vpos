@@ -31,6 +31,8 @@ type TrialOptions = {
   events?: object[];
   /** Every turn, in place of one built from `outcomeStatus` and `checks`. */
   turns?: Turn[];
+  /** The harness recorded with the trial; none, as before harnesses were recorded, by default. */
+  harness?: string;
 };
 
 function trial(options: TrialOptions = {}) {
@@ -50,6 +52,7 @@ function trial(options: TrialOptions = {}) {
     checks = [],
     events = [],
     turns = [{ outcome: { status: outcomeStatus }, checks }],
+    harness,
   } = options;
   return {
     status,
@@ -57,7 +60,10 @@ function trial(options: TrialOptions = {}) {
     meta: {
       harness: {
         run: {
-          session: { metadata: { taskId, taskVersion, gitCommit }, events },
+          session: {
+            metadata: { taskId, taskVersion, gitCommit, ...harness && { harness } },
+            events,
+          },
           usage: {
             model: MODEL,
             metadata: {
@@ -132,6 +138,8 @@ it("compares three-trial task cohorts", () => {
   expect(comparison.rows).toEqual([{
     taskId: "project-doc",
     model: MODEL,
+    // Trials stored before harnesses were a dimension ran Pi.
+    harness: "pi",
     reason: null,
     pValue: expect.closeTo(1),
     // Of the 20 ways to split the six trials' rates three and three, 4 give the candidate rates at
@@ -340,6 +348,20 @@ it("counts a failed check against the trials that reached its turn, leaving out 
   const allFailed = report([cleanupFailed(), cleanupFailed(), cleanupFailed()]);
   expect(rendered(compareEvalResults(allFailed, candidate, SHAS)))
     .toContain("| project-doc | 3 run errors \u2192 33% |");
+});
+
+it("compares each harness's trials with the same harness's, naming it when the run has several", () => {
+  const side = (gitCommit: string, opencodeStatus: "passed" | "failed") => report([
+    ...[1, 2, 3].map(() => trial({ gitCommit })),
+    ...[1, 2, 3].map(() => trial({ gitCommit, harness: "opencode", status: opencodeStatus })),
+  ]);
+  const comparison = compareEvalResults(side(BASE_SHA, "passed"), side(HEAD_SHA, "failed"), SHAS);
+
+  expect(comparison.rows.map(row => [row.harness, row.candidate?.passed])).toEqual([
+    ["opencode", 0],
+    ["pi", 3],
+  ]);
+  expect(rendered(comparison)).toContain("project-doc (opencode)");
 });
 
 it("does not compare changed tasks or unequal trial counts", () => {
