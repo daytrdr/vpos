@@ -143,6 +143,7 @@ import { copyToClipboard } from "./clipboard";
 import { isImeComposing } from "./keyboardEvent";
 import { ChatAttachmentGrid } from "./features/chat/attachments/ChatAttachmentGrid";
 import { ChatComposer } from "./features/chat/composer/ChatComposer";
+import { useAgentHarness } from "./features/chat/composer/useAgentHarness";
 import { composerDraftStorageKey } from "./features/chat/composer/draft/composerDraft";
 import {
   findUnresolvedConflicts, listConflictedFiles, type UnresolvedConflict,
@@ -2618,6 +2619,7 @@ function ChatInterface({
   // Persistent cache that survives reconnects
   const toasts = useKumoToastManager();
   const { authenticatedApi, currentUser, isCurrentUserConfirmed } = useAuthenticatedApi();
+  const harness = useAgentHarness(authenticatedApi);
   // Whose remembered models to show: nobody's until the server has confirmed who is signed in.
   const userId = isCurrentUserConfirmed ? currentUser?.id : undefined;
   // Read through a ref so that the chat subscription is not restarted when only this changes.
@@ -4107,7 +4109,7 @@ function ChatInterface({
       if (selectedChatId === null) {
         // Create a new chat (with optional capsules).
         const newChatId = await overseer.newChat(
-            message, model, capsules, attachments, formats);
+            message, model, capsules, attachments, formats, { harness: harness.selected });
         onNavigateToChatRef.current(newChatId);
       } else {
         // Send message to existing chat.
@@ -4118,6 +4120,7 @@ function ChatInterface({
           capsules || undefined,
           attachments || undefined,
           formats,
+          { harness: harness.selected },
         );
       }
     } catch (err) {
@@ -4145,7 +4148,7 @@ function ChatInterface({
     const model = modelId !== undefined ? modelId : selectedModel;
     try {
       const newChatId = await overseer.newChat(
-          message, model, capsules, attachments, formats);
+          message, model, capsules, attachments, formats, { harness: harness.selected });
       onNavigateToChatRef.current(newChatId);
     } catch (err) {
       if (!logRpcFailure("Failed to create new chat:", err, { reportSite: "chat.new" })) {
@@ -4869,7 +4872,7 @@ function ChatInterface({
     }
 
     try {
-      await overseer.retryAgent(selectedChatId, selectedModel);
+      await overseer.retryAgent(selectedChatId, selectedModel, { harness: harness.selected });
     } catch (err) {
       console.error("Failed to retry agent:", err);
       toasts.add({
@@ -5803,6 +5806,7 @@ function ChatInterface({
             selectedModel={selectedModel === null ? null : { id: selectedModel }}
             modelsLoading={modelsLoading}
             onModelChange={handleModelChange}
+            harness={harness}
             showThinkingTraces={showThinkingTraces}
             onToggleThinkingTraces={toggleShowThinkingTraces}
             minRows={2}
@@ -6894,6 +6898,7 @@ function ChatInterface({
                     }}
                     modelsLoading={modelsLoading}
                     onModelChange={handleModelChange}
+                    harness={harness}
                     pendingConsoleLogCount={pendingConsoleLogCount}
                     consoleLogPreview={consoleLogPreview}
                     consoleLogSeverity={consoleLogSeverity}

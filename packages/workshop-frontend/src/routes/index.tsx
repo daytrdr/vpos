@@ -3,6 +3,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useKumoToastManager } from "@cloudflare/kumo";
 import { ChatComposer } from "../features/chat/composer/ChatComposer";
+import { useAgentHarness } from "../features/chat/composer/useAgentHarness";
 import MeshBackground from "../components/MeshBackground";
 import HomeTaskSuggestions from "../components/AppShell/HomeTaskSuggestions";
 import { UpdateAvailableNotice } from "../features/deployment-updates/UpdateAvailableNotice";
@@ -55,6 +56,7 @@ export function HomePageContent({ prompt }: HomeSearch) {
   useDocumentTitle("Home");
 
   const { authenticatedApi, currentUser, isCurrentUserConfirmed } = useAuthenticatedApi();
+  const harness = useAgentHarness(authenticatedApi);
   // Whose remembered models to show: nobody's until the server has confirmed who is signed in.
   const userId = isCurrentUserConfirmed ? currentUser?.id : undefined;
   const navigate = useNavigate();
@@ -135,7 +137,8 @@ export function HomePageContent({ prompt }: HomeSearch) {
         const overseer = provisionalOverseerRef.current!.stub;
         // Pipeline both independent calls in one batch, but settle both before releasing the stub.
         const [chat, {id}] = await Promise.all([
-          overseer.newChat(message, modelId, capsules, attachments, formats),
+          overseer.newChat(message, modelId, capsules, attachments, formats,
+                           { harness: harness.selected }),
           overseer.getMetadata(),
         ]);
         provisionalOverseerRef.current?.stub[Symbol.dispose]();
@@ -160,7 +163,7 @@ export function HomePageContent({ prompt }: HomeSearch) {
         throw err;
       }
     },
-    [ensureProvisionalGadget, navigate, toasts],
+    [ensureProvisionalGadget, harness.selected, navigate, toasts],
   );
 
   const getOverseer = useCallback((): RpcStub<Overseer> => {
@@ -216,6 +219,7 @@ export function HomePageContent({ prompt }: HomeSearch) {
           selectedModel={selectedModel === null ? null : { id: selectedModel }}
           modelsLoading={modelsLoading}
           onModelChange={handleModelChange}
+          harness={harness}
           newChat
           offerFormats
           autoFocus
