@@ -31,6 +31,7 @@ import type { SpawnCallableOptions } from "./agent-spawner-binding";
 import { traceRejectedToolCall, traceTool } from "./agent-tracing";
 import { AgentTurnError, completeText, httpStatusFromError, zeroUsage } from "./ai-invoke";
 import type { CachedRequest, ModelHandle } from "./ai-models";
+import type { AgentLoop } from "./opencode-loop";
 import { blobOid } from "./git-codec";
 import { assertNoNul } from "./git-cache";
 import type {
@@ -1600,7 +1601,8 @@ const TRANSIENT_FAILURE_RETRIES = 2;
  * forward and can never pass the newest turn start, so the loop is bounded. `/compact` is done once
  * it has compacted; the model is never prompted. A pass whose model request failed transiently is
  * also run again, a bounded number of times. Resolves with the turn's last model request if the
- * chat's next request will start with it, so keeping that request cached pays off.
+ * chat's next request will start with it, so keeping that request cached pays off. `loop` runs
+ * each pass's steps: pi's own, or another harness's stand-in for it (see opencode-loop.ts).
  */
 export async function runAgent(
     hooks: AgentHooks,
@@ -1609,7 +1611,8 @@ export async function runAgent(
     author: AiChatAuthorInfo,
     abortSignal: AbortSignal,
     initiator: AiChatAuthorInfo,
-    modelConfig: AiModelConfig): Promise<CachedRequest | undefined> {
+    modelConfig: AiModelConfig,
+    loop: AgentLoop = runAgentLoopContinue): Promise<CachedRequest | undefined> {
   // Provider retries and compaction reloads are passes of this execution, not new executions.
   const progress: AgentProgress = {
     executionId: crypto.randomUUID(),
@@ -1619,7 +1622,7 @@ export async function runAgent(
   while (true) {
     let history = hooks.loadChatHistory(chatId);
     let outcome = await runAgentPass(
-        hooks, handle, chatId, author, history, abortSignal, initiator, modelConfig, progress);
+        hooks, handle, chatId, author, history, abortSignal, initiator, modelConfig, progress, loop);
     if (outcome.type === "transientFailure") {
       if (++retries > TRANSIENT_FAILURE_RETRIES) throw outcome.error;
       // The failed request persisted nothing, so the retry starts from the last saved step. What
@@ -1643,7 +1646,8 @@ async function runAgentPass(
     abortSignal: AbortSignal,
     initiator: AiChatAuthorInfo,
     modelConfig: AiModelConfig,
-    progress: AgentProgress): Promise<AgentPassOutcome> {
+    progress: AgentProgress,
+    loop: AgentLoop): Promise<AgentPassOutcome> {
   const progressLogger = logger.with({chatId, executionId: progress.executionId});
 
   // The workspace's gadget registry, snapshotted at the start of the turn (gadgets provisional
@@ -4578,7 +4582,7 @@ async function runAgentPass(
     tools: toolList,
   };
 
-  await runAgentLoopContinue(context, {
+  await loop(context, {
     model: handle.model,
     // Replay already produces LLM-shaped messages; no custom message types exist. The system
     // prompt and tool declarations now ride the leading system message in pi's transcript.

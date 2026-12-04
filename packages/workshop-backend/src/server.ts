@@ -76,6 +76,9 @@ export { AdminAuditDurableObject };
 // Re-export entrypoint types from user.ts.
 export { UserDurableObject, GatekeeperConnectCallbackImpl, GatekeeperUserSelectionExchangeImpl };
 
+// Re-export the OpenCode harness's Durable Object (opencode-harness.ts).
+export { OpenCodeHarness } from "./opencode-harness.js";
+
 // Re-export entrypoint types from overseer.ts.
 export { OverseerDurableObject, GatekeeperLoopback, GatekeeperHookLoopback,
     CodeModeTailLoopback, AgentSpawnerGatekeeper, GadgetTailLoopback,

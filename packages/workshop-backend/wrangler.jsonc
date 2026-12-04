@@ -51,6 +51,9 @@
     "command": "pnpm run build:worker",
     "watch_dir": "src"
   },
+  "define": {
+    "import.meta.url": "\"file:///server.js\""
+  },
   "migrations": [
     {
       "tag": "v0",
@@ -81,6 +84,12 @@
       "tag": "v4",
       "new_sqlite_classes": [
         "AdminAuditDurableObject"
+      ]
+    },
+    {
+      "tag": "v5",
+      "new_sqlite_classes": [
+        "OpenCodeHarness"
       ]
     }
   ]

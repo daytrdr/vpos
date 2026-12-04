@@ -50,6 +50,8 @@ export interface WranglerExtras {
    * it Miniflare keys local data by binding name, orphaning data already stored under these ids.
    */
   kvPreviewIds?: Record<string, string>;
+  /** Emitted as `define`: identifiers or expressions the bundler replaces with these JSON values. */
+  define?: Record<string, string>;
 }
 
 /** The `wrangler` export of a gatekeeper validated by capnweb-validate that imports .txt/.svg. */

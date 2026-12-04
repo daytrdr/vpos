@@ -85,6 +85,7 @@ minimumReleaseAgeExclude:
 
 allowBuilds:
   '@google/genai': true
+  '@parcel/watcher': false
   core-js-pure: true
   esbuild: true
   protobufjs: true

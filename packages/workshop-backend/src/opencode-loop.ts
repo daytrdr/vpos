@@ -1,0 +1,324 @@
+// The OpenCode agent harness, as the workspace runs it: a stand-in for pi-agent-core's
+// `runAgentLoopContinue` in which OpenCode, hosted by an OpenCodeHarness Durable Object
+// (opencode-harness.ts), decides when the turn asks the model again and when it runs the tools the
+// model called, while the kernel keeps everything else.
+//
+// The kernel owns the conversation. OpenCode's session is a throwaway: every model request it makes
+// is answered here, from the kernel's own transcript, through the turn's `streamFn` (so the
+// deployment's routing, billing and request caching apply as they do on Pi), and every tool it runs
+// is the kernel's, through pi-agent-core's `runToolCall`. What reaches the event sink is what pi's
+// loop emits for the same steps, so the overseer persists, streams, commits and traces an OpenCode
+// turn exactly as it does a Pi turn.
+
+import { RpcTarget } from "cloudflare:workers";
+import {
+  DEFAULT_AGENT_IDENTITY, runToolCall, type AgentContext, type AgentEventSink,
+  type AgentLoopConfig, type AgentMessage, type AgentToolResult, type StreamFn,
+} from "@earendil-works/pi-agent-core";
+import {
+  mergeClientIdentity, normalizeContext, type AssistantMessage, type ToolCall,
+  type ToolResultMessage,
+} from "@earendil-works/pi-ai";
+import type { OpenCodeHarness } from "./opencode-harness.js";
+
+/** An agent loop: pi-agent-core's `runAgentLoopContinue`, or `openCodeLoop`'s stand-in for it. */
+export type AgentLoop = (context: AgentContext, config: AgentLoopConfig, emit: AgentEventSink,
+                         signal: AbortSignal | undefined, streamFn: StreamFn)
+    => Promise<AgentMessage[]>;
+
+/** A kernel tool, declared to OpenCode under its own name. */
+export type HarnessTool = {
+  name: string;
+  description: string;
+  /** The tool's parameters, as JSON Schema. */
+  parameters: Record<string, unknown>;
+};
+
+/** One model response, as OpenCode is handed it. */
+export type HarnessStep = {
+  /** Whether OpenCode must stop: the kernel ended the turn, or the response ended it. */
+  end: boolean;
+  text: string;
+  /** The calls OpenCode is to run, by id; their arguments are informational. */
+  toolCalls: {id: string, name: string, arguments: string}[];
+};
+
+/** A tool call's result, as OpenCode is handed it. */
+export type HarnessToolResult = {
+  /** Whether OpenCode must stop now rather than ask the model again. */
+  end: boolean;
+  content: string;
+};
+
+// A response's tool calls, and their batch once it has run.
+type Step = {message: AssistantMessage, toolCalls: ToolCall[], batch?: Promise<Batch>};
+
+// A batch's results, and whether OpenCode must stop after it.
+type Batch = {results: ToolResultMessage[], stop: boolean};
+
+const ENDED: HarnessStep = {end: true, text: "", toolCalls: []};
+
+/**
+ * The agent loop that runs a turn in OpenCode, hosted by `harness`. Called as
+ * `runAgentLoopContinue` is, it emits the same events for the same steps and returns the messages
+ * the turn added.
+ */
+export function openCodeLoop(harness: DurableObjectStub<OpenCodeHarness>): AgentLoop {
+  return async (context, config, emit, signal, streamFn) => {
+    let turn = new OpenCodeTurn({...context}, config, emit, signal, streamFn);
+    await emit({type: "agent_start"});
+    await emit({type: "turn_start"});
+    // Stop reaches OpenCode as an interrupt; the in-flight model request or tool sees `signal`.
+    let aborted = new Promise<void>(resolve => {
+      if (signal?.aborted) resolve();
+      signal?.addEventListener("abort", () => {
+        harness.interrupt().catch(() => {});
+        resolve();
+      }, {once: true});
+    });
+    let tools = (context.tools ?? []).map(tool => ({
+      name: tool.name,
+      description: tool.description,
+      // TypeBox schemas carry symbol-keyed metadata, which RPC can't serialize.
+      parameters: JSON.parse(JSON.stringify(tool.parameters)) as Record<string, unknown>,
+    }));
+    await Promise.race([harness.runPass(tools, turn), aborted]);
+    await turn.finish();
+    return turn.newMessages;
+  };
+}
+
+/**
+ * One OpenCode pass of a turn, as the harness reaches it: OpenCode calls `model()` for each model
+ * request, `tool()` for each tool call, and `idle()` whenever it would stop. Each step follows pi's
+ * loop: steering messages before the request, the step's tool calls run in the model's order, then
+ * `finishTurn` and `turn_end`.
+ */
+export class OpenCodeTurn extends RpcTarget {
+  /** The messages this turn added, as `runAgentLoopContinue` returns them. */
+  readonly newMessages: AgentMessage[] = [];
+  #context: AgentContext;
+  #config: AgentLoopConfig;
+  #emit: AgentEventSink;
+  #signal: AbortSignal | undefined;
+  #streamFn: StreamFn;
+  #requests = 0;
+  #ended = false;
+  #steers: AgentMessage[] = [];
+  // The latest response's tool calls, and their results once the first call ran the batch.
+  #step?: Step;
+
+  constructor(context: AgentContext, config: AgentLoopConfig, emit: AgentEventSink,
+              signal: AbortSignal | undefined, streamFn: StreamFn) {
+    super();
+    this.#context = context;
+    this.#config = config;
+    this.#emit = emit;
+    this.#signal = signal;
+    this.#streamFn = streamFn;
+  }
+
+  /** Makes the turn's next model request, and returns the response for OpenCode to act on. */
+  async model(): Promise<HarnessStep> {
+    if (this.#ended || this.#signal?.aborted) return ENDED;
+    // OpenCode asked again without running the last response's calls; run them first, as pi would.
+    if (this.#step && !this.#step.batch) await this.#runBatch(this.#step);
+    if (this.#ended) return ENDED;
+    this.#step = undefined;
+    if (this.#requests++ > 0) await this.#emit({type: "turn_start"});
+    let steers = [...this.#steers, ...(await this.#config.getSteeringMessages?.() ?? [])];
+    this.#steers = [];
+    for (let message of steers) await this.#append(message);
+
+    let message = await this.#streamResponse();
+    this.newMessages.push(message);
+    let text = message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("");
+    if (message.stopReason === "error" || message.stopReason === "aborted") {
+      await this.#finishStep(message, []);
+      await this.#end();
+      return ENDED;
+    }
+    let toolCalls = message.content.filter(part => part.type === "toolCall");
+    if (toolCalls.length === 0) {
+      if (await this.#finishStep(message, [])) await this.#end();
+      return {end: this.#ended, text, toolCalls: []};
+    }
+    this.#step = {message, toolCalls};
+    return {
+      end: false,
+      text,
+      toolCalls: toolCalls.map(call =>
+          ({id: call.id, name: call.name, arguments: JSON.stringify(call.arguments)})),
+    };
+  }
+
+  /**
+   * Runs a tool call of the latest response. The first call OpenCode runs runs them all, in the
+   * model's order, as pi's sequential execution does; each call then reports its own result.
+   */
+  async tool(callId: string): Promise<HarnessToolResult> {
+    let step = this.#step;
+    if (this.#ended || !step) return {end: true, content: "The turn has ended."};
+    step.batch ??= this.#runBatch(step);
+    let {results, stop} = await step.batch;
+    let result = results.find(result => result.toolCallId === callId);
+    return {
+      end: stop || this.#ended,
+      content: result ? toolResultText(result) : `No call ${callId} in the latest response.`,
+    };
+  }
+
+  /**
+   * Called when OpenCode stops. Returns whether the turn goes on, which it does after a tool batch
+   * that didn't end it, and while steering messages wait; otherwise the turn ends here.
+   */
+  async idle(): Promise<boolean> {
+    if (this.#ended || this.#signal?.aborted) return false;
+    let step = this.#step;
+    let stop = step ? (await (step.batch ??= this.#runBatch(step))).stop : true;
+    if (this.#ended) return false;
+    this.#steers.push(...(await this.#config.getSteeringMessages?.() ?? []));
+    if (!stop || this.#steers.length > 0) return true;
+    await this.#end();
+    return false;
+  }
+
+  /** Ends the turn once the pass is over, however it ended. */
+  async finish(): Promise<void> {
+    if (!this.#ended && this.#step && !this.#signal?.aborted) {
+      await (this.#step.batch ??= this.#runBatch(this.#step));
+    }
+    await this.#end();
+  }
+
+  async #end(): Promise<void> {
+    if (this.#ended) return;
+    this.#ended = true;
+    await this.#emit({type: "agent_end", messages: this.newMessages});
+  }
+
+  // Calls `finishTurn` and emits `turn_end`, as pi does after every step. Returns whether the
+  // decision ends the turn.
+  async #finishStep(message: AssistantMessage, toolResults: ToolResultMessage[]): Promise<boolean> {
+    let decision = await this.#config.finishTurn?.(
+        {message, toolResults, context: this.#context, newMessages: this.newMessages}, this.#signal);
+    await this.#emit({type: "turn_end", message, toolResults});
+    return decision?.action === "end";
+  }
+
+  async #append(message: AgentMessage): Promise<void> {
+    await this.#emit({type: "message_start", message});
+    await this.#emit({type: "message_end", message});
+    this.#context.messages.push(message);
+    this.newMessages.push(message);
+  }
+
+  // pi's sequential tool execution, then the step's end. `stop` says whether OpenCode must stop:
+  // the decision ended the turn, every call asked to terminate, or the turn was stopped.
+  async #runBatch(step: Step): Promise<Batch> {
+    let {message, toolCalls} = step;
+    let results: ToolResultMessage[] = [];
+    let terminate = true;
+    for (let toolCall of toolCalls) {
+      await this.#emit({type: "tool_execution_start", toolCallId: toolCall.id,
+                        toolName: toolCall.name, args: toolCall.arguments});
+      let outcome: {result: AgentToolResult<ToolResultMessage["details"]>, isError: boolean,
+                    durationMs?: number} =
+          message.stopReason === "length"
+            ? {result: errorResult(`Tool call "${toolCall.name}" was not executed: the response ` +
+                  "hit the output token limit, so its arguments may be truncated. Re-issue the " +
+                  "tool call with complete arguments."), isError: true}
+            : await runToolCall(toolCall, {
+                tools: this.#context.tools ?? [],
+                assistantMessage: message,
+                context: this.#context,
+                signal: this.#signal,
+                beforeToolCall: this.#config.beforeToolCall,
+                afterToolCall: this.#config.afterToolCall,
+                onUpdate: partialResult => this.#emit({
+                  type: "tool_execution_update", toolCallId: toolCall.id, toolName: toolCall.name,
+                  args: toolCall.arguments, partialResult,
+                }),
+              });
+      let durationMs = outcome.durationMs === undefined ? {} : {durationMs: outcome.durationMs};
+      await this.#emit({type: "tool_execution_end", toolCallId: toolCall.id,
+                        toolName: toolCall.name, result: outcome.result, isError: outcome.isError,
+                        ...durationMs});
+      let result: ToolResultMessage = {
+        role: "toolResult",
+        toolCallId: toolCall.id,
+        toolName: toolCall.name,
+        content: outcome.result.content ?? [],
+        details: outcome.result.details,
+        usage: outcome.result.usage,
+        isError: outcome.isError,
+        ...durationMs,
+        timestamp: Date.now(),
+      };
+      await this.#emit({type: "message_start", message: result});
+      await this.#emit({type: "message_end", message: result});
+      results.push(result);
+      terminate &&= outcome.result.terminate === true;
+      if (this.#signal?.aborted) break;
+    }
+    for (let result of results) {
+      this.#context.messages.push(result);
+      this.newMessages.push(result);
+    }
+    let end = await this.#finishStep(message, results);
+    if (end) await this.#end();
+    return {results, stop: end || terminate || !!this.#signal?.aborted};
+  }
+
+  // pi's streamAssistantResponse: the request is built from the kernel's transcript alone.
+  async #streamResponse(): Promise<AssistantMessage> {
+    let config = this.#config;
+    let messages = this.#context.messages;
+    if (config.transformContext) messages = await config.transformContext(messages, this.#signal);
+    let llmContext = normalizeContext({messages: await config.convertToLlm(messages)});
+    let apiKey = (config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) ||
+        config.apiKey;
+    let response = await this.#streamFn(config.model, llmContext, {
+      ...config,
+      apiKey,
+      identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
+      signal: this.#signal,
+    });
+    let result = async () => Object.assign(
+        await response.result(), {thinkingLevel: config.reasoning ?? "off"});
+    let partial: AssistantMessage | undefined;
+    for await (let event of response) {
+      if (event.type === "start") {
+        partial = event.partial;
+        this.#context.messages.push(partial);
+        await this.#emit({type: "message_start", message: {...partial}});
+      } else if (event.type === "done" || event.type === "error") {
+        break;
+      } else if (partial) {
+        partial = event.partial;
+        this.#context.messages[this.#context.messages.length - 1] = partial;
+        await this.#emit(
+            {type: "message_update", assistantMessageEvent: event, message: {...partial}});
+      }
+    }
+    let message = await result();
+    if (partial) {
+      this.#context.messages[this.#context.messages.length - 1] = message;
+    } else {
+      this.#context.messages.push(message);
+      await this.#emit({type: "message_start", message: {...message}});
+    }
+    await this.#emit({type: "message_end", message});
+    return message;
+  }
+}
+
+function errorResult(text: string): AgentToolResult<ToolResultMessage["details"]> {
+  return {content: [{type: "text", text}], details: {}};
+}
+
+// What OpenCode records as a call's output. The model never reads it (it reads the kernel's
+// transcript), so images are only named.
+function toolResultText(result: ToolResultMessage): string {
+  return result.content.map(part => part.type === "text" ? part.text : `[${part.type}]`).join("\n");
+}
