@@ -54,6 +54,7 @@
   "define": {
     "import.meta.url": "\"file:///server.js\""
   },
+  "upload_source_maps": false,
   "migrations": [
     {
       "tag": "v0",

@@ -72,6 +72,9 @@ export const wrangler = {
   // reads `import.meta.url` as undefined, which @effect/platform-node passes to createRequire()
   // as it loads. Nothing else in the Worker reads it.
   define: { "import.meta.url": JSON.stringify("file:///server.js") },
+  // With OpenCode bundled, the Worker's source map is over the 60 MiB Cloudflare accepts, and the
+  // upload is refused. Its stack traces still name the bundle's unminified functions and lines.
+  uploadSourceMaps: false,
   kvPreviewIds: { BLUEPRINTS: "gadgets-blueprint-metadata", AVATARS: "gadgets-avatars" },
 } satisfies WranglerExtras;
 

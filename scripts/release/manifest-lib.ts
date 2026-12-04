@@ -279,6 +279,8 @@ const HANDLED_CONFIG_KEYS = new Set([
   // Build-time substitutions, applied by the dry-run bundle like `build` and `rules`, so the
   // released modules already carry them.
   "define",
+  // Whether `wrangler deploy` uploads the bundle's source map, which is also a deploy-time choice.
+  "upload_source_maps",
   "migrations", "observability", "kv_namespaces", "r2_buckets", "worker_loaders", "services",
   "assets", "vars",
   // What one invocation may use (pdf-renderer's CPU time). Carried verbatim, like observability:
