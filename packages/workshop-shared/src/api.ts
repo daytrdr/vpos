@@ -3711,9 +3711,11 @@ export type CloudflareAccountOption = {
 /**
  * Supported AI providers. "cloudflare-auto-router" is AI Gateway's Auto Router, which picks the
  * model behind each request (see AUTO_ROUTER_MODEL_ID); it exists only inside a gateway.
+ * "openrouter" is OpenRouter, whose model IDs name the upstream model ("anthropic/claude-...").
  */
 export type AiModelProvider =
-    "openai" | "anthropic" | "google" | "cloudflare" | "ollama" | "cloudflare-auto-router";
+    "openai" | "anthropic" | "google" | "cloudflare" | "ollama" | "openrouter" |
+    "cloudflare-auto-router";
 
 /** The model ID of AI Gateway's Auto Router, the one model of "cloudflare-auto-router". */
 export const AUTO_ROUTER_MODEL_ID = "cloudflare/auto";
@@ -4216,6 +4218,15 @@ const SUGGESTED_MODEL_CATALOG = {
     "gemini-3.6-flash": {name: "Gemini 3.6 Flash", contextWindow: 1048576, hidden: true},
   },
   "ollama": {
+  },
+  "openrouter": {
+    // OpenRouter's own router, which answers with a model it picks per request. Its window is
+    // held to what most of the models it picks from take, rather than the largest of them, and its
+    // output limit replaces the 4096 that pi's catalog gives it.
+    "openrouter/auto": {
+      name: "OpenRouter Auto", description: "OpenRouter picks the model for each request",
+      contextWindow: 128000, outputLimit: 16384,
+    },
   },
 } satisfies Record<AiModelProvider, Record<string, SuggestedModel>>;
 

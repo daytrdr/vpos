@@ -23,6 +23,7 @@ import {
 } from "@earendil-works/pi-ai/providers/cloudflare-workers-ai.models";
 import { GOOGLE_MODELS } from "@earendil-works/pi-ai/providers/google.models";
 import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
+import { OPENROUTER_MODELS } from "@earendil-works/pi-ai/providers/openrouter.models";
 import { ApprovalQueue, Gatekeeper, ResourceDescription, stripTrailingSlashes } from '@gadgets/workshop-shared/gatekeeper';
 import { LanguageModelBinding } from "./ai-model-binding";
 import AI_MODEL_BINDING_TYPES from "./ai-model-binding.txt";
@@ -205,6 +206,7 @@ const CATALOGS: Partial<Record<AiModelProvider, Record<string, Model<Api>>>> = {
   openai: OPENAI_MODELS,
   google: GOOGLE_MODELS,
   cloudflare: CLOUDFLARE_WORKERS_AI_MODELS,
+  openrouter: OPENROUTER_MODELS,
 };
 
 // Consult pi's builtin catalog for cost/compat metadata of a known model id. Unknown models are
@@ -299,6 +301,37 @@ function workersAiCompat(catalog: CatalogEntry | undefined): OpenAICompletionsCo
     // pi assumes that nothing behind an AI Gateway host takes a reasoning effort, which the
     // workers-ai route does. It only matters once a request has an effort to send.
     supportsReasoningEffort: true,
+  };
+}
+
+// pi's entry that an OpenRouter model takes its API from: its own or, while pi has none, the one
+// its config says it behaves like. That is the entry its compat flags come from (see
+// gatewayCatalogModel), and each API reads only its own flags.
+function openRouterSource(config: AiModelConfig): Model<Api> | undefined {
+  return catalogModel("openrouter", config.model) ?? (config.behavesLike === undefined
+      ? undefined : catalogModel("openrouter", config.behavesLike));
+}
+
+// The descriptor for a model OpenRouter serves, reached at `baseUrl` over `api`: the API of its
+// pi entry (see openRouterSource), which is Anthropic's Messages API for most Claude models and
+// Chat Completions for the rest. OpenRouter serves Chat Completions for every model, so a model
+// pi does not know speaks it, and is taken to take text alone and no reasoning level until its
+// config states otherwise. pi's OpenRouter handling (its reasoning format, session affinity and
+// reported cost) keys on the provider's name, so it applies whichever host `baseUrl` names.
+function openRouterModel(config: AiModelConfig, catalog: CatalogEntry | undefined, api: Api,
+                         baseUrl: string): Model<Api> {
+  return {
+    id: config.model,
+    name: catalog?.name ?? config.model,
+    api,
+    provider: "openrouter",
+    baseUrl,
+    reasoning: catalog?.reasoning ?? false,
+    input: catalog?.input ?? ["text"],
+    cost: catalog?.cost ?? ZERO_COST,
+    ...modelTokenWindow(config, catalog),
+    thinkingLevelMap: catalog?.thinkingLevelMap,
+    compat: catalog?.compat,
   };
 }
 
@@ -401,6 +434,11 @@ function gatewayNativeModel(config: AiModelConfig, gatewayUrl: string): Model<Ap
         cost: AUTO_ROUTER_COST,
         ...window,
       };
+    case "openrouter":
+      // The gateway's /openrouter route is OpenRouter's API root for both of its APIs: it takes
+      // Chat Completions' paths and the /v1/messages the Anthropic SDK adds to its base alike.
+      return openRouterModel(config, catalog,
+          openRouterSource(config)?.api ?? "openai-completions", `${gatewayUrl}/openrouter`);
     default:
       return undefined;
   }
@@ -1142,6 +1180,20 @@ function getModelDirect(config: AiModelConfig, sessionAffinity?: string): ModelH
         ...directAuth(config, "Authorization"),
         sessionAffinity,
       });
+    case "openrouter": {
+      // On OpenRouter's own host the two APIs have different bases: /api for the Messages API,
+      // whose SDK adds /v1/messages to it, and /api/v1 for Chat Completions. `apiUrl` may name
+      // either, so a trailing /v1 is stripped from it to find the /api root.
+      const api = catalog?.api ?? "openai-completions";
+      const root = stripTrailingSlashes(config.apiUrl ?? "https://openrouter.ai/api")
+          .replace(/\/v1$/, "");
+      return makeHandle({
+        model: openRouterModel(config, catalog, api,
+            api === "anthropic-messages" ? root : `${root}/v1`),
+        ...directAuth(config, api === "anthropic-messages" ? "x-api-key" : "Authorization"),
+        sessionAffinity,
+      });
+    }
     case "cloudflare-auto-router":
       throw new Error("The Auto Router model runs only through an AI Gateway.");
     default:
