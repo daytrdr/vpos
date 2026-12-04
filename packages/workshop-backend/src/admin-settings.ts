@@ -1,4 +1,4 @@
-import { ADMIN_ACCESS_ERROR_CODES, AdminApi, AdminAuditPage, AdminAuditQuery, AdminAuditStats, AdminAuditStatsQuery, AdminFormat, AdminFormatPatch, AdminInspectOptions, AdminModel, AdminResourceVendor, AdminSettingChange, AdminSettingMethod, AdminSettingsView, AdminUserPage, AdminUserQuery, AdminUserView, AdminVia, AdminWorkspaceAccess, AdminWorkspacePage, AdminWorkspaceQuery, AdminWorkspaceView, AiModelConfig, AiModelProvider, AmbientGatekeeperMode, BannerColor, BlueprintPublicInfo, DeploymentUpdateStatus, GatewayModel, GatewayModelLevelTest, GatewayModelMode, GatewayModelSettings, GatewayModelTest, MAX_ADMIN_AUDIT_RETENTION_DAYS, MAX_ANNOUNCEMENT_LENGTH, MAX_INSTANCE_INSTRUCTIONS_LENGTH, MAX_SITE_NAME_LENGTH, MAX_UPDATE_CHECK_INTERVAL_MINUTES, MAX_UPDATE_HOURS, ReasoningLevel, SUGGESTED_MODELS, createAdminAccessError, getAdminAccessErrorCode, isAdminWorkspaceAccess, isAmbientGatekeeperMode, isBannerColor, isHexColor } from '@gadgets/workshop-shared/api';
+import { ADMIN_ACCESS_ERROR_CODES, AGENT_HARNESSES, AdminApi, AdminAuditPage, AdminAuditQuery, AdminAuditStats, AdminAuditStatsQuery, AdminFormat, AdminFormatPatch, AdminInspectOptions, AdminModel, AdminResourceVendor, AdminSettingChange, AdminSettingMethod, AdminSettingsView, AdminUserPage, AdminUserQuery, AdminUserView, AdminVia, AdminWorkspaceAccess, AdminWorkspacePage, AdminWorkspaceQuery, AdminWorkspaceView, AgentHarness, AiModelConfig, AiModelProvider, AmbientGatekeeperMode, BannerColor, BlueprintPublicInfo, DeploymentUpdateStatus, GatewayModel, GatewayModelLevelTest, GatewayModelMode, GatewayModelSettings, GatewayModelTest, MAX_ADMIN_AUDIT_RETENTION_DAYS, MAX_ANNOUNCEMENT_LENGTH, MAX_INSTANCE_INSTRUCTIONS_LENGTH, MAX_SITE_NAME_LENGTH, MAX_UPDATE_CHECK_INTERVAL_MINUTES, MAX_UPDATE_HOURS, ReasoningLevel, SUGGESTED_MODELS, createAdminAccessError, getAdminAccessErrorCode, isAdminWorkspaceAccess, isAmbientGatekeeperMode, isBannerColor, isHexColor } from '@gadgets/workshop-shared/api';
 import { GatekeeperVendor, getResourceTypeId, findResourceType } from '@gadgets/workshop-shared/gatekeeper';
 import { DurableObject } from 'cloudflare:workers';
 import { RpcTarget, type RpcStub } from 'capnweb';
@@ -569,6 +569,7 @@ export class AdminSettings extends DurableObject<Cloudflare.Env> {
       restrictedWebFetchApprovals: config.restrictedWebFetchApprovals,
       resourceVendors: await this.#listResourceConfig(config, adminUserId),
       formats: await this.#listFormatConfig(config),
+      agentHarnesses: config.agentHarnesses,
       gatewayModels: this.#listGatewayModels(config),
       adminWorkspaceAccess: {
         effective: policy.access,
@@ -1079,6 +1080,15 @@ export class AdminSettings extends DurableObject<Cloudflare.Env> {
         : { model, ok: true, ...(routedModel !== undefined && { routedModel }) };
   }
 
+  /** Offer an agent harness to users beside Pi, or stop offering it. Throws for Pi. */
+  async setAgentHarnessEnabled(harness: AgentHarness, enabled: boolean, actor: AdminSettingActor)
+      : Promise<void> {
+    if (harness === "pi") throw new Error("Pi is always offered.");
+    let harnesses = this.#config().agentHarnesses;
+    await this.updateAdminConfig({agentHarnesses: AGENT_HARNESSES.filter(offered =>
+        offered === harness ? enabled : harnesses.includes(offered))}, actor);
+  }
+
   /** Set whether users may add models of their own to the ones the gateway provides. */
   async setUserModelsEnabled(enabled: boolean, actor: AdminSettingActor): Promise<void> {
     this.#requireGateway();
@@ -1467,6 +1477,11 @@ export class AdminApiImpl extends RpcTarget implements AdminApi {
   setGatewayProviderEnabled(provider: AiModelProvider, enabled: boolean): Promise<void> {
     return this.admin.setGatewayProviderEnabled(
         provider, enabled, this.#actor("setGatewayProviderEnabled"));
+  }
+
+  setAgentHarnessEnabled(harness: AgentHarness, enabled: boolean): Promise<void> {
+    return this.admin.setAgentHarnessEnabled(
+        harness, enabled, this.#actor("setAgentHarnessEnabled"));
   }
 
   setGatewayProviderOrder(providers: AiModelProvider[]): Promise<void> {

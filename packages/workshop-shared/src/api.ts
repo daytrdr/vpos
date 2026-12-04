@@ -895,6 +895,12 @@ export interface AuthenticatedApi extends RpcTarget {
    */
   getAiConfig(): Promise<AiGatewayInfo>;
 
+  /**
+   * The agent harnesses the deployment offers, in AGENT_HARNESSES order: always `"pi"`, and the
+   * others its admin turned on (see AdminApi.setAgentHarnessEnabled).
+   */
+  listAgentHarnesses(): Promise<AgentHarness[]>;
+
   /** Resolve UI feature flags for the authenticated user. */
   getUiFeatureFlags(): Promise<UiFeatureFlags>;
 
@@ -1554,6 +1560,11 @@ export type AdminSettingsView = {
   resourceVendors: AdminResourceVendor[];
   /** The blueprints promoted as standard output formats, in menu order (including disabled ones). */
   formats: AdminFormat[];
+  /**
+   * The agent harnesses offered to users, in AGENT_HARNESSES order: always `"pi"`, and each one
+   * turned on with AdminApi.setAgentHarnessEnabled.
+   */
+  agentHarnesses: AgentHarness[];
   /** The models the deployment provides through AI Gateway. Absent outside AI Gateway mode. */
   gatewayModels?: {
     /** The providers a model may be added under: the ones the gateway both enables and serves. */
@@ -1889,7 +1900,7 @@ export const ADMIN_SETTING_METHODS = [
   "setUpdateChecksEnabled", "setUpdateCheckIntervalMinutes", "setUpdateMinimumAgeHours",
   "setUpdateNoticeSnoozeHours", "setRestrictedWebFetchHosts", "setRestrictedWebFetchApprovals",
   "setAdminWorkspaceAccess", "setAdminAuditRetentionDays", "setGatewayProviderOrder",
-  "setGatewayModelOrder",
+  "setGatewayModelOrder", "setAgentHarnessEnabled",
 ] as const satisfies readonly (keyof AdminApi)[];
 
 /** One of ADMIN_SETTING_METHODS. */
@@ -2341,6 +2352,13 @@ export interface AdminApi {
    * minted for one of its models, which setUserModelsEnabled(false) does.
    */
   setGatewayProviderEnabled(provider: AiModelProvider, enabled: boolean): Promise<void>;
+
+  /**
+   * Offer an agent harness to the deployment's users beside Pi, or stop offering it. Every harness
+   * but Pi is off by default. Throws for `"pi"`, which is always offered. Off refuses new turns on
+   * the harness, and a turn that is running finishes on it.
+   */
+  setAgentHarnessEnabled(harness: AgentHarness, enabled: boolean): Promise<void>;
 
   /**
    * List the providers, and so their models, in the order `providers` gives: in the admin's and
@@ -3287,6 +3305,27 @@ export type AiModelProvider =
 
 /** The model ID of AI Gateway's Auto Router, the one model of "cloudflare-auto-router". */
 export const AUTO_ROUTER_MODEL_ID = "cloudflare/auto";
+
+/**
+ * Every agent harness, in the order a picker lists them: the loops that can run a chat turn
+ * around its model. `"pi"` is the kernel's own loop, which every deployment offers; `"opencode"`
+ * runs the turn in OpenCode, with the same tools, approvals, audit trail and step commits, where
+ * the deployment's admin offers it (see AdminApi.setAgentHarnessEnabled).
+ */
+export const AGENT_HARNESSES = ["pi", "opencode"] as const;
+
+/** One of AGENT_HARNESSES: the loop that runs a chat turn around its model. */
+export type AgentHarness = typeof AGENT_HARNESSES[number];
+
+/** Per-turn options of a message that may start the agent: newChat, sendChatMessage, retryAgent. */
+export type ChatMessageOptions = {
+  /**
+   * The harness to run the turn in, `"pi"` when absent. Throws if the deployment does not offer
+   * it (see AuthenticatedApi.listAgentHarnesses). A steer runs on the running turn's harness,
+   * whatever this is, and a turn a gadget starts always runs on Pi.
+   */
+  harness?: AgentHarness;
+};
 
 /** Information about the AI gateway configuration. Returned by `AuthenticatedApi.getAiConfig()`. */
 export type AiGatewayInfo = {
@@ -4819,10 +4858,12 @@ export interface Overseer extends RpcTarget {
    * `formats` records where the message names one of the deployment's standard output formats, so
    * the transcript can draw it as a chip. Display only -- what the agent reads is the noun, which
    * is already in the text.
+   *
+   * `options` picks how the agent's turn runs (see ChatMessageOptions).
    */
   newChat(initialMessage: string | SlashCommandRequest, modelId: string | null,
           capsules?: CapsuleSpecifier[], attachments?: ChatAttachmentHandle[],
-          formats?: MessageFormatRef[]): Promise<number>;
+          formats?: MessageFormatRef[], options?: ChatMessageOptions): Promise<number>;
 
   /**
    * Send a message to the chat from this client. Sending a message causes the LLM to start
@@ -4839,10 +4880,11 @@ export interface Overseer extends RpcTarget {
    * (useful when using chat to talk between humans). Returns without waiting for the agent's
    * turn; `waitForAgent()` waits for it to end.
    *
+   * `options` picks how the agent's turn runs (see ChatMessageOptions).
    */
   sendChatMessage(chatId: number, message: string | SlashCommandRequest, modelId: string | null,
                   capsules?: CapsuleSpecifier[], attachments?: ChatAttachmentHandle[],
-                  formats?: MessageFormatRef[]): Promise<void>;
+                  formats?: MessageFormatRef[], options?: ChatMessageOptions): Promise<void>;
 
   /**
    * Store raw bytes, such as a file to attach, as an immutable Git blob and return its OID. The OID
@@ -5010,11 +5052,12 @@ export interface Overseer extends RpcTarget {
 
   /**
    * Retry the agent on the given chat. This starts the agent without adding a new user message.
-   * The agent will re-process the existing chat history using the specified model.
+   * The agent will re-process the existing chat history using the specified model, in the harness
+   * `options` picks (see ChatMessageOptions).
    *
    * Throws if an agent is already running on the chat.
    */
-  retryAgent(chatId: number, modelId: string): Promise<void>;
+  retryAgent(chatId: number, modelId: string, options?: ChatMessageOptions): Promise<void>;
 
   /**
    * Wait for the agent's turn in a chat to end, and return the latest message the agent wrote in

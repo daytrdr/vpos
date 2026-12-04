@@ -12,7 +12,7 @@ import {
   DEFAULT_ADMIN_AUDIT_RETENTION_DAYS, DEFAULT_ADMIN_WORKSPACE_ACCESS, DEFAULT_BANNER_COLOR,
   DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES, DEFAULT_UPDATE_MINIMUM_AGE_HOURS,
   DEFAULT_UPDATE_NOTICE_SNOOZE_HOURS,
-  type AdminWorkspaceAccess,
+  type AdminWorkspaceAccess, type AgentHarness,
   type AiModelProvider, type AmbientGatekeeperMode, type BannerConfig, type BlueprintOutput,
   type BlueprintPublicInfo, type GatewayModel, type GatewayModelMode, type GatewayModelSettings,
   type ReasoningLevel,
@@ -132,6 +132,11 @@ export type AdminConfig = {
    */
   modelsDevSuggestions: boolean;
   /**
+   * The agent harnesses users may run a turn in, in AGENT_HARNESSES order. Always holds `"pi"`;
+   * the others are off until an admin turns them on (see AdminApi.setAgentHarnessEnabled).
+   */
+  agentHarnesses: AgentHarness[];
+  /**
    * Whether an admin has changed one of the Models tab settings ADMIN_CONFIG_SEED may set (see
    * effectiveAdminConfig in admin-config.ts). Until then the seed decides them; from then on the
    * stored values do. Absent from a config stored before this field existed, which counts as true.
@@ -206,6 +211,7 @@ export const DEFAULT_ADMIN_CONFIG: AdminConfig = {
   defaultReasoning: null,
   userModelsEnabled: true,
   modelsDevSuggestions: false,
+  agentHarnesses: ["pi"],
   modelsSaved: false,
   updateChecksEnabled: true,
   updateCheckIntervalMinutes: DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES,

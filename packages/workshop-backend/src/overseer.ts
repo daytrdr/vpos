@@ -31,7 +31,7 @@ import {
   isChatParticipation, type StoredAssistantMessage, type StoredChatMessage, type StoredChatMetadata,
   type WorkpieceRecord, type WorktreeRecord,
 } from "./storage-schema/overseer-storage";
-import type { UserAiModelRecord, WorkspaceOutputEntry } from "./storage-schema/user-storage";
+import type { WorkspaceOutputEntry } from "./storage-schema/user-storage";
 import { filesEqual, threeWayMerge, type MergeResult } from "./three-way-merge";
 import { GitCacheImpl, WorkspaceGitCache, assertNoNul, commitIdentityForAuthor } from "./git-cache";
 import { blobByteStream, type BlobReader } from "./git-chunked-blob";
@@ -91,7 +91,7 @@ import {
   listFeaturedBlueprintsFromKv, readBlueprintKvRecord, type BlueprintKvRecord,
 } from "./storage-schema/blueprints-kv";
 import { WebFetchEnv, validateWebFetchUrl } from "./web-fetch";
-import { UserDurableObject, type UserChatContext } from "./user";
+import { UserDurableObject, type ChatAiModel, type UserChatContext } from "./user";
 import type {
   AgentSpawnerBinding, CallableAgent, SpawnCallableOptions, SpawnedAgent,
 } from "./agent-spawner-binding";
@@ -111,7 +111,7 @@ import { createWorkshopLogger, obsContext } from "./observability";
 import { traceAgentTurn, traceToolApproval } from "./agent-tracing";
 import { isLoopLimitError, retryOnDoReset, shouldRetryAfterReset, wrapDoStubForTelemetry } from "./do-retry";
 import type { ChatGatewayRpcTarget, SubmitExternalMessageResult } from "@gadgets/workshop-shared/external-message-gateway";
-import type { CreationApproval, GadgetExportFormat } from "@gadgets/workshop-shared/api";
+import type { ChatMessageOptions, CreationApproval, GadgetExportFormat } from "@gadgets/workshop-shared/api";
 import {
   assertChatAttachmentSize,
   decodeChatAttachmentText,
@@ -1758,14 +1758,17 @@ class OverseerImpl implements AgentHooks {
     let resumeAttempts = (record.resumeAttempts ?? 0) + 1;
     record = {...record, resumeAttempts};
     this.storage.activeAgents.put(record);
-    let aiModel: UserAiModelRecord | undefined;
+    let aiModel: ChatAiModel | undefined;
     let failure: unknown;
     let leaveSession = () => {};
     using _resumeSession = {[Symbol.dispose]: () => leaveSession()};
     try {
       let userMeta = await retryOnDoReset(() => this.users.get(
-          this.users.idFromString(record.initiatorUserId)).getChatContext(record.modelId), this.logger);
-      aiModel = userMeta.aiModel;
+          this.users.idFromString(record.initiatorUserId)).getChatContext(record.modelId),
+          this.logger);
+      // A turn ends in the harness it started in, even one the deployment has stopped offering.
+      aiModel = userMeta.aiModel && record.harness
+        ? {...userMeta.aiModel, harness: record.harness} : userMeta.aiModel;
       if (this.ownerId && record.initiator.type === "user" && record.initiatorUserId !== this.ownerId) {
         let user = this.users.get(this.users.idFromString(record.initiatorUserId));
         if (!await this.authorizeCollaborator(record.initiator.id, user, {requireBuild: true})) {
@@ -1820,7 +1823,7 @@ class OverseerImpl implements AgentHooks {
   // goes through here, so nothing sent mid-turn is stranded by the way the turn ended. `turn` is
   // the turn that ended, absent if none ran.
   #finishAgentTurn(chatId: number, turn?: {
-    aiModel: UserAiModelRecord, initiator: AiChatAuthorInfo, initiatorUserId: string,
+    aiModel: ChatAiModel, initiator: AiChatAuthorInfo, initiatorUserId: string,
   }): void {
     // A turn started by the drain gets a fresh context, and with it a fresh cancel controller --
     // this one may have been aborted.
@@ -8415,7 +8418,7 @@ class OverseerImpl implements AgentHooks {
   // the turn can be resumed after a server restart, and tracks the turn so the keep-alive alarm is
   // held while it runs. `initiatorUserId` is the hex DO ID of the user whose model/account is used,
   // needed to re-resolve the model config on resume.
-  startAgent(chatId: number, aiModel: UserAiModelRecord,
+  startAgent(chatId: number, aiModel: ChatAiModel,
              initiator: AiChatAuthorInfo, initiatorUserId: string,
              callbackInitiated: boolean = false,
              keepAlive: boolean = false): void {
@@ -8427,6 +8430,7 @@ class OverseerImpl implements AgentHooks {
       chatId,
       initiatorUserId,
       modelId: aiModel.profile.id,
+      ...(aiModel.harness && {harness: aiModel.harness}),
       initiator,
       callbackInitiated,
     });
@@ -8437,7 +8441,7 @@ class OverseerImpl implements AgentHooks {
     if (keepAlive) this.ctx.waitUntil(turn);
   }
 
-  #runAgentTurn(chatId: number, aiModel: UserAiModelRecord,
+  #runAgentTurn(chatId: number, aiModel: ChatAiModel,
                 initiator: AiChatAuthorInfo,
                 initiatorUserId: string,
                 callbackInitiated: boolean,
@@ -8451,7 +8455,7 @@ class OverseerImpl implements AgentHooks {
         chatId, aiModel, initiator, initiatorUserId, callbackInitiated, liveChat));
   }
 
-  async #runAgentTurnWithContext(chatId: number, aiModel: UserAiModelRecord,
+  async #runAgentTurnWithContext(chatId: number, aiModel: ChatAiModel,
                                  initiator: AiChatAuthorInfo,
                                  initiatorUserId: string,
                                  callbackInitiated: boolean,
@@ -13824,9 +13828,9 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
 
   async newChat(initialMessage: string | SlashCommandRequest, chosenModelId: string | null,
                 capsules?: CapsuleSpecifier[], attachments?: ChatAttachmentHandle[],
-                formats?: MessageFormatRef[]): Promise<number> {
+                formats?: MessageFormatRef[], options?: ChatMessageOptions): Promise<number> {
     let userMeta = await retryOnDoReset(
-        () => this.#clientUser.getChatContext(chosenModelId), this.impl.logger);
+        () => this.#clientUser.getChatContext(chosenModelId, options?.harness), this.impl.logger);
     return this.impl.newChat(this.#clientUser, userMeta, initialMessage, capsules, attachments,
                              undefined, undefined, formats);
   }
@@ -13834,7 +13838,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
   async sendChatMessage(
       chatId: number, message: string | SlashCommandRequest, chosenModelId: string | null,
       capsules?: CapsuleSpecifier[], attachments?: ChatAttachmentHandle[],
-      formats?: MessageFormatRef[]): Promise<void> {
+      formats?: MessageFormatRef[], options?: ChatMessageOptions): Promise<void> {
     using _starting = this.#startingTurn(chatId);
     // A steer runs on the running turn's model, so it is queued before the sender's model is
     // looked up: a collaborator need not have that model.
@@ -13844,7 +13848,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
       return;
     }
     let userMeta = await retryOnDoReset(
-        () => this.#clientUser.getChatContext(chosenModelId), this.impl.logger);
+        () => this.#clientUser.getChatContext(chosenModelId, options?.harness), this.impl.logger);
     return this.impl.sendChatMessage(
         this.#clientUser, userMeta, chatId, message, capsules, attachments, undefined, formats);
   }
@@ -13960,10 +13964,10 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     this.impl.cancelAgent(chatId);
   }
 
-  async retryAgent(chatId: number, modelId: string): Promise<void> {
+  async retryAgent(chatId: number, modelId: string, options?: ChatMessageOptions): Promise<void> {
     using _starting = this.#startingTurn(chatId);
     let userMeta = await retryOnDoReset(
-        () => this.#clientUser.getChatContext(modelId), this.impl.logger);
+        () => this.#clientUser.getChatContext(modelId, options?.harness), this.impl.logger);
 
     let meta = this.impl.assertChatNotActive(chatId);
     if (!userMeta.aiModel) {
