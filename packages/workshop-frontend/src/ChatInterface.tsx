@@ -4109,7 +4109,7 @@ function ChatInterface({
       if (selectedChatId === null) {
         // Create a new chat (with optional capsules).
         const newChatId = await overseer.newChat(
-            message, model, capsules, attachments, formats, await harness.options());
+            message, model, capsules, attachments, formats, harness.options(model, false));
         onNavigateToChatRef.current(newChatId);
       } else {
         // Send message to existing chat.
@@ -4120,7 +4120,7 @@ function ChatInterface({
           capsules || undefined,
           attachments || undefined,
           formats,
-          await harness.options(),
+          harness.options(model, isAgentActive),
         );
       }
     } catch (err) {
@@ -4149,7 +4149,7 @@ function ChatInterface({
     const model = modelId !== undefined ? modelId : selectedModel;
     try {
       const newChatId = await overseer.newChat(
-          message, model, capsules, attachments, formats, await harness.options());
+          message, model, capsules, attachments, formats, harness.options(model, false));
       onNavigateToChatRef.current(newChatId);
     } catch (err) {
       harness.reload();
@@ -4874,7 +4874,7 @@ function ChatInterface({
     }
 
     try {
-      await overseer.retryAgent(selectedChatId, selectedModel, await harness.options());
+      await overseer.retryAgent(selectedChatId, selectedModel, harness.options(selectedModel, false));
     } catch (err) {
       console.error("Failed to retry agent:", err);
       harness.reload();

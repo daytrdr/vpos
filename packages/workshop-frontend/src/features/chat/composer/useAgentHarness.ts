@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { RpcStub } from "capnweb";
 import {
   AGENT_HARNESSES, type AgentHarness, type AuthenticatedApi, type ChatMessageOptions,
@@ -13,11 +13,12 @@ export type AgentHarnessChoice = {
   /** Asks the server again, as after a send it refused: the admin may have withdrawn a harness. */
   reload: () => void;
   /**
-   * The options a message runs in `selected` with. A harness other than Pi waits for the server to
-   * confirm it offers it, and rejects if it doesn't, so that the message is never run on Pi
-   * instead: a backend that predates harnesses would ignore the option.
+   * The options a message to `modelId` is sent with: none for "No agent", else `selected`. Throws,
+   * so that the draft stays, for a new turn in a harness other than Pi that the server has yet to
+   * confirm it offers: a backend that predates harnesses would ignore the option and run Pi. A
+   * steer (`steering`) goes as it is, since the server queues it on the running turn.
    */
-  options: () => Promise<ChatMessageOptions>;
+  options: (modelId: string | null, steering: boolean) => ChatMessageOptions | undefined;
 };
 
 // This browser's pick, kept across chats and reloads. It isn't the user's to carry between
@@ -42,23 +43,19 @@ export const useAgentHarness = (api: RpcStub<AuthenticatedApi>): AgentHarnessCho
   const [revision, setRevision] = useState(0);
   // Stable, so that the send callbacks that call it keep theirs.
   const reload = useCallback(() => setRevision((value) => value + 1), []);
-  // The latest answer, or the request for it.
-  const lookup = useRef<Promise<readonly AgentHarness[]>>(Promise.resolve(["pi"]));
 
   useEffect(() => {
     let cancelled = false;
     // Called inside the chain, so that a failure however thrown leaves Pi alone on offer: an
     // older list could still hold a harness since withdrawn.
-    const answer = Promise.resolve()
+    Promise.resolve()
       .then(() => api.listAgentHarnesses())
-      .catch((err: unknown): AgentHarness[] => {
+      .then((list) => {
+        if (!cancelled) setOffered(list);
+      }, (err: unknown) => {
         logRpcFailure("Failed to load the agent harnesses:", err);
-        return ["pi"];
+        if (!cancelled) setOffered(["pi"]);
       });
-    lookup.current = answer;
-    void answer.then((list) => {
-      if (!cancelled) setOffered(list);
-    });
     return () => {
       cancelled = true;
     };
@@ -66,15 +63,15 @@ export const useAgentHarness = (api: RpcStub<AuthenticatedApi>): AgentHarnessCho
 
   const selected =
     (offered === null ? pick : offered.find((harness) => harness === pick)) ?? "pi";
-  // Stable while the pick is, like `reload`.
-  const options = useCallback(async (): Promise<ChatMessageOptions> => {
-    if (selected !== "pi" && !(await lookup.current).includes(selected)) {
-      reload();
-      throw new Error(`This deployment doesn't offer the ${selected} agent harness. ` +
-        "Pick another and send again.");
+  // Stable while its inputs are, like `reload`.
+  const options = useCallback((modelId: string | null, steering: boolean) => {
+    if (modelId === null) return undefined;
+    if (selected !== "pi" && offered === null && !steering) {
+      throw new Error(`Still checking whether this deployment offers the ${selected} agent ` +
+        "harness. Send again in a moment.");
     }
     return { harness: selected };
-  }, [selected, reload]);
+  }, [selected, offered]);
   return {
     offered: offered ?? ["pi"],
     selected,

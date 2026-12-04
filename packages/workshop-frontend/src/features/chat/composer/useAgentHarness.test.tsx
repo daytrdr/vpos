@@ -68,25 +68,26 @@ describe("useAgentHarness", () => {
     expect(choice().selected).toBe("opencode");
   });
 
-  it("sends a saved pick only once the server confirms it, and refuses it otherwise", async () => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
+  it("refuses a new turn in a saved pick the server has yet to confirm", async () => {
     localStorage.setItem("agentHarness", "opencode");
-    const answer = Promise.withResolvers<AgentHarness[]>();
-    const choice = await renderChoice(answer.promise, () => answer.promise, { settle: false });
-    const confirmed = choice().options();
-    // A backend that predates harnesses has no list to give, and would run the message on Pi.
-    await act(async () => {
-      answer.reject(new Error("no such method"));
-      await expect(confirmed).rejects.toThrow("doesn't offer the opencode agent harness");
-    });
-    expect(choice().selected).toBe("pi");
-    await expect(choice().options()).resolves.toEqual({ harness: "pi" });
+    const never = new Promise<AgentHarness[]>(() => {});
+    const choice = await renderChoice(never, () => never, { settle: false });
+    // A backend that predates harnesses would ignore the option and run Pi.
+    expect(() => choice().options("model", false)).toThrow("Still checking");
+    // A steer joins the running turn, and "No agent" runs no turn at all.
+    expect(choice().options("model", true)).toEqual({ harness: "opencode" });
+    expect(choice().options(null, false)).toBeUndefined();
   });
 
-  it("sends a confirmed pick", async () => {
+  it("sends a confirmed pick, and Pi once the server can't confirm one", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
     localStorage.setItem("agentHarness", "opencode");
-    const choice = await renderChoice(Promise.resolve(["pi", "opencode"]));
-    await expect(choice().options()).resolves.toEqual({ harness: "opencode" });
+    expect((await renderChoice(Promise.resolve(["pi", "opencode"])))().options("model", false))
+      .toEqual({ harness: "opencode" });
+    act(() => root?.unmount());
+    root = null;
+    expect((await renderChoice(Promise.reject(new Error("no such method"))))()
+      .options("model", false)).toEqual({ harness: "pi" });
   });
 
   it("runs Pi when the pick is no longer offered", async () => {
