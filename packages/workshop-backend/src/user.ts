@@ -1700,11 +1700,12 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
              resetAt: nextUtcMidnightIso() };
   }
 
-  /** DO NOT MAKE PUBLIC -- returns API keys. Pure read: call sites replay it across DO resets
-   * via retryOnDoReset, so it must stay free of writes and side effects. */
   /**
-   * Resolve `modelId` for a turn, run in `harness`. Throws for a harness the deployment does not
-   * offer (see AdminConfig.agentHarnesses), which a resumed turn checks again.
+   * Resolve `modelId` for a new turn, run in `harness`. Throws for a harness the deployment does
+   * not offer (see AdminConfig.agentHarnesses).
+   *
+   * DO NOT MAKE PUBLIC -- returns API keys. Pure read: call sites replay it across DO resets
+   * via retryOnDoReset, so it must stay free of writes and side effects.
    */
   async getChatContext(modelId: string | null, harness?: AgentHarness): Promise<UserChatContext> {
     let context = this.#getChatContext(modelId, await getGatewayModels(this.env));

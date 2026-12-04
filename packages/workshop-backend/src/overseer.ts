@@ -1764,9 +1764,11 @@ class OverseerImpl implements AgentHooks {
     using _resumeSession = {[Symbol.dispose]: () => leaveSession()};
     try {
       let userMeta = await retryOnDoReset(() => this.users.get(
-          this.users.idFromString(record.initiatorUserId)).getChatContext(
-              record.modelId, record.harness), this.logger);
-      aiModel = userMeta.aiModel;
+          this.users.idFromString(record.initiatorUserId)).getChatContext(record.modelId),
+          this.logger);
+      // A turn ends in the harness it started in, even one the deployment has stopped offering.
+      aiModel = userMeta.aiModel && record.harness
+        ? {...userMeta.aiModel, harness: record.harness} : userMeta.aiModel;
       if (this.ownerId && record.initiator.type === "user" && record.initiatorUserId !== this.ownerId) {
         let user = this.users.get(this.users.idFromString(record.initiatorUserId));
         if (!await this.authorizeCollaborator(record.initiator.id, user, {requireBuild: true})) {

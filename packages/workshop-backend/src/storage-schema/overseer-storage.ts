@@ -880,7 +880,10 @@ export type ActiveAgentRecord = {
   initiatorUserId: string;
   /** Model ID, used to re-resolve the model config (matches `chatMeta.activeAgent.id`). */
   modelId: string;
-  /** The agent harness the turn runs in, re-resolved with the model; absent for Pi. */
+  /**
+   * The agent harness the turn runs in, absent for Pi. A resumed turn keeps it, even once the
+   * deployment stops offering it.
+   */
   harness?: AgentHarness;
   /** Who initiated this turn (a user, or a gadget for spawner/callback turns). */
   initiator: AiChatAuthorInfo;
