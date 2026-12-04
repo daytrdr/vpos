@@ -6,7 +6,7 @@ import {composeEpochChanges, type CodeChange} from "@gadgets/workshop-shared/cod
 import type {Api, Message, Model} from "@earendil-works/pi-ai";
 import type {ChatBindingEntry, CompactionCheckpoint} from "./storage-schema/overseer-storage";
 import {zeroUsage} from "./ai-invoke";
-import {OPENROUTER_MODELS} from "@earendil-works/pi-ai/providers/openrouter.models";
+import {openRouterTokenLimits} from "./openrouter-limits";
 
 // Context compaction keeps long chats within the model's limit. It summarizes the messages before a
 // boundary and stores their replay state in a checkpoint. Canonical history keeps every message, so
@@ -30,19 +30,20 @@ const DEFAULT_CONTEXT_WINDOW = 128_000;
  * instead of the window. The config's own `compactionInputBudget` comes ahead of the model's, and
  * either is capped at what the window leaves for a prompt. A Cloudflare model configured by hand
  * has no SUGGESTED_MODELS entry to declare its reservation, so the provider's applies. An
- * OpenRouter model takes what SUGGESTED_MODELS doesn't give it from pi's catalog, whose window the
- * response shares, so the catalog's response limit is reserved out of it.
+ * OpenRouter model's window and reservation are the ones its requests use (see
+ * openRouterTokenLimits).
  */
 export function getModelTokenLimits(config: AiModelConfig):
     {inputBudget: number, maxOutputTokens?: number} {
   let model = SUGGESTED_MODELS[config.provider][config.model];
-  // pi's entry for an OpenRouter model, as ai-models.ts builds its descriptor from.
-  let runtime = config.provider === "openrouter" && Object.hasOwn(OPENROUTER_MODELS, config.model)
-    ? OPENROUTER_MODELS[config.model as keyof typeof OPENROUTER_MODELS] : undefined;
-  let maxOutputTokens = config.outputLimit ?? model?.outputLimit ??
-      (config.provider === "cloudflare" ? WORKERS_AI_OUTPUT_LIMIT : runtime?.maxTokens);
-  let inputLimit = (config.contextWindow ?? model?.contextWindow ?? runtime?.contextWindow ??
-      DEFAULT_CONTEXT_WINDOW) - (maxOutputTokens ?? 0);
+  let {contextWindow, maxTokens: maxOutputTokens} = config.provider === "openrouter"
+    ? openRouterTokenLimits(config)
+    : {
+        contextWindow: config.contextWindow ?? model?.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+        maxTokens: config.outputLimit ?? model?.outputLimit ??
+            (config.provider === "cloudflare" ? WORKERS_AI_OUTPUT_LIMIT : undefined),
+      };
+  let inputLimit = contextWindow - (maxOutputTokens ?? 0);
   return {
     inputBudget: Math.min(
         config.compactionInputBudget ?? model?.compactionInputBudget ?? inputLimit, inputLimit),

@@ -43,6 +43,7 @@ import {
 import type { Usage } from "@earendil-works/pi-ai";
 import {
   AiModelGatekeeperProps,
+  billsUserAccount,
   getModel,
   UserGatewayRouting,
 } from "./ai-models";
@@ -8504,6 +8505,20 @@ class OverseerImpl implements AgentHooks {
         if (this.ownerId) {
           let ownerStub = this.users.get(this.users.idFromString(this.ownerId));
           let usage = await checkUsageAndBalance(this.env, ownerStub);
+          // A model that can't bill the user's own account runs on the free tier alone, so once
+          // that is spent its turn ends here, rather than offering credits it couldn't run on.
+          if ((!usage.allowed || usage.shouldUseByok) &&
+              !billsUserAccount(aiModel.config.provider)) {
+            turn.setErrorType("usage_limit");
+            failure = {message: "You've used today's free AI allowance, and this model can't " +
+                "run on your own Cloudflare credits. Switch to a model from another provider, or " +
+                "retry once the allowance resets."};
+            turnLogger.debug("agent run finished", {
+              event: "agent.run.finished", outcome: "usage_limit",
+              durationMs: Date.now() - startedAt,
+            });
+            return;
+          }
           if (!usage.allowed) {
             turn.setErrorType("usage_limit");
             failure = {message: usage.reason ?? "Usage limit reached.", code: "usage_limit"};
