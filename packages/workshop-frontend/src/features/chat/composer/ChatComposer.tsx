@@ -51,6 +51,7 @@ import {
 import { CapturedConsoleLogsPrompt } from "./CapturedConsoleLogsPrompt";
 import ComposerAddMenu from "./ComposerAddMenu";
 import { ComposerModelSelector, type SelectedModel } from "./ComposerModelSelector";
+import type { AgentHarnessChoice } from "./useAgentHarness";
 import { useComposerDraft } from "./draft/useComposerDraft";
 import { buildComposerSubmission } from "./composerSubmission";
 import {
@@ -87,6 +88,7 @@ export const ChatComposer = ({
   selectedModel,
   modelsLoading,
   onModelChange,
+  harness,
   pendingConsoleLogCount = 0,
   consoleLogPreview = "",
   consoleLogSeverity = "info",
@@ -129,6 +131,8 @@ export const ChatComposer = ({
   /** True until `models` and the model a new chat starts on have loaded. */
   modelsLoading?: boolean;
   onModelChange: (modelId: string | null) => void;
+  /** The agent harnesses offered; picked in the model's menu when there is more than one. */
+  harness?: AgentHarnessChoice;
   pendingConsoleLogCount?: number;
   consoleLogPreview?: string;
   consoleLogSeverity?: "error" | "warn" | "info";
@@ -1013,6 +1017,7 @@ export const ChatComposer = ({
                 selectedModel={selectedModel}
                 loading={modelsLoading}
                 onModelChange={onModelChange}
+                harness={harness && harness.offered.length > 1 ? harness : undefined}
               />
               {isAgentActive && onStop && (
                 // A steer still being sent can't be handed back to the draft yet.

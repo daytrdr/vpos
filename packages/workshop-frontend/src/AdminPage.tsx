@@ -4,7 +4,7 @@ import { useNavigate, useSearch } from '@tanstack/react-router'
 import { Switch, Textarea, Input, Button, Tabs, Loader, useKumoToastManager } from '@cloudflare/kumo'
 import { Hexagon, MagnifyingGlass, ShieldWarning, UserPlus } from '@phosphor-icons/react'
 import { useAuthenticatedApi } from './AuthContext'
-import { AdminApi, AdminFormat, AdminResourceVendor, AdminSettingsView, AmbientGatekeeperMode, DeploymentUpdateStatus, MAX_INSTANCE_INSTRUCTIONS_LENGTH, MAX_ANNOUNCEMENT_LENGTH, MAX_SITE_NAME_LENGTH, DEFAULT_SITE_NAME, BannerColor, BANNER_COLORS, DEFAULT_BANNER_COLOR } from '@gadgets/workshop-shared/api'
+import { AdminApi, AdminFormat, AgentHarness, AdminResourceVendor, AdminSettingsView, AmbientGatekeeperMode, DeploymentUpdateStatus, MAX_INSTANCE_INSTRUCTIONS_LENGTH, MAX_ANNOUNCEMENT_LENGTH, MAX_SITE_NAME_LENGTH, DEFAULT_SITE_NAME, BannerColor, BANNER_COLORS, DEFAULT_BANNER_COLOR } from '@gadgets/workshop-shared/api'
 import { applyAccentColor, DEFAULT_ACCENT_COLOR } from './theme'
 import { cacheBustSiteLogoUrl, prepareSiteLogo } from './siteLogoUtils'
 import SiteLogo from './components/SiteLogo'
@@ -17,6 +17,7 @@ import { auditSettingsOf, type AuditSettings } from './features/admin-audit/audi
 import { latestReads } from './features/deployment-updates/latestReads'
 import { probeRouterTag } from './features/deployment-updates/probeRouterTag'
 import { RestrictedWebFetchCard } from './features/web-fetch/RestrictedWebFetchCard'
+import { AgentHarnessesCard } from './features/agent-harness/AgentHarnessesCard'
 import { isAdminTab, resolveAdminTab } from './adminTab'
 import { logRpcFailure } from './rpcErrors'
 
@@ -59,6 +60,8 @@ export default function AdminPage() {
   // What a workspace that has observed restricted data may still fetch.
   const [restrictedWebFetchHosts, setRestrictedWebFetchHosts] = useState<string[]>([])
   const [restrictedWebFetchApprovals, setRestrictedWebFetchApprovals] = useState(false)
+  // Undefined while a backend that predates harnesses answers, mid-rollout: its card is hidden.
+  const [agentHarnesses, setAgentHarnesses] = useState<AgentHarness[] | undefined>()
 
   // Top-bar notice: last-saved value + current editor draft.
   const [savedAnnouncement, setSavedAnnouncement] = useState('')
@@ -149,6 +152,7 @@ export default function AdminPage() {
     setInstructionsDraft(view.instanceInstructions)
     setRestrictedWebFetchHosts(view.restrictedWebFetchHosts)
     setRestrictedWebFetchApprovals(view.restrictedWebFetchApprovals)
+    setAgentHarnesses(view.agentHarnesses)
     setSavedAnnouncement(view.announcement)
     setAnnouncementDraft(view.announcement)
     setSavedBanner(view.banner)
@@ -955,6 +959,14 @@ export default function AdminPage() {
           onSaved={setRestrictedWebFetchHosts}
           approvals={restrictedWebFetchApprovals}
           onApprovalsSaved={setRestrictedWebFetchApprovals}
+        />
+      )}
+
+      {activeTab === 'general' && agentHarnesses !== undefined && (
+        <AgentHarnessesCard
+          admin={admin.api}
+          harnesses={agentHarnesses}
+          onSaved={setAgentHarnesses}
         />
       )}
 

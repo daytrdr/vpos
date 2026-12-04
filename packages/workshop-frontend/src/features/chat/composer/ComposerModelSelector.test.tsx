@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AiChatAuthorInfo } from "@gadgets/workshop-shared/api";
 import { ComposerModelSelector, type SelectedModel } from "./ComposerModelSelector";
+import type { AgentHarnessChoice } from "./useAgentHarness";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -23,7 +24,8 @@ afterEach(() => {
   container = null;
 });
 
-function render(selectedModel: SelectedModel, loading = false): HTMLDivElement {
+function render(
+    selectedModel: SelectedModel, loading = false, harness?: AgentHarnessChoice): HTMLDivElement {
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -33,6 +35,7 @@ function render(selectedModel: SelectedModel, loading = false): HTMLDivElement {
       selectedModel={selectedModel}
       loading={loading}
       onModelChange={() => {}}
+      harness={harness}
     />,
   ));
   return container;
@@ -69,5 +72,26 @@ describe("ComposerModelSelector", () => {
 
   it("shows \"No agent\" once the models have loaded and none is selected", () => {
     expect(renderTriggerLabel(null)).toBe("No agent");
+  });
+
+  // The harness is picked in this menu, so its trigger tells of a harness other than Pi, but
+  // without a longer label, which would widen it over the composer's other controls.
+  it("describes a harness other than Pi without lengthening the label, and Pi not at all", () => {
+    const harness = (selected: "pi" | "opencode"): AgentHarnessChoice => ({
+      offered: ["pi", "opencode"], selected, onChange: () => {}, reload: () => {},
+      options: () => undefined,
+    });
+    const trigger = (selected: "pi" | "opencode") => render(
+      { id: "claude-opus-5-5" }, false, harness(selected),
+    ).querySelector('[aria-label="Select model"]')!;
+    const opencode = trigger("opencode");
+    expect(opencode.textContent).toBe("Claude Opus 5.5");
+    expect(opencode.getAttribute("aria-description")).toBe("OpenCode harness");
+    expect(opencode.getAttribute("title")).toBe("Claude Opus 5.5 · OpenCode harness");
+    act(() => root?.unmount());
+    const pi = trigger("pi");
+    expect(pi.textContent).toBe("Claude Opus 5.5");
+    expect(pi.hasAttribute("aria-description")).toBe(false);
+    expect(pi.hasAttribute("title")).toBe(false);
   });
 });
