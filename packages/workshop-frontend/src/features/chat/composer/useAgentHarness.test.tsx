@@ -90,6 +90,32 @@ describe("useAgentHarness", () => {
       .options("model", false)).toEqual({ harness: "pi" });
   });
 
+  it("treats a reconnect as unconfirmed until its own server answers", async () => {
+    localStorage.setItem("agentHarness", "opencode");
+    const current = { listAgentHarnesses: () => Promise.resolve(["pi", "opencode"]) };
+    const replacement = Promise.withResolvers<AgentHarness[]>();
+    const reconnected = { listAgentHarnesses: () => replacement.promise };
+    let latest: AgentHarnessChoice | undefined;
+    const Probe = ({ api }: { api: object }) => {
+      latest = useAgentHarness(api as RpcStub<AuthenticatedApi>);
+      return null;
+    };
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root!.render(<Probe api={current} />));
+    expect(latest!.options("model", false)).toEqual({ harness: "opencode" });
+
+    // The new connection may reach a backend that would ignore the harness and run Pi.
+    await act(async () => root!.render(<Probe api={reconnected} />));
+    expect(() => latest!.options("model", false)).toThrow("Still checking");
+    await act(async () => {
+      replacement.resolve(["pi", "opencode"]);
+      await replacement.promise;
+    });
+    expect(latest!.options("model", false)).toEqual({ harness: "opencode" });
+  });
+
   it("runs Pi when the pick is no longer offered", async () => {
     localStorage.setItem("agentHarness", "opencode");
     const choice = await renderChoice(Promise.resolve(["pi"]));

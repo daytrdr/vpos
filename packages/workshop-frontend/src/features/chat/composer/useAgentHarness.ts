@@ -36,9 +36,14 @@ const readPick = (): AgentHarness | undefined => {
 
 /** The harnesses the deployment offers, and the pick among them. */
 export const useAgentHarness = (api: RpcStub<AuthenticatedApi>): AgentHarnessChoice => {
-  // Null until the server first answers. The pick stands meanwhile, so that a message sent before
-  // then runs where the user asked, or is refused, rather than quietly running on Pi.
-  const [offered, setOffered] = useState<readonly AgentHarness[] | null>(null);
+  // What the server answered, and through which connection: a reconnect may reach another backend,
+  // so its answer is unknown until that connection's own lookup settles. The stub is wrapped, as
+  // React state must hold no stub directly; the hook doesn't own it, so doesn't dispose it.
+  const [answer, setAnswer] =
+    useState<{ api: RpcStub<AuthenticatedApi>, list: readonly AgentHarness[] } | null>(null);
+  // Null until this connection's server answers. The pick stands meanwhile, so that a message
+  // sent before then is refused rather than quietly run on Pi.
+  const offered = answer !== null && answer.api === api ? answer.list : null;
   const [pick, setPick] = useState(readPick);
   const [revision, setRevision] = useState(0);
   // Stable, so that the send callbacks that call it keep theirs.
@@ -51,10 +56,10 @@ export const useAgentHarness = (api: RpcStub<AuthenticatedApi>): AgentHarnessCho
     Promise.resolve()
       .then(() => api.listAgentHarnesses())
       .then((list) => {
-        if (!cancelled) setOffered(list);
+        if (!cancelled) setAnswer({ api, list });
       }, (err: unknown) => {
         logRpcFailure("Failed to load the agent harnesses:", err);
-        if (!cancelled) setOffered(["pi"]);
+        if (!cancelled) setAnswer({ api, list: ["pi"] });
       });
     return () => {
       cancelled = true;
