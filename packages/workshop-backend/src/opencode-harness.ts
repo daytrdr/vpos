@@ -53,32 +53,58 @@ const CONFIG = {
   },
 } satisfies OpenCodeWorkerd.CreateOptions["config"];
 
+// What OpenCode is handed for a response's text and a tool's result, which only the kernel keeps
+// (see HarnessStep), so that its database never holds them.
+const KEPT_BY_KERNEL = "[kept by the Workshop]";
+
+// How long a pass's copy of the turn may outlive it if the object resets mid-pass: the alarm that
+// wipes it is set for this long, renewed by each pass, and cleared once a pass wipes it itself.
+const CLEANUP_DELAY_MS = 60 * 60 * 1000;
+
+// A pass, from its `runPass` until it ends, so that Stop reaches it however far it has got.
+type Pass = {interrupted: boolean, interrupt?: () => Promise<void>};
+
 /** Hosts OpenCode for one chat's turns. */
 export class OpenCodeHarness extends DurableObject<Cloudflare.Env> {
-  #interrupt?: () => Promise<void>;
+  #passes = new Map<string, Pass>();
   // The pass running or winding down. A chat runs one turn at a time, but a stopped turn's pass
   // can still be closing when the next turn's starts, and two can't share the database.
   #pass: Promise<void> = Promise.resolve();
 
   /**
-   * Runs one pass of a turn: OpenCode, with `tools` as its only tools, until `turn` lets it stop.
-   * Throws if OpenCode fails the run.
+   * Runs one pass of a turn, named `passId`: OpenCode, with `tools` as its only tools, until `turn`
+   * lets it stop. Throws if OpenCode fails the run.
    */
-  async runPass(tools: HarnessTool[], turn: OpenCodeTurn): Promise<void> {
-    let previous = this.#pass;
-    let pass = this.#run(previous, tools, turn);
+  async runPass(passId: string, tools: HarnessTool[], turn: OpenCodeTurn): Promise<void> {
+    let state: Pass = {interrupted: false};
+    this.#passes.set(passId, state);
+    let pass = this.#run(this.#pass, state, tools, turn);
     this.#pass = pass.catch(() => {});
-    await pass;
+    try {
+      await pass;
+    } finally {
+      this.#passes.delete(passId);
+    }
   }
 
-  /** Interrupts the running pass, as Stop does; its `runPass` then returns. */
-  async interrupt(): Promise<void> {
-    await this.#interrupt?.();
+  /** Interrupts pass `passId`, as Stop does, even one yet to start; its `runPass` then returns. */
+  async interrupt(passId: string): Promise<void> {
+    let pass = this.#passes.get(passId);
+    if (!pass) return;
+    pass.interrupted = true;
+    await pass.interrupt?.();
   }
 
-  async #run(previous: Promise<void>, tools: HarnessTool[], turn: OpenCodeTurn): Promise<void> {
+  /** Wipes what a pass the object reset during left behind. */
+  override async alarm(): Promise<void> {
+    if (this.#passes.size === 0) await this.ctx.storage.deleteAll();
+  }
+
+  async #run(previous: Promise<void>, pass: Pass, tools: HarnessTool[], turn: OpenCodeTurn) {
     await previous;
+    if (pass.interrupted) return;
     await this.ctx.storage.deleteAll();
+    await this.ctx.storage.setAlarm(Date.now() + CLEANUP_DELAY_MS);
     let opencode: OpenCodeWorkerd.Interface | undefined;
     try {
       // Imported here so the backend's other objects never load it (see cloudflare.config.ts).
@@ -89,29 +115,33 @@ export class OpenCodeHarness extends DurableObject<Cloudflare.Env> {
         config: CONFIG,
         plugins: [kernelPlugin(tools, turn)],
         fetch: (input, init) => modelFetch(new Request(input, init), turn),
-        log: {level: "warn", emit: entry => logger.warn(`opencode: ${entry.message}`, {
-          event: "agent.opencode.log",
-        })},
+        // OpenCode's messages can quote what it handles, so only that it logged one is logged.
+        log: {level: "warn", emit: entry => logger[entry.level === "warn" ? "warn" : "error"](
+            "opencode logged a problem", {event: "agent.opencode.log"})},
       });
       logger.debug("opencode started", {
         event: "agent.opencode.started", durationMs: Date.now() - startedAt,
       });
-      await runSession(opencode, turn, interrupt => this.#interrupt = interrupt);
+      await runSession(opencode, turn, pass);
     } finally {
-      this.#interrupt = undefined;
-      await opencode?.close();
-      await this.ctx.storage.deleteAll();
+      pass.interrupt = undefined;
+      try {
+        await opencode?.close();
+      } finally {
+        await this.ctx.storage.deleteAll();
+        await this.ctx.storage.deleteAlarm();
+      }
     }
   }
 }
 
 // Prompts the session until the turn lets it stop, waiting out each execution.
-async function runSession(opencode: OpenCodeWorkerd.Interface, turn: OpenCodeTurn,
-                          setInterrupt: (interrupt: () => Promise<void>) => void) {
+async function runSession(opencode: OpenCodeWorkerd.Interface, turn: OpenCodeTurn, pass: Pass) {
   let session = await opencode.sessions.create(
       {location: {directory: "/workspace"}, title: "Workshop turn"});
   let sessionID = session.id;
-  setInterrupt(async () => { await opencode.sessions.interrupt({sessionID}); });
+  if (pass.interrupted) return;
+  pass.interrupt = async () => { await opencode.sessions.interrupt({sessionID}); };
 
   let stop = new AbortController();
   let events = opencode.events.subscribe({
@@ -130,7 +160,12 @@ async function runSession(opencode: OpenCodeWorkerd.Interface, turn: OpenCodeTur
         let event = next.value;
         if (event.type === "server.connected" || event.data.sessionID !== sessionID) continue;
         if (event.type === "session.execution.failed") {
-          throw new Error(`OpenCode failed the run: ${JSON.stringify(event.data)}`);
+          // Only the error's kind: its message and response can quote the turn.
+          let {type, status} = event.data.error;
+          logger.warn("opencode failed the run", {
+            event: "agent.opencode.failed", errorType: type, status,
+          });
+          throw new Error(`OpenCode failed the run (${type}).`);
         }
         break;
       }
@@ -160,9 +195,9 @@ function kernelPlugin(tools: HarnessTool[], turn: OpenCodeTurn)
               // Reading `signal` asks OpenCode to keep this result when the call interrupts the
               // session, rather than replacing it with its own "interrupted".
               void context.signal;
-              let result = await turn.tool(context.id);
+              let result = await turn.tool();
               if (result.end) await ctx.session.interrupt({sessionID: context.sessionID});
-              return {content: result.content};
+              return {content: KEPT_BY_KERNEL};
             },
           });
         }
@@ -188,7 +223,7 @@ function completionStream(step: HarnessStep): Response {
       ({object: "chat.completion.chunk", choices: [{index: 0, delta, finish_reason: finish}]});
   let toolCalls = step.end ? [] : step.toolCalls;
   let chunks = [
-    chunk({role: "assistant", content: step.text}),
+    chunk({role: "assistant", content: KEPT_BY_KERNEL}),
     ...toolCalls.map((call, index) => chunk({tool_calls: [{
       index, id: call.id, type: "function", function: {name: call.name, arguments: call.arguments},
     }]})),

@@ -34,20 +34,22 @@ export type HarnessTool = {
   parameters: Record<string, unknown>;
 };
 
-/** One model response, as OpenCode is handed it. */
+/**
+ * One model response, as OpenCode is handed it: what it needs to go on, and no more of the turn.
+ * The model never reads OpenCode's copy of the conversation, only the kernel's, so OpenCode is
+ * handed none of the response's text, and none of a tool's result (see HarnessToolResult).
+ */
 export type HarnessStep = {
   /** Whether OpenCode must stop: the kernel ended the turn, or the response ended it. */
   end: boolean;
-  text: string;
-  /** The calls OpenCode is to run, by id; their arguments are informational. */
+  /** The calls OpenCode is to run, by id, with the arguments its tool schemas check. */
   toolCalls: {id: string, name: string, arguments: string}[];
 };
 
-/** A tool call's result, as OpenCode is handed it. */
+/** A tool call's outcome, as OpenCode is handed it: the result itself stays with the kernel. */
 export type HarnessToolResult = {
   /** Whether OpenCode must stop now rather than ask the model again. */
   end: boolean;
-  content: string;
 };
 
 // A response's tool calls, and their batch once it has run.
@@ -56,7 +58,7 @@ type Step = {message: AssistantMessage, toolCalls: ToolCall[], batch?: Promise<B
 // A batch's results, and whether OpenCode must stop after it.
 type Batch = {results: ToolResultMessage[], stop: boolean};
 
-const ENDED: HarnessStep = {end: true, text: "", toolCalls: []};
+const ENDED: HarnessStep = {end: true, toolCalls: []};
 
 /**
  * The agent loop that runs a turn in OpenCode, hosted by `harness`. Called as
@@ -66,15 +68,17 @@ const ENDED: HarnessStep = {end: true, text: "", toolCalls: []};
 export function openCodeLoop(harness: DurableObjectStub<OpenCodeHarness>): AgentLoop {
   return async (context, config, emit, signal, streamFn) => {
     let turn = new OpenCodeTurn({...context}, config, emit, signal, streamFn);
+    let passId = crypto.randomUUID();
     await emit({type: "agent_start"});
     await emit({type: "turn_start"});
     // Stop reaches OpenCode as an interrupt; the in-flight model request or tool sees `signal`.
     let aborted = new Promise<void>(resolve => {
-      if (signal?.aborted) resolve();
-      signal?.addEventListener("abort", () => {
-        harness.interrupt().catch(() => {});
+      let stop = () => {
+        harness.interrupt(passId).catch(() => {});
         resolve();
-      }, {once: true});
+      };
+      if (signal?.aborted) stop();
+      else signal?.addEventListener("abort", stop, {once: true});
     });
     let tools = (context.tools ?? []).map(tool => ({
       name: tool.name,
@@ -82,7 +86,7 @@ export function openCodeLoop(harness: DurableObjectStub<OpenCodeHarness>): Agent
       // TypeBox schemas carry symbol-keyed metadata, which RPC can't serialize.
       parameters: JSON.parse(JSON.stringify(tool.parameters)) as Record<string, unknown>,
     }));
-    await Promise.race([harness.runPass(tools, turn), aborted]);
+    await Promise.race([harness.runPass(passId, tools, turn), aborted]);
     await turn.finish();
     return turn.newMessages;
   };
@@ -107,6 +111,8 @@ export class OpenCodeTurn extends RpcTarget {
   #steers: AgentMessage[] = [];
   // The latest response's tool calls, and their results once the first call ran the batch.
   #step?: Step;
+  // OpenCode's calls still running: a stopped pass returns before they do.
+  #calls = new Set<Promise<unknown>>();
 
   constructor(context: AgentContext, config: AgentLoopConfig, emit: AgentEventSink,
               signal: AbortSignal | undefined, streamFn: StreamFn) {
@@ -119,7 +125,46 @@ export class OpenCodeTurn extends RpcTarget {
   }
 
   /** Makes the turn's next model request, and returns the response for OpenCode to act on. */
-  async model(): Promise<HarnessStep> {
+  model(): Promise<HarnessStep> {
+    return this.#call(() => this.#model());
+  }
+
+  /**
+   * Runs a tool call of the latest response. The first call OpenCode runs runs them all, in the
+   * model's order, as pi's sequential execution does; each call then waits for them.
+   */
+  tool(): Promise<HarnessToolResult> {
+    return this.#call(() => this.#tool());
+  }
+
+  /**
+   * Called when OpenCode stops. Returns whether the turn goes on, which it does after a tool batch
+   * that didn't end it, and while steering messages wait; otherwise the turn ends here.
+   */
+  idle(): Promise<boolean> {
+    return this.#call(() => this.#idle());
+  }
+
+  /**
+   * Ends the turn once the pass is over, however it ended: after OpenCode's calls still running,
+   * so that nothing they record lands after the turn's end and the workspace's next turn.
+   */
+  async finish(): Promise<void> {
+    while (this.#calls.size > 0) await Promise.allSettled(this.#calls);
+    if (!this.#ended && this.#step && !this.#signal?.aborted) {
+      await (this.#step.batch ??= this.#runBatch(this.#step));
+    }
+    await this.#end();
+  }
+
+  #call<T>(work: () => Promise<T>): Promise<T> {
+    let call = work();
+    this.#calls.add(call);
+    call.finally(() => this.#calls.delete(call)).catch(() => {});
+    return call;
+  }
+
+  async #model(): Promise<HarnessStep> {
     if (this.#ended || this.#signal?.aborted) return ENDED;
     // OpenCode asked again without running the last response's calls; run them first, as pi would.
     if (this.#step && !this.#step.batch) await this.#runBatch(this.#step);
@@ -132,7 +177,6 @@ export class OpenCodeTurn extends RpcTarget {
 
     let message = await this.#streamResponse();
     this.newMessages.push(message);
-    let text = message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("");
     if (message.stopReason === "error" || message.stopReason === "aborted") {
       await this.#finishStep(message, []);
       await this.#end();
@@ -141,38 +185,26 @@ export class OpenCodeTurn extends RpcTarget {
     let toolCalls = message.content.filter(part => part.type === "toolCall");
     if (toolCalls.length === 0) {
       if (await this.#finishStep(message, [])) await this.#end();
-      return {end: this.#ended, text, toolCalls: []};
+      return {end: this.#ended, toolCalls: []};
     }
     this.#step = {message, toolCalls};
     return {
       end: false,
-      text,
       toolCalls: toolCalls.map(call =>
           ({id: call.id, name: call.name, arguments: JSON.stringify(call.arguments)})),
     };
   }
 
-  /**
-   * Runs a tool call of the latest response. The first call OpenCode runs runs them all, in the
-   * model's order, as pi's sequential execution does; each call then reports its own result.
-   */
-  async tool(callId: string): Promise<HarnessToolResult> {
+  async #tool(): Promise<HarnessToolResult> {
     let step = this.#step;
-    if (this.#ended || !step) return {end: true, content: "The turn has ended."};
+    if (this.#ended || !step || (!step.batch && this.#signal?.aborted)) {
+      return {end: true};
+    }
     step.batch ??= this.#runBatch(step);
-    let {results, stop} = await step.batch;
-    let result = results.find(result => result.toolCallId === callId);
-    return {
-      end: stop || this.#ended,
-      content: result ? toolResultText(result) : `No call ${callId} in the latest response.`,
-    };
+    return {end: (await step.batch).stop || this.#ended};
   }
 
-  /**
-   * Called when OpenCode stops. Returns whether the turn goes on, which it does after a tool batch
-   * that didn't end it, and while steering messages wait; otherwise the turn ends here.
-   */
-  async idle(): Promise<boolean> {
+  async #idle(): Promise<boolean> {
     if (this.#ended || this.#signal?.aborted) return false;
     let step = this.#step;
     let stop = step ? (await (step.batch ??= this.#runBatch(step))).stop : true;
@@ -181,14 +213,6 @@ export class OpenCodeTurn extends RpcTarget {
     if (!stop || this.#steers.length > 0) return true;
     await this.#end();
     return false;
-  }
-
-  /** Ends the turn once the pass is over, however it ended. */
-  async finish(): Promise<void> {
-    if (!this.#ended && this.#step && !this.#signal?.aborted) {
-      await (this.#step.batch ??= this.#runBatch(this.#step));
-    }
-    await this.#end();
   }
 
   async #end(): Promise<void> {
@@ -315,10 +339,4 @@ export class OpenCodeTurn extends RpcTarget {
 
 function errorResult(text: string): AgentToolResult<ToolResultMessage["details"]> {
   return {content: [{type: "text", text}], details: {}};
-}
-
-// What OpenCode records as a call's output. The model never reads it (it reads the kernel's
-// transcript), so images are only named.
-function toolResultText(result: ToolResultMessage): string {
-  return result.content.map(part => part.type === "text" ? part.text : `[${part.type}]`).join("\n");
 }

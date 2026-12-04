@@ -23,6 +23,7 @@ export type WorkshopObservabilityFields = {
   credentialKind: "workshop" | "cloudflare-access";
   durableObjectId: string;
   durationMs: number;
+  errorType: string;
   eventName: string;
   executionId: string;
   failureCount: number;
