@@ -133,12 +133,12 @@ export function HomePageContent({ prompt }: HomeSearch) {
       formats?: MessageFormatRef[],
     ) => {
       try {
+        const options = await harness.options();
         ensureProvisionalGadget();
         const overseer = provisionalOverseerRef.current!.stub;
         // Pipeline both independent calls in one batch, but settle both before releasing the stub.
         const [chat, {id}] = await Promise.all([
-          overseer.newChat(message, modelId, capsules, attachments, formats,
-                           { harness: harness.selected }),
+          overseer.newChat(message, modelId, capsules, attachments, formats, options),
           overseer.getMetadata(),
         ]);
         provisionalOverseerRef.current?.stub[Symbol.dispose]();
@@ -164,7 +164,7 @@ export function HomePageContent({ prompt }: HomeSearch) {
         throw err;
       }
     },
-    [ensureProvisionalGadget, harness.selected, harness.reload, navigate, toasts],
+    [ensureProvisionalGadget, harness.options, harness.reload, navigate, toasts],
   );
 
   const getOverseer = useCallback((): RpcStub<Overseer> => {

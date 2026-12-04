@@ -68,6 +68,27 @@ describe("useAgentHarness", () => {
     expect(choice().selected).toBe("opencode");
   });
 
+  it("sends a saved pick only once the server confirms it, and refuses it otherwise", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    localStorage.setItem("agentHarness", "opencode");
+    const answer = Promise.withResolvers<AgentHarness[]>();
+    const choice = await renderChoice(answer.promise, () => answer.promise, { settle: false });
+    const confirmed = choice().options();
+    // A backend that predates harnesses has no list to give, and would run the message on Pi.
+    await act(async () => {
+      answer.reject(new Error("no such method"));
+      await expect(confirmed).rejects.toThrow("doesn't offer the opencode agent harness");
+    });
+    expect(choice().selected).toBe("pi");
+    await expect(choice().options()).resolves.toEqual({ harness: "pi" });
+  });
+
+  it("sends a confirmed pick", async () => {
+    localStorage.setItem("agentHarness", "opencode");
+    const choice = await renderChoice(Promise.resolve(["pi", "opencode"]));
+    await expect(choice().options()).resolves.toEqual({ harness: "opencode" });
+  });
+
   it("runs Pi when the pick is no longer offered", async () => {
     localStorage.setItem("agentHarness", "opencode");
     const choice = await renderChoice(Promise.resolve(["pi"]));
