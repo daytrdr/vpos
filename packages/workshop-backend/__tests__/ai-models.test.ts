@@ -437,6 +437,31 @@ describe("getModel OpenRouter", () => {
         .toMatchObject({ api: "openai-completions", contextWindow: 128_000, maxTokens: 16_384 });
   });
 
+  // pi sends an OpenRouter model its "off" effort on a request that names none, which would turn
+  // reasoning off on every turn that has no level of its own.
+  it("sends OpenRouter Auto no reasoning on a turn with no level, and effort none for off",
+      async () => {
+    const AUTO: AiModelConfig = { ...UNKNOWN, model: "openrouter/auto" };
+    expect(OPENROUTER_MODELS["openrouter/auto"].reasoning).toBe(true);
+    const sent = async (config: AiModelConfig, options = {}) => {
+      capturedRequests.length = 0;
+      return JSON.parse((await captureRequest(getModel(env(), config, INITIATOR), options)).body);
+    };
+    expect(await sent(AUTO)).not.toHaveProperty("reasoning");
+    expect((await sent({ ...AUTO, reasoning: "off" })).reasoning).toEqual({ effort: "none" });
+    expect((await sent({ ...AUTO, reasoning: "high" })).reasoning).toEqual({ effort: "high" });
+    // A quick request still asks for no reasoning.
+    expect((await sent(AUTO, { thinking: false })).reasoning).toEqual({ effort: "none" });
+  }, 15000);
+
+  it("is refused on a user's own gateway rather than sent to the deployment's", () => {
+    capturedRequests.length = 0;
+    expect(() => getModel(env(), GPT, INITIATOR,
+        { userGateway: { accountId: "user-account-id", apiKey: "user-token" } }))
+        .toThrow(/OpenRouter models can't run on your Cloudflare credits/);
+    expect(capturedRequests).toEqual([]);
+  });
+
   it("rides the binding's openrouter route", () => {
     const binding = { fetch: vi.fn() } as unknown as Ai;
     const bound = getModel(env({ WORKERS_AI: binding, CF_AI_GATEWAY_API_TOKEN: undefined }),
