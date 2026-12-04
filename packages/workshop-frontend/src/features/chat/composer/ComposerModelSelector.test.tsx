@@ -74,17 +74,24 @@ describe("ComposerModelSelector", () => {
     expect(renderTriggerLabel(null)).toBe("No agent");
   });
 
-  // The harness is picked in this menu, so its trigger is where a turn's harness shows.
-  it("names a harness other than Pi beside the model, and Pi not at all", () => {
+  // The harness is picked in this menu, so its trigger tells of a harness other than Pi, but
+  // without a longer label, which would widen it over the composer's other controls.
+  it("describes a harness other than Pi without lengthening the label, and Pi not at all", () => {
     const harness = (selected: "pi" | "opencode"): AgentHarnessChoice => ({
       offered: ["pi", "opencode"], selected, onChange: () => {}, reload: () => {},
       options: () => undefined,
     });
-    const label = (selected: "pi" | "opencode") => render(
+    const trigger = (selected: "pi" | "opencode") => render(
       { id: "claude-opus-5-5" }, false, harness(selected),
-    ).querySelector('[aria-label="Select model"]')!.textContent;
-    expect(label("opencode")).toBe("Claude Opus 5.5 · OpenCode");
+    ).querySelector('[aria-label="Select model"]')!;
+    const opencode = trigger("opencode");
+    expect(opencode.textContent).toBe("Claude Opus 5.5");
+    expect(opencode.getAttribute("aria-description")).toBe("OpenCode harness");
+    expect(opencode.getAttribute("title")).toBe("Claude Opus 5.5 · OpenCode harness");
     act(() => root?.unmount());
-    expect(label("pi")).toBe("Claude Opus 5.5");
+    const pi = trigger("pi");
+    expect(pi.textContent).toBe("Claude Opus 5.5");
+    expect(pi.hasAttribute("aria-description")).toBe(false);
+    expect(pi.hasAttribute("title")).toBe(false);
   });
 });

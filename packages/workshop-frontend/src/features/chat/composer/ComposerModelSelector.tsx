@@ -49,10 +49,11 @@ export const ComposerModelSelector = ({
     ? "No agent"
     : models.find((model) => model.id === selectedModel.id)?.name ??
       selectedModel.name ?? selectedModel.id;
-  // Pi, the default, goes unnamed; another harness is named after the model.
-  const label = selectedModel != null && harness && harness.selected !== "pi"
-    ? `${selectedModelLabel} · ${harnessName(harness.selected)}`
-    : selectedModelLabel;
+  // Pi, the default, goes unnamed. Another harness is named in the trigger's description and
+  // tooltip, not its text: a longer label would widen it over the composer's other controls.
+  const harnessNote = selectedModel != null && harness && harness.selected !== "pi"
+    ? `${harnessName(harness.selected)} harness`
+    : undefined;
 
   return (
     <DropdownMenu>
@@ -62,8 +63,10 @@ export const ComposerModelSelector = ({
             type="button"
             className="group inline-flex h-10 min-w-0 max-w-[110px] cursor-pointer items-center gap-1.5 rounded-lg px-2 text-[14px] leading-5 text-kumo-subtle transition-[background-color,color,transform] duration-150 ease-out hover:bg-kumo-tint hover:text-kumo-default focus-visible:bg-kumo-tint focus-visible:text-kumo-default focus-visible:outline-none active:scale-[0.97] data-[popup-open]:bg-kumo-tint data-[popup-open]:text-kumo-default sm:h-8 sm:max-w-[180px] sm:text-[13px]"
             aria-label="Select model"
+            aria-description={harnessNote}
+            title={harnessNote && `${selectedModelLabel} · ${harnessNote}`}
           >
-            <span className="min-w-0 truncate">{label}</span>
+            <span className="min-w-0 truncate">{selectedModelLabel}</span>
             <CaretDown
               size={12}
               weight="bold"
