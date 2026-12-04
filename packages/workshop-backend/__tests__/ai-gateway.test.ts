@@ -304,7 +304,7 @@ describe("GatewayModels", () => {
       ...Object.keys(SUGGESTED_MODELS.cloudflare),
     ]);
     expect(models.providerSettings.map(({ provider }) => provider)).toEqual(
-        ["openai", "anthropic", "cloudflare-auto-router", "cloudflare", "google"]);
+        ["openai", "anthropic", "cloudflare-auto-router", "cloudflare", "google", "openrouter"]);
     expect(models.addableProviders).toEqual(["openai", "anthropic", "cloudflare"]);
   });
 
@@ -641,7 +641,8 @@ describe("GatewayModels", () => {
   });
 
   describe("providers", () => {
-    const CATALOG_ORDER = ["cloudflare-auto-router", "cloudflare", "anthropic", "openai", "google"];
+    const CATALOG_ORDER =
+        ["cloudflare-auto-router", "cloudflare", "anthropic", "openai", "google", "openrouter"];
     const GEMINI = "gemini-4-neon";
     it("enables the environment's, and the ones an admin added that the gateway serves", () => {
       expect([...gatewayModels({}, "anthropic").providers]).toEqual(["anthropic"]);
@@ -689,11 +690,12 @@ describe("GatewayModels", () => {
             { provider: "anthropic", enabledBy: "environment" },
             { provider: "openai" },
             { provider: "google", enabledBy: "admin" },
+            { provider: "openrouter" },
           ]);
       // The environment's listing comes first, so a provider it lists can't be turned off.
       expect(gatewayModels({ addedProviders: ["anthropic", "cloudflare"] }, "anthropic")
           .providerSettings.map(({ enabledBy }) => enabledBy))
-          .toEqual([undefined, "admin", "environment", undefined, undefined]);
+          .toEqual([undefined, "admin", "environment", undefined, undefined, undefined]);
     });
 
     it("builds with google enabled by an admin on a deployment that has no token", async () => {

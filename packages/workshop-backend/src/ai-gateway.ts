@@ -19,7 +19,7 @@ const QUICK_MODEL_ID = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
  * Ollama has none, so a model added under it could never run.
  */
 const GATEWAY_PROVIDERS: ReadonlySet<string> = new Set<AiModelProvider>([
-  "anthropic", "openai", "google", "cloudflare", "cloudflare-auto-router",
+  "anthropic", "openai", "google", "cloudflare", "openrouter", "cloudflare-auto-router",
 ]);
 
 /** The providers a model may be added under: the gateway's, less Auto Router's, which has one. */
@@ -55,6 +55,10 @@ export function gatewayModelConfig(model: AdminModel): AiModelConfig {
     // An added model's limits travel in the config, which token budgeting reads ahead of the
     // catalog. A suggested model's are the catalog's own.
     ...(model.added ? tokenLimits(model) : {}),
+    // What an added model is said to behave like decides its API and limits, so admin's checks
+    // and budgets read it as its requests do.
+    ...(model.behavesLike !== undefined ? { behavesLike: model.behavesLike } : {}),
+    ...(model.capabilities !== undefined ? { capabilities: model.capabilities } : {}),
   };
 }
 
@@ -69,8 +73,6 @@ export function gatewayRunConfig(model: AdminModel, reasoning: ReasoningLevel | 
                                  budget?: number, pool?: AutoRouterPool): AiModelConfig {
   return {
     ...gatewayModelConfig(model),
-    ...(model.behavesLike !== undefined ? { behavesLike: model.behavesLike } : {}),
-    ...(model.capabilities !== undefined ? { capabilities: model.capabilities } : {}),
     ...(reasoning !== null ? { reasoning } : {}),
     ...(budget !== undefined ? { compactionInputBudget: budget } : {}),
     ...(pool !== undefined ? { autoRouterPool: pool } : {}),

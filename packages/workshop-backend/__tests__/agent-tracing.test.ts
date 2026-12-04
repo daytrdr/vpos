@@ -31,7 +31,7 @@ interface OverseerInternals {
   };
   storage: {
     chatMeta: { get(id: number): AiChatMetadata | undefined, put(meta: AiChatMetadata): void };
-    chats: { put(message: AiChatMessage): void };
+    chats: { put(message: AiChatMessage): void, list(): Iterable<AiChatMessage> };
     gatekeepers: { put(record: object): void };
     actions: { list(): Iterable<ActionRecord>, put(record: ActionRecord): void };
     autoApproveTags: { put(record: AutoApproveTagRecord): void };
@@ -363,6 +363,24 @@ describe("agent tracing", () => {
     let spans = await turnSpans(turn);
     expect(spans.map(span => span.name)).toEqual(["invoke_agent workshop-agent"]);
     expect(spans[0].attributes["error.type"]).toBe("usage_limit");
+  });
+
+  // OpenRouter bills the deployment's key, so it can't run on credits the user tops up: the turn
+  // ends with a plain error, not the usage_limit code that offers them.
+  it("ends a usage-limited turn on a model that can't bill the user without offering credits",
+      async () => {
+    let turn = startTurn([], { usageLimited: true,
+      config: { provider: "openrouter", model: "openrouter/auto", apiToken: "" } });
+
+    let spans = await turnSpans(turn);
+    expect(spans[0].attributes["error.type"]).toBe("usage_limit");
+    let errors: AiChatMessage[] = [];
+    await inOverseer(turn.workspace, impl => {
+      errors = [...impl.storage.chats.list()].filter(msg => msg.type === "error");
+    });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ message: expect.stringContaining("allowance resets") });
+    expect(errors[0]).not.toHaveProperty("code");
   });
 
   it("starts the chat's next turn beside the one before, not inside it", async () => {

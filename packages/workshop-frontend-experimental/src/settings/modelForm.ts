@@ -57,6 +57,7 @@ export const PROVIDER_NAMES: Record<AiModelProvider, string> = {
   google: 'Google',
   cloudflare: 'Cloudflare Workers AI',
   ollama: 'Ollama',
+  openrouter: 'OpenRouter',
   'cloudflare-auto-router': 'AI Gateway Auto Router',
 }
 

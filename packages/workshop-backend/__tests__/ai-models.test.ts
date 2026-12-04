@@ -9,12 +9,14 @@ import {
 import { Type } from "typebox";
 import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
 import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
+import { OPENROUTER_MODELS } from "@earendil-works/pi-ai/providers/openrouter.models";
 import { serializeAdminConfig } from "../src/admin-config.js";
 import { DEFAULT_ADMIN_CONFIG, type AdminConfig } from "../src/storage-schema/admin-settings-storage.js";
 import { zeroUsage } from "../src/ai-invoke.js";
+import { getModelTokenLimits } from "../src/agent-compaction.js";
 import {
   DecisionModelGatekeeper, gatewayBuiltInReasoning, gatewayReasoningLevels, getDecisionModel,
-  getModel, isRuntimeModel, LanguageModelGatekeeper, type ModelHandle,
+  billsUserAccount, getModel, isRuntimeModel, LanguageModelGatekeeper, type ModelHandle,
 } from "../src/ai-models.js";
 
 // These tests exercise the real pi-ai stack: no module mocks. Routing decisions are asserted on
@@ -397,6 +399,151 @@ describe("getModel AI Gateway routing", () => {
     it("runs through no direct connection", () => {
       expect(() => getModel(env({ CF_AI_GATEWAY: undefined }), AUTO, INITIATOR))
           .toThrow("The Auto Router model runs only through an AI Gateway.");
+    });
+  });
+});
+
+describe("getModel OpenRouter", () => {
+  const ROUTE = "https://gateway.ai.cloudflare.com/v1/gateway-account-id/platform-gateway/openrouter";
+  const CLAUDE: AiModelConfig =
+      { provider: "openrouter", model: "anthropic/claude-sonnet-4.5", apiToken: "" };
+  const GPT: AiModelConfig = { provider: "openrouter", model: "openai/gpt-5-mini", apiToken: "" };
+  // A model pi's OpenRouter catalog does not list.
+  const UNKNOWN: AiModelConfig =
+      { provider: "openrouter", model: "example-lab/new-model", apiToken: "" };
+
+  beforeEach(() => {
+    capturedRequests.length = 0;
+  });
+
+  it("sends a Claude model to the gateway's openrouter route in the Messages format",
+      async () => {
+    const handle = getModel(env(), CLAUDE, INITIATOR);
+    const upstream = OPENROUTER_MODELS["anthropic/claude-sonnet-4.5"];
+    expect(upstream.api).toBe("anthropic-messages");
+    expect(handle.model).toMatchObject({
+      api: "anthropic-messages", provider: "openrouter", baseUrl: ROUTE,
+      cost: upstream.cost, contextWindow: upstream.contextWindow,
+    });
+    expect(handle.aiGatewayLogRoute).toMatchObject({ gateway: "platform-gateway" });
+
+    const request = await captureRequest(handle);
+    expect(urlWithoutQuery(request.url)).toBe(`${ROUTE}/v1/messages`);
+    expect(JSON.parse(request.body).model).toBe("anthropic/claude-sonnet-4.5");
+    // The gateway's stored OpenRouter key applies: the SDKs' own auth headers are suppressed.
+    expect(request.headers.get("cf-aig-authorization")).toBe("Bearer gateway-token");
+    expect(request.headers.get("x-api-key")).toBeNull();
+    expect(request.headers.get("authorization")).toBeNull();
+  }, 15000);
+
+  it("sends any other model in the Chat Completions format, with OpenRouter's session header",
+      async () => {
+    const handle = getModel(env(), GPT, INITIATOR, { sessionAffinity: "session-a" });
+    const upstream = OPENROUTER_MODELS["openai/gpt-5-mini"];
+    expect(handle.model).toMatchObject({
+      api: "openai-completions", provider: "openrouter", baseUrl: ROUTE,
+      reasoning: upstream.reasoning, compat: upstream.compat,
+    });
+
+    const request = await captureRequest(handle);
+    expect(request.url).toBe(`${ROUTE}/chat/completions`);
+    expect(JSON.parse(request.body).model).toBe("openai/gpt-5-mini");
+    expect(request.headers.get("cf-aig-authorization")).toBe("Bearer gateway-token");
+    expect(request.headers.get("authorization")).toBeNull();
+    expect(request.headers.get("x-session-id")).toBe("session-a");
+  }, 15000);
+
+  it("takes a model pi does not list to speak Chat Completions with text alone", () => {
+    expect(isRuntimeModel("openrouter", UNKNOWN.model)).toBe(false);
+    expect(getModel(env(), UNKNOWN, INITIATOR).model).toMatchObject({
+      api: "openai-completions", baseUrl: ROUTE, reasoning: false, input: ["text"],
+      contextWindow: 128_000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    });
+    expect(gatewayReasoningLevels("openrouter", UNKNOWN.model)).toEqual([]);
+  });
+
+  it("takes the API of the model it behaves like, with the flags that API reads", () => {
+    expect(getModel(env(),
+        { ...UNKNOWN, behavesLike: "anthropic/claude-sonnet-4.5" }, INITIATOR).model)
+        .toMatchObject({ api: "anthropic-messages", id: UNKNOWN.model, name: UNKNOWN.model });
+  });
+
+  it("holds OpenRouter Auto to the window and output limit its catalog entry gives it", () => {
+    expect(getModel(env(), { ...UNKNOWN, model: "openrouter/auto" }, INITIATOR).model)
+        .toMatchObject({ api: "openai-completions", contextWindow: 128_000, maxTokens: 16_384 });
+  });
+
+  // pi sends an OpenRouter model its "off" effort on a request that names none, which would turn
+  // reasoning off on every turn that has no level of its own.
+  it("sends OpenRouter Auto no reasoning on a turn with no level, and effort none for off",
+      async () => {
+    const AUTO: AiModelConfig = { ...UNKNOWN, model: "openrouter/auto" };
+    expect(OPENROUTER_MODELS["openrouter/auto"].reasoning).toBe(true);
+    const sent = async (config: AiModelConfig, options = {}) => {
+      capturedRequests.length = 0;
+      return JSON.parse((await captureRequest(getModel(env(), config, INITIATOR), options)).body);
+    };
+    expect(await sent(AUTO)).not.toHaveProperty("reasoning");
+    expect((await sent({ ...AUTO, reasoning: "off" })).reasoning).toEqual({ effort: "none" });
+    expect((await sent({ ...AUTO, reasoning: "high" })).reasoning).toEqual({ effort: "high" });
+    // A quick request still asks for no reasoning.
+    expect((await sent(AUTO, { thinking: false })).reasoning).toEqual({ effort: "none" });
+  }, 15000);
+
+  it("is refused on a user's own gateway rather than sent to the deployment's", () => {
+    capturedRequests.length = 0;
+    expect(() => getModel(env(), GPT, INITIATOR,
+        { userGateway: { accountId: "user-account-id", apiKey: "user-token" } }))
+        .toThrow(`Provider "openrouter" can't bill your Cloudflare account.`);
+    expect(capturedRequests).toEqual([]);
+    expect(billsUserAccount("openrouter")).toBe(false);
+    expect(billsUserAccount("anthropic")).toBe(true);
+  });
+
+  it("sends the response cap that compaction reserves", () => {
+    // A model pi doesn't list that borrows the Messages API, which requires a cap.
+    const borrowed = { ...UNKNOWN, behavesLike: "anthropic/claude-sonnet-4.5" };
+    expect(getModel(env(), borrowed, INITIATOR).model.maxTokens).toBe(4096);
+    expect(getModelTokenLimits(borrowed))
+        .toEqual({ inputBudget: 128_000 - 4096, maxOutputTokens: 4096 });
+    // pi's cap fits pi's window alone, so a smaller window of the config's leaves it out.
+    const qwen = { ...UNKNOWN, model: "qwen/qwen-2.5-72b-instruct", contextWindow: 8192 };
+    expect(getModelTokenLimits(qwen)).toEqual({ inputBudget: 8192, maxOutputTokens: undefined });
+    expect(getModel(env(), qwen, INITIATOR).model.contextWindow).toBe(8192);
+  });
+
+  it("rides the binding's openrouter route", () => {
+    const binding = { fetch: vi.fn() } as unknown as Ai;
+    const bound = getModel(env({ WORKERS_AI: binding, CF_AI_GATEWAY_API_TOKEN: undefined }),
+        GPT, INITIATOR);
+    expect(bound.model.baseUrl)
+        .toBe("https://workers-binding.ai/ai-gateway/gateways/platform-gateway/openrouter");
+  });
+
+  describe("reached directly", () => {
+    const direct = (config: AiModelConfig) =>
+        getModel(env({ CF_AI_GATEWAY: undefined }), { ...config, apiToken: "sk-or-test" },
+            INITIATOR);
+
+    it("sends a Claude model to OpenRouter's Messages API with the config's key", async () => {
+      const handle = direct(CLAUDE);
+      expect(handle.model.baseUrl).toBe("https://openrouter.ai/api");
+      expect(handle.aiGatewayLogRoute).toBeUndefined();
+      const request = await captureRequest(handle);
+      expect(urlWithoutQuery(request.url)).toBe("https://openrouter.ai/api/v1/messages");
+      expect(request.headers.get("x-api-key")).toBe("sk-or-test");
+    }, 15000);
+
+    it("sends any other model to Chat Completions with the key as a bearer token", async () => {
+      const request = await captureRequest(direct(GPT));
+      expect(request.url).toBe("https://openrouter.ai/api/v1/chat/completions");
+      expect(request.headers.get("authorization")).toBe("Bearer sk-or-test");
+    }, 15000);
+
+    it.each(["https://proxy.example/api", "https://proxy.example/api/v1/"])(
+        "finds both APIs' bases from an API URL of %s", (apiUrl) => {
+      expect(direct({ ...CLAUDE, apiUrl }).model.baseUrl).toBe("https://proxy.example/api");
+      expect(direct({ ...GPT, apiUrl }).model.baseUrl).toBe("https://proxy.example/api/v1");
     });
   });
 });
@@ -1161,6 +1308,11 @@ describe("gateway model reasoning levels", () => {
     ["openai", "gpt-next", OFF_TO_HIGH],
     ["cloudflare", "@cf/test/next", []],
     ["cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast", []],
+    // OpenRouter models take the levels pi's OpenRouter catalog gives them, and one it does not
+    // list takes none.
+    ["openrouter", "openrouter/auto", OFF_TO_HIGH],
+    ["openrouter", "anthropic/claude-sonnet-4.6", ["off", "low", "medium", "high", "max"]],
+    ["openrouter", "example-lab/new-model", []],
     // AI Gateway serves no such provider.
     ["ollama", "qwen3:8b", []],
   ] as const)("lists the levels %s model %s can be sent", (provider, model, levels) => {
@@ -1196,6 +1348,7 @@ describe("gateway model reasoning levels", () => {
     ["cloudflare", "@cf/cloudflare/clef", null],
     ["cloudflare", "@cf/cloudflare/clef-flash", null],
     ["cloudflare-auto-router", "cloudflare/auto", null],
+    ["openrouter", "openrouter/auto", null],
   ];
   it.each(BUILT_IN)("says what %s model %s is asked for while no level is set",
       (provider, model, builtIn) => {
