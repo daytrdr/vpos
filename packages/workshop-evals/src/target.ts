@@ -10,7 +10,7 @@ import {
 import { NetworkInterceptor } from "@gadgets/integration-tests/network-interceptor";
 import { connect, signUp } from "@gadgets/integration-tests/rpc-client";
 import {
-  HTTPS_ONLY_PROVIDERS, type AiModelProvider, type GatewayModelSettings,
+  HTTPS_ONLY_PROVIDERS, type AdminApi, type AgentHarness, type AiModelProvider, type GatewayModelSettings,
 } from "@gadgets/workshop-shared/api";
 import type { ContextApi } from "../../gatekeeper-context/src/context-types.js";
 import type { EvalModel } from "./config.js";
@@ -225,6 +225,19 @@ export function evalNetworkInterceptor(
 // when its DO aborts, so WorkshopAgentSession.close() stays connected until that abort.
 const workshops = new Map<string, Promise<Harness>>();
 
+// A Workshop's harnesses other than Pi, each turned on once, by the first trial that runs in it.
+// Offering one more harness leaves the trials on the others as they were.
+const offeredHarnesses = new Map<string, Promise<void>>();
+
+/** Runs `change` as the Workshop's deployment admin. */
+async function asAdmin(workshop: Harness, change: (admin: RpcStub<AdminApi>) => Promise<void>) {
+  using publicApi = connect(workshop.url);
+  using user = await signUp(publicApi, ADMIN_USERNAME);
+  using admin = await user.getAdminApi();
+  if (admin === null) throw new Error("The eval Workshop's admin API was unavailable");
+  await change(admin);
+}
+
 // Settings are applied before the Workshop is handed to any trial, so none runs without them.
 async function startWorkshop(
     access: LocalModelAccess, model: EvalModel,
@@ -240,11 +253,7 @@ async function startWorkshop(
   });
   if (modelSettings === undefined) return workshop;
   try {
-    using publicApi = connect(workshop.url);
-    using user = await signUp(publicApi, ADMIN_USERNAME);
-    using admin = await user.getAdminApi();
-    if (admin === null) throw new Error("The eval Workshop's admin API was unavailable");
-    await admin.setGatewayModelSettings(model.model, modelSettings);
+    await asAdmin(workshop, admin => admin.setGatewayModelSettings(model.model, modelSettings));
     return workshop;
   } catch (error) {
     await workshop.server.close();
@@ -252,16 +261,25 @@ async function startWorkshop(
   }
 }
 
-function workshopFor(
-    access: LocalModelAccess, model: EvalModel,
+async function workshopFor(
+    access: LocalModelAccess, model: EvalModel, harness: AgentHarness,
     modelSettings: GatewayModelSettings | undefined): Promise<Harness> {
   const key = `${model.provider}/${model.model}/${JSON.stringify(modelSettings ?? null)}`;
-  let workshop = workshops.get(key);
-  if (workshop === undefined) {
+  let starting = workshops.get(key);
+  if (starting === undefined) {
     unconfirmedRuntimes++;
-    workshop = startWorkshop(access, model, modelSettings);
-    workshops.set(key, workshop);
+    starting = startWorkshop(access, model, modelSettings);
+    workshops.set(key, starting);
   }
+  const workshop = await starting;
+  if (harness === "pi") return workshop;
+  const offerKey = JSON.stringify([key, harness]);
+  let offering = offeredHarnesses.get(offerKey);
+  if (offering === undefined) {
+    offering = asAdmin(workshop, admin => admin.setAgentHarnessEnabled(harness, true));
+    offeredHarnesses.set(offerKey, offering);
+  }
+  await offering;
   return workshop;
 }
 
@@ -269,6 +287,7 @@ function workshopFor(
 export async function closeLocalEvalRuntimes(): Promise<void> {
   const started = [...workshops.values()];
   workshops.clear();
+  offeredHarnesses.clear();
   const failures: Error[] = [];
   for (const workshop of started) {
     try {
@@ -283,13 +302,17 @@ export async function closeLocalEvalRuntimes(): Promise<void> {
   if (failures.length > 1) throw new AggregateError(failures, "Eval Workshop shutdown failed");
 }
 
-/** Open one fresh agent session, as its own user, on this process's Workshop for `model`. */
+/**
+ * Open one fresh agent session, as its own user, on this process's Workshop for `model`, with its
+ * turns run in `harness`.
+ */
 export async function openLocalEvalTarget(
-    access: LocalModelAccess, model: EvalModel, turnTimeoutMs: number,
+    access: LocalModelAccess, model: EvalModel, harness: AgentHarness, turnTimeoutMs: number,
     modelSettings?: GatewayModelSettings): Promise<LocalEvalTarget> {
-  const workshop = await workshopFor(access, model, modelSettings);
+  const workshop = await workshopFor(access, model, harness, modelSettings);
   const options: AgentSessionOptions = {
     modelId: model.model,
+    harness,
     turnTimeoutMs,
     costAccountingTimeoutMs: access.kind === "gateway" ? GATEWAY_COST_ACCOUNTING_TIMEOUT_MS : 0,
     // A gateway serves every eval model, since each is a suggested model of the provider it

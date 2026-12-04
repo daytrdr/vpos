@@ -89,7 +89,7 @@ it("shares one deadline across verification, acceptance, and post-accept checks"
     }],
   };
   const harness = createWorkshopHarness(task, ACCESS, IDENTITY);
-  const running = harness.run({ model: MODEL, trial: 1 }, {
+  const running = harness.run({ model: MODEL, harness: "pi", trial: 1 }, {
     signal: undefined,
     artifacts: {},
     setArtifact: () => {},
@@ -115,7 +115,7 @@ it("does not accept changes after a failed verification", async () => {
   };
   const harness = createWorkshopHarness(task, ACCESS, IDENTITY);
 
-  const result = await harness.run({ model: MODEL, trial: 1 }, {
+  const result = await harness.run({ model: MODEL, harness: "pi", trial: 1 }, {
     signal: undefined,
     artifacts: {},
     setArtifact: () => {},

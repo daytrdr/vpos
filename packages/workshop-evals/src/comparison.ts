@@ -40,12 +40,12 @@ export type EvalStats = {
 };
 
 /**
- * One task/model cohort. `reason` is null exactly when the two sides can be compared. Then
+ * One task/model/harness cohort. `reason` is null exactly when the two sides can be compared. Then
  * `pValue` is the two-sided Fisher exact test on their pass counts, and the cache p-values test
  * each trial's own rate (Mann-Whitney U) in the direction the pooled rate moved, null when a side
  * lacks the rates.
  */
-export type EvalComparisonRow = { taskId: string; model: string } & (
+export type EvalComparisonRow = { taskId: string; model: string; harness: string } & (
   | {
     reason: null; baseline: EvalStats; candidate: EvalStats; pValue: number;
     cacheHitPValue: number | null; cacheBreakPValue: number | null;
@@ -309,7 +309,7 @@ export function compareEvalResults(
   const candidate = group(trials(parseResults("candidate", candidateText)));
   // Either side's cohort carries the identity; both do when the key is shared.
   const rows = [...new Map([...baseline, ...candidate])].map(([key, cohort]): EvalComparisonRow => {
-    const identity = { taskId: cohort.taskId, model: cohort.model };
+    const identity = { taskId: cohort.taskId, model: cohort.model, harness: cohort.harness };
     const base = baseline.get(key);
     const next = candidate.get(key);
     if (base === undefined) {
@@ -335,7 +335,8 @@ export function compareEvalResults(
       cacheHitPValue: rateTest(base, next, cacheHitShare),
       cacheBreakPValue: rateTest(base, next, cacheBreakShare) };
   }).toSorted((left, right) =>
-    left.taskId.localeCompare(right.taskId) || left.model.localeCompare(right.model));
+    left.taskId.localeCompare(right.taskId) || left.model.localeCompare(right.model) ||
+    left.harness.localeCompare(right.harness));
   return { baselineSha, candidateSha, verdict: verdictOf(rows), rows };
 }
 
@@ -452,10 +453,13 @@ function failedCheckRows(row: EvalComparisonRow, task: string): string[] {
 export function renderEvalComparison(comparison: EvalComparison): string {
   const { rows } = comparison;
   const model = uniform(rows.map(row => row.model));
+  const harness = uniform(rows.map(row => row.harness));
   const trials = uniform(rows.flatMap(row =>
     [row.baseline?.trials, row.candidate?.trials].filter(count => count !== undefined)));
-  const name = (row: EvalComparisonRow) =>
-    model === null ? `${row.taskId} (${row.model})` : row.taskId;
+  const name = (row: EvalComparisonRow) => {
+    const cohort = [model === null ? row.model : [], harness === null ? row.harness : []].flat();
+    return cohort.length === 0 ? row.taskId : `${row.taskId} (${cohort.join(", ")})`;
+  };
   const moved = rows.flatMap(row => row.reason === null && row.pValue < SIGNIFICANCE ? [row] : []);
   const change = (row: ComparedRow) =>
     `${name(row)} ${sides(row, score)} (${pValueText(row.pValue)})`;

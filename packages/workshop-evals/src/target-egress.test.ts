@@ -146,7 +146,7 @@ it("returns a deterministic denial for every other route, loopback included", as
 });
 
 async function open(access: LocalModelAccess, model: EvalModel = WORKERS_AI_MODEL): Promise<void> {
-  const opened = await openLocalEvalTarget(access, model, 25);
+  const opened = await openLocalEvalTarget(access, model, "pi", 25);
   await opened[Symbol.asyncDispose]();
 }
 
@@ -189,8 +189,8 @@ it("gives a model's concurrent trials one Workshop with a session each", async (
   fakes.openSession.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
 
   const [opened] = await Promise.all([
-    openLocalEvalTarget(DIRECT, WORKERS_AI_MODEL, 25),
-    openLocalEvalTarget(DIRECT, WORKERS_AI_MODEL, 25),
+    openLocalEvalTarget(DIRECT, WORKERS_AI_MODEL, "pi", 25),
+    openLocalEvalTarget(DIRECT, WORKERS_AI_MODEL, "pi", 25),
   ]);
   await opened[Symbol.asyncDispose]();
 

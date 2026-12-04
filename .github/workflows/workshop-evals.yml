@@ -5,6 +5,8 @@ on:
     inputs:
       models:
         description: Comma-separated model IDs; blank uses the eval default model
+      harnesses:
+        description: Comma-separated agent harnesses (pi, opencode); blank runs Pi alone
       trials:
         description: Repetitions per task and model
         default: "1"
@@ -51,6 +53,7 @@ jobs:
           CF_AI_GATEWAY_ACCOUNT_ID: ${{ secrets.CF_AI_GATEWAY_ACCOUNT_ID }}
           CF_AI_GATEWAY_API_TOKEN: ${{ secrets.CF_AI_GATEWAY_TOKEN }}
           WORKSHOP_EVAL_MODELS: ${{ inputs.models }}
+          WORKSHOP_EVAL_HARNESSES: ${{ inputs.harnesses }}
           WORKSHOP_EVAL_TRIALS: ${{ inputs.trials }}
           WORKSHOP_EVAL_COMMIT: ${{ github.sha }}
         run: pnpm evals

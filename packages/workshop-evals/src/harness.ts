@@ -64,7 +64,8 @@ export function createWorkshopHarness(
       try {
         const agentTurnBudget = Math.floor(EVAL_AGENT_BUDGET_MS / task.turns.length);
         const verificationBudget = Math.floor(EVAL_VERIFICATION_BUDGET_MS / task.turns.length);
-        opened = await openLocalEvalTarget(access, model, agentTurnBudget, task.modelSettings);
+        opened = await openLocalEvalTarget(
+            access, model, input.harness, agentTurnBudget, task.modelSettings);
 
         for (const turn of task.turns) {
           if (turn.skills !== undefined) await addSkills(opened.session, turn.skills);
@@ -260,6 +261,7 @@ export function createWorkshopHarness(
         errors,
         metadata: {
           taskId: task.id,
+          harness: input.harness,
           target: "local",
           ...identity,
         },

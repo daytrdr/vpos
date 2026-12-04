@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AgentTurnOutcome } from "@gadgets/integration-tests/agent-session";
-import type { GatewayModelSettings } from "@gadgets/workshop-shared/api";
+import type { AgentHarness, GatewayModelSettings } from "@gadgets/workshop-shared/api";
 import type { JsonValue } from "vitest-evals";
 import { z } from "zod";
 import type { EvalVerifier } from "./verifier.js";
@@ -80,6 +80,8 @@ export function taskVersion(task: EvalTask): string {
 
 export type EvalRunInput = {
   model: string;
+  /** The harness the trial's turns run in. */
+  harness: AgentHarness;
   trial: number;
 };
 

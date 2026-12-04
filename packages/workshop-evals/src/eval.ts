@@ -34,7 +34,7 @@ const FunctionalJudge = createJudge<EvalRunInput, EvalRunOutput>(
 );
 
 /**
- * Register one task as model-by-trial Vitest cases. Trials run concurrently, each as its own user on
+ * Register one task as model-by-harness-by-trial Vitest cases. Trials run concurrently, each as its own user on
  * the file's Workshop, so a file finishes in the time of its slowest trial rather than the sum.
  */
 export function defineTaskEval(task: EvalTask): void {
@@ -58,13 +58,17 @@ export function defineTaskEval(task: EvalTask): void {
       if (runtimesStillRunning() === 0) network.uninstall();
     });
     for (const { model } of models) {
-      for (let trial = 1; trial <= matrix.trials; trial++) {
-        // Concurrent tests must use the context's expect: the judge matcher records its score on
-        // the current task, which the global expect cannot identify while trials overlap.
-        it.concurrent(`${model} | trial ${trial}`, async ({ run, expect }) => {
-          const result = await run({ model, trial });
-          await expect(result).toSatisfyJudge(FunctionalJudge, { threshold: 1 });
-        });
+      for (const harness of matrix.harnesses) {
+        // Pi's trials keep the names they had before harnesses were a dimension.
+        const name = harness === "pi" ? model : `${model} | ${harness}`;
+        for (let trial = 1; trial <= matrix.trials; trial++) {
+          // Concurrent tests must use the context's expect: the judge matcher records its score on
+          // the current task, which the global expect cannot identify while trials overlap.
+          it.concurrent(`${name} | trial ${trial}`, async ({ run, expect }) => {
+            const result = await run({ model, harness, trial });
+            await expect(result).toSatisfyJudge(FunctionalJudge, { threshold: 1 });
+          });
+        }
       }
     }
   });
