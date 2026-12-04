@@ -34,6 +34,7 @@ import {
   REASONING_LEVELS, ReasoningLevel, SUGGESTED_MODELS, WORKERS_AI_OUTPUT_LIMIT,
 } from "@gadgets/workshop-shared/api";
 import { traceChat } from "./agent-tracing.js";
+import { openRouterSource, openRouterTokenLimits } from "./openrouter-limits.js";
 import {
   AUTO_ROUTER_PROVIDER_NAMES, AiGatewayConfig, getAiGatewayConfig, getGatewayModels,
   type AiGatewayLogRoute,
@@ -275,9 +276,9 @@ function gatewayCatalogModel(config: AiModelConfig): CatalogEntry | undefined {
 }
 
 // Token limits for a synthesized model. The model config's own overrides come first, then
-// SUGGESTED_MODELS (compaction budgets in agent-compaction.ts are computed from the same two, and
-// for OpenRouter from pi's catalog too); pi's catalog fills gaps for models we don't list, and
-// unknown models get conservative defaults.
+// SUGGESTED_MODELS (compaction budgets in agent-compaction.ts are computed from the same two); pi's
+// catalog fills gaps for models we don't list, and unknown models get conservative defaults. An
+// OpenRouter model's come from openRouterTokenLimits instead, which compaction shares.
 function modelTokenWindow(config: AiModelConfig, catalog: CatalogEntry | undefined)
     : { contextWindow: number, maxTokens: number } {
   const suggested = SUGGESTED_MODELS[config.provider]?.[config.model];
@@ -305,14 +306,6 @@ function workersAiCompat(catalog: CatalogEntry | undefined): OpenAICompletionsCo
   };
 }
 
-// pi's entry that an OpenRouter model takes its API from: its own or, while pi has none, the one
-// its config says it behaves like. That is the entry its compat flags come from (see
-// gatewayCatalogModel), and each API reads only its own flags.
-function openRouterSource(config: AiModelConfig): Model<Api> | undefined {
-  return catalogModel("openrouter", config.model) ?? (config.behavesLike === undefined
-      ? undefined : catalogModel("openrouter", config.behavesLike));
-}
-
 // The descriptor for a model OpenRouter serves, reached at `baseUrl` over `api`: the API of its
 // pi entry (see openRouterSource), which is Anthropic's Messages API for most Claude models and
 // Chat Completions for the rest. OpenRouter serves Chat Completions for every model, so a model
@@ -321,6 +314,7 @@ function openRouterSource(config: AiModelConfig): Model<Api> | undefined {
 // reported cost) keys on the provider's name, so it applies whichever host `baseUrl` names.
 function openRouterModel(config: AiModelConfig, catalog: CatalogEntry | undefined, api: Api,
                          baseUrl: string): Model<Api> {
+  let limits = openRouterTokenLimits(config);
   return {
     id: config.model,
     name: catalog?.name ?? config.model,
@@ -330,7 +324,10 @@ function openRouterModel(config: AiModelConfig, catalog: CatalogEntry | undefine
     reasoning: catalog?.reasoning ?? false,
     input: catalog?.input ?? ["text"],
     cost: catalog?.cost ?? ZERO_COST,
-    ...modelTokenWindow(config, catalog),
+    contextWindow: limits.contextWindow,
+    // A Chat Completions request without a cap is sent none, whatever this says: pi reads it only
+    // as a ceiling for reasoning formats OpenRouter doesn't use.
+    maxTokens: limits.maxTokens ?? 4096,
     thinkingLevelMap: catalog?.thinkingLevelMap,
     compat: catalog?.compat,
   };
@@ -904,10 +901,19 @@ export function getModel(env: Cloudflare.Env, config: AiModelConfig,
   return getModelDirect(config, options.sessionAffinity);
 }
 
+/**
+ * Whether a model of `provider` can bill a user's own Cloudflare account (see
+ * getModelViaUserGateway). OpenRouter can't: it bills an OpenRouter key, and the deployment's is
+ * stored on the deployment's gateway, not on the user's.
+ */
+export function billsUserAccount(provider: AiModelProvider): boolean {
+  return provider !== "openrouter";
+}
+
 // Route inference through the user's own account (unified billing) via their account's default AI
 // Gateway. Supports every provider unified billing covers, including Workers AI, and needs no
-// provider API key for them. Billed to the user's Cloudflare credits. OpenRouter is refused: it
-// bills an OpenRouter key, and the deployment's is stored on the deployment's gateway, not this one.
+// provider API key for them. Billed to the user's Cloudflare credits. A provider that can't bill
+// it (see billsUserAccount) is refused rather than sent to another gateway.
 function getModelViaUserGateway(
   config: AiModelConfig,
   metadata: GatewayMetadata,
@@ -919,10 +925,8 @@ function getModelViaUserGateway(
   // Cloudflare token via `cf-aig-authorization` (authorized by its `aig.run` scope); the
   // account-level `/ai/v1` REST endpoint rejects that token. We always use the account's
   // auto-created "default" gateway.
-  if (config.provider === "openrouter") {
-    throw new Error("OpenRouter models can't run on your Cloudflare credits: OpenRouter bills " +
-        "its own API key, and this deployment's is stored on its AI Gateway, not on your " +
-        "account's. Pick a model from another provider.");
+  if (!billsUserAccount(config.provider)) {
+    throw new Error(`Provider "${config.provider}" can't bill your Cloudflare account.`);
   }
   const model = gatewayNativeModel(
       config, `https://gateway.ai.cloudflare.com/v1/${userGateway.accountId}/default`);
@@ -1199,11 +1203,11 @@ function getModelDirect(config: AiModelConfig, sessionAffinity?: string): ModelH
       // On OpenRouter's own host the two APIs have different bases: /api for the Messages API,
       // whose SDK adds /v1/messages to it, and /api/v1 for Chat Completions. `apiUrl` may name
       // either, so a trailing /v1 is stripped from it to find the /api root.
-      const api = catalog?.api ?? "openai-completions";
+      const api = openRouterSource(config)?.api ?? "openai-completions";
       const root = stripTrailingSlashes(config.apiUrl ?? "https://openrouter.ai/api")
           .replace(/\/v1$/, "");
       return makeHandle({
-        model: openRouterModel(config, catalog, api,
+        model: openRouterModel(config, gatewayCatalogModel(config), api,
             api === "anthropic-messages" ? root : `${root}/v1`),
         ...directAuth(config, api === "anthropic-messages" ? "x-api-key" : "Authorization"),
         sessionAffinity,

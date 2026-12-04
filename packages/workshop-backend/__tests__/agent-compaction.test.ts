@@ -128,10 +128,14 @@ describe("compaction trigger", () => {
   // OpenRouter states a window the prompt and response share, so its response limit is withheld.
   it("sizes an OpenRouter model pi lists by its catalog limits", () => {
     let qwen = {provider: "openrouter", model: "qwen/qwen-2.5-72b-instruct", apiToken: ""} as const;
-    expect(getModelTokenLimits(qwen)).toEqual({inputBudget: 32_768 - 16_384, maxOutputTokens: 16_384});
+    expect(getModelTokenLimits(qwen))
+        .toEqual({inputBudget: 32_768 - 16_384, maxOutputTokens: 16_384});
     // The config's limits come first, and OpenRouter Auto keeps the ones its suggestion gives it.
     expect(getModelTokenLimits({...qwen, contextWindow: 65_536, outputLimit: 8_192}))
         .toEqual({inputBudget: 57_344, maxOutputTokens: 8_192});
+    // pi's cap was stated against pi's window, so another window doesn't take it.
+    expect(getModelTokenLimits({...qwen, contextWindow: 8_192}))
+        .toEqual({inputBudget: 8_192, maxOutputTokens: undefined});
     expect(getModelTokenLimits({...qwen, model: "openrouter/auto"}))
         .toEqual({inputBudget: 128_000 - 16_384, maxOutputTokens: 16_384});
     // A model pi doesn't list falls back as any other provider's does.

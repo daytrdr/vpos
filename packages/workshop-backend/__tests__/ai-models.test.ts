@@ -13,9 +13,10 @@ import { OPENROUTER_MODELS } from "@earendil-works/pi-ai/providers/openrouter.mo
 import { serializeAdminConfig } from "../src/admin-config.js";
 import { DEFAULT_ADMIN_CONFIG, type AdminConfig } from "../src/storage-schema/admin-settings-storage.js";
 import { zeroUsage } from "../src/ai-invoke.js";
+import { getModelTokenLimits } from "../src/agent-compaction.js";
 import {
   DecisionModelGatekeeper, gatewayBuiltInReasoning, gatewayReasoningLevels, getDecisionModel,
-  getModel, isRuntimeModel, LanguageModelGatekeeper, type ModelHandle,
+  billsUserAccount, getModel, isRuntimeModel, LanguageModelGatekeeper, type ModelHandle,
 } from "../src/ai-models.js";
 
 // These tests exercise the real pi-ai stack: no module mocks. Routing decisions are asserted on
@@ -493,8 +494,22 @@ describe("getModel OpenRouter", () => {
     capturedRequests.length = 0;
     expect(() => getModel(env(), GPT, INITIATOR,
         { userGateway: { accountId: "user-account-id", apiKey: "user-token" } }))
-        .toThrow(/OpenRouter models can't run on your Cloudflare credits/);
+        .toThrow(`Provider "openrouter" can't bill your Cloudflare account.`);
     expect(capturedRequests).toEqual([]);
+    expect(billsUserAccount("openrouter")).toBe(false);
+    expect(billsUserAccount("anthropic")).toBe(true);
+  });
+
+  it("sends the response cap that compaction reserves", () => {
+    // A model pi doesn't list that borrows the Messages API, which requires a cap.
+    const borrowed = { ...UNKNOWN, behavesLike: "anthropic/claude-sonnet-4.5" };
+    expect(getModel(env(), borrowed, INITIATOR).model.maxTokens).toBe(4096);
+    expect(getModelTokenLimits(borrowed))
+        .toEqual({ inputBudget: 128_000 - 4096, maxOutputTokens: 4096 });
+    // pi's cap fits pi's window alone, so a smaller window of the config's leaves it out.
+    const qwen = { ...UNKNOWN, model: "qwen/qwen-2.5-72b-instruct", contextWindow: 8192 };
+    expect(getModelTokenLimits(qwen)).toEqual({ inputBudget: 8192, maxOutputTokens: undefined });
+    expect(getModel(env(), qwen, INITIATOR).model.contextWindow).toBe(8192);
   });
 
   it("rides the binding's openrouter route", () => {
