@@ -61,7 +61,6 @@ type AuthorizeState = {
   redirectUri: string;
 };
 
-/** The Clerk OAuth application's client: HTTP Basic credentials, as Clerk's metadata advertises. */
 /** The codes RFC 6749 §5.2 lets a token endpoint refuse with. */
 const TOKEN_ERROR_CODES = new Set([
   "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type",
@@ -80,6 +79,7 @@ function exchangeFailure(error: unknown): unknown {
   return new Error(`Clerk refused the sign-in code (HTTP ${error.httpStatus}, ${code}).`);
 }
 
+/** The Clerk OAuth application's client: HTTP Basic credentials, as Clerk's metadata advertises. */
 function oauthClient(config: ClerkConfig): OAuthClient {
   return new OAuthClient({
     label: "Clerk",
@@ -136,8 +136,9 @@ export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
     const basePath = getBasePath(env);
+    // Not under BASE_URL: answered without quoting the path, which may be a sign-in link's.
     if (!url.pathname.startsWith(`${basePath}/`) && url.pathname !== basePath) {
-      throw new Error(`Request path ${url.pathname} does not match BASE_URL path ${basePath}`);
+      return new Response("Not Found", { status: 404 });
     }
 
     const relPath = url.pathname.slice(basePath.length);

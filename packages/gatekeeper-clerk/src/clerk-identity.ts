@@ -105,10 +105,10 @@ export function idTokenSubject(
   if (claims.iss !== expected.issuer && claims.iss !== `${expected.issuer}/`) {
     throw new Error("Clerk's ID token names another issuer.");
   }
-  // For this application alone, or for several with this one named as the party it was issued to.
+  // For this application alone: Clerk issues the token to its client, and no other audience is
+  // one this Worker knows to trust.
   const audiences: unknown[] = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-  if (!audiences.includes(expected.clientId) ||
-      (audiences.length > 1 && claims.azp !== expected.clientId)) {
+  if (audiences.length !== 1 || audiences[0] !== expected.clientId) {
     throw new Error("Clerk's ID token was issued to another application.");
   }
   if (typeof claims.exp !== "number" || claims.exp * 1000 + CLOCK_SKEW_MS <= now) {

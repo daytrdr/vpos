@@ -178,6 +178,21 @@ describe("a link or callback used twice", () => {
     });
 });
 
+describe("a request outside the gatekeeper's path", () => {
+  it("is not found, and its path, which may be a sign-in link's, is not logged", async () => {
+    const logged: string[] = [];
+    for (const level of ["log", "info", "warn", "error"] as const) {
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        logged.push(args.map(arg => typeof arg === "string" ? arg : JSON.stringify(arg)).join(" "));
+      });
+    }
+    const { link } = await begin(workshop());
+    const elsewhere = link.replace("/gatekeeper/clerk/", "/gatekeeper/moved/");
+    expect((await get(elsewhere)).status).toBe(404);
+    expect(logged.join("\n")).not.toContain(new URL(link).pathname.split("/").at(-1));
+  });
+});
+
 describe("a sign-in that doesn't finish", () => {
   it("ends when Clerk reports the user refused, and can't be resumed", async () => {
     const clerk = new FakeClerk().install();
