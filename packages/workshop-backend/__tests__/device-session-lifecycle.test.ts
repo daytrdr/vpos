@@ -138,6 +138,33 @@ describe("device session lifecycle", () => {
     });
   });
 
+  it.each([
+    ["30 days, when the session enrolling it does not end", undefined, 30 * 24 * 60 * 60_000],
+    ["when the session enrolling it ends, if that is sooner", 60 * 60_000, 60 * 60_000],
+    ["30 days, when the session enrolling it ends later", 90 * 24 * 60 * 60_000, 30 * 24 * 60 * 60_000],
+  ])("ends a device session after %s", async (_name, sourceLifetime, expected) => {
+    const user = env.TEST_USER.getByName(`device-session-${++counter}`);
+    await user.authenticateFromCfAccess("carol@example.com", true);
+    const { key, publicKey } = await appKey();
+    const before = Date.now();
+    await user.stageDeviceSessionHandoff(
+        publicKey, state, undefined, sourceLifetime === undefined ? undefined : before + sourceLifetime);
+
+    const { handoff, stored } = await runInDurableObject(user, (instance: UserDurableObject) => {
+      const internals = instance as UserInternals;
+      return {
+        handoff: [...internals.storage.pendingDeviceHandoffs.list()][0].handoff,
+        stored: [...internals.storage.sessions.list()][0].expiresAt?.getTime(),
+      };
+    });
+    const { credential } = await decrypt(handoff, key);
+    if (credential.kind !== "workshop") throw new Error("wrong credential kind");
+    // The device is told the same end the server enforces.
+    expect(credential.expiresAt).toBe(stored);
+    expect(stored).toBeGreaterThanOrEqual(before + expected);
+    expect(stored).toBeLessThanOrEqual(Date.now() + expected);
+  });
+
   it("keeps an Access JWT server-side until the single-use native callback", async () => {
     const user = env.TEST_USER.getByName(`device-session-${++counter}`);
     await user.authenticateFromCfAccess("access-user@example.com", true);

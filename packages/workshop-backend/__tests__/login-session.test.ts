@@ -68,7 +68,8 @@ describe("getSessionLifetimeMs", () => {
     expect(lifetime("0.5")).toBe(HOUR / 2);
   });
 
-  it.each(["0", "-1", "soon", "24h", "Infinity", "NaN"])(
+  // "1e305" is a number of hours, but not of milliseconds.
+  it.each(["0", "-1", "soon", "24h", "Infinity", "NaN", "1e305"])(
     "refuses %j rather than letting sessions last forever", value => {
       expect(() => lifetime(value)).toThrow("SESSION_LIFETIME_HOURS must be a positive number of hours.");
     });

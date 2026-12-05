@@ -5,7 +5,7 @@ import { PublicApi, ROUTER_TAG_PROBE_PATH, VERSION_PATH, AuthenticatedApi, Overs
 import type { UiFeatureFlags } from "@gadgets/workshop-shared/feature-flags";
 import type { UnreadStateScope } from "@gadgets/workshop-shared/api";
 import { backendVersion, getServerConfig } from "./deployment-config.js";
-import { isDeploymentAdmin, isPasswordAuthEnabled, getAuthGatekeeperAllowlist } from "./auth/config.js";
+import { isDeploymentAdmin, isPasswordAuthEnabled, getAuthGatekeeperAllowlist, getSessionLifetimeMs } from "./auth/config.js";
 import { getAuthVendorBinding } from "./auth/auth-vendors.js";
 import { getUsageInfo } from "./ai-gateway-billing/limits/usage-checker.js";
 import { listConnectedAccounts, selectAccount } from "./ai-gateway-billing/cloudflare/connection-service.js";
@@ -123,7 +123,9 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
       userId: DurableObjectId,
       private abortSession: (reason: Error) => void,
       private via: AdminVia,
-      private accessSession?: { jwt: string; expiresAt: number }) {
+      private accessSession?: { jwt: string; expiresAt: number },
+      // When the session this was authenticated with ends, if it does.
+      private sessionExpiresAt?: number) {
     super();
 
     this.#userId = userId;
@@ -171,7 +173,7 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
       throw new Error("The Access session has expired. Sign in again before connecting the app.");
     }
     const result = await this.#user.stageDeviceSessionHandoff(
-        publicKey, state, this.accessSession?.jwt);
+        publicKey, state, this.accessSession?.jwt, this.sessionExpiresAt);
     return result;
   }
   setOwnDisplayName(name: string): Promise<void> {
@@ -848,7 +850,24 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     await this.ctx.exports.PendingLogin.get(id).confirm(ticket);
   }
 
-  #sessionExpiry?: ReturnType<typeof setTimeout>;
+  // When the first of the sessions authenticated on this connection ends, and the timer for it.
+  #deadline = Infinity;
+  #deadlineTimer?: ReturnType<typeof setTimeout>;
+
+  // Closes the connection once `deadline` passes, so nothing a session authenticated on it
+  // outlasts that session: a tab left open, or a capability held from an earlier sign-in. A timer
+  // holds at most 2^31-1 ms, so a longer wait is taken in steps.
+  #closeAt(deadline: number): void {
+    this.#deadline = Math.min(this.#deadline, deadline);
+    clearTimeout(this.#deadlineTimer);
+    let remaining = this.#deadline - Date.now();
+    if (remaining <= 0) {
+      this.abortSession(new Error("The session has expired."));
+    } else {
+      this.#deadlineTimer =
+          setTimeout(() => this.#closeAt(this.#deadline), Math.min(remaining, MAX_TIMER_MS));
+    }
+  }
 
   async authenticate(token: string): Promise<AuthenticatedApi> {
     let split = token.split(':');
@@ -859,21 +878,14 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     let userId = this.users.idFromName(split[0]);
     let expiresAt = await this.users.get(userId).authenticate(split[1]);
     this.#limitCli(userId);
-    // Close the connection when the session ends, so a tab left open does not outlast its sign-in.
-    // One timer per connection, for the session it last authenticated with. A timer holds no more
-    // than 2^31-1 ms, which is longer than a connection lives.
-    clearTimeout(this.#sessionExpiry);
-    let remaining = expiresAt === undefined ? Infinity : expiresAt - Date.now();
-    if (remaining <= MAX_TIMER_MS) {
-      this.#sessionExpiry =
-          setTimeout(() => this.abortSession(new Error("The session has expired.")), remaining);
-    }
+    if (expiresAt !== undefined) this.#closeAt(expiresAt);
     recordAnalytics(this.ctx, this.env, {
       event_name: "user_authenticated",
       user_id: userId.toString(),
       source: "session_token",
     });
-    return new AuthenticatedApiImpl(this.ctx, this.env, userId, this.abortSession, this.via);
+    return new AuthenticatedApiImpl(
+        this.ctx, this.env, userId, this.abortSession, this.via, undefined, expiresAt);
   }
 
   async logout(token: string): Promise<void> {
@@ -1063,6 +1075,9 @@ export default {
     }
 
     if (url.pathname === "/api") {
+      // A mistyped session lifetime stops the API here, before any sign-in can have an effect.
+      getSessionLifetimeMs(env);
+
       // Make sure the bundled blueprints are installed. The AdminSettings DO doesn't wake
       // merely because someone deployed, so the install needs a trigger; hanging it off API
       // traffic means a fresh deployment is provisioned by its first visitor. Fire-and-forget,

@@ -64,7 +64,11 @@ it("ends a session when it signs out, and leaves the user's other sessions alone
   await api.logout("not a token");
 });
 
-it("bounds sessions by the lifetime the deployment sets, and closes a connection when its session ends", async () => {
+// About eleven seconds: long enough to sign in twice and use both sessions, short enough to wait out.
+const LIFETIME_HOURS = "0.003";
+const LIFETIME_MS = Number(LIFETIME_HOURS) * 60 * 60_000;
+
+it("bounds sessions by the lifetime the deployment sets, and closes a connection with the first session on it to end", async () => {
   const [before, after] = nextUsernames("before", "after");
   let made: string;
   {
@@ -73,23 +77,36 @@ it("bounds sessions by the lifetime the deployment sets, and closes a connection
     expect(await authenticates(made)).toBe(true);
   }
 
-  // A few seconds: long enough to sign in and use the session, short enough to wait out.
   await harness.redeployWorkshop(config => {
-    config.vars = { ...config.vars, SESSION_LIFETIME_HOURS: "0.001" };
+    config.vars = { ...config.vars, SESSION_LIFETIME_HOURS: LIFETIME_HOURS };
   });
 
   // The session made before the limit existed ends once it is older than the limit.
   await waitFor("the earlier session to end", async () => await authenticates(made) ? null : true);
 
   using api = connect(harness.url);
-  let closed: unknown;
-  api.onRpcBroken(reason => { closed = reason; });
-  const token = await signUp(api, after!);
-  using session = await api.authenticate(token) as unknown as RpcStub<AuthenticatedApi>;
+  let closedAt: number | undefined;
+  api.onRpcBroken(() => { closedAt ??= Date.now(); });
+  const madeAt = Date.now();
+  const first = await signUp(api, after!);
+  using session = await api.authenticate(first) as unknown as RpcStub<AuthenticatedApi>;
   expect(await session.whoami()).toMatchObject({ id: after });
-  expect(closed).toBeUndefined();
 
-  // Nothing is asked of the server from here on: the connection is closed from its side.
-  await waitFor("the connection to be closed", async () => closed === undefined ? null : true);
-  expect(await authenticates(token)).toBe(false);
+  // A second sign-in on the same connection, made later and so ending later, must not carry the
+  // first one's capabilities past its end.
+  await new Promise(resolve => setTimeout(resolve, LIFETIME_MS / 3));
+  const second = await api.login(after!, passwordHash(after!));
+  using later = await api.authenticate(second!) as unknown as RpcStub<AuthenticatedApi>;
+  expect(await later.whoami()).toMatchObject({ id: after });
+  expect(closedAt).toBeUndefined();
+
+  // Nothing is asked of the server from here on: the connection is closed from its side, when the
+  // first session ends and not before.
+  await waitFor("the connection to be closed", async () => closedAt === undefined ? null : true);
+  expect(closedAt! - madeAt).toBeGreaterThanOrEqual(LIFETIME_MS);
+  await expect(session.whoami()).rejects.toThrow();
+  await expect(later.whoami()).rejects.toThrow();
+  expect(await authenticates(first)).toBe(false);
+  // The second session is still good, on a connection the first was never on.
+  expect(await authenticates(second!)).toBe(true);
 });

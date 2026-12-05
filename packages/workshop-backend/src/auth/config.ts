@@ -65,16 +65,17 @@ export function isPasswordAuthEnabled(env: Cloudflare.Env): boolean {
  * How long a browser sign-in lasts, in milliseconds, from SESSION_LIFETIME_HOURS, or undefined when
  * it is unset: the session then lasts until it is signed out. The limit is measured from the
  * sign-in and read when a session is presented, so setting or changing it also bounds sessions
- * that already exist. A device session keeps its own expiry.
- * @throws When the value is not a positive number: a mistyped limit refuses every session rather
- * than quietly letting them all last forever.
+ * that already exist. A device session has an expiry of its own, never later than that of the
+ * session it was made from.
+ * @throws When the value is not a positive number: a mistyped limit takes the API down (it is
+ * checked as each `/api` request arrives) rather than quietly letting sessions last forever.
  */
 export function getSessionLifetimeMs(env: Cloudflare.Env): number | undefined {
   const raw = env.SESSION_LIFETIME_HOURS;
   if (raw === undefined || raw === "") return undefined;
-  const hours = Number(raw);
-  if (!Number.isFinite(hours) || hours <= 0) {
+  const lifetime = Number(raw) * 60 * 60_000;
+  if (!Number.isFinite(lifetime) || lifetime <= 0) {
     throw new Error("SESSION_LIFETIME_HOURS must be a positive number of hours.");
   }
-  return hours * 60 * 60_000;
+  return lifetime;
 }

@@ -179,17 +179,24 @@ limits are in [its README](../packages/gatekeeper-clerk/README.md).
 A sign-in, by password or through a gatekeeper, gives the browser a session token, and the provider
 is not asked again while that token works. Two things end it:
 
-- **Signing out.** `PublicApi.logout(token)` deletes the session, so the token is worthless wherever
-  else it is held; the Workshop calls it when the user signs out.
+- **Signing out.** `PublicApi.logout(token)` deletes the session, so the token signs nobody in
+  again, wherever else it is held; the Workshop calls it when the user signs out. A connection
+  already signed in with that token, in another tab say, stays open until it next reconnects.
+  Signing out while the server cannot be reached only forgets the token in that browser.
 - **`SESSION_LIFETIME_HOURS`.** When set on the backend Worker, a session ends that many hours after
   the sign-in that made it, and the user signs in again. This is what bounds how long someone
-  removed at the identity provider keeps their access. The limit is read when a token is presented,
-  so setting or shortening it also ends sessions made earlier, and a connection that is open when
-  its session ends is closed. A value that is not a positive number refuses every session rather
-  than letting them last forever. Unset, a session lasts until it is signed out.
+  removed at the identity provider keeps their access. A connection is closed when the first
+  session signed in on it ends, and the Workshop then shows the sign-in page. Unset, a session lasts
+  until it is signed out.
+
+  The limit is read when a token is presented and is not stored with the session. Setting or
+  shortening it therefore also ends sessions made earlier, and raising or removing it lengthens
+  every session that has not yet been refused: whatever deploys the backend has to keep sending the
+  variable. A value that is not a positive number fails every `/api` request rather than letting
+  sessions last forever.
 
 Neither applies behind Cloudflare Access, where Access owns the session. A native app's device
-session keeps its own 30-day expiry.
+session lasts 30 days, or until the session that enrolled the device ends if that is sooner.
 
 ## Storage / bindings
 

@@ -515,8 +515,11 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * Stage an idempotent, single-use transfer without returning encrypted credentials to page
    * JavaScript. A Workshop session remains inactive until the HTTPS callback consumes the record;
    * an Access token is already bounded by its JWT expiry and is stored only inside `handoff`.
+   * `sourceExpiresAt` is when the session asking for the transfer ends, if it does: the device
+   * session ends no later, so enrolling a device is not a way around the session lifetime.
    */
-  async stageDeviceSessionHandoff(publicKey: string, state: string, accessJwt?: string)
+  async stageDeviceSessionHandoff(
+      publicKey: string, state: string, accessJwt?: string, sourceExpiresAt?: number)
       : Promise<DeviceSessionHandoffStart> {
     if (!this.storage.created.get()) {
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
@@ -546,7 +549,8 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     } else {
       const { secret, hash } = await newSecretToken();
       sessionTokenId = hash;
-      deviceSessionExpiresAt = now + DEVICE_SESSION_LIFETIME_MS;
+      deviceSessionExpiresAt =
+          Math.min(now + DEVICE_SESSION_LIFETIME_MS, sourceExpiresAt ?? Infinity);
       credential = {
         kind: "workshop",
         token: `${this.storage.profile.get().id}:${secret.toBase64()}`,
