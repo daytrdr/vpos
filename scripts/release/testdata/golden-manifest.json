@@ -1380,6 +1380,41 @@
         "BASE_URL": "$PUBLIC_BASE_URL/gatekeeper/zoominfo"
       }
     },
+    "opencode-harness": {
+      "bindings": [],
+      "compatibilityDate": "2026-09-04",
+      "compatibilityFlags": [
+        "nodejs_compat"
+      ],
+      "installable": false,
+      "kind": "internal",
+      "mainModule": "index.js",
+      "migrations": [
+        {
+          "new_sqlite_classes": [
+            "OpenCodeHarness"
+          ],
+          "tag": "v1"
+        }
+      ],
+      "modules": [
+        {
+          "name": "index.js",
+          "r2Key": "blobs/modules/952902b167e30b705d573e54c19a0b89a54471f7358fa8fb508ad29191fd0504",
+          "sha256": "952902b167e30b705d573e54c19a0b89a54471f7358fa8fb508ad29191fd0504",
+          "size": 58,
+          "type": "esm"
+        }
+      ],
+      "observability": {
+        "enabled": true,
+        "head_sampling_rate": 1,
+        "logs": {
+          "invocation_logs": false
+        }
+      },
+      "vars": {}
+    },
     "pdf-renderer": {
       "bindings": [],
       "compatibilityDate": "2026-09-04",

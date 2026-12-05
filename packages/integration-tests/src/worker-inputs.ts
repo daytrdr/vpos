@@ -66,6 +66,9 @@ const WORKER_INPUTS: WorkerInput[] = [
   { kind: "dir", path: "packages/error-reporting", excludeDirs: BUILT },
   // Bundled into the fixture gatekeeper.
   { kind: "dir", path: "packages/gatekeeper-kit", excludeDirs: BUILT },
+  // The Worker the Workshop's OpenCode turns run in, booted from its source by the suites that
+  // ask for it.
+  { kind: "dir", path: "packages/opencode-harness", excludeDirs: [...BUILT, ".wrangler"] },
   // The real Context gatekeeper, split to keep its generated SPA and validated tree out of watch.
   {
     kind: "dir", path: "packages/gatekeeper-context",

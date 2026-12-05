@@ -25,6 +25,7 @@ beforeAll(async () => {
   network.install();
   harness = await startHarness({
     gatekeepers: [{ binding: TEST_GATEKEEPER_BINDING, dir: TEST_GATEKEEPER_DIR }],
+    opencodeHarness: true,
     patchWorkshop: config => {
       config.vars = { ...config.vars, ADMINS: [ADMIN_USERNAME!] };
     },

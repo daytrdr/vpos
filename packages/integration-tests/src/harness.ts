@@ -19,6 +19,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 // Sibling of this package, whether that's `packages/` in this repo or `public/packages/` when a repo
 // vendors this one as a submodule.
 const WORKSHOP_DIR = resolve(HERE, "../../workshop-backend");
+// The Worker whose Durable Object runs the Workshop's OpenCode turns (its OPENCODE_HARNESS binding).
+const OPENCODE_HARNESS_DIR = resolve(HERE, "../../opencode-harness");
 
 // wrangler treats an inline config as living at `<root>/wrangler.jsonc`, so it loads that directory's
 // .dev.vars (or .env) -- and lets those values override the config's own vars of the same name. A
@@ -61,6 +63,7 @@ const WORKER_CONFIG = z.looseObject({
   })).optional(),
   vars: z.record(z.string(), z.unknown()).optional(),
   worker_loaders: z.unknown().optional(),
+  durable_objects: z.unknown().optional(),
 });
 
 /** A parsed wrangler.jsonc, typed on the fields the harness (or a `patch` callback) works with. */
@@ -99,6 +102,7 @@ function readWorkerConfig(dir: string): WorkerConfig {
 function workshopConfig(
     gatekeepers: { binding: string; name: string }[],
     enableGadgetExecution: boolean,
+    opencodeHarness: boolean,
     patch?: (config: WorkerConfig) => void): WorkerConfig {
   const config = readWorkerConfig(WORKSHOP_DIR);
   // globalSetup completed the destructive shared `.wrangler/validate` build before file workers
@@ -127,6 +131,10 @@ function workshopConfig(
   // Most integration tests need no Gadget execution. Keep the loader only for tests that exercise
   // executeCode or a generated Gadget server.
   if (!enableGadgetExecution) delete config.worker_loaders;
+
+  // Its only Durable Object binding is OPENCODE_HARNESS, which names the opencode-harness Worker.
+  // That Worker is booted only for the suites that run OpenCode turns, and the binding with it.
+  if (!opencodeHarness) delete config.durable_objects;
 
   patch?.(config);
   return config;
@@ -162,6 +170,8 @@ export async function startHarness(opts: {
   gatekeepers: GatekeeperSpec[];
   patchWorkshop?: (config: WorkerConfig) => void;
   enableGadgetExecution?: boolean;
+  /** Boot the opencode-harness Worker too, which a turn in the OpenCode harness runs in. */
+  opencodeHarness?: boolean;
 }): Promise<Harness> {
   // Each gatekeeper's config is read (and patched) exactly once; the service binding below points at
   // the name the booted worker will actually carry, patches included.
@@ -171,13 +181,18 @@ export async function startHarness(opts: {
     return { binding: gk.binding, name: config.name, config };
   });
 
+  const opencodeHarness = opts.opencodeHarness ?? false;
   mkdirSync(HARNESS_ROOT, { recursive: true });
   const options = (patchWorkshop?: (config: WorkerConfig) => void) => ({
     root: HARNESS_ROOT,
     // workshop-backend is primary, so unrouted requests (e.g. /api) go to it.
     workers: [
-      { config: workshopConfig(gatekeepers, opts.enableGadgetExecution ?? false, patchWorkshop) },
+      {
+        config: workshopConfig(
+            gatekeepers, opts.enableGadgetExecution ?? false, opencodeHarness, patchWorkshop),
+      },
       ...gatekeepers.map(({ config }) => ({ config })),
+      ...opencodeHarness ? [{ config: readWorkerConfig(OPENCODE_HARNESS_DIR) }] : [],
     ],
   });
   const server = createTestHarness(options(opts.patchWorkshop));

@@ -54,6 +54,8 @@ export interface WranglerExtras {
   define?: Record<string, string>;
   /** Emitted as `upload_source_maps`. Wrangler uploads them unless this is false. */
   uploadSourceMaps?: boolean;
+  /** Emitted as `minify`: whether the bundler minifies the Worker. Wrangler keeps names either way. */
+  minify?: boolean;
 }
 
 /** The `wrangler` export of a gatekeeper validated by capnweb-validate that imports .txt/.svg. */

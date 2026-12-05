@@ -209,8 +209,9 @@ test("every deployable package gets a preview config, on the configured account"
 
   assert.equal(configs.size, packages.length);
   assert.deepEqual([...configs.keys()].filter((name) => !isGatekeeperPackage(name)),
-      ["pdf-renderer", "router", "workshop-backend"],
-      "the renderer, the router and the backend are the non-gatekeeper deployables");
+      ["opencode-harness", "pdf-renderer", "router", "workshop-backend"],
+      "the OpenCode harness, the renderer, the router and the backend are the non-gatekeeper " +
+      "deployables");
   for (const [name, config] of configs) {
     assert.equal(config.account_id, ACCOUNT_ID, name);
     assert.equal(config.routes, undefined, `${name}: a preview cannot be served from a zone`);
@@ -466,10 +467,11 @@ test("a preview is deleted dependents first, the reverse of the order it deploys
     ["router"],
     ["workshop-backend"],
     packages.map((pkg) => pkg.name).filter(isGatekeeperPackage),
-    ["pdf-renderer"],
+    ["opencode-harness", "pdf-renderer"],
   ]);
-  // The tier preview.ts deploys first, ahead of the gatekeepers that bind it.
+  // The tier preview.ts deploys first, ahead of the gatekeepers and the backend that bind it.
   assert.equal(previewTier("pdf-renderer"), "internal");
+  assert.equal(previewTier("opencode-harness"), "internal");
 
   const position = new Map(order.flatMap((group, index) => group.map((name) => [name, index])));
   for (const [name, config] of configs) {
@@ -522,7 +524,9 @@ test("a gatekeeper's preview binds the renderer's preview, and never its baselin
   const { packages, configs } = buildAll();
   const internalIds = Object.fromEntries(packages.map((pkg) => pkg.name)
       .filter((name) => previewTier(name) === "internal").map((name) => [name, `id-of-${name}`]));
-  assert.deepEqual(internalIds, { "pdf-renderer": "id-of-pdf-renderer" });
+  assert.deepEqual(internalIds, {
+    "opencode-harness": "id-of-opencode-harness", "pdf-renderer": "id-of-pdf-renderer",
+  });
 
   const google = configs.get("gatekeeper-google");
   assert.ok(google, "gatekeeper-google is not a deployable package");

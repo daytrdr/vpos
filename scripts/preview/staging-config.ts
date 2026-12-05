@@ -68,6 +68,8 @@ export interface PreviewOverrides {
   browser?: BindingDecl;
   /** Artifacts binding (closed beta). */
   artifacts?: BindingDecl;
+  /** Durable Object bindings to another worker's class, passed through from the committed config. */
+  durable_objects?: WranglerConfig["durable_objects"];
   /** Passed through untouched from the committed config. */
   unsafe?: unknown;
 }
@@ -429,6 +431,10 @@ function applyBackend(
     worker_loaders: previewResourceBindings(config.worker_loaders),
     ai: config.ai,
     ...(config.browser ? { browser: config.browser } : {}),
+    // OPENCODE_HARNESS names the opencode-harness Worker, as its script. A Durable Object binding
+    // has no preview_id: a namespace belongs to the Worker, so a preview's backend runs its
+    // OpenCode turns in the class that Worker's baseline deploys, not in the tier 1 preview.
+    ...(config.durable_objects ? { durable_objects: config.durable_objects } : {}),
   };
 }
 

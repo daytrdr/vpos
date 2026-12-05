@@ -9,10 +9,12 @@ How customer instances get deployed.
   `$WORKER_NAME(...)`, `$SECRET(...)`, `$PUBLIC_BASE_URL`, ...).
 - Each worker's manifest entry has a `kind`: `backend`, `router`, `gatekeeper` or `internal`. An
   `internal` worker (`INTERNAL_WORKERS` in `manifest-lib.ts`, listed by name) is one that other
-  workers reach through a service binding and nothing routes to. Its kind is what says it is
-  deployed with every instance, as the backend and the router are: it is not `installable`, and it
-  carries no `shortName`, `BASE_URL`, inputs or `preinstall`, each of which belongs to a gatekeeper
-  install.
+  workers reach through a binding and nothing routes to: a service binding (`pdf-renderer`), or a
+  Durable Object binding to a class it defines (the backend's `OPENCODE_HARNESS`, in
+  `opencode-harness`, whose `script_name` is a `$WORKER_NAME(...)` placeholder). A worker that binds
+  another is deployed after it. Its kind is what says it is deployed with every instance, as the
+  backend and the router are: it is not `installable`, and it carries no `shortName`, `BASE_URL`,
+  inputs or `preinstall`, each of which belongs to a gatekeeper install.
 - `upload-release.ts` mirrors the release to R2 content-addressed, manifest last; with `--candidate`
   the manifest lands under `candidates/<id>/` (invisible to the deploy service) so e2e can verify it,
   and `promote-release.ts` then copies it to `releases/<id>/` — publishing is that single
