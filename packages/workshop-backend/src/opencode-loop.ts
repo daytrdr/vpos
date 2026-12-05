@@ -1,7 +1,7 @@
 // The OpenCode agent harness, as the workspace runs it: a stand-in for pi-agent-core's
-// `runAgentLoopContinue` in which OpenCode, hosted by an OpenCodeHarness Durable Object
-// (opencode-harness.ts), decides when the turn asks the model again and when it runs the tools the
-// model called, while the kernel keeps everything else.
+// `runAgentLoopContinue` in which OpenCode, hosted by an OpenCodeHarness Durable Object of the
+// opencode-harness Worker (bound as OPENCODE_HARNESS), decides when the turn asks the model again
+// and when it runs the tools the model called, while the kernel keeps everything else.
 //
 // The kernel owns the conversation. OpenCode's session is a throwaway: every model request it makes
 // is answered here, from the kernel's own transcript, through the turn's `streamFn` (so the
@@ -19,39 +19,16 @@ import {
   mergeClientIdentity, normalizeContext, type AssistantMessage, type ToolCall,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
+import type { OpenCodeHarness } from "@gadgets/opencode-harness";
+import type {
+  HarnessStep, HarnessToolResult, HarnessTurn,
+} from "@gadgets/opencode-harness/contract";
 import { obsContext } from "./observability";
-import type { OpenCodeHarness } from "./opencode-harness.js";
 
 /** An agent loop: pi-agent-core's `runAgentLoopContinue`, or `openCodeLoop`'s stand-in for it. */
 export type AgentLoop = (context: AgentContext, config: AgentLoopConfig, emit: AgentEventSink,
                          signal: AbortSignal | undefined, streamFn: StreamFn)
     => Promise<AgentMessage[]>;
-
-/** A kernel tool, declared to OpenCode under its own name. */
-export type HarnessTool = {
-  name: string;
-  description: string;
-  /** The tool's parameters, as JSON Schema. */
-  parameters: Record<string, unknown>;
-};
-
-/**
- * One model response, as OpenCode is handed it: what it needs to go on, and no more of the turn.
- * The model never reads OpenCode's copy of the conversation, only the kernel's, so OpenCode is
- * handed none of the response's text, and none of a tool's result (see HarnessToolResult).
- */
-export type HarnessStep = {
-  /** Whether OpenCode must stop: the kernel ended the turn, or the response ended it. */
-  end: boolean;
-  /** The calls OpenCode is to run, by id, with the arguments its tool schemas check. */
-  toolCalls: {id: string, name: string, arguments: string}[];
-};
-
-/** A tool call's outcome, as OpenCode is handed it: the result itself stays with the kernel. */
-export type HarnessToolResult = {
-  /** Whether OpenCode must stop now rather than ask the model again. */
-  end: boolean;
-};
 
 // A response's tool calls, and their batch once it has run.
 type Step = {message: AssistantMessage, toolCalls: ToolCall[], batch?: Promise<Batch>};
@@ -105,7 +82,7 @@ export function openCodeLoop(harness: DurableObjectStub<OpenCodeHarness>): Agent
  * loop: steering messages before the request, the step's tool calls run in the model's order, then
  * `finishTurn` and `turn_end`.
  */
-export class OpenCodeTurn extends RpcTarget {
+export class OpenCodeTurn extends RpcTarget implements HarnessTurn {
   /** The messages this turn added, as `runAgentLoopContinue` returns them. */
   readonly newMessages: AgentMessage[] = [];
   #context: AgentContext;

@@ -259,6 +259,8 @@ async function startWorkshop(
       { binding: "CONTEXT", dir: SKILLS_DIR, patch: config => { delete config.build; } },
     ],
     enableGadgetExecution: true,
+    // Its trials may run in the OpenCode harness, which an admin offers once the Workshop is up.
+    opencodeHarness: true,
     ...(access.kind === "gateway"
       ? { patchWorkshop: (config: WorkerConfig) => configureGateway(config, access, model) }
       : {}),

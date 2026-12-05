@@ -8564,7 +8564,7 @@ class OverseerImpl implements AgentHooks {
         lastRequest = await runAgent(
             this, chosenModel, chatId, aiModel.profile, controller.signal, initiator, aiModel.config,
             aiModel.harness === "opencode"
-              ? openCodeLoop(this.ctx.exports.OpenCodeHarness.getByName(
+              ? openCodeLoop(this.env.OPENCODE_HARNESS.getByName(
                   `${this.ctx.id.toString()}:${chatId}`))
               : undefined);
         finished = true;

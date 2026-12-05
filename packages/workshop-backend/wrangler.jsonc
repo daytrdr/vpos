@@ -47,14 +47,19 @@
       "binding": "LOADER"
     }
   ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "OPENCODE_HARNESS",
+        "class_name": "OpenCodeHarness",
+        "script_name": "opencode-harness"
+      }
+    ]
+  },
   "build": {
     "command": "pnpm run build:worker",
     "watch_dir": "src"
   },
-  "define": {
-    "import.meta.url": "\"file:///server.js\""
-  },
-  "upload_source_maps": false,
   "migrations": [
     {
       "tag": "v0",

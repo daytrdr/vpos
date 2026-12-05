@@ -118,6 +118,17 @@ test("worker entries carry the deploy contract", () => {
   // Full ordered migration history, verbatim from wrangler.jsonc.
   assert.equal(backend.migrations[0].tag, "v0");
   assert.ok(backend.migrations[0].new_sqlite_classes?.includes("UserDurableObject"));
+  // OpenCode turns run in a Durable Object of the opencode-harness worker, named by templated
+  // worker name as a service binding's target is.
+  assert.deepEqual(
+      backend.bindings.find((b) => b.name === "OPENCODE_HARNESS"),
+      { type: "durable_object_namespace", name: "OPENCODE_HARNESS", class_name: "OpenCodeHarness",
+        script_name: "$WORKER_NAME(opencode-harness)" });
+  const harness = workers["opencode-harness"];
+  assert.equal(harness.kind, "internal");
+  assert.equal(harness.installable, false);
+  assert.deepEqual(harness.bindings, []);
+  assert.deepEqual(harness.migrations, [{ tag: "v1", new_sqlite_classes: ["OpenCodeHarness"] }]);
 
   // Router: serves the access asset variant, binds the backend by templated worker name.
   const router = workers["router"];
@@ -244,16 +255,19 @@ test("a worker's limits travel verbatim, and only where its config sets them", (
   assert.deepEqual(entry.workers["pdf-renderer"].limits, limits);
 });
 
-// A service binding's target is deployed from the same manifest, so a name no entry answers to
-// would leave the deploy service with a worker name it cannot resolve.
-test("every service binding names a worker of the release", () => {
+// A service binding's target, and the worker defining a bound Durable Object class, are deployed
+// from the same manifest, so a name no entry answers to would leave the deploy service with a
+// worker name it cannot resolve.
+test("every service and Durable Object binding names a worker of the release", () => {
   const { workers } = buildTestManifest();
   for (const [name, entry] of Object.entries(workers)) {
     for (const binding of entry.bindings) {
-      if (binding.type !== "service") continue;
-      const target = /^\$WORKER_NAME\(([a-z0-9-]+)\)$/.exec(String(binding.service))?.[1];
+      const worker = binding.type === "service" ? binding.service
+        : binding.type === "durable_object_namespace" ? binding.script_name : undefined;
+      if (worker === undefined) continue;
+      const target = /^\$WORKER_NAME\(([a-z0-9-]+)\)$/.exec(String(worker))?.[1];
       assert.ok(target !== undefined && workers[target] !== undefined,
-          `${name}: ${binding.name} binds ${String(binding.service)}, which is not in the release`);
+          `${name}: ${binding.name} binds ${String(worker)}, which is not in the release`);
     }
   }
 });

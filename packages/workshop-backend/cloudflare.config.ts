@@ -44,6 +44,12 @@ export default defineGadgetsWorker({
     BLUEPRINT_CONTENT: bindings.r2({ name: "gadgets-blueprint-content" }),
     LOADER: bindings.workerLoader(),
 
+    // The OpenCode agent harness's Durable Object, one per chat (see opencode-loop.ts), in a Worker
+    // of its own so that OpenCode is in none of this Worker's isolates. Deployed before this one.
+    OPENCODE_HARNESS: bindings.durableObject({
+      worker: "opencode-harness", exportName: "OpenCodeHarness",
+    }),
+
     // This version's id, which the frontend compares with the one new requests reach, to notice a
     // session still connected to an older version after a deploy.
     CF_VERSION_METADATA: bindings.versionMetadata(),
@@ -68,13 +74,6 @@ export default defineGadgetsWorker({
 
 export const wrangler = {
   build: { command: "pnpm run build:worker", watch_dir: "src" },
-  // OpenCode is imported lazily (see opencode-harness.ts), and a module esbuild wraps for that
-  // reads `import.meta.url` as undefined, which @effect/platform-node passes to createRequire()
-  // as it loads. Nothing else in the Worker reads it.
-  define: { "import.meta.url": JSON.stringify("file:///server.js") },
-  // With OpenCode bundled, the Worker's source map is over the 60 MiB Cloudflare accepts, and the
-  // upload is refused. Its stack traces still name the bundle's unminified functions and lines.
-  uploadSourceMaps: false,
   kvPreviewIds: { BLUEPRINTS: "gadgets-blueprint-metadata", AVATARS: "gadgets-avatars" },
 } satisfies WranglerExtras;
 
@@ -87,6 +86,8 @@ export const migrations: DurableObjectMigration[] = [
   { tag: "v3", new_sqlite_classes: ["UserDirectoryDurableObject"] },
   // The deployment-wide admin audit log (admin-audit.ts).
   { tag: "v4", new_sqlite_classes: ["AdminAuditDurableObject"] },
-  // A chat turn's OpenCode host (opencode-harness.ts), one per chat, wiped around each pass.
+  // A chat turn's OpenCode host, one per chat, wiped around each pass. It has since moved to the
+  // opencode-harness Worker, bound as OPENCODE_HARNESS; the class stays, empty (server.ts), until a
+  // `deleted_classes` migration retires it once the move has proven itself.
   { tag: "v5", new_sqlite_classes: ["OpenCodeHarness"] },
 ];

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 
 // Generates dev-only wrangler.dev.jsonc files for dynamic service bindings,
-// then launches `wrangler dev` with all discovered workers and the PDF renderer.
+// then launches `wrangler dev` with all discovered workers and the internal ones (the PDF renderer
+// and the OpenCode harness).
 //
 // Flags:
 //   --use-workers-ai-binding   Include the Workers AI binding in workshop-backend and in the
@@ -25,16 +26,19 @@ import { getDevServerConfig } from "./dev-server-config.ts";
 import { generateWorkerConfigs } from "./generate-worker-configs.ts";
 import { killProcessTree } from "./kill-process-tree.ts";
 import { pnpmCommand } from "./pnpm-command.ts";
-import type { ServiceBinding, WranglerBuild } from "./release/manifest-lib.ts";
+import {
+  INTERNAL_WORKERS, type ServiceBinding, type WranglerBuild,
+} from "./release/manifest-lib.ts";
 import { vpRunEnv } from "./vp/concurrency.ts";
 
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(SCRIPTS_DIR, "..");
 const PACKAGES_DIR = join(ROOT, "packages");
 const WORKSHOP_BACKEND_DIR = join(PACKAGES_DIR, "workshop-backend");
-// The Worker that draws PDF pages for the Google gatekeeper, which binds to it by name. It is not a
-// gatekeeper, so nothing below discovers it, routes to it or gives it credentials.
-const PDF_RENDERER_DIR = join(PACKAGES_DIR, "pdf-renderer");
+// The Workers other Workers bind by name: the PDF renderer, which draws PDF pages for the Google
+// gatekeeper, and the OpenCode harness, whose Durable Object the backend binds. They are not
+// gatekeepers, so nothing below discovers them, routes to them or gives them credentials.
+const INTERNAL_WORKER_DIRS = [...INTERNAL_WORKERS].toSorted().map(name => join(PACKAGES_DIR, name));
 
 /** A gatekeeper package as {@link findGatekeepers} discovers it. */
 interface Gatekeeper {
@@ -569,15 +573,16 @@ for (const gk of gatekeepers) {
 }
 
 // ---------------------------------------------------------------------------
-// Generate packages/pdf-renderer/wrangler.dev.jsonc. Only other Workers reach the renderer, through
-// a service binding their own config declares, so all its config needs for dev is the dev build
-// settings.
+// Generate the internal Workers' wrangler.dev.jsonc files. Only other Workers reach them, through a
+// binding their own config declares (gatekeeper-google's PDF_RENDERER service, the backend's
+// OPENCODE_HARNESS Durable Object, which names this dev session's opencode-harness), so all their
+// configs need for dev is the dev build settings.
 // ---------------------------------------------------------------------------
-{
-  const config = parse(readFileSync(join(PDF_RENDERER_DIR, "wrangler.jsonc"), "utf8"));
-  config.build = devBuildConfig(config.build, PDF_RENDERER_DIR);
+for (const dir of INTERNAL_WORKER_DIRS) {
+  const config = parse(readFileSync(join(dir, "wrangler.jsonc"), "utf8"));
+  if (config.build) config.build = devBuildConfig(config.build, dir);
 
-  const outPath = join(PDF_RENDERER_DIR, "wrangler.dev.jsonc");
+  const outPath = join(dir, "wrangler.dev.jsonc");
   writeFileSync(outPath, JSON.stringify(config, null, 2) + "\n");
   console.log(`generated: ${outPath}`);
 }
@@ -681,7 +686,7 @@ const configs = [
   "wrangler.dev.jsonc",
   join("packages", "workshop-backend", "wrangler.dev.jsonc"),
   ...gatekeepers.map(gk => join(gk.dir, "wrangler.dev.jsonc")),
-  join(PDF_RENDERER_DIR, "wrangler.dev.jsonc"),
+  ...INTERNAL_WORKER_DIRS.map(dir => join(dir, "wrangler.dev.jsonc")),
 ];
 
 const args = configs.flatMap(c => ["-c", c]);

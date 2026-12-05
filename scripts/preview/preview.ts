@@ -12,7 +12,9 @@
 // Deployment runs in four tiers, because each tier's service bindings must name the previews the
 // tier before it produced:
 //
-//   1. pdf-renderer        (binds nothing, and is reached only over a gatekeeper's binding)
+//   1. the internal workers (bind nothing: pdf-renderer is reached only over a gatekeeper's
+//                           binding, and opencode-harness only through the backend's Durable
+//                           Object binding, which names its baseline, not its preview)
 //   2. the gatekeepers     (concurrently; each binds tier 1 previews alone, and most bind nothing)
 //   3. workshop-backend    (binds every gatekeeper preview via GatekeeperVendor)
 //   4. router              (binds the backend preview and every gatekeeper preview, and owns the

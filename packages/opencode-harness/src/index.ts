@@ -1,5 +1,9 @@
-// The OpenCode harness's host: a Durable Object, one per chat, that runs a turn's passes in
-// OpenCode (see opencode-loop.ts for the workspace's side).
+// The OpenCode agent harness: a Worker whose one Durable Object, one per chat, runs a Workshop
+// turn's passes in OpenCode. The Workshop reaches it through its OPENCODE_HARNESS binding, and
+// keeps everything but the running of OpenCode (see workshop-backend's opencode-loop.ts).
+//
+// OpenCode is a Worker of its own so that its code is in no Workshop isolate: it is most of what
+// a bundle holding it holds, and the Workshop's Durable Objects would each carry it in memory.
 //
 // OpenCode gets an object of its own because it can't share the workspace's: its tables are
 // unprefixed, its boot refuses a database holding tables it doesn't know, it resumes interrupted
@@ -9,10 +13,18 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { OpenCodeWorkerd } from "@opencode/sdk/workerd";
-import { createWorkshopLogger } from "./observability";
-import type { HarnessStep, HarnessTool, OpenCodeTurn } from "./opencode-loop.js";
+import { createLogger } from "@gadgets/observability/logger";
+import type { HarnessStep, HarnessTool, HarnessTurn } from "./contract.js";
 
-const logger = createWorkshopLogger("workshop.agent.opencode");
+/** What the harness's log lines carry: timings and OpenCode's words for a failure, no more. */
+type OpenCodeLogFields = {
+  durationMs: number;
+  /** The kind of error OpenCode failed a run with. */
+  errorType: string;
+  status: number;
+};
+
+const logger = createLogger<OpenCodeLogFields>({ component: "workshop.agent.opencode" });
 
 // The base URL of the one model OpenCode is configured with, whose requests `#modelFetch` answers.
 const MODEL_URL = "https://kernel.invalid/v1";
@@ -75,7 +87,7 @@ export class OpenCodeHarness extends DurableObject<Cloudflare.Env> {
    * Runs one pass of a turn, named `passId`: OpenCode, with `tools` as its only tools, until `turn`
    * lets it stop. Throws if OpenCode fails the run.
    */
-  async runPass(passId: string, tools: HarnessTool[], turn: OpenCodeTurn): Promise<void> {
+  async runPass(passId: string, tools: HarnessTool[], turn: HarnessTurn): Promise<void> {
     let state: Pass = {interrupted: false};
     this.#passes.set(passId, state);
     let pass = this.#run(this.#pass, state, tools, turn);
@@ -101,14 +113,15 @@ export class OpenCodeHarness extends DurableObject<Cloudflare.Env> {
     else await this.ctx.storage.deleteAll();
   }
 
-  async #run(previous: Promise<void>, pass: Pass, tools: HarnessTool[], turn: OpenCodeTurn) {
+  async #run(previous: Promise<void>, pass: Pass, tools: HarnessTool[], turn: HarnessTurn) {
     await previous;
     if (pass.interrupted) return;
     await this.ctx.storage.deleteAll();
     await this.ctx.storage.setAlarm(Date.now() + CLEANUP_DELAY_MS);
     let opencode: OpenCodeWorkerd.Interface | undefined;
     try {
-      // Imported here so the backend's other objects never load it (see cloudflare.config.ts).
+      // Imported here, so that a wake for an alarm or an interrupt never loads it, which is why
+      // the Worker defines `import.meta.url` (see cloudflare.config.ts).
       let { OpenCodeWorkerd } = await import("@opencode/sdk/workerd");
       let startedAt = Date.now();
       opencode = await OpenCodeWorkerd.create({
@@ -137,7 +150,7 @@ export class OpenCodeHarness extends DurableObject<Cloudflare.Env> {
 }
 
 // Prompts the session until the turn lets it stop, waiting out each execution.
-async function runSession(opencode: OpenCodeWorkerd.Interface, turn: OpenCodeTurn, pass: Pass) {
+async function runSession(opencode: OpenCodeWorkerd.Interface, turn: HarnessTurn, pass: Pass) {
   let session = await opencode.sessions.create(
       {location: {directory: "/workspace"}, title: "Workshop turn"});
   let sessionID = session.id;
@@ -180,7 +193,7 @@ async function runSession(opencode: OpenCodeWorkerd.Interface, turn: OpenCodeTur
 }
 
 // The kernel's tools, under their own names, in place of all of OpenCode's.
-function kernelPlugin(tools: HarnessTool[], turn: OpenCodeTurn)
+function kernelPlugin(tools: HarnessTool[], turn: HarnessTurn)
     : NonNullable<OpenCodeWorkerd.CreateOptions["plugins"]>[number] {
   return {
     id: "workshop-kernel",
@@ -213,7 +226,7 @@ function kernelPlugin(tools: HarnessTool[], turn: OpenCodeTurn)
 
 // Answers OpenCode's requests to the kernel's model with the turn's next response, as an
 // OpenAI-compatible chat completion stream. OpenCode reaches nothing else.
-async function modelFetch(request: Request, turn: OpenCodeTurn): Promise<Response> {
+async function modelFetch(request: Request, turn: HarnessTurn): Promise<Response> {
   if (!request.url.startsWith(`${MODEL_URL}/`)) {
     return new Response("The OpenCode harness reaches only the kernel's model.", {status: 403});
   }
@@ -250,3 +263,8 @@ function withoutAlarms(storage: DurableObjectStorage): DurableObjectStorage {
     },
   });
 }
+
+/** The Worker serves nothing: it is reached through its Durable Object binding alone. */
+export default {
+  fetch: () => new Response(null, { status: 404 }),
+};

@@ -46,6 +46,16 @@ export interface ServiceBinding {
   props?: Record<string, unknown>;
 }
 
+/** A Durable Object namespace binding declaration in a wrangler config. */
+export interface DurableObjectBindingDecl {
+  /** Binding name the calling worker reads. */
+  name: string;
+  /** The Durable Object's class, as the worker that defines it exports it. */
+  class_name: string;
+  /** The worker that defines the class, when it is not the calling worker. */
+  script_name?: string;
+}
+
 /**
  * A worker's custom `build` stanza — the command wrangler runs before bundling. Shared with
  * `run-dev-server.ts`, which rewrites the command for dev.
@@ -130,6 +140,8 @@ export interface WranglerConfig {
   worker_loaders?: BindingDecl[];
   /** Service bindings; targets become `$WORKER_NAME(<pkg>)` placeholders. */
   services?: ServiceBinding[];
+  /** Durable Object bindings; another worker's script becomes a `$WORKER_NAME(<pkg>)` placeholder. */
+  durable_objects?: { bindings: DurableObjectBindingDecl[] };
   /** Browser Rendering binding (Gadget PDF exports). */
   browser?: BindingDecl;
   /** This Worker version's metadata (the backend's, so a session can tell it is out of date). */
@@ -193,7 +205,8 @@ export interface WorkerEntry {
   /**
    * Which role this worker plays in a deployment. The backend, the router and every `internal`
    * worker are the core, deployed with every instance. An `internal` worker has no public route:
-   * it is reached only through the service bindings of the workers that name it.
+   * it is reached only through the bindings of the workers that name it (service bindings, or
+   * Durable Object bindings to a class it defines), so it is deployed before them.
    */
   kind: "backend" | "router" | "gatekeeper" | "internal";
   /** Gatekeepers only: the path segment the router routes `/gatekeeper/<shortName>/*` on. */
@@ -276,13 +289,16 @@ export interface WorkerBuild {
 // on a deployable worker needs an explicit decision about how customer instances get it.
 const HANDLED_CONFIG_KEYS = new Set([
   "$schema", "name", "main", "build", "compatibility_date", "compatibility_flags", "rules",
-  // Build-time substitutions, applied by the dry-run bundle like `build` and `rules`, so the
-  // released modules already carry them.
-  "define",
+  // Build-time substitutions and minification, applied by the dry-run bundle like `build` and
+  // `rules`, so the released modules already carry them.
+  "define", "minify",
   // Whether `wrangler deploy` uploads the bundle's source map, which is also a deploy-time choice.
   "upload_source_maps",
   "migrations", "observability", "kv_namespaces", "r2_buckets", "worker_loaders", "services",
   "assets", "vars",
+  // Durable Object namespaces of another worker of the release (the backend's OPENCODE_HARNESS),
+  // named by templated worker name like a service binding's target.
+  "durable_objects",
   // What one invocation may use (pdf-renderer's CPU time). Carried verbatim, like observability:
   // a customer instance's Worker needs what an internal one does.
   "limits",
@@ -370,6 +386,7 @@ const GATEKEEPER_PREFIX = "gatekeeper-";
  * every instance with no install step, no URL of its own and nothing for the wizard to collect.
  */
 export const INTERNAL_WORKERS: ReadonlySet<string> = new Set([
+  "opencode-harness", // runs the backend's OpenCode agent turns, as a Durable Object it binds
   "pdf-renderer", // draws PDF pages for gatekeeper-google's Drive PDF reading
 ]);
 
@@ -506,6 +523,15 @@ export function buildWorkerEntry(
       name: svc.binding,
       service: `$WORKER_NAME(${svc.service})`,
       ...(svc.entrypoint ? { entrypoint: svc.entrypoint } : {}),
+    });
+  }
+  for (const durableObject of config.durable_objects?.bindings ?? []) {
+    bindings.push({
+      type: "durable_object_namespace",
+      name: durableObject.name,
+      class_name: durableObject.class_name,
+      ...(durableObject.script_name
+        ? { script_name: `$WORKER_NAME(${durableObject.script_name})` } : {}),
     });
   }
 
