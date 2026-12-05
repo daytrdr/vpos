@@ -3,8 +3,8 @@
 Signs users in to the Workshop through a [Clerk](https://clerk.com) instance, and does nothing
 else. Clerk acts as an OAuth 2.0 / OpenID Connect provider (an "OAuth application" in the Clerk
 dashboard); when `clerk` is in the deployment's `AUTH_GATEKEEPERS` allowlist, "Continue with Clerk"
-appears on the login page, and the user's Workshop account is the email address Clerk has verified
-for them.
+appears on the login page ("Sign in to <site name>" when it is the only way to sign in), and the
+user's Workshop account is the email address Clerk has verified for them.
 
 It is a sign-in gatekeeper only. Clerk holds no data for an agent to read, so the gatekeeper offers
 no resources: the Workshop leaves it off the Connectors page and the admin Gatekeepers panel, and
