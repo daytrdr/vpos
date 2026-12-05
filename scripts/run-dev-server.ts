@@ -505,6 +505,7 @@ const SHARED_GATEKEEPER_CREDS: Record<string, { id: string; secret: string }> = 
   "gatekeeper-x": { id: "X_CLIENT_ID", secret: "X_CLIENT_SECRET" },
   "gatekeeper-microsoft": { id: "MICROSOFT_CLIENT_ID", secret: "MICROSOFT_CLIENT_SECRET" },
   "gatekeeper-pagerduty": { id: "PAGERDUTY_CLIENT_ID", secret: "PAGERDUTY_CLIENT_SECRET" },
+  "gatekeeper-clerk": { id: "CLERK_OAUTH_CLIENT_ID", secret: "CLERK_OAUTH_CLIENT_SECRET" },
 };
 
 // Deployment-configured vars a gatekeeper reads that its committed `wrangler.jsonc` deliberately
@@ -538,6 +539,8 @@ const PASSTHROUGH_GATEKEEPER_VARS: Record<string, string[]> = {
   // and schedule), and whether SharePoint asks for every site or only those granted to the app
   // (unset, every site).
   "gatekeeper-microsoft": ["MICROSOFT_TENANT_ID", "MICROSOFT_ALLOWED_TENANT_IDS", "MICROSOFT_SHAREPOINT_ACCESS", "MICROSOFT_SHAREPOINT_SITES", "MICROSOFT_OUTLOOK_ACCESS", "MICROSOFT_CALENDAR_ACCESS"],
+  // The Clerk instance to sign users in through, its Frontend API URL; unset, sign-in is refused.
+  "gatekeeper-clerk": ["CLERK_FRONTEND_API_URL"],
 };
 
 for (const gk of gatekeepers) {

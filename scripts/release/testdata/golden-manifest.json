@@ -18,6 +18,85 @@
   "manifestVersion": 1,
   "releaseId": "r000000-fixture",
   "workers": {
+    "gatekeeper-clerk": {
+      "bindings": [
+        {
+          "name": "CLIENT_ID",
+          "text": "$SECRET(CLIENT_ID)",
+          "type": "secret_text"
+        },
+        {
+          "name": "CLIENT_SECRET",
+          "text": "$SECRET(CLIENT_SECRET)",
+          "type": "secret_text"
+        }
+      ],
+      "compatibilityDate": "2026-09-04",
+      "compatibilityFlags": [
+        "allow_irrevocable_stub_storage",
+        "nodejs_als"
+      ],
+      "inputs": [
+        {
+          "consoleUrl": "https://dashboard.clerk.com/~/oauth-applications",
+          "help": "An OAuth application on your Clerk instance, used only to sign users in to this deployment. Clerk decides who may sign in; the Workshop accepts only an email address Clerk has verified.",
+          "kind": "secret",
+          "label": "OAuth Client ID",
+          "name": "CLIENT_ID",
+          "redirectUriTemplate": "{PUBLIC_BASE_URL}/gatekeeper/clerk/oauth",
+          "setupSteps": [
+            "In the Clerk dashboard, open OAuth applications, select Add application, then Create OAuth application.",
+            "Give it a name and select the scopes openid and email, then select Add.",
+            "Copy the Client Secret the dialog then shows. Clerk shows it only once.",
+            "In the application's settings, leave Public off, add the Redirect URI below under Redirect URIs, and copy the Client ID under Application credentials.",
+            "Paste the Client ID and Client Secret here."
+          ]
+        },
+        {
+          "kind": "secret",
+          "label": "OAuth Client Secret",
+          "name": "CLIENT_SECRET"
+        },
+        {
+          "consoleUrl": "https://dashboard.clerk.com/~/api-keys",
+          "help": "The Frontend API URL of the Clerk instance the OAuth application belongs to, shown on the dashboard's API keys page. An https origin with no path, such as https://clerk.example.com for a production instance or https://verb-noun-00.clerk.accounts.dev for a development one.",
+          "kind": "var",
+          "label": "Clerk Frontend API URL",
+          "name": "CLERK_FRONTEND_API_URL"
+        }
+      ],
+      "installable": true,
+      "kind": "gatekeeper",
+      "mainModule": "clerk.js",
+      "migrations": [
+        {
+          "new_sqlite_classes": [
+            "SignInAttempt"
+          ],
+          "tag": "v0"
+        }
+      ],
+      "modules": [
+        {
+          "name": "clerk.js",
+          "r2Key": "blobs/modules/a97e6d39c9c46598b6f7ed87dae14d32a112712436fe16d211b76240bbf82afb",
+          "sha256": "a97e6d39c9c46598b6f7ed87dae14d32a112712436fe16d211b76240bbf82afb",
+          "size": 58,
+          "type": "esm"
+        }
+      ],
+      "observability": {
+        "enabled": true,
+        "head_sampling_rate": 1,
+        "logs": {
+          "invocation_logs": false
+        }
+      },
+      "shortName": "clerk",
+      "vars": {
+        "BASE_URL": "$PUBLIC_BASE_URL/gatekeeper/clerk"
+      }
+    },
     "gatekeeper-cloudflare": {
       "bindings": [
         {
