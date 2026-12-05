@@ -869,9 +869,29 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     }
   }
 
-  // Handed to the user's object with each authentication, which calls it should a deployment
-  // admin end the account's sessions while this connection is open.
+  // What the user's object calls should a deployment admin end the account's sessions while this
+  // connection is open, and the registrations of it, which end with the connection.
   #ended = () => this.abortSession(new Error("The session was ended by an administrator."));
+  #registrations: Disposable[] = [];
+  #closed = false;
+
+  // Registers `#ended` with the account a sign-in on this connection just authenticated as
+  // (UserDurableObject.trackConnection()), which refuses a session ended since.
+  async #track(user: DurableObjectStub<UserDurableObject>, token?: string): Promise<void> {
+    let registration: Disposable = await user.trackConnection(this.#ended, token);
+    if (this.#closed) {
+      registration[Symbol.dispose]();
+    } else {
+      this.#registrations.push(registration);
+    }
+  }
+
+  // Cap'n Web calls this when a WebSocket session ends, and the /api route when a batch does.
+  [Symbol.dispose](): void {
+    this.#closed = true;
+    clearTimeout(this.#deadlineTimer);
+    for (let registration of this.#registrations.splice(0)) registration[Symbol.dispose]();
+  }
 
   async authenticate(token: string): Promise<AuthenticatedApi> {
     let split = token.split(':');
@@ -880,8 +900,10 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     }
 
     let userId = this.users.idFromName(split[0]);
-    let expiresAt = await this.users.get(userId).authenticate(split[1], this.#ended);
+    let user = this.users.get(userId);
+    let expiresAt = await user.authenticate(split[1]);
     this.#limitCli(userId);
+    await this.#track(user, split[1]);
     if (expiresAt !== undefined) this.#closeAt(expiresAt);
     recordAnalytics(this.ctx, this.env, {
       event_name: "user_authenticated",
@@ -909,8 +931,9 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     let userId = this.users.idFromName(email);
     this.#limitCli(userId);
     let signupsEnabled = (await readAdminConfig(this.env)).signupsEnabled;
-    let accountCreated =
-        await this.users.get(userId).authenticateFromCfAccess(email, signupsEnabled, this.#ended);
+    let user = this.users.get(userId);
+    let accountCreated = await user.authenticateFromCfAccess(email, signupsEnabled);
+    await this.#track(user);
     if (accountCreated) {
       recordAnalytics(this.ctx, this.env, {
         event_name: "account_created",
@@ -1145,10 +1168,13 @@ export default {
       let local = env.WORKSHOP_ENVIRONMENT === "development" || env.WORKSHOP_ENVIRONMENT === "test";
       let cli = CF_OS_CLI_USER_AGENT.test(req.headers.get("User-Agent") ?? "");
 
-      return await newWorkersRpcResponse(req,
-          new PublicApiImpl(ctx, env, abortSession, accessSession,
-              !local && cli, cli ? "cli" : "api"),
-          { abortSignal: abortController.signal });
+      let api = new PublicApiImpl(ctx, env, abortSession, accessSession,
+          !local && cli, cli ? "cli" : "api");
+      let response =
+          await newWorkersRpcResponse(req, api, { abortSignal: abortController.signal });
+      // A batch's session ends with its response, which Cap'n Web does not tell its main object.
+      if (req.method === "POST") api[Symbol.dispose]();
+      return response;
     }
 
     return new Response("Not Found", {status: 404});

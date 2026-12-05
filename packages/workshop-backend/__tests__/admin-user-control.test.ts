@@ -36,6 +36,7 @@ type Internals = {
   storage: {
     sessions: { list(): Iterable<{ tokenId: string }> };
     pendingDeviceHandoffs: { list(): Iterable<unknown> };
+    blocked: { get(): boolean; put(blocked: boolean): void };
   };
 };
 
@@ -107,16 +108,18 @@ describe("signing a user out everywhere", () => {
     await stub.stageDeviceSessionHandoff(await publicKey(), STATE, undefined, tokens[0]);
     expect(await held(stub)).toEqual({ sessions: 3, handoffs: 1 });
 
-    // Two connections, each handing over what closes it, as PublicApi.authenticate() does.
+    // Three connections, each registering what closes it over RPC, as PublicApi.authenticate()
+    // does. One has closed by itself since, which releases its registration.
     const closed: string[] = [];
-    await runInDurableObject(stub, async (instance: UserDurableObject) => {
-      const closer = (name: string) => Object.assign(() => { closed.push(name); }, {
-        dup() { return this; }, onRpcBroken() {}, [Symbol.dispose]() {},
-      }) as unknown as Parameters<UserDurableObject["authenticate"]>[1];
-      await instance.authenticate(tokens[0], closer("first"));
-      await instance.authenticate(tokens[1], closer("second"));
-    });
+    const connection = async (name: string, token: string): Promise<Disposable> =>
+      stub.trackConnection(() => { closed.push(name); }, token);
+    await connection("first", tokens[0]);
+    await connection("second", tokens[1]);
+    (await connection("gone", tokens[1]))[Symbol.dispose]();
+    // The release travels by itself; a call made after it arrives after it.
+    await stub.authenticate(tokens[0]);
 
+    // Every closer has been called by the time the admin's call returns.
     await stub.controlForAdmin(record(id, "signOutUser"));
 
     expect(closed.toSorted()).toEqual(["first", "second"]);
@@ -134,6 +137,32 @@ describe("signing a user out everywhere", () => {
     await stub.controlForAdmin(record(id, "signOutUser"));
     expect(closed).toHaveLength(2);
     expect(await listedBlocked(id)).toBe(false);
+  });
+
+  it("registers no connection for a session that has ended", async () => {
+    const { id, stub, tokens } = await account();
+    await stub.endSession(tokens[0]);
+    const closed: string[] = [];
+    expect(await outcome(stub, user =>
+        user.trackConnection((() => { closed.push("ended"); }) as never, tokens[0])))
+        .toBe(AUTH_ERROR_CODES.invalidSessionToken);
+
+    await stub.controlForAdmin(record(id, "signOutUser"));
+    expect(closed).toEqual([]);
+  });
+
+  it("changes nothing when the record cannot be written", async () => {
+    const { id, stub, tokens } = await account();
+    const unwritable = { ...record(id, "setUserBlocked", { blocked: "true" }), kind: "bogus" };
+    expect(await outcome(stub, user => user.controlForAdmin(unwritable as never, true)))
+        .toContain("CHECK constraint failed");
+
+    expect(await held(stub)).toEqual({ sessions: 2, handoffs: 0 });
+    expect(await outcome(stub, user => user.authenticate(tokens[0]))).toBe("ok");
+    expect(await listedBlocked(id)).toBe(false);
+    // The failure does not hold up the next call.
+    await stub.controlForAdmin(record(id, "signOutUser"));
+    expect(await held(stub)).toEqual({ sessions: 0, handoffs: 0 });
   });
 
   it("refuses an id that names no account, changing and recording nothing", async () => {
@@ -169,6 +198,13 @@ describe("blocking a user", () => {
         .toBe(AUTH_ERROR_CODES.accountBlocked);
     expect(await outcome(stub, user => user.authenticateFromCfAccess(id, true)))
         .toBe(AUTH_ERROR_CODES.accountBlocked);
+    // A connection Cloudflare Access authenticated holds no session token; one still open, or
+    // opened since, registers nothing and enrolls no device.
+    expect(await outcome(stub, user => user.trackConnection((() => {}) as never)))
+        .toBe(AUTH_ERROR_CODES.accountBlocked);
+    expect(await outcome(stub, async user =>
+        user.stageDeviceSessionHandoff(await publicKey(), STATE, "access.jwt")))
+        .toBe(AUTH_ERROR_CODES.accountBlocked);
     expect(await held(stub)).toEqual({ sessions: 0, handoffs: 0 });
 
     await stub.controlForAdmin(record(id, "setUserBlocked", { blocked: "false" }), false);
@@ -183,6 +219,38 @@ describe("blocking a user", () => {
       { method: "setUserBlocked", args: { blocked: "true" }, reason: REASON, admin: ADMIN },
       { method: "setUserBlocked", args: { blocked: "false" }, reason: REASON, admin: ADMIN },
     ]);
+  });
+
+  it("hands over no device enrollment staged before the block", async () => {
+    const { stub } = await account();
+    const { ticket } = await stub.stageDeviceSessionHandoff(await publicKey(), STATE, "access.jwt");
+    // As a block would leave it had the enrollment been staged while the block was under way.
+    const setBlocked = (blocked: boolean) => runInDurableObject(stub, (user: UserDurableObject) =>
+        (user as unknown as Internals).storage.blocked.put(blocked));
+    await setBlocked(true);
+    expect(await stub.consumeDeviceSessionHandoff(STATE, ticket)).toBeNull();
+    // The same ticket is good once the block is lifted, so it was the block that refused it.
+    await setBlocked(false);
+    expect(await stub.consumeDeviceSessionHandoff(STATE, ticket)).not.toBeNull();
+  });
+
+  it("applies overlapping calls one at a time, in the order they arrive", async () => {
+    const { id, stub, tokens } = await account();
+    await runInDurableObject(stub, (user: UserDurableObject) => user.authenticate(tokens[0]));
+    await expect.poll(async () => (await env.TEST_USER_DIRECTORY.getByName("")
+        .listUsers({ query: id, limit: 10 })).users.length).toBe(1);
+    const block = (blocked: boolean) => stub.controlForAdmin(
+        record(id, "setUserBlocked", { blocked: String(blocked) }), blocked);
+
+    await Promise.all([block(true), block(false), block(true)]);
+    expect(await listedBlocked(id)).toBe(true);
+    expect(await outcome(stub, user => user.login(PASSWORD_HASH))).toBe("null");
+
+    await Promise.all([block(false), block(true), block(false)]);
+    expect(await listedBlocked(id)).toBe(false);
+    expect(await outcome(stub, user => user.login(PASSWORD_HASH))).toBe("ok");
+    expect((await recorded(id)).map(entry => entry.args.blocked))
+        .toEqual(["true", "false", "true", "false", "true", "false"]);
   });
 
   it("leaves the sessions of an account it unblocks alone", async () => {

@@ -27,6 +27,7 @@ import { isReservedBlueprintKey, readBlueprintKvRecord } from "./storage-schema/
 import { filterEnabledResources, isResourceDisabled, readAdminConfig } from "./admin-config.js";
 import { buildGatekeeperVendorMap } from "./auth/auth-vendors.js";
 import { getSessionLifetimeMs } from "./auth/config.js";
+import { WatchHandle } from "./session-watchers.js";
 import { CONNECT_FLOW_LIFETIME_MS, handoffTargetOrigin, hashPresentedSecret, hashSecret, newSecretToken, PENDING_HANDOFF_LIFETIME_MS } from "./connect-handoff.js";
 import {
   authorizeDevice, deliver, deliverBadge, registerAuthorizedDevice, registerDevice,
@@ -357,10 +358,12 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   #notificationRegistration: Promise<unknown> = Promise.resolve();
   #unreadSubscribers = new Map<object, {scope: UnreadStateScope; subscriber: RpcStub<UnreadStateSubscriber>}>();
   // What closes each connection the account has open, called when a deployment admin ends its
-  // sessions (see controlForAdmin()). In memory, as the subscribers are: a connection these no
-  // longer reach, because this object restarted since it authenticated, ends when it next
-  // reconnects.
-  #connections = new Set<RpcStub<() => void>>();
+  // sessions (see trackConnection() and controlForAdmin()). In memory, as the subscribers are: a
+  // connection these no longer reach, because this object restarted since it authenticated, ends
+  // when it next reconnects.
+  #connections = new Map<object, RpcStub<() => void>>();
+  // The latest controlForAdmin(); the next one waits for it to settle, so two never interleave.
+  #adminControl: Promise<unknown> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
@@ -454,24 +457,35 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   /**
-   * Checks a session token. `close` closes the connection being authenticated, and is called
-   * should a deployment admin end the account's sessions while it is open.
+   * Checks a session token.
    * @returns When the session ends, in milliseconds since the epoch, or undefined if it lasts until
    * it is signed out.
    */
-  async authenticate(token: string, close?: RpcStub<() => void>): Promise<number | undefined> {
+  async authenticate(token: string): Promise<number | undefined> {
     let { expiresAt } = await this.#liveSession(token);
-    if (close) this.#trackConnection(close);
     this.#syncDirectory(true);
     return expiresAt;
   }
 
-  #trackConnection(close: RpcStub<() => void>): void {
+  /**
+   * Registers `close`, which closes a connection this account authenticated, to be called should a
+   * deployment admin end the account's sessions while the connection is open (controlForAdmin()).
+   * `token` is the session token the connection authenticated with, absent for a Cloudflare Access
+   * sign-in. It is checked again here, as a block is, so a connection whose session an admin ended
+   * since it authenticated is refused rather than left open and unregistered.
+   * @returns The registration, which the caller disposes when the connection closes.
+   */
+  async trackConnection(close: RpcStub<() => void>, token?: string): Promise<WatchHandle> {
+    if (token !== undefined) {
+      await this.#liveSession(token);
+    } else if (this.storage.blocked.get()) {
+      throw createAuthError(AUTH_ERROR_CODES.accountBlocked);
+    }
     close = close.dup();
-    this.#connections.add(close);
-    // The connection closed by itself.
-    close.onRpcBroken(() => {
-      if (this.#connections.delete(close)) close[Symbol.dispose]();
+    let key = {};
+    this.#connections.set(key, close);
+    return new WatchHandle(() => {
+      if (this.#connections.delete(key)) close[Symbol.dispose]();
     });
   }
 
@@ -515,13 +529,10 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   /**
    * Returns true when this login created the account on first use. When the account doesn't yet
    * exist and `allowCreate` is false (deployment signups are closed), refuses rather than creating —
-   * existing users can still sign in. Refuses a blocked account. `close` is as authenticate()
-   * takes it.
+   * existing users can still sign in. Refuses a blocked account.
    */
-  async authenticateFromCfAccess(
-      email: string, allowCreate: boolean, close?: RpcStub<() => void>): Promise<boolean> {
+  async authenticateFromCfAccess(email: string, allowCreate: boolean): Promise<boolean> {
     if (this.storage.blocked.get()) throw createAuthError(AUTH_ERROR_CODES.accountBlocked);
-    if (close) this.#trackConnection(close);
     const isNew = !this.storage.created.get();
     if (isNew) {
       if (!allowCreate) {
@@ -553,7 +564,8 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * `sourceToken` is the token of the session asking for the transfer, required without an
    * `accessJwt`. A session that has ended since its connection authenticated enrolls nothing, and
    * the device session ends no later than the asking one and counts the session lifetime from the
-   * same sign-in, so enrolling a device is a way around neither a sign-out nor the lifetime.
+   * same sign-in, so enrolling a device is a way around neither a sign-out nor the lifetime. A
+   * blocked account enrolls nothing either way, whatever connection of it is still open.
    */
   async stageDeviceSessionHandoff(
       publicKey: string, state: string, accessJwt?: string, sourceToken?: string)
@@ -561,6 +573,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     if (!this.storage.created.get()) {
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
+    if (this.storage.blocked.get()) throw createAuthError(AUTH_ERROR_CODES.accountBlocked);
     // No token is no session: a Worker from before this argument existed sends none.
     const source = accessJwt ? undefined : await this.#liveSession(sourceToken ?? "");
     if (!isDeviceHandoffState(state)) throw new Error("Invalid device sign-in state.");
@@ -598,6 +611,11 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     }
     const handoff = await sealDeviceSessionHandoff(
         publicKey, state, credential, handoffExpiresAt);
+    // An admin may have ended the asking session, or blocked the account, during the awaits above.
+    if (this.storage.blocked.get() ||
+        (source && !this.storage.sessions.get(source.session.tokenId))) {
+      throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
+    }
     if (sessionTokenId && deviceSessionExpiresAt) {
       this.storage.sessions.put({
         tokenId: sessionTokenId,
@@ -623,9 +641,12 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     return { userDoId: this.ctx.id.toString(), ticket: ticket.toHex() };
   }
 
-  /** Consume a staged handoff once and activate its pending Workshop device session, if any. */
+  /**
+   * Consume a staged handoff once and activate its pending Workshop device session, if any. A
+   * blocked account hands nothing over.
+   */
   async consumeDeviceSessionHandoff(state: string, ticket: string): Promise<DeviceSessionHandoff | null> {
-    if (!isDeviceHandoffState(state)) return null;
+    if (!isDeviceHandoffState(state) || this.storage.blocked.get()) return null;
     const presentedHash = hashPresentedSecret(ticket);
     if (!presentedHash) return null;
     const stateHash = await hashSecret(new TextEncoder().encode(state));
@@ -1450,37 +1471,49 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    *
    * Refuses (`userNotFound`) an account never created, before anything else and writing nothing.
    * `record` is then appended to the deployment-wide audit log, without a retention as a view's
-   * records are, and only then does the account change: a record that cannot be written refuses
-   * the call. `blocked`, when given, becomes whether the account is blocked, which the directory
-   * is told for AdminApi.listUsers(). Unless the call unblocks, every session ends, with any
-   * device enrollment under way, and every open connection is closed.
+   * records are, and only then does anything change: a record that cannot be written refuses the
+   * call. `blocked`, when given, becomes whether the account is blocked: the directory is told
+   * first, for AdminApi.listUsers(), so a call it fails leaves the account as it was, with the
+   * record standing for the attempt. Unless the call unblocks, every session then ends, with any
+   * device enrollment under way, and every open connection is told to close before the call
+   * returns. Calls for one account run one at a time, in the order they arrive.
    */
   async controlForAdmin(record: AdminUserAccessRecord, blocked?: boolean): Promise<void> {
+    let done = this.#adminControl.then(() => this.#controlForAdmin(record, blocked));
+    this.#adminControl = done.catch(() => {});
+    return done;
+  }
+
+  async #controlForAdmin(record: AdminUserAccessRecord, blocked?: boolean): Promise<void> {
     if (!this.storage.created.get()) {
       throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.userNotFound);
     }
     await this.ctx.exports.AdminAuditDurableObject.getByName("").append(record);
-    if (blocked !== undefined) this.storage.blocked.put(blocked);
-    if (blocked !== false) {
-      for (const session of Array.from(this.storage.sessions.list())) {
-        this.storage.sessions.delete(session.tokenId);
-      }
-      for (const pending of Array.from(this.storage.pendingDeviceHandoffs.list())) {
-        this.#dropPendingDeviceHandoff(pending);
-      }
-      for (const close of this.#connections) {
-        this.ctx.waitUntil(
-            Promise.resolve(close()).catch(() => {}).finally(() => close[Symbol.dispose]()));
-      }
-      this.#connections.clear();
+    if (blocked !== undefined) {
+      await this.ctx.exports.UserDirectoryDurableObject.getByName("")
+          .setUserBlocked(this.storage.profile.get().id, blocked);
+      this.storage.blocked.put(blocked);
     }
     logger.info("account acted on by an admin", {
       event: "admin.user.control", operation: record.method,
     });
-    if (blocked !== undefined) {
-      await this.ctx.exports.UserDirectoryDurableObject.getByName("")
-          .setUserBlocked(this.storage.profile.get().id, blocked);
+    if (blocked === false) return;
+    for (const session of Array.from(this.storage.sessions.list())) {
+      this.storage.sessions.delete(session.tokenId);
     }
+    for (const pending of Array.from(this.storage.pendingDeviceHandoffs.list())) {
+      this.#dropPendingDeviceHandoff(pending);
+    }
+    // A closer that fails belongs to a connection already gone.
+    let closers = Array.from(this.#connections.values());
+    this.#connections.clear();
+    await Promise.allSettled(closers.map(async close => {
+      try {
+        await close();
+      } finally {
+        close[Symbol.dispose]();
+      }
+    }));
   }
 
   /**
