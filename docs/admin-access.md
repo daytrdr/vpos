@@ -400,14 +400,32 @@ cannot be blocked, so that admins cannot lock one another out: remove them from 
 Both take a `reason` under `inspectUser()`'s rules, re-check that the caller is still a deployment
 admin, and are refused (`userNotFound`) for an id that names no account, which they do not create.
 The access level bounds what admins read and refuses neither. The account's Durable Object does
-the work (`UserDurableObject.controlForAdmin()`): it appends the call's record to the
-deployment-wide log first, so a call whose record cannot be written changes nothing, then stores
-the block, ends the sessions, and tells the directory.
+the work (`UserDurableObject.controlForAdmin()`), one call at a time for each account, in the order
+the calls arrive, so a block and an unblock sent together leave the account and the listing
+agreeing on whichever came last. Each call takes these steps in order:
 
-Open connections are closed through a callback each authentication hands the account's object,
-which the object keeps in memory. A connection it no longer reaches, because the object restarted
-since that connection authenticated, is not closed at once: it ends when it next reconnects, and
-its session is already gone.
+1. It appends the call's record to the deployment-wide log. A call whose record cannot be written
+   changes nothing.
+2. For a block or an unblock, it tells the directory, which marks the account in `listUsers()`. If
+   that fails, the call fails with the account as it was, and the record stands for the attempt:
+   a record says an admin asked, and the call's own answer says whether it took effect.
+3. It stores the block and, unless it unblocks, deletes every session and drops every device
+   enrollment under way.
+4. It tells every open connection to close, and returns once each has answered.
+
+A blocked account can enroll no device either, over any connection it still has: starting an
+enrollment is refused, and one already staged is not handed over.
+
+Open connections are closed through a callback. After a sign-in authenticates, the Workshop
+registers one with the account's object (`UserDurableObject.trackConnection()`), which checks the
+session or the block once more, so a connection whose session ended in between is refused rather
+than left open. The Workshop releases the registration when the connection closes, and the object
+keeps the callbacks in memory only. Two kinds of request are therefore not cut off at once:
+
+- A connection the object no longer reaches, because the object restarted since that connection
+  authenticated. It ends when it next reconnects, and its session is already gone.
+- An HTTP batch request already running, which is one request rather than a connection, and
+  finishes. The next one is refused.
 
 ## Access levels and their bounds
 
@@ -719,7 +737,9 @@ Unit suites, in `packages/workshop-backend/__tests__/`:
   For `signOutUser()` and `setUserBlocked()`: their checks, the record the account is handed, and
   that a deployment admin is not blocked.
 - `admin-user-control.test.ts`: `UserDurableObject.controlForAdmin()` on a real account: what a
-  sign-out ends and closes, what a blocked account is refused and how, what is recorded and listed,
+  sign-out ends and closes, with connections registered over RPC and one released since left
+  alone; what a blocked account is refused and how, device enrollment included; what is recorded
+  and listed; overlapping calls applied in order; a record that cannot be written changing nothing;
   and that an id naming no account changes and records nothing.
 - `cli-admins-only.test.ts`: the `via` a session's User-Agent gives its records.
 - `admin-view.test.ts`: `adminViewCall()`, the call discipline both views share: the order of its
