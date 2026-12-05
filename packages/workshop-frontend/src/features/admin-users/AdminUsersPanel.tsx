@@ -25,7 +25,13 @@ const withBlocked = (user: AdminUserRecord, blocked: boolean): AdminUserRecord =
   return patched
 }
 
-const UserRow = ({ user, onAction }: { user: AdminUserRecord; onAction: (action: UserAction) => void }) => {
+// `stale` is set while the list is being loaded again: an action taken on what was shown before
+// could be answered first, and the load would then put the user back as they were.
+const UserRow = ({ user, stale, onAction }: {
+  user: AdminUserRecord
+  stale: boolean
+  onAction: (action: UserAction) => void
+}) => {
   const name = userName(user)
   return (
     <Table.Row>
@@ -60,13 +66,14 @@ const UserRow = ({ user, onAction }: { user: AdminUserRecord; onAction: (action:
             size="sm"
             icon={SignOut}
             aria-label={`Sign out everywhere: ${name}`}
+            disabled={stale}
             onClick={() => onAction('signOut')}
           >
             Sign out everywhere
           </Button>
           {user.blocked
             ? (
-              <Button variant="secondary" size="sm" aria-label={`Unblock ${name}`} onClick={() => onAction('unblock')}>
+              <Button variant="secondary" size="sm" aria-label={`Unblock ${name}`} disabled={stale} onClick={() => onAction('unblock')}>
                 Unblock
               </Button>
             )
@@ -77,6 +84,7 @@ const UserRow = ({ user, onAction }: { user: AdminUserRecord; onAction: (action:
                   variant="secondary-destructive"
                   size="sm"
                   aria-label={`Block ${name}`}
+                  disabled={stale}
                   onClick={() => onAction('block')}
                 >
                   Block
@@ -191,8 +199,8 @@ export const AdminUsersPanel = ({ admin, selfId }: { admin: RpcStub<AdminApi>; s
         // Signing yourself out closes the connection the call was made on before it can answer,
         // which looks the same from here as a connection lost before the call arrived.
         if (user.id !== selfId || classifyRpcError(err) !== 'connection') throw err
-        throw new Error('The connection closed before the server answered. If you were signed out, '
-          + 'the sign-in page will appear; if it doesn’t, try again.', { cause: err })
+        throw new Error('The connection closed before the server answered, as it does when your own '
+          + 'sign-out goes through. The Audit tab shows whether it was recorded.', { cause: err })
       }
       return
     }
@@ -273,7 +281,7 @@ export const AdminUsersPanel = ({ admin, selfId }: { admin: RpcStub<AdminApi>; s
                     </Table.Row>
                   )
                   : listed.users.map((user) => (
-                    <UserRow key={user.id} user={user} onAction={(action) => setTarget({ action, user })} />
+                    <UserRow key={user.id} user={user} stale={busy} onAction={(action) => setTarget({ action, user })} />
                   ))}
               </Table.Body>
             </Table>

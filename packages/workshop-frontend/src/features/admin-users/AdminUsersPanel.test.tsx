@@ -258,6 +258,24 @@ describe('AdminUsersPanel', () => {
         .toEqual(['Linus', 'Grace'])
     })
 
+    it('offers no action on a user while the list is loading again', async () => {
+      const admin = fakeAdmin()
+      const reloaded = deferred<AdminUserPage>()
+      admin.listUsers
+        .mockResolvedValueOnce(testPage())
+        .mockReturnValueOnce(reloaded.promise as ReturnType<AdminApi['listUsers']>)
+      await render(admin)
+
+      // What is shown may be about to be replaced by what the server held before an action.
+      await click(button('Refresh'))
+      expect(button('Block Ada').disabled).toBe(true)
+      expect(button('Unblock Linus').disabled).toBe(true)
+      expect(button('Sign out everywhere: Ada').disabled).toBe(true)
+
+      await act(async () => reloaded.resolve(testPage()))
+      expect(button('Block Ada').disabled).toBe(false)
+    })
+
     it('offers Retry after a failed load, which recovers', async () => {
       const admin = fakeAdmin()
       admin.listUsers.mockRejectedValueOnce(new Error('directory down'))
@@ -323,7 +341,7 @@ describe('AdminUsersPanel', () => {
       await type(reasonField(), 'Lost laptop')
       await click(confirmButton('Sign out everywhere'))
       expect(addToast).not.toHaveBeenCalled()
-      expect(dialog()?.textContent).toContain('If you were signed out, the sign-in page will appear')
+      expect(dialog()?.textContent).toContain('The Audit tab shows whether it was recorded.')
     })
 
     it('says nothing of a Load more that fails after the panel is gone', async () => {
