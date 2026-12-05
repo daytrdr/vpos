@@ -36,9 +36,9 @@ afterAll(async () => {
 });
 
 /**
- * A sign-in as the login page and its popup run it: the popup follows the link to Clerk, where the
- * user signs in as `user`, comes back to the handoff page, and confirms the ticket with its nonce.
- * @returns The attempt the login page then polls for its session token.
+ * A sign-in as far as the page it lands on: the tab follows the link to Clerk, where the user signs
+ * in as `user`, and comes back to the handoff page with a ticket.
+ * @returns The flow's ticket and nonce, and the attempt a native app would poll.
  */
 async function signInAs(api: RpcStub<PublicApi>, user: ClerkUser) {
   const { url, nonce, attempt } = await api.startGatekeeperLogin(CLERK_VENDOR_ID);
@@ -48,7 +48,7 @@ async function signInAs(api: RpcStub<PublicApi>, user: ClerkUser) {
   expect(page.status).toBe(200);
   const ticket = /var ticket = (".*?");\n/.exec(await page.text());
   if (!ticket) throw new Error("The handoff page carried no ticket");
-  return { attempt, confirmed: api.confirmLogin(JSON.parse(ticket[1]!), nonce) };
+  return { attempt, nonce, ticket: JSON.parse(ticket[1]!) as string };
 }
 
 it("offers Clerk on the login page", async () => {
@@ -62,18 +62,30 @@ it("signs a user in as the email Clerk verified, and back in to the same account
   using api = connect(harness.url);
   const ada: ClerkUser = { sub: "user_ada", email: "Ada@Example.test", email_verified: true };
 
+  // A browser's tab redeems the ticket with its nonce for the session, once.
   const first = await signInAs(api, ada);
-  await first.confirmed;
-  const token = await first.attempt.receive();
+  const token = await api.redeemLogin(first.ticket, first.nonce);
   expect(token).toMatch(/^ada@example\.test:/);
-  using session = await api.authenticate(token!) as unknown as RpcStub<AuthenticatedApi>;
+  using session = await api.authenticate(token) as unknown as RpcStub<AuthenticatedApi>;
   expect(await session.whoami()).toMatchObject({ type: "user", id: "ada@example.test" });
+  const expired = "This sign-in attempt has expired. Please try again.";
+  await expect(api.redeemLogin(first.ticket, first.nonce)).rejects.toThrow(expired);
+  await expect(first.attempt.receive()).rejects.toThrow(expired);
 
-  // A second sign-in, however Clerk spells the address, is the same account.
+  // A second sign-in, however Clerk spells the address, is the same account. This one as a native
+  // app runs it: it confirms the ticket and its attempt releases the token.
   const second = await signInAs(api, { ...ada, email: "ada@example.test" });
-  await second.confirmed;
+  await api.confirmLogin(second.ticket, second.nonce);
   using again = await api.authenticate((await second.attempt.receive())!) as unknown as RpcStub<AuthenticatedApi>;
   expect(await again.whoami()).toMatchObject({ id: "ada@example.test" });
+
+  // Neither secret redeems with another flow's: a ticket is good only with the nonce of the tab
+  // that started its flow.
+  const third = await signInAs(api, ada);
+  const other = await signInAs(api, ada);
+  await expect(api.redeemLogin(third.ticket, other.nonce)).rejects.toThrow(expired);
+  await expect(api.redeemLogin(third.ticket, "not-a-nonce")).rejects.toThrow(expired);
+  expect(await api.redeemLogin(third.ticket, third.nonce)).toMatch(/^ada@example\.test:/);
 
   // It is a sign-in method only: not offered as a connector, and refusing a connect.
   expect((await session.listGatekeeperVendors()).map(({ id }) => id)).not.toContain(CLERK_VENDOR_ID);
@@ -82,9 +94,9 @@ it("signs a user in as the email Clerk verified, and back in to the same account
 
 it("signs nobody in on an email Clerk has not verified", async () => {
   using api = connect(harness.url);
-  const { attempt, confirmed } = await signInAs(
+  const { attempt, nonce, ticket } = await signInAs(
     api, { sub: "user_eve", email: "eve@example.test", email_verified: false });
   const reason = "This account has no verified email, so it can't be used to sign in.";
-  await expect(confirmed).rejects.toThrow(reason);
+  await expect(api.redeemLogin(ticket, nonce)).rejects.toThrow(reason);
   await expect(attempt.receive()).rejects.toThrow("This sign-in attempt has expired. Please try again.");
 });

@@ -699,8 +699,8 @@ export type GatekeeperConnectOptions = {
  * `GatekeeperConnectCallback.complete()` / `reconnectComplete()`.
  *
  * `ticket` is a single-use secret redeemed over the initiating user's authenticated RPC session
- * (`AuthenticatedApi.completeConnectHandoff`, or confirmed via `PublicApi.confirmLogin` for
- * sign-in); the staged grant is activated only then. `targetOrigin` is the Workshop's origin. The
+ * (`AuthenticatedApi.completeConnectHandoff`; for sign-in, which has no session yet,
+ * `PublicApi.redeemLogin`); the staged grant is activated only then. `targetOrigin` is the Workshop's origin. The
  * completion page navigates the popup to `<targetOrigin>/connect/handoff#<ticket>`, and that
  * Workshop page redeems the ticket over the popup's own session together with a per-flow nonce that
  * only this popup holds (the Workshop wrote it into the popup's sessionStorage before navigating

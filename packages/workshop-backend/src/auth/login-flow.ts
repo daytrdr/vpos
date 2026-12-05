@@ -7,22 +7,26 @@
 //
 //   1. PublicApi.startGatekeeperLogin(vendorId) creates a PendingLogin DO (named by the hash of a
 //      fresh nonce), hands the gatekeeper a LoginConnectCallbackImpl, and returns {url, nonce,
-//      attempt}, where `attempt` is an RpcStub wrapping the DO (so the client awaits via a
-//      capability, never a guessable id).
-//   2. The browser opens `url` as a disowned popup, after writing the flow's nonce into the popup's
-//      own sessionStorage.
+//      attempt}, where `attempt` is an RpcStub wrapping the DO (so a client that waits for the
+//      result does so via a capability, never a guessable id).
+//   2. The browser records the flow's nonce in its tab's sessionStorage and navigates the tab to
+//      `url`. (A native app opens `url` in the system browser and keeps the nonce in-app.)
 //   3. When the gatekeeper finishes, it calls LoginConnectCallbackImpl.complete(user). We read the
 //      verified email, resolve/create the email-keyed user DO, mint a session, and deliver the token
 //      to the PendingLogin DO under the hash of a fresh handoff ticket, which complete() returns; the
-//      gatekeeper's final page navigates the popup to the Workshop's /connect/handoff page with the
+//      gatekeeper's final page navigates the tab to the Workshop's /connect/handoff page with the
 //      ticket in the URL fragment (see connect-handoff.ts).
-//   4. That page calls PublicApi.confirmLogin(ticket, nonce), which finds the DO by the nonce's hash
-//      and marks the delivered result confirmed. The login tab polls `attempt.receive()`, which
-//      releases the token once the result is confirmed.
+//   4. That page calls PublicApi.redeemLogin(ticket, nonce), which finds the DO by the nonce's hash
+//      and releases the token if the ticket is the one it was delivered under. `attempt` did not
+//      survive the tab's navigation and is not used. (A native app, which never left its page,
+//      calls confirmLogin(ticket, nonce) with the ticket the system browser returned, and polls
+//      `attempt.receive()`, which releases the token once the result is confirmed.)
 //
 // The sign-in URL is a bearer capability, so step 4 is what binds the session to the browser that
-// started the attempt: whoever holds `attempt` without a popup holding the nonce — an attacker who
-// phished a victim into finishing the flow — gets nothing, and the unreceived token expires.
+// started the attempt: the token is released only against the ticket and the nonce together, and
+// an attacker who phished a victim into finishing the flow holds the nonce (and `attempt`) but
+// never the ticket, which went to the victim's browser, where there is no nonce to present it
+// with. The unreceived token expires.
 //
 // Sign-in only requests minimal scopes and the gatekeeper grant is transient (it self-destructs
 // shortly after we read the email) — so login does NOT create a persistent connected account.
@@ -74,7 +78,10 @@ type AccountLink = { userId: string; accountId: number };
 
 const RESULT_KEY = "result";
 const LINK_KEY = "link";
-/** What confirmLogin() and LoginAttempt.receive() throw for an attempt that cannot complete. */
+/**
+ * What confirmLogin(), redeemLogin() and LoginAttempt.receive() throw for an attempt that cannot
+ * complete.
+ */
 export const EXPIRED_MESSAGE = "This sign-in attempt has expired. Please try again.";
 
 /**
@@ -83,9 +90,10 @@ export const EXPIRED_MESSAGE = "This sign-in attempt has expired. Please try aga
  * between the calls: begin() marks the attempt as started (for LOGIN_PENDING_LIFETIME_MS), so that
  * receive() answers null while the user is still at the provider rather than mistaking the wait for
  * an expired attempt; deliver()/fail() replace the marker with the result, which lives for
- * PENDING_HANDOFF_LIFETIME_MS at most; confirm() marks a delivered token as confirmed by the popup
- * holding its ticket, and receive() releases it only then. An alarm wipes whatever is left
- * unreceived. An account link (`link`) is kept for as long as the account exists.
+ * PENDING_HANDOFF_LIFETIME_MS at most; redeem() releases a delivered token to the holder of its
+ * ticket, or else confirm() marks it as confirmed by that holder and receive() releases it only
+ * then. An alarm wipes whatever is left unreceived. An account link (`link`) is kept for as long as
+ * the account exists.
  */
 export class PendingLogin extends DurableObject<Cloudflare.Env> {
   /** Called by PublicApi.startGatekeeperLogin before the gatekeeper flow starts. */
@@ -99,8 +107,8 @@ export class PendingLogin extends DurableObject<Cloudflare.Env> {
   }
 
   /**
-   * Called by LoginConnectCallbackImpl when the sign-in cannot complete; confirm() and receive()
-   * report `reason`.
+   * Called by LoginConnectCallbackImpl when the sign-in cannot complete; confirm(), redeem() and
+   * receive() report `reason`.
    */
   async fail(reason: string): Promise<void> {
     await this.#store({ error: reason });
@@ -127,17 +135,34 @@ export class PendingLogin extends DurableObject<Cloudflare.Env> {
 
   /**
    * Called by PublicApiImpl.confirmLogin from the popup: marks the delivered token as confirmed by
-   * the holder of the matching ticket, so receive() releases it. A wrong or malformed ticket, or one
-   * arriving before delivery (a ticket cannot precede the delivery that minted it, so this is a
-   * guess), throws EXPIRED_MESSAGE without touching the result: it must not consume what the right
-   * ticket is about to confirm. The ticket is hashed before the read, so the read, check and rewrite
-   * happen in one step under the input gate.
+   * the holder of the matching ticket, so receive() releases it.
    */
   async confirm(ticket: string): Promise<void> {
+    const result = await this.#delivered(ticket);
+    this.ctx.storage.kv.put<PendingResult>(RESULT_KEY, { ...result, confirmed: true });
+  }
+
+  /**
+   * Called by PublicApiImpl.redeemLogin from a sign-in that ran in the tab that started it:
+   * releases the delivered token to the holder of the matching ticket, in the one step that tab
+   * has. Single use, like receive().
+   */
+  async redeem(ticket: string): Promise<string> {
+    const { token } = await this.#delivered(ticket);
+    await this.#clear();
+    return token;
+  }
+
+  // The delivered result `ticket` matches. A wrong or malformed ticket, or one arriving before
+  // delivery (a ticket cannot precede the delivery that minted it, so this is a guess), throws
+  // EXPIRED_MESSAGE without touching the result: it must not consume what the right ticket is
+  // about to claim. The ticket is hashed before the read, so the read, the check and the caller's
+  // write happen in one step under the input gate.
+  async #delivered(ticket: string): Promise<Extract<PendingResult, { token: string }>> {
     const hash = await hashPresentedSecret(ticket);
     const result = await this.#result();
     if ("pending" in result || hash !== result.ticketHash) throw new Error(EXPIRED_MESSAGE);
-    this.ctx.storage.kv.put<PendingResult>(RESULT_KEY, { ...result, confirmed: true });
+    return result;
   }
 
   /**
@@ -189,7 +214,7 @@ export class LoginConnectCallbackImpl
 
   /**
    * Mints the session and parks it in the PendingLogin DO under a fresh ticket's hash; returns the
-   * handoff whose ticket the popup's page must present to confirmLogin().
+   * handoff whose ticket the handoff page must present to redeemLogin() or confirmLogin().
    */
   async complete(account: Fetcher<GatekeeperUser>, expiresAt?: Date): Promise<ConnectHandoff> {
     const targetOrigin = handoffTargetOrigin(this.env);

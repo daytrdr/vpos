@@ -36,13 +36,14 @@ export const SERVICE_SALT = new Uint8Array([
 /**
  * How a connect, reconnect, ensure-resources or sign-in flow starts, as returned by
  * `AuthenticatedApi.connectAccount()` and its siblings. `url` is the gatekeeper's flow URL, which
- * the Workshop opens as a disowned popup. `nonce` is a 64-lowercase-hex secret minted for this
- * flow, which the Workshop writes into that popup's own sessionStorage before navigating it and
- * nowhere else: sessionStorage is per top-level browsing context and per origin, so it survives the
- * trip through the gatekeeper and the provider and is readable again once the popup is back on the
- * Workshop's origin. When the flow finishes, the popup lands on the Workshop's /connect/handoff
- * page, which presents the ticket from its URL fragment together with the nonce
- * (`AuthenticatedApi.completeConnectHandoff()` / `PublicApi.confirmLogin()`). A handoff page opened
+ * the Workshop opens as a disowned popup, or, for a sign-in, navigates its own tab to. `nonce` is a
+ * 64-lowercase-hex secret minted for this flow, which the Workshop writes into the sessionStorage
+ * of the browsing context that runs the flow (that popup's, before navigating it, or the sign-in
+ * tab's own) and nowhere else: sessionStorage is per top-level browsing context and per origin, so
+ * it survives the trip through the gatekeeper and the provider and is readable again once that
+ * context is back on the Workshop's origin. When the flow finishes, it lands on the Workshop's
+ * /connect/handoff page, which presents the ticket from its URL fragment together with the nonce
+ * (`AuthenticatedApi.completeConnectHandoff()` / `PublicApi.redeemLogin()`). A handoff page opened
  * any other way holds no nonce and redeems nothing. The nonce is single-use and dies with the flow:
  * a connect's after CONNECT_FLOW_LIFETIME_MS (30 minutes, server-side), a sign-in's with its
  * `PendingLogin` attempt.
@@ -50,17 +51,20 @@ export const SERVICE_SALT = new Uint8Array([
 export type ConnectFlowStart = { url: string; nonce: string };
 
 /**
- * A pending gatekeeper sign-in attempt, returned by `PublicApi.startGatekeeperLogin()`. Holding this
- * stub is the capability to receive the resulting session token; dispose it to abandon the attempt.
+ * A pending gatekeeper sign-in attempt, returned by `PublicApi.startGatekeeperLogin()`, for a client
+ * that stays on its page while the flow runs elsewhere (a native app, whose flow runs in the system
+ * browser). Holding this stub is the capability to receive the resulting session token; dispose it
+ * to abandon the attempt, or when the sign-in runs in the client's own tab and ends in
+ * `PublicApi.redeemLogin()`.
  */
 export interface LoginAttempt extends RpcTarget {
   /**
    * The session token (same format as `login()`; store it and pass it to `authenticate()`) once the
-   * sign-in popup has confirmed the attempt's ticket via `PublicApi.confirmLogin()`; null until
-   * then, so the caller polls. Throws with a user-facing message once the attempt has expired, the
-   * gatekeeper reported a failure, or the token was already received. Holding this stub alone never
-   * yields a token: the sign-in URL is a bearer capability, and only the popup this browser opened
-   * holds the nonce that confirms it.
+   * attempt's ticket has been confirmed via `PublicApi.confirmLogin()`; null until then, so the
+   * caller polls. Throws with a user-facing message once the attempt has expired, the gatekeeper
+   * reported a failure, or the token was already received. Holding this stub alone never yields a
+   * token: the sign-in URL is a bearer capability, and only the client that started the flow holds
+   * the nonce that confirms it.
    */
   receive(): Promise<string | null>;
 }
@@ -78,25 +82,38 @@ export interface PublicApi extends RpcTarget {
 
   /**
    * Begin a sign-in via an authentication gatekeeper (e.g. "google", "github", "cloudflare").
-   * Returns the `url` the client opens as a disowned popup, the `nonce` it writes into that popup's
-   * sessionStorage before navigating it (see `ConnectFlowStart`), and an `attempt` stub the client
-   * polls with `receive()` for the session token. When the flow finishes, the popup lands on the
-   * Workshop's own /connect/handoff page, which calls `confirmLogin(ticket, nonce)`. The vendor must
-   * be auth-capable and allowlisted (see ServerConfig.authVendors); throws otherwise.
+   * Returns the `url` the client navigates its tab to, the `nonce` it writes into that tab's
+   * sessionStorage first (see `ConnectFlowStart`), and an `attempt` stub. When the flow finishes,
+   * the tab lands on the Workshop's own /connect/handoff page, which calls
+   * `redeemLogin(ticket, nonce)` for the session token. The vendor must be auth-capable and
+   * allowlisted (see ServerConfig.authVendors); throws otherwise.
    *
-   * Dispose `attempt` to abandon the sign-in (e.g. the user closed the popup). Nothing is cancelled
-   * server-side: the browser just stops polling, and an unreceived token expires on its own.
+   * `attempt` is for a client whose flow runs outside its page (see `LoginAttempt`): it calls
+   * `confirmLogin(ticket, nonce)` when the ticket is returned to it and polls `attempt.receive()`
+   * for the token. Dispose `attempt` to abandon the sign-in, or when it is not used. Nothing is
+   * cancelled server-side: an unreceived token expires on its own.
    */
   startGatekeeperLogin(vendorId: string): Promise<{ url: string; nonce: string; attempt: RpcStub<LoginAttempt> }>;
 
   /**
-   * Confirm a finished sign-in flow. Called by the /connect/handoff page in the sign-in popup, which
+   * Finish a sign-in that ran in the tab that started it. Called by the /connect/handoff page, which
    * has no session: `ticket` is the handoff ticket from the page's URL fragment and `nonce` the one
-   * `startGatekeeperLogin()` returned for the same flow, read from the popup's own sessionStorage.
-   * Marks the attempt's delivered result as confirmed, so that `LoginAttempt.receive()` releases the
-   * token to whoever holds the attempt stub; the popup itself never sees a token. Throws with a
-   * user-facing message when the attempt is unknown, expired, or failed, or the ticket is not the
-   * attempt's.
+   * `startGatekeeperLogin()` returned for the same flow, read from the tab's own sessionStorage.
+   * Returns the session token (same format as `login()`; store it and pass it to `authenticate()`),
+   * once: a repeat is refused. Throws with a user-facing message when the attempt is unknown,
+   * expired, or failed, or the ticket is not the attempt's. Neither secret alone yields anything:
+   * the sign-in URL is a bearer capability, and whoever is talked into finishing someone else's flow
+   * gets its ticket in a browser that holds no nonce for it.
+   */
+  redeemLogin(ticket: string, nonce: string): Promise<string>;
+
+  /**
+   * Confirm a finished sign-in flow that ran outside the client's page (a native app's, in the
+   * system browser). `ticket` is the handoff ticket returned to the client and `nonce` the one
+   * `startGatekeeperLogin()` returned for the same flow, which never left the client. Marks the
+   * attempt's delivered result as confirmed, so that `LoginAttempt.receive()` releases the token to
+   * whoever holds the attempt stub. Throws with a user-facing message when the attempt is unknown,
+   * expired, or failed, or the ticket is not the attempt's.
    */
   confirmLogin(ticket: string, nonce: string): Promise<void>;
 

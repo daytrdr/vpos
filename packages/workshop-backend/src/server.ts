@@ -761,8 +761,8 @@ async function serveBlueprintScreenshot(env: Env, blueprintId: string): Promise<
 
 // Returned by startGatekeeperLogin(). Wraps the PendingLogin DO so the client redeems the login
 // result through a capability (this stub) rather than a guessable id — no login id is ever exposed
-// to the client. The stub alone is not enough: receive() yields the token only once the popup has
-// confirmed the attempt's ticket with the nonce (PublicApi.confirmLogin).
+// to the client. The stub alone is not enough: receive() yields the token only once the attempt's
+// ticket has been confirmed with the nonce (PublicApi.confirmLogin).
 @validateRpc()
 class LoginAttemptImpl extends RpcTarget implements LoginAttempt {
   constructor(private pending: DurableObjectStub<PendingLogin>) {
@@ -817,9 +817,9 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     if (!desc.providesAuth) throw new Error(`"${vendorId}" does not provide authentication.`);
 
     // The PendingLogin DO is the rendezvous between this request, the (separate) OAuth-callback
-    // invocation, and the popup's confirmLogin(). Its name is the hash of a secret only the popup
-    // will hold, so confirmLogin can address it while the client side holds no id at all; the client
-    // redeems through the `attempt` capability.
+    // invocation, and the client's redeemLogin() or confirmLogin(). Its name is the hash of a secret
+    // only the client that started the flow will hold, so those calls can address it while the
+    // client side holds no id at all.
     const { secret, hash } = await newSecretToken();
     const pendingId = this.ctx.exports.PendingLogin.idFromName(hash);
     const pending = this.ctx.exports.PendingLogin.get(pendingId);
@@ -841,13 +841,20 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     return { url, nonce: secret.toHex(), attempt: new LoginAttemptImpl(pending) };
   }
 
-  async confirmLogin(ticket: string, nonce: string): Promise<void> {
-    // A nonce naming a DO that never began finds no result there and is refused as expired; reading
-    // an empty DO creates nothing. The ticket is checked by confirm() itself.
+  // The attempt a flow's nonce names. A nonce naming a DO that never began finds no result there
+  // and is refused as expired; reading an empty DO creates nothing. The ticket is checked by the DO.
+  async #pendingLogin(nonce: string): Promise<DurableObjectStub<PendingLogin>> {
     const nonceHash = await hashPresentedSecret(nonce);
     if (nonceHash === undefined) throw new Error(EXPIRED_MESSAGE);
-    const id = this.ctx.exports.PendingLogin.idFromName(nonceHash);
-    await this.ctx.exports.PendingLogin.get(id).confirm(ticket);
+    return this.ctx.exports.PendingLogin.get(this.ctx.exports.PendingLogin.idFromName(nonceHash));
+  }
+
+  async confirmLogin(ticket: string, nonce: string): Promise<void> {
+    await (await this.#pendingLogin(nonce)).confirm(ticket);
+  }
+
+  async redeemLogin(ticket: string, nonce: string): Promise<string> {
+    return await (await this.#pendingLogin(nonce)).redeem(ticket);
   }
 
   // When the first of the sessions authenticated on this connection ends, and the timer for it.
