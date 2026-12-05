@@ -96,9 +96,9 @@ describe('AdminUsersPanel', () => {
   let container: HTMLDivElement
   let root: Root
 
-  const render = async (admin = fakeAdmin()) => {
+  const render = async (admin = fakeAdmin(), selfId?: string) => {
     await act(async () => {
-      root.render(<AdminUsersPanel admin={admin as unknown as RpcStub<AdminApi>} />)
+      root.render(<AdminUsersPanel admin={admin as unknown as RpcStub<AdminApi>} selfId={selfId} />)
     })
     return admin
   }
@@ -311,6 +311,41 @@ describe('AdminUsersPanel', () => {
       expect(addToast).toHaveBeenCalledExactlyOnceWith({ title: 'Ada is signed out everywhere', variant: 'success' })
       expect(dialog()).toBeNull()
       expect(statusOf('Ada')).toBe('')
+    })
+
+    it('counts the connection closing as done when an admin signs themselves out, and only then', async () => {
+      const admin = fakeAdmin()
+      admin.signOutUser.mockRejectedValue(new Error('Peer closed WebSocket'))
+      await render(admin, GRACE.id)
+
+      await click(button('Sign out everywhere: Grace'))
+      await type(reasonField(), 'Lost laptop')
+      await click(confirmButton('Sign out everywhere'))
+      expect(addToast).toHaveBeenCalledExactlyOnceWith({ title: 'Grace is signed out everywhere', variant: 'success' })
+      expect(dialog()).toBeNull()
+
+      // For anyone else a lost connection leaves the outcome unknown, and the dialog says so.
+      addToast.mockReset()
+      await click(button('Sign out everywhere: Ada'))
+      await type(reasonField(), 'Lost laptop')
+      await click(confirmButton('Sign out everywhere'))
+      expect(addToast).not.toHaveBeenCalled()
+      expect(dialog()).not.toBeNull()
+    })
+
+    it('says nothing of a Load more that fails after the panel is gone', async () => {
+      const admin = fakeAdmin()
+      const next = deferred<AdminUserPage>()
+      admin.listUsers
+        .mockResolvedValueOnce(testPage([ADA], 'cursor-1'))
+        .mockReturnValueOnce(next.promise as ReturnType<AdminApi['listUsers']>)
+      await render(admin)
+      await click(button('Load more'))
+
+      await act(async () => root.render(null))
+      await act(async () => next.reject(new Error('gone')))
+
+      expect(addToast).not.toHaveBeenCalled()
     })
 
     it('starts again from an empty reason when opened again after Cancel', async () => {

@@ -43,7 +43,7 @@ const BANNER_SWATCH: Record<BannerColor, string> = {
 }
 
 export default function AdminPage() {
-  const { authenticatedApi, isAdmin } = useAuthenticatedApi()
+  const { authenticatedApi, currentUser, isAdmin } = useAuthenticatedApi()
   const toasts = useKumoToastManager()
   useDocumentTitle('Admin')
 
@@ -524,7 +524,7 @@ export default function AdminPage() {
       )}
 
       {/* Users: sign out everywhere, block and unblock */}
-      {activeTab === 'users' && <AdminUsersPanel admin={admin.api} />}
+      {activeTab === 'users' && <AdminUsersPanel admin={admin.api} selfId={currentUser?.id} />}
 
       {/* Admin audit log, inspection access and retention */}
       {activeTab === 'audit' && auditSettings !== null && (

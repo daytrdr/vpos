@@ -4,7 +4,7 @@ import { ArrowsClockwise, MagnifyingGlass, SignOut } from '@phosphor-icons/react
 import type { RpcStub } from 'capnweb'
 import type { AdminApi, AdminUserRecord } from '@gadgets/workshop-shared/api'
 import { formatFullTimestamp } from '../../utils/formatTimestamp'
-import { logRpcFailure, rpcFailureDescription } from '../../rpcErrors'
+import { classifyRpcError, logRpcFailure, rpcFailureDescription } from '../../rpcErrors'
 import { UserActionDialog, userName, type UserAction, type UserActionTarget } from './UserActionDialog'
 
 const CARD = 'bg-kumo-elevated border border-kumo-line rounded-xl p-6'
@@ -91,9 +91,9 @@ const UserRow = ({ user, onAction }: { user: AdminUserRecord; onAction: (action:
 /**
  * The admin Users tab: the deployment's users, searched by id or name and a page at a time, each
  * of whom an admin can sign out everywhere, block or unblock, giving a reason the admin audit log
- * records.
+ * records. `selfId` is the id of the admin looking, once known.
  */
-export const AdminUsersPanel = ({ admin }: { admin: RpcStub<AdminApi> }) => {
+export const AdminUsersPanel = ({ admin, selfId }: { admin: RpcStub<AdminApi>; selfId?: string }) => {
   const toasts = useKumoToastManager()
   const heading = useId()
   const [draft, setDraft] = useState('')
@@ -137,12 +137,16 @@ export const AdminUsersPanel = ({ admin }: { admin: RpcStub<AdminApi> }) => {
   // drops the focus of a control that is disabled or removed. So once the load settles, focus goes
   // back to Load more, or to the first user it added, unless it has gone elsewhere since.
   // Each Load more belongs to the request it was asked under: one that a search or reload has
-  // replaced neither moves focus, reports its failure, nor ends the loading of a later one.
+  // replaced neither moves focus, reports its failure, nor ends the loading of a later one. Nor
+  // does one report a failure once the panel is gone or has been given another API.
   const table = useRef<HTMLDivElement>(null)
   const moreButton = useRef<HTMLButtonElement>(null)
   const firstAdded = useRef<{ request: string; index: number } | null>(null)
-  const latestRequest = useRef(request)
-  useEffect(() => { latestRequest.current = request }, [request])
+  const live = useRef<{ admin: RpcStub<AdminApi>; request: string } | null>(null)
+  useEffect(() => {
+    live.current = { admin, request }
+    return () => { live.current = null }
+  }, [admin, request])
   useEffect(() => {
     if (loadingMore || firstAdded.current === null) return
     const added = firstAdded.current
@@ -171,7 +175,7 @@ export const AdminUsersPanel = ({ admin }: { admin: RpcStub<AdminApi> }) => {
         : shown)
     } catch (err) {
       logRpcFailure('Failed to load more users:', err)
-      if (latestRequest.current === request) {
+      if (live.current?.admin === admin && live.current.request === request) {
         toasts.add({ title: 'Couldn’t load more users', description: rpcFailureDescription(err), variant: 'error' })
       }
     } finally {
@@ -181,7 +185,12 @@ export const AdminUsersPanel = ({ admin }: { admin: RpcStub<AdminApi> }) => {
 
   const takeAction = async ({ action, user }: UserActionTarget, reason: string) => {
     if (action === 'signOut') {
-      await admin.signOutUser(user.id, reason)
+      try {
+        await admin.signOutUser(user.id, reason)
+      } catch (err) {
+        // Signing yourself out closes the connection the call was made on before it can answer.
+        if (user.id !== selfId || classifyRpcError(err) !== 'connection') throw err
+      }
       return
     }
     const blocked = action === 'block'
