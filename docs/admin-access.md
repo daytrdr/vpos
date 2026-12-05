@@ -414,9 +414,10 @@ agreeing on whichever came last. Each call takes these steps in order:
 
 The account is the authority and the directory a copy of what it has stored, sent as the profile
 is, under the account's revision (`#syncDirectory()`), so the list never shows a block the account
-does not hold. If the directory cannot be told, the call fails although the account has changed,
-and the list catches up when the call is repeated, when the blocked user next tries to sign in, or
-at an unblocked user's next session.
+does not hold. If the directory cannot be told, or does not confirm that it recorded the block (one
+from before this feature does not), the call fails although the account has changed, and the list
+catches up when the call is repeated, when the blocked user next tries to sign in, or at an
+unblocked user's next session.
 
 A blocked account can enroll no device either, over any connection it still has: starting an
 enrollment is refused, and one already staged is not handed over.
