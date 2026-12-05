@@ -136,13 +136,19 @@ export const AdminUsersPanel = ({ admin }: { admin: RpcStub<AdminApi> }) => {
   // Load more is disabled while it loads, and is gone once the last page is in, and a browser
   // drops the focus of a control that is disabled or removed. So once the load settles, focus goes
   // back to Load more, or to the first user it added, unless it has gone elsewhere since.
+  // Each Load more belongs to the request it was asked under: one that a search or reload has
+  // replaced neither moves focus, reports its failure, nor ends the loading of a later one.
   const table = useRef<HTMLDivElement>(null)
   const moreButton = useRef<HTMLButtonElement>(null)
-  const firstAdded = useRef<number | null>(null)
+  const firstAdded = useRef<{ request: string; index: number } | null>(null)
+  const latestRequest = useRef(request)
+  useEffect(() => { latestRequest.current = request }, [request])
   useEffect(() => {
     if (loadingMore || firstAdded.current === null) return
-    const index = firstAdded.current
+    const added = firstAdded.current
     firstAdded.current = null
+    if (added.request !== request) return
+    const { index } = added
     const focused = document.activeElement
     if (focused !== document.body && !(focused instanceof HTMLButtonElement && focused.disabled)) return
     const more = moreButton.current
@@ -150,12 +156,12 @@ export const AdminUsersPanel = ({ admin }: { admin: RpcStub<AdminApi> }) => {
       ? more
       : table.current?.querySelectorAll('tbody tr')[index]?.querySelector('button')
     next?.focus()
-  }, [loadingMore])
+  }, [loadingMore, request])
 
   const loadMore = async () => {
     if (listed === null || listed.nextCursor === undefined || busy || loadingMore) return
     const cursor = listed.nextCursor
-    firstAdded.current = listed.users.length
+    firstAdded.current = { request, index: listed.users.length }
     setLoadingMoreFor(request)
     try {
       const page = await admin.listUsers({ ...queryOf(text), cursor })
@@ -165,9 +171,11 @@ export const AdminUsersPanel = ({ admin }: { admin: RpcStub<AdminApi> }) => {
         : shown)
     } catch (err) {
       logRpcFailure('Failed to load more users:', err)
-      toasts.add({ title: 'Couldn’t load more users', description: rpcFailureDescription(err), variant: 'error' })
+      if (latestRequest.current === request) {
+        toasts.add({ title: 'Couldn’t load more users', description: rpcFailureDescription(err), variant: 'error' })
+      }
     } finally {
-      setLoadingMoreFor(null)
+      setLoadingMoreFor((loading) => loading === request ? null : loading)
     }
   }
 

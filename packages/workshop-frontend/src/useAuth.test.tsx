@@ -307,6 +307,21 @@ describe('useAuth error reporting identity', () => {
     expect(state().isAuthenticated).toBe(true)
   })
 
+  it('says an Access account is blocked rather than showing the signed-in shell', async () => {
+    vi.stubEnv('VITE_CF_ACCESS_MODE', 'true')
+    vi.resetModules()
+    const { useAuth: cfAccessUseAuth } = await import('./useAuth')
+    const { api, refuse } = deferredPublicApi()
+    const { state } = await mount(api, cfAccessUseAuth)
+    expect(state().isAuthenticated).toBe(true)
+
+    await act(async () => refuse(0, createAuthError(AUTH_ERROR_CODES.accountBlocked)))
+
+    expect(state().isAuthenticated).toBe(false)
+    expect(state().error).toBe('This account has been blocked by an administrator.')
+    expect(setReportedUserId).not.toHaveBeenCalled()
+  })
+
   it('disconnects native push enrollment and ends the native session on CFOS logout', async () => {
     const sessionEnded = vi.fn<() => void>()
     vi.stubGlobal('cloudflareOSNative', {

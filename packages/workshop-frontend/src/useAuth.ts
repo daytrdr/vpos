@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef } from 'react'
 import { RpcStub } from 'capnweb'
-import { PublicApi, AuthenticatedApi } from '@gadgets/workshop-shared/api'
+import {
+  AUTH_ERROR_CODES, AUTH_ERROR_MESSAGES, getAuthErrorCode, PublicApi, AuthenticatedApi,
+} from '@gadgets/workshop-shared/api'
 import { setReportedUserId } from './errorReporting'
 import { classifyRpcError } from './rpcErrors'
 import { nativeApp } from './features/native-app/nativeApp'
@@ -56,6 +58,9 @@ export function useAuth(publicApi: RpcStub<PublicApi>) {
    * sign-in cures that. Another tab may already have made one and stored its token, which this
    * then takes up; otherwise it signs out, which puts the login page back. Access mode is left
    * alone: there the browser holds no session of its own to forget.
+   *
+   * A blocked account is the exception, in either mode. Signing in again cures nothing, and under
+   * Access nothing else would say so, so the refusal replaces the signed-in shell.
    */
   useEffect(() => {
     const authenticatedApi = authState.authenticatedApi
@@ -67,7 +72,20 @@ export function useAuth(publicApi: RpcStub<PublicApi>) {
       // Only a real user account names a person: for a gadget author `id` is its owner's id.
       if (!cancelled && info.type === 'user') setReportedUserId(info.id)
     }).catch((error) => {
-      if (cancelled || CF_ACCESS_MODE || classifyRpcError(error) !== 'auth') return
+      if (cancelled) return
+      if (getAuthErrorCode(error) === AUTH_ERROR_CODES.accountBlocked) {
+        setAuthState(prev => {
+          prev.authenticatedApi?.[Symbol.dispose]()
+          return {
+            token: null,
+            authenticatedApi: null,
+            isLoading: false,
+            error: AUTH_ERROR_MESSAGES[AUTH_ERROR_CODES.accountBlocked],
+          }
+        })
+        return
+      }
+      if (CF_ACCESS_MODE || classifyRpcError(error) !== 'auth') return
       // The stored token is every tab's: signing out forgets it, so not while it is a newer one.
       const stored = localStorage.getItem('authToken')
       if (stored && stored !== authState.token) authenticateWithToken(stored)

@@ -232,6 +232,32 @@ describe('AdminUsersPanel', () => {
       expect(rows().map((row) => row.querySelector('td')?.firstElementChild?.textContent)).toEqual(['Linus'])
     })
 
+    it('keeps a later Load more loading, and quiet, when one a search replaced fails', async () => {
+      const admin = fakeAdmin()
+      const replaced = deferred<AdminUserPage>()
+      const later = deferred<AdminUserPage>()
+      admin.listUsers
+        .mockResolvedValueOnce(testPage([ADA], 'cursor-1'))
+        .mockReturnValueOnce(replaced.promise as ReturnType<AdminApi['listUsers']>)
+        .mockResolvedValueOnce(testPage([LINUS], 'cursor-2'))
+        .mockReturnValueOnce(later.promise as ReturnType<AdminApi['listUsers']>)
+      await render(admin)
+
+      await click(button('Load more'))
+      await searchFor('linus')
+      await click(button('Load more'))
+      await act(async () => replaced.reject(new Error('gone')))
+
+      // The search's own next page is still on its way: no second one can be asked for.
+      expect(addToast).not.toHaveBeenCalled()
+      expect(button('Load more').disabled).toBe(true)
+      expect(admin.listUsers).toHaveBeenCalledTimes(4)
+
+      await act(async () => later.resolve(testPage([GRACE])))
+      expect(rows().map((row) => row.querySelector('td')?.firstElementChild?.textContent))
+        .toEqual(['Linus', 'Grace'])
+    })
+
     it('offers Retry after a failed load, which recovers', async () => {
       const admin = fakeAdmin()
       admin.listUsers.mockRejectedValueOnce(new Error('directory down'))
