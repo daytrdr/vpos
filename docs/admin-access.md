@@ -405,13 +405,18 @@ the calls arrive, so a block and an unblock sent together leave the account and 
 agreeing on whichever came last. Each call takes these steps in order:
 
 1. It appends the call's record to the deployment-wide log. A call whose record cannot be written
-   changes nothing.
-2. For a block or an unblock, it tells the directory, which marks the account in `listUsers()`. If
-   that fails, the call fails with the account as it was, and the record stands for the attempt:
-   a record says an admin asked, and the call's own answer says whether it took effect.
-3. It stores the block and, unless it unblocks, deletes every session and drops every device
-   enrollment under way.
-4. It tells every open connection to close, and returns once each has answered.
+   changes nothing. A record says an admin asked; the call's own answer says whether it took
+   effect.
+2. It changes the account in one step: it stores the block and, unless it unblocks, deletes every
+   session and drops every device enrollment under way.
+3. It tells every open connection to close, and waits for each to answer.
+4. For a block or an unblock, it tells the directory, which marks the account in `listUsers()`.
+
+The account is the authority and the directory a copy of what it has stored, sent as the profile
+is, under the account's revision (`#syncDirectory()`), so the list never shows a block the account
+does not hold. If the directory cannot be told, the call fails although the account has changed,
+and the list catches up when the call is repeated, when the blocked user next tries to sign in, or
+at an unblocked user's next session.
 
 A blocked account can enroll no device either, over any connection it still has: starting an
 enrollment is refused, and one already staged is not handed over.
@@ -419,13 +424,19 @@ enrollment is refused, and one already staged is not handed over.
 Open connections are closed through a callback. After a sign-in authenticates, the Workshop
 registers one with the account's object (`UserDurableObject.trackConnection()`), which checks the
 session or the block once more, so a connection whose session ended in between is refused rather
-than left open. The Workshop releases the registration when the connection closes, and the object
-keeps the callbacks in memory only. Two kinds of request are therefore not cut off at once:
+than left open. One registration serves every sign-in to that account on the connection, and the
+Workshop releases it when the connection closes. The object keeps the callbacks in memory only, so
+a restart of the object loses them. The runtime then tells the Workshop that its callback was
+dropped, and the Workshop registers the connection again with the restarted object, which checks
+the session and the block as before: a connection whose session an admin ended meanwhile, or
+whose account is blocked, is closed, and any other carries on, as a connection is meant to across
+such a restart.
 
-- A connection the object no longer reaches, because the object restarted since that connection
-  authenticated. It ends when it next reconnects, and its session is already gone.
-- An HTTP batch request already running, which is one request rather than a connection, and
-  finishes. The next one is refused.
+An HTTP batch request already running is one request rather than a connection, and finishes. The
+next one is refused.
+
+An admin who signs themselves out closes the connection their own call was made on before it can
+answer; the Users tab counts that as done.
 
 ## Access levels and their bounds
 
@@ -739,8 +750,13 @@ Unit suites, in `packages/workshop-backend/__tests__/`:
 - `admin-user-control.test.ts`: `UserDurableObject.controlForAdmin()` on a real account: what a
   sign-out ends and closes, with connections registered over RPC and one released since left
   alone; what a blocked account is refused and how, device enrollment included; what is recorded
-  and listed; overlapping calls applied in order; a record that cannot be written changing nothing;
+  and listed; a block or unblock that never reached the directory reaching it when the account is
+  next tried; overlapping calls applied in order; a record that cannot be written changing nothing;
   and that an id naming no account changes and records nothing.
+- `connection-registration.test.ts`: through the `/api` route, a sign-out closing the user's
+  connection and nobody else's, one registration per account however often a connection signs in,
+  a connection registering again when its account's object restarts and closed if the account was
+  blocked meanwhile, and a refused sign-in closing nothing.
 - `cli-admins-only.test.ts`: the `via` a session's User-Agent gives its records.
 - `admin-view.test.ts`: `adminViewCall()`, the call discipline both views share: the order of its
   checks, its read of the setting, the read and the record before the answer; each call recorded
