@@ -176,8 +176,9 @@ export default function OAuthButtons({ rpcStub, vendors, siteName, onSuccess }: 
           loading={pending === vendor.vendorId}
           disabled={pending !== null}
           // A site's name can be long, and so the label too: it wraps and the button grows with
-          // it, rather than running past the edge of a narrow screen.
-          className="h-auto min-h-9 w-full justify-center py-1.5"
+          // it, rather than running past the edge of a narrow screen. The loading spinner beside
+          // it keeps its size.
+          className="h-auto min-h-9 w-full justify-center py-1.5 [&>svg]:shrink-0"
         >
           {!sole && vendor.logo && (
             <img
