@@ -1,6 +1,6 @@
 import { RpcStub } from "capnweb";
 import type { ChatReadState, ChatTimelineHead, UnreadStateScope, UnreadStateSubscriber, UserUnreadState, UnreadThread, UserUnreadSummary, WorkspaceUnreadSummary } from "@gadgets/workshop-shared/api";
-import { ADMIN_ACCESS_ERROR_CODES, createAdminAccessError, type AdminUserView, type AgentHarness } from "@gadgets/workshop-shared/api";
+import { ADMIN_ACCESS_ERROR_CODES, createAdminAccessError, type AdminUserAccessRecord, type AdminUserView, type AgentHarness } from "@gadgets/workshop-shared/api";
 import { WorkspaceMetadataWithTimestamps, AiChatAuthorInfo, AiModelConfig, RedactedAiModelConfig, ModelKind, modelKind, CollaboratorRole, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, BlueprintMetadata, BlueprintLibrarySummary, BlueprintSource, BlueprintUserSummary, BLUEPRINT_SCREENSHOT_R2_PREFIX, GatekeeperVendorInfo, OutputSummary, ListOutputsResult, AUTH_ERROR_CODES, createAuthError, ConnectFlowStart, validateCommitEmail, NotificationSubscriber, NotificationMute, UserNotification, type DeviceSessionHandoffStart, type WebPushSubscription } from '@gadgets/workshop-shared/api';
 import { ActionDescription, Gatekeeper, GatekeeperUser, GatekeeperUserVerifier, GatekeeperVendor, AccountDescription, VendorDescription, GatekeeperConnectCallback, ConnectHandoff, SupportedResource, ResourceConfiguratorFrame, AppUiContext, GatekeeperUiFrame, GatekeeperUserSelection, GatekeeperUserSelectionExchange, RedeemedGatekeeperUserSelection, getResourceTypeId, findResourceType } from "@gadgets/workshop-shared/gatekeeper";
 import { shouldAutoProvisionAccount, ambientGatekeeperMode } from "./provisioning-policy.js";
@@ -356,6 +356,11 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   // The latest registration with the notification service; the next one waits for it to settle.
   #notificationRegistration: Promise<unknown> = Promise.resolve();
   #unreadSubscribers = new Map<object, {scope: UnreadStateScope; subscriber: RpcStub<UnreadStateSubscriber>}>();
+  // What closes each connection the account has open, called when a deployment admin ends its
+  // sessions (see controlForAdmin()). In memory, as the subscribers are: a connection these no
+  // longer reach, because this object restarted since it authenticated, ends when it next
+  // reconnects.
+  #connections = new Set<RpcStub<() => void>>();
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
@@ -449,14 +454,25 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   /**
-   * Checks a session token.
+   * Checks a session token. `close` closes the connection being authenticated, and is called
+   * should a deployment admin end the account's sessions while it is open.
    * @returns When the session ends, in milliseconds since the epoch, or undefined if it lasts until
    * it is signed out.
    */
-  async authenticate(token: string): Promise<number | undefined> {
+  async authenticate(token: string, close?: RpcStub<() => void>): Promise<number | undefined> {
     let { expiresAt } = await this.#liveSession(token);
+    if (close) this.#trackConnection(close);
     this.#syncDirectory(true);
     return expiresAt;
+  }
+
+  #trackConnection(close: RpcStub<() => void>): void {
+    close = close.dup();
+    this.#connections.add(close);
+    // The connection closed by itself.
+    close.onRpcBroken(() => {
+      if (this.#connections.delete(close)) close[Symbol.dispose]();
+    });
   }
 
   // When `session` ends: at its own expiry (a device session has one) and SESSION_LIFETIME_HOURS
@@ -474,7 +490,8 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   async #liveSession(token: string): Promise<{ session: LoginSessionRecord; expiresAt?: number }> {
     let tokenId = await sessionTokenId(token);
     let session = tokenId === undefined ? undefined : this.storage.sessions.get(tokenId);
-    if (!session) {
+    // Blocking ends every session; this is for one that some path made since all the same.
+    if (!session || this.storage.blocked.get()) {
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
     const now = Date.now();
@@ -498,9 +515,13 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   /**
    * Returns true when this login created the account on first use. When the account doesn't yet
    * exist and `allowCreate` is false (deployment signups are closed), refuses rather than creating —
-   * existing users can still sign in.
+   * existing users can still sign in. Refuses a blocked account. `close` is as authenticate()
+   * takes it.
    */
-  async authenticateFromCfAccess(email: string, allowCreate: boolean): Promise<boolean> {
+  async authenticateFromCfAccess(
+      email: string, allowCreate: boolean, close?: RpcStub<() => void>): Promise<boolean> {
+    if (this.storage.blocked.get()) throw createAuthError(AUTH_ERROR_CODES.accountBlocked);
+    if (close) this.#trackConnection(close);
     const isNew = !this.storage.created.get();
     if (isNew) {
       if (!allowCreate) {
@@ -640,6 +661,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   async login(passwordHash: Uint8Array): Promise<string | null> {
+    if (this.storage.blocked.get()) return null;
     let passwordHashHash = new Uint8Array(await crypto.subtle.digest('SHA-256', passwordHash));
 
     let actualHashHash = this.storage.passwordHashHash.get();
@@ -686,9 +708,11 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * clobber a customized name with the email local-part.
    *
    * When the account doesn't yet exist and `allowCreate` is false (deployment signups are closed),
-   * returns null instead of creating one — existing users can still sign in.
+   * returns null instead of creating one — existing users can still sign in. A blocked account is
+   * refused with the `accountBlocked` auth error.
    */
   async loginOrCreateViaGatekeeper(email: string, allowCreate: boolean): Promise<string | null> {
+    if (this.storage.blocked.get()) throw createAuthError(AUTH_ERROR_CODES.accountBlocked);
     if (!this.storage.created.get()) {
       if (!allowCreate) return null;
       this.storage.created.put(true);
@@ -1417,6 +1441,46 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     }, adminId, reason, sessionId, terms);
     logger.info("admin user view opened", { event: "admin.user.view.opened" });
     return view;
+  }
+
+  /**
+   * Acts on this account for a deployment admin, for AdminApiImpl.signOutUser() and
+   * setUserBlocked(): reachable only over the Workshop's Durable Object binding, never through a
+   * capability a user holds. `record` arrives built and its reason validated.
+   *
+   * Refuses (`userNotFound`) an account never created, before anything else and writing nothing.
+   * `record` is then appended to the deployment-wide audit log, without a retention as a view's
+   * records are, and only then does the account change: a record that cannot be written refuses
+   * the call. `blocked`, when given, becomes whether the account is blocked, which the directory
+   * is told for AdminApi.listUsers(). Unless the call unblocks, every session ends, with any
+   * device enrollment under way, and every open connection is closed.
+   */
+  async controlForAdmin(record: AdminUserAccessRecord, blocked?: boolean): Promise<void> {
+    if (!this.storage.created.get()) {
+      throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.userNotFound);
+    }
+    await this.ctx.exports.AdminAuditDurableObject.getByName("").append(record);
+    if (blocked !== undefined) this.storage.blocked.put(blocked);
+    if (blocked !== false) {
+      for (const session of Array.from(this.storage.sessions.list())) {
+        this.storage.sessions.delete(session.tokenId);
+      }
+      for (const pending of Array.from(this.storage.pendingDeviceHandoffs.list())) {
+        this.#dropPendingDeviceHandoff(pending);
+      }
+      for (const close of this.#connections) {
+        this.ctx.waitUntil(
+            Promise.resolve(close()).catch(() => {}).finally(() => close[Symbol.dispose]()));
+      }
+      this.#connections.clear();
+    }
+    logger.info("account acted on by an admin", {
+      event: "admin.user.control", operation: record.method,
+    });
+    if (blocked !== undefined) {
+      await this.ctx.exports.UserDirectoryDurableObject.getByName("")
+          .setUserBlocked(this.storage.profile.get().id, blocked);
+    }
   }
 
   /**

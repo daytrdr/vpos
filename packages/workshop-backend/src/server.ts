@@ -869,6 +869,10 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     }
   }
 
+  // Handed to the user's object with each authentication, which calls it should a deployment
+  // admin end the account's sessions while this connection is open.
+  #ended = () => this.abortSession(new Error("The session was ended by an administrator."));
+
   async authenticate(token: string): Promise<AuthenticatedApi> {
     let split = token.split(':');
     if (split.length !== 2) {
@@ -876,7 +880,7 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     }
 
     let userId = this.users.idFromName(split[0]);
-    let expiresAt = await this.users.get(userId).authenticate(split[1]);
+    let expiresAt = await this.users.get(userId).authenticate(split[1], this.#ended);
     this.#limitCli(userId);
     if (expiresAt !== undefined) this.#closeAt(expiresAt);
     recordAnalytics(this.ctx, this.env, {
@@ -906,7 +910,7 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     this.#limitCli(userId);
     let signupsEnabled = (await readAdminConfig(this.env)).signupsEnabled;
     let accountCreated =
-        await this.users.get(userId).authenticateFromCfAccess(email, signupsEnabled);
+        await this.users.get(userId).authenticateFromCfAccess(email, signupsEnabled, this.#ended);
     if (accountCreated) {
       recordAnalytics(this.ctx, this.env, {
         event_name: "account_created",

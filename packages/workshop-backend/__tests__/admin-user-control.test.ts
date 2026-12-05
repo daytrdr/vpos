@@ -1,0 +1,194 @@
+// What a deployment admin does to a user's account (UserDurableObject.controlForAdmin(), behind
+// AdminApi.signOutUser() and setUserBlocked()): what ends, what a blocked account is refused, what
+// is recorded and listed, and that an id naming no account changes nothing.
+//
+// Runs against a real UserDurableObject (the TEST_USER binding). The deployment-wide log is the
+// real AdminAuditDurableObject the account reaches through ctx.exports, read back through the
+// TEST_ADMIN_AUDIT binding, and the directory the real one behind TEST_USER_DIRECTORY.
+
+import { describe, expect, it } from "vitest";
+import { env } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
+import {
+  ADMIN_ACCESS_ERROR_CODES, AUTH_ERROR_CODES, getAdminAccessErrorCode, getAuthErrorCode,
+  type AdminUserAccessRecord,
+} from "@gadgets/workshop-shared/api";
+import type { AdminAuditDurableObject } from "../src/admin-audit.js";
+import type { UserDirectoryDurableObject } from "../src/user-directory.js";
+import type { UserDurableObject } from "../src/user.js";
+import "./test-worker.js";
+
+declare module "cloudflare:workers" {
+  interface ProvidedEnv {
+    TEST_USER: DurableObjectNamespace<UserDurableObject>;
+    TEST_USER_DIRECTORY: DurableObjectNamespace<UserDirectoryDurableObject>;
+    TEST_ADMIN_AUDIT: DurableObjectNamespace<AdminAuditDurableObject>;
+  }
+}
+
+const ADMIN = "deployment-admin@example.test";
+const REASON = "Left the company";
+const PASSWORD_HASH = new Uint8Array([1, 2, 3]);
+const STATE = "ABCDEFab-0000-0000-0000-000000000001";
+let counter = 0;
+
+type Internals = {
+  storage: {
+    sessions: { list(): Iterable<{ tokenId: string }> };
+    pendingDeviceHandoffs: { list(): Iterable<unknown> };
+  };
+};
+
+/** A password account signed in twice: its id, which names its Durable Object, and the tokens. */
+async function account() {
+  const id = `control-${++counter}-${crypto.randomUUID()}@example.test`;
+  const stub = env.TEST_USER.getByName(id);
+  const first = await stub.createAccount(id, "Ada", PASSWORD_HASH);
+  const second = await stub.login(PASSWORD_HASH);
+  if (first === null || second === null) throw new Error("The account could not be made");
+  return { id, stub, tokens: [first, second] };
+}
+
+/** The record AdminApiImpl would hand the account for `method`. */
+const record = (userId: string, method: "signOutUser" | "setUserBlocked",
+    args: Record<string, string> = {}): AdminUserAccessRecord => ({
+  kind: "user", at: new Date(), admin: ADMIN, sessionId: "session-1", via: "api", userId, method,
+  args, reason: REASON, access: "metadata",
+});
+
+/** What the account holds: how many sessions and device enrollments under way. */
+const held = (stub: DurableObjectStub<UserDurableObject>) =>
+  runInDurableObject(stub, (instance: UserDurableObject) => {
+    const { storage } = instance as unknown as Internals;
+    return {
+      sessions: [...storage.sessions.list()].length,
+      handoffs: [...storage.pendingDeviceHandoffs.list()].length,
+    };
+  });
+
+/** How the account answers a call made inside it: "ok", or the code or message it refuses with. */
+async function outcome(
+    stub: DurableObjectStub<UserDurableObject>,
+    call: (instance: UserDurableObject) => Promise<unknown>) {
+  return runInDurableObject(stub, async (instance: UserDurableObject) => {
+    try {
+      return await call(instance) === null ? "null" : "ok";
+    } catch (error) {
+      return getAuthErrorCode(error) ?? getAdminAccessErrorCode(error) ?? (error as Error).message;
+    }
+  });
+}
+
+/** The calls the deployment-wide log holds into `id`'s account, oldest first. */
+async function recorded(id: string) {
+  const page = await env.TEST_ADMIN_AUDIT.getByName("").list({ owner: id, limit: 200 }, 90);
+  return page.records.toReversed().map(entry => {
+    if (entry.kind !== "user") throw new Error("Not a record of a user's account");
+    return { method: entry.method, args: entry.args, reason: entry.reason, admin: entry.admin };
+  });
+}
+
+/** Whether the directory lists `id` as blocked, once it lists it at all. */
+async function listedBlocked(id: string) {
+  const { users } = await env.TEST_USER_DIRECTORY.getByName("").listUsers({ query: id, limit: 10 });
+  return users.find(user => user.id === id)?.blocked ?? false;
+}
+
+async function publicKey() {
+  const key = await crypto.subtle.generateKey(
+      { name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]) as CryptoKeyPair;
+  return new Uint8Array(await crypto.subtle.exportKey("raw", key.publicKey) as ArrayBuffer)
+      .toBase64({ alphabet: "base64url", omitPadding: true });
+}
+
+describe("signing a user out everywhere", () => {
+  it("ends every session and enrollment, closes each open connection, and leaves sign-in open", async () => {
+    const { id, stub, tokens } = await account();
+    await stub.stageDeviceSessionHandoff(await publicKey(), STATE, undefined, tokens[0]);
+    expect(await held(stub)).toEqual({ sessions: 3, handoffs: 1 });
+
+    // Two connections, each handing over what closes it, as PublicApi.authenticate() does.
+    const closed: string[] = [];
+    await runInDurableObject(stub, async (instance: UserDurableObject) => {
+      const closer = (name: string) => Object.assign(() => { closed.push(name); }, {
+        dup() { return this; }, onRpcBroken() {}, [Symbol.dispose]() {},
+      }) as unknown as Parameters<UserDurableObject["authenticate"]>[1];
+      await instance.authenticate(tokens[0], closer("first"));
+      await instance.authenticate(tokens[1], closer("second"));
+    });
+
+    await stub.controlForAdmin(record(id, "signOutUser"));
+
+    expect(closed.toSorted()).toEqual(["first", "second"]);
+    expect(await held(stub)).toEqual({ sessions: 0, handoffs: 0 });
+    for (const token of tokens) {
+      expect(await outcome(stub, user => user.authenticate(token)))
+          .toBe(AUTH_ERROR_CODES.invalidSessionToken);
+    }
+    expect(await recorded(id)).toEqual([
+      { method: "signOutUser", args: {}, reason: REASON, admin: ADMIN },
+    ]);
+
+    // Nothing stops them coming back, and a second sign-out closes nothing twice.
+    expect(await outcome(stub, user => user.login(PASSWORD_HASH))).toBe("ok");
+    await stub.controlForAdmin(record(id, "signOutUser"));
+    expect(closed).toHaveLength(2);
+    expect(await listedBlocked(id)).toBe(false);
+  });
+
+  it("refuses an id that names no account, changing and recording nothing", async () => {
+    const id = `nobody-${crypto.randomUUID()}@example.test`;
+    const stub = env.TEST_USER.getByName(id);
+    for (const [method, blocked] of [["signOutUser", undefined], ["setUserBlocked", true]] as const) {
+      expect(await outcome(stub, user => user.controlForAdmin(record(id, method), blocked)))
+          .toBe(ADMIN_ACCESS_ERROR_CODES.userNotFound);
+    }
+    expect(await recorded(id)).toEqual([]);
+    // No account came of it, and none is blocked before it exists.
+    expect(await stub.createAccount(id, "Nobody", PASSWORD_HASH)).not.toBeNull();
+  });
+});
+
+describe("blocking a user", () => {
+  it("signs them out, refuses every way in until unblocked, and is listed and recorded", async () => {
+    const { id, stub, tokens } = await account();
+    // Listed in the directory, as an account that has started a session is.
+    await runInDurableObject(stub, (user: UserDurableObject) => user.authenticate(tokens[0]));
+    await expect.poll(async () => (await env.TEST_USER_DIRECTORY.getByName("")
+        .listUsers({ query: id, limit: 10 })).users.length).toBe(1);
+
+    await stub.controlForAdmin(record(id, "setUserBlocked", { blocked: "true" }), true);
+
+    expect(await held(stub)).toEqual({ sessions: 0, handoffs: 0 });
+    expect(await listedBlocked(id)).toBe(true);
+    expect(await outcome(stub, user => user.authenticate(tokens[0])))
+        .toBe(AUTH_ERROR_CODES.invalidSessionToken);
+    // A wrong password and a blocked account read alike.
+    expect(await outcome(stub, user => user.login(PASSWORD_HASH))).toBe("null");
+    expect(await outcome(stub, user => user.loginOrCreateViaGatekeeper(id, true)))
+        .toBe(AUTH_ERROR_CODES.accountBlocked);
+    expect(await outcome(stub, user => user.authenticateFromCfAccess(id, true)))
+        .toBe(AUTH_ERROR_CODES.accountBlocked);
+    expect(await held(stub)).toEqual({ sessions: 0, handoffs: 0 });
+
+    await stub.controlForAdmin(record(id, "setUserBlocked", { blocked: "false" }), false);
+
+    expect(await listedBlocked(id)).toBe(false);
+    expect(await outcome(stub, user => user.login(PASSWORD_HASH))).toBe("ok");
+    expect(await outcome(stub, user => user.loginOrCreateViaGatekeeper(id, true))).toBe("ok");
+    // The sessions the block ended stay ended.
+    expect(await outcome(stub, user => user.authenticate(tokens[0])))
+        .toBe(AUTH_ERROR_CODES.invalidSessionToken);
+    expect(await recorded(id)).toEqual([
+      { method: "setUserBlocked", args: { blocked: "true" }, reason: REASON, admin: ADMIN },
+      { method: "setUserBlocked", args: { blocked: "false" }, reason: REASON, admin: ADMIN },
+    ]);
+  });
+
+  it("leaves the sessions of an account it unblocks alone", async () => {
+    const { id, stub, tokens } = await account();
+    await stub.controlForAdmin(record(id, "setUserBlocked", { blocked: "false" }), false);
+    expect(await held(stub)).toEqual({ sessions: 2, handoffs: 0 });
+    expect(await outcome(stub, user => user.authenticate(tokens[1]))).toBe("ok");
+  });
+});

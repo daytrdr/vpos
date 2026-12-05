@@ -609,6 +609,8 @@ export const getOpenWorkspaceErrorCode = openWorkspaceErrors.getCode;
 export const AUTH_ERROR_CODES = {
   invalidSessionToken: "INVALID_SESSION_TOKEN",
   notAuthenticatedWithAccess: "NOT_AUTHENTICATED_WITH_ACCESS",
+  /** A sign-in to an account a deployment admin has blocked (see AdminApi.setUserBlocked()). */
+  accountBlocked: "ACCOUNT_BLOCKED",
 } as const;
 
 /** An expected authentication failure code. */
@@ -619,6 +621,7 @@ export type AuthErrorCode = typeof AUTH_ERROR_CODES[keyof typeof AUTH_ERROR_CODE
 export const AUTH_ERROR_MESSAGES: Record<AuthErrorCode, string> = {
   [AUTH_ERROR_CODES.invalidSessionToken]: "invalid session token",
   [AUTH_ERROR_CODES.notAuthenticatedWithAccess]: "Not authenticated with Access.",
+  [AUTH_ERROR_CODES.accountBlocked]: "This account has been blocked by an administrator.",
 };
 
 const authErrors = codedErrorFamily(AUTH_ERROR_MESSAGES);
@@ -1744,6 +1747,9 @@ export type AdminUserRecord = UserDirectoryRecord & {
   lastLogin?: Date;
   /** Whether the user is a deployment admin now: named in the deployment's ADMINS variable. */
   isAdmin: boolean;
+  /** Present, and true, while a deployment admin has the account blocked (see
+   * AdminApi.setUserBlocked()). */
+  blocked?: true;
 };
 
 /** Options for AdminApi.listUsers(). */
@@ -1859,8 +1865,8 @@ export const DEFAULT_ADMIN_VIEW_LIFETIME_SECONDS = 900;
 /** The longest an AdminWorkspaceView or an AdminUserView may last, in seconds: an hour. */
 export const MAX_ADMIN_VIEW_LIFETIME_SECONDS = 3600;
 
-/** The longest reason AdminApi.inspectWorkspace() and AdminApi.inspectUser() take, in characters,
- * once trimmed. */
+/** The longest reason AdminApi.inspectWorkspace(), inspectUser(), signOutUser() and
+ * setUserBlocked() take, in characters, once trimmed. */
 export const MAX_ADMIN_ACCESS_REASON_LENGTH = 500;
 
 /** How many commits AdminWorkspaceView.getCommitLog() returns when the caller gives no `depth`. */
@@ -1895,13 +1901,21 @@ export const ADMIN_USER_METHODS = [
   "listSessions", "listBlueprints", "getDiagnostics",
 ] as const satisfies readonly ("inspectUser" | keyof AdminUserView)[];
 
-/** One of ADMIN_USER_METHODS. */
-export type AdminUserMethod = typeof ADMIN_USER_METHODS[number];
+/** The AdminApi methods that act on a user's account rather than read it, each recorded as an
+ * AdminUserAccessRecord before it acts. */
+export const ADMIN_USER_CONTROL_METHODS = [
+  "signOutUser", "setUserBlocked",
+] as const satisfies readonly (keyof AdminApi)[];
+
+/** One of ADMIN_USER_METHODS or ADMIN_USER_CONTROL_METHODS: what an AdminUserAccessRecord names. */
+export type AdminUserMethod =
+    typeof ADMIN_USER_METHODS[number] | typeof ADMIN_USER_CONTROL_METHODS[number];
 
 /**
  * The AdminApi methods that change a deployment setting, each recorded as an AdminSettingRecord
- * before its change takes effect. inspectWorkspace() is recorded as an AdminAccessRecord and
- * inspectUser() as an AdminUserAccessRecord. The rest change no setting and are not recorded: the
+ * before its change takes effect. inspectWorkspace() is recorded as an AdminAccessRecord, and
+ * inspectUser(), signOutUser() and setUserBlocked() as AdminUserAccessRecords. The rest change no
+ * setting and are not recorded: the
  * reads (getSettings, isBlueprintFeatured, getUpdateStatus, listUsers, listWorkspaces,
  * listAdminAudit, getAdminAuditStats), the gateway tests, and checkForUpdates.
  */
@@ -1995,6 +2009,11 @@ export type AdminAccessRecord = {
  * (expired, its admin no longer one, the account gone) is not recorded; a call the access level
  * refuses is, with `refused` set, as is a call whose read fails, and an open refused before it
  * reaches the account because the deployment's access level is "off".
+ *
+ * AdminApi.signOutUser() and AdminApi.setUserBlocked() are recorded here too, before they act on
+ * the account, with the reason the admin gave. The access level bounds what admins read and
+ * refuses neither, so `access` is only the level as the call found it, "off" included, and
+ * `refused` is never set.
  */
 export type AdminUserAccessRecord = Pick<AdminAccessRecord,
     "at" | "admin" | "sessionId" | "via" | "reason" | "access" | "refused"> & {
@@ -2005,10 +2024,12 @@ export type AdminUserAccessRecord = Pick<AdminAccessRecord,
    * MAX_ADMIN_AUDIT_ARG_LENGTH characters, else its start, "…#" and a digest of the whole id. For
    * an open refused before it reached the account, the id the admin gave, kept the same way. */
   userId: string;
-  /** "inspectUser" for the open, else the view method called. */
+  /** "inspectUser" for the open, "signOutUser" or "setUserBlocked" for those, else the view method
+   * called. */
   method: AdminUserMethod;
-  /** The call's arguments by name. Only the open records one, `expiresAt` (ISO 8601): no
-   * AdminUserView method takes an argument, so every other record's is empty. */
+  /** The call's arguments by name. The open records `expiresAt` (ISO 8601) and setUserBlocked()
+   * `blocked` ("true" or "false"); no AdminUserView method takes an argument, so every other
+   * record's is empty. */
   args: Record<string, string | number>;
 };
 
@@ -2553,6 +2574,39 @@ export interface AdminApi {
    */
   inspectUser(userId: string, reason: string, options?: AdminInspectOptions)
       : Promise<RpcStub<AdminUserView>>;
+
+  /**
+   * Sign a user out everywhere: end every session of their account, a browser's or a device's,
+   * with any device enrollment still under way, and close the connections the account has open, so
+   * that they must sign in again. `userId` is the user's canonical id, exactly as listUsers() lists
+   * it, and `reason` is required, under inspectUser()'s rules. Recorded as an
+   * AdminUserAccessRecord ("signOutUser") before anything is ended, so a call whose record cannot
+   * be written ends nothing.
+   *
+   * Refused with a code from ADMIN_ACCESS_ERROR_CODES: `notAdmin` once the caller is no longer a
+   * deployment admin, and `userNotFound` for an empty id or one that names no account, which this
+   * does not create. The deployment's access level bounds what admins read, and does not refuse
+   * this.
+   *
+   * It does not stop the user signing in again: setUserBlocked() does. Behind Cloudflare Access
+   * the session is Access's, so there the user is back as soon as their browser reconnects.
+   */
+  signOutUser(userId: string, reason: string): Promise<void>;
+
+  /**
+   * Block a user's account, or unblock it. A blocked account signs in by no means (password,
+   * provider or Cloudflare Access) and no session of it is accepted; blocking also signs the user
+   * out everywhere, as signOutUser() does. It stops the person, not what their account already set
+   * going: its scheduled tasks and running agents carry on, and workspaces it shared stay open to
+   * the others. AdminUserRecord.blocked shows the block in listUsers().
+   *
+   * `userId` and `reason` are as signOutUser() takes them. Recorded as an AdminUserAccessRecord
+   * ("setUserBlocked", with `blocked` among its arguments) before the account changes, so a call
+   * whose record cannot be written changes nothing. Refused as signOutUser() is, and with an error
+   * when asked to block a deployment admin: an admin leaves ADMINS first, so that admins cannot
+   * lock one another out.
+   */
+  setUserBlocked(userId: string, blocked: boolean, reason: string): Promise<void>;
 
   /**
    * One page of the deployment-wide admin audit log, newest first, filtered as `options` says. It

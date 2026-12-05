@@ -1661,6 +1661,32 @@ export class AdminApiImpl extends RpcTarget implements AdminApi {
         this.adminUserId, trimmedReason, this.#sessionId, { via: this.via, expiresAt });
   }
 
+  async signOutUser(userId: string, reason: string): Promise<void> {
+    await this.#controlUser(userId, reason, "signOutUser", {});
+  }
+
+  async setUserBlocked(userId: string, blocked: boolean, reason: string): Promise<void> {
+    await this.#controlUser(userId, reason, "setUserBlocked", { blocked: String(blocked) }, blocked);
+  }
+
+  // What signOutUser() and setUserBlocked() share: an open's checks (#openTerms(), whose view
+  // lifetime goes unused), then the account itself, which records the call before acting on it
+  // (see UserDurableObject.controlForAdmin()). Reaching the account by name creates none.
+  async #controlUser(
+      userId: string, reason: string, method: "signOutUser" | "setUserBlocked",
+      args: Record<string, string>, blocked?: boolean): Promise<void> {
+    let { reason: trimmedReason, access } = await this.#openTerms(reason, {}, () => {
+      if (userId === "") throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.userNotFound);
+      if (blocked && isDeploymentAdmin(this.env, userId)) {
+        throw new Error("A deployment admin cannot be blocked: remove them from ADMINS first.");
+      }
+    });
+    await this.users.getByName(userId).controlForAdmin({
+      kind: "user", at: new Date(), admin: this.adminUserId, sessionId: this.#sessionId,
+      via: this.via, userId, method, args, reason: trimmedReason, access,
+    }, blocked);
+  }
+
   async listAdminAudit(options: AdminAuditQuery = {}): Promise<AdminAuditPage> {
     let limit = adminListLimit(options.limit);
     let { kind, admin, method, workspace, owner, since, cursor } = options;

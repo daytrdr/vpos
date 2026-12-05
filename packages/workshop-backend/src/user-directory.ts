@@ -125,6 +125,8 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
       created INTEGER,
       last_login INTEGER
     ) STRICT`);
+    // The accounts a deployment admin has blocked, as their user DOs report them.
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS blocked_users (id TEXT PRIMARY KEY) STRICT");
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS workspaces (
       id TEXT PRIMARY KEY,
       title TEXT NOT NULL,
@@ -162,6 +164,15 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
                             coalesce(excluded.last_login, user_activity.last_login))`,
         record.id, epochMs(activity.created), epochMs(activity.lastLogin));
     }
+  }
+
+  /** Note whether a user's account is blocked, for listUsers(). The user DO is the authority (it
+   * is what refuses the sign-ins) and reports each change here. */
+  setUserBlocked(id: string, blocked: boolean): void {
+    this.ctx.storage.sql.exec(
+      blocked ? "INSERT OR IGNORE INTO blocked_users (id) VALUES (?)"
+              : "DELETE FROM blocked_users WHERE id = ?",
+      id);
   }
 
   /**
@@ -238,7 +249,8 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
 
   /**
    * Users in id order after `cursor` (the previous page's last id, of any length), matching
-   * `query` as searchUsers() matches (blank matches all), with their activity and clamped names:
+   * `query` as searchUsers() matches (blank matches all), with their activity, whether they are
+   * blocked (see setUserBlocked()) and clamped names:
    * at most `limit`, and fewer once the page's ids and names would pass a million characters
    * (never none while any remain). Rejects a `query` over 1000 characters or with a line break;
    * `limit` is validated by the caller (see adminListLimit()).
@@ -259,10 +271,12 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
     }
     const rows = this.ctx.storage.sql.exec<{
       id: string; name: string; created: number | null; last_login: number | null;
+      blocked: number;
     }>(
       `SELECT users.id AS id, users.name AS name, user_activity.created AS created,
-         user_activity.last_login AS last_login
+         user_activity.last_login AS last_login, blocked_users.id IS NOT NULL AS blocked
        FROM users LEFT JOIN user_activity ON user_activity.id = users.id
+         LEFT JOIN blocked_users ON blocked_users.id = users.id
        ${conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : ""}
        ORDER BY users.id LIMIT ?`,
       ...bindings, limit + 1);
@@ -271,6 +285,7 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
       name: clamp(row.name),
       ...row.created !== null && { created: new Date(row.created) },
       ...row.last_login !== null && { lastLogin: new Date(row.last_login) },
+      ...row.blocked === 1 && { blocked: true as const },
     }), user => user.id.length + user.name.length);
     return nextCursor === undefined ? { users: items } : { users: items, nextCursor };
   }
