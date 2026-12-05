@@ -2,7 +2,6 @@ import { useState, FormEvent } from "react";
 import { Link } from "@tanstack/react-router";
 import { RpcStub } from "capnweb";
 import { PublicApi } from "@gadgets/workshop-shared/api";
-import { Hexagon } from "@phosphor-icons/react";
 import { Input, Button, Banner, Loader } from "@cloudflare/kumo";
 import { hashPassword } from "./passwordHash";
 import { useServerConfig, useServerConfigError, useSiteName } from "./ServerConfigContext";
@@ -134,9 +133,8 @@ export default function SignupPage({ rpcStub }: SignupPageProps) {
         {/* Logo */}
         <div className="flex flex-col items-center mb-8">
           <SiteLogo size={40} className="mb-3">
-            <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-kumo-brand mb-3">
-              <Hexagon size={20} className="text-white" weight="bold" />
-            </div>
+            {/* No logo set by an admin: the app's own icon, the one the browser tab shows. */}
+            <img src="/favicon.svg" alt="" width={40} height={40} className="mb-3" />
           </SiteLogo>
           <h1 className="text-xl font-semibold text-kumo-default">
             {siteName}
@@ -222,6 +220,7 @@ export default function SignupPage({ rpcStub }: SignupPageProps) {
             <OAuthButtons
               rpcStub={rpcStub}
               vendors={authVendors}
+              siteName={passwordAuthEnabled ? undefined : siteName}
               onSuccess={handleSignupSuccess}
             />
           </div>

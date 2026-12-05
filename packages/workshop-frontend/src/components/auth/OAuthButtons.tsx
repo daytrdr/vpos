@@ -9,6 +9,12 @@ import { nativeApp } from '../../features/native-app/nativeApp'
 interface OAuthButtonsProps {
   rpcStub: RpcStub<PublicApi>
   vendors: AuthVendorInfo[]
+  /**
+   * The deployment's name, passed when these buttons are the only way to sign in. A sole button
+   * then reads "Sign in to <site>" and shows no provider logo: it is the site's own sign-in, and
+   * there is nothing to tell it apart from. Several buttons each still name their provider.
+   */
+  siteName?: string
   onSuccess?: () => void
 }
 
@@ -36,7 +42,8 @@ const RECEIVE_POLL_MS = 1000
  * server releases the token exactly once, so a call cancelled mid-flight could discard a token
  * that had already been handed out, leaving the user to sign in twice.
  */
-export default function OAuthButtons({ rpcStub, vendors, onSuccess }: OAuthButtonsProps) {
+export default function OAuthButtons({ rpcStub, vendors, siteName, onSuccess }: OAuthButtonsProps) {
+  const sole = siteName !== undefined && vendors.length === 1
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState<string | null>(null)
   const [cancellable, setCancellable] = useState(false)
@@ -170,7 +177,7 @@ export default function OAuthButtons({ rpcStub, vendors, onSuccess }: OAuthButto
           disabled={pending !== null}
           className="w-full justify-center"
         >
-          {vendor.logo && (
+          {!sole && vendor.logo && (
             <img
               src={vendor.logo.url}
               alt=""
@@ -178,7 +185,7 @@ export default function OAuthButtons({ rpcStub, vendors, onSuccess }: OAuthButto
               style={{ height: 18, width: 'auto' }}
             />
           )}
-          Continue with {vendor.displayName}
+          {sole ? `Sign in to ${siteName}` : `Continue with ${vendor.displayName}`}
         </Button>
       ))}
       {pending !== null && cancellable && nativeApp()?.authentication && (

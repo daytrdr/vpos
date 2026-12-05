@@ -84,6 +84,32 @@ describe('OAuthButtons', () => {
     localStorage.clear()
   })
 
+  it('names its provider, or the site when it is the only way in', () => {
+    const render = (vendors: AuthVendorInfo[], siteName?: string) => {
+      act(() => root?.unmount())
+      container?.remove()
+      container = document.createElement('div')
+      document.body.appendChild(container)
+      root = createRoot(container)
+      act(() => root!.render(<OAuthButtons rpcStub={rpcStub} vendors={vendors} siteName={siteName} />))
+      return [...container.querySelectorAll('button')].map((each) => ({
+        label: each.textContent, logo: each.querySelector('img') !== null,
+      }))
+    }
+    const logo = { url: 'https://workshop.example/logo.png' } as AuthVendorInfo['logo']
+    const github: AuthVendorInfo = { vendorId: 'github', displayName: 'GitHub', logo }
+    const google: AuthVendorInfo = { vendorId: 'google', displayName: 'Google', logo }
+
+    expect(render([github])).toEqual([{ label: 'Continue with GitHub', logo: true }])
+    // The only way in is the site's own sign-in: no provider's name or mark on it.
+    expect(render([github], 'Acme')).toEqual([{ label: 'Sign in to Acme', logo: false }])
+    // Two still have to be told apart.
+    expect(render([github, google], 'Acme')).toEqual([
+      { label: 'Continue with GitHub', logo: true },
+      { label: 'Continue with Google', logo: true },
+    ])
+  })
+
   it('opens a fresh disowned popup carrying the nonce, then navigates it', async () => {
     const popup = fakePopup()
     const open = vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window)
