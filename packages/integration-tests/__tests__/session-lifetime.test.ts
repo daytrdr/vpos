@@ -59,7 +59,7 @@ it("ends a session when it signs out, and leaves the user's other sessions alone
   // longer enroll a device: that would be a new session made after the sign-out.
   using open = await api.authenticate(first) as unknown as RpcStub<AuthenticatedApi>;
   const appKey = await crypto.subtle.generateKey(
-      { name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+      { name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]) as CryptoKeyPair;
   const publicKey = Buffer.from(await crypto.subtle.exportKey("raw", appKey.publicKey))
       .toString("base64url");
 
