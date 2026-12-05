@@ -56,22 +56,31 @@ With `"openrouter"`, `search.ts`:
 1. Checks the query's length and records it exactly as with Ceramic, before anything is sent.
 2. Calls `env.AI.gateway(CF_AI_GATEWAY ?? "default").run()` on the gateway's `openrouter` route,
    so the stored OpenRouter key applies and the request shows in the gateway's logs. The request
-   is a Chat Completions call to a small model (`openai/gpt-4.1-nano`) that must make one call to
-   OpenRouter's `openrouter:web_search` server tool, engine pinned to Exa, 10 results, and that
-   OpenRouter may route only to zero-data-retention endpoints (`provider.zdr`).
-3. Returns the message's `url_citation` annotations as results (title, URL, and the page excerpt
-   as `description`), dropping duplicates and the model's own reply. `lastModifiedDate` is never
-   set.
+   is a Chat Completions call to a small model (`openai/gpt-4.1-nano`) that must call
+   OpenRouter's `openrouter:web_search` server tool, engine pinned to Exa, 10 results, capped at
+   one search per request (`max_uses: 1`), and that OpenRouter may route only to model endpoints
+   with zero data retention (`provider.zdr`).
+3. Returns the message's `url_citation` annotations whose URL is `http:` or `https:` as results
+   (title, URL, and the page excerpt as `description`), dropping duplicates and the model's own
+   reply. `lastModifiedDate` is never set. An error OpenRouter answers with HTTP 200 (top-level, or
+   a choice that finished with `error`) throws, rather than reading as no results. Every failure,
+   including one to send or decode, throws a fixed message, never the response's text.
 
 Differences from Ceramic:
 
 - **Cost.** About $0.007 per Exa search plus the model's tokens: roughly $0.0074 a search,
   thirty times Ceramic's $0.00025.
-- **Retention.** `provider.zdr` covers the model endpoint only. Exa offers no zero data retention,
-  so a query that carries workspace text may be kept by Exa.
+- **Billing.** Searches are billed to the OpenRouter key stored on the gateway, not to AI Gateway
+  credits or a Ceramic key. Without that key every search fails.
+- **Retention.** `provider.zdr` covers the model endpoint only. OpenRouter's ZDR enforcement does
+  not filter Exa, which applies its own retention policy; nothing in this route establishes that
+  Exa keeps no data. Treat a query that carries workspace text as possibly kept by Exa, which is
+  the reason upstream excluded it.
 - **Query.** The model, not the gatekeeper, writes the search call. It is told to use the query
-  word for word, so the recorded query is what was asked for, but the gatekeeper cannot see what
-  Exa received.
+  word for word and sees nothing else, so what Exa receives derives from the recorded query alone,
+  but the gatekeeper cannot see it and it may be reworded.
+- **Not opt-in.** Every existing `WEB_SEARCH` binding, including a scheduled gadget's, uses
+  whichever backend `BACKEND` names, from the deploy that changes it.
 - **Latency.** A model round trip comes before and after the search.
 
 ## How a search runs
@@ -139,7 +148,9 @@ outside AI Gateway.
   `CF_AI_GATEWAY` names. Everywhere else (the dev server, previews, a deploy you run yourself) it
   stays `default`, which every account has, unless you set it on this Worker. The gateway must be
   in the Worker's own account: the `AI` binding can't reach another.
-- **Billing.** Each search spends the deployment account's AI Gateway credits, unless the gateway
+- **Billing.** With `BACKEND` set to `"openrouter"`, each search is billed to the OpenRouter key
+  stored on the gateway (see OpenRouter backend above). With `"ceramic"`, each search spends the
+  deployment account's AI Gateway credits, unless the gateway
   holds a Ceramic key (see Known limits). The free daily allowance and Cloudflare-credits top-up
   for models do not cover searches, and there is no per-user limit. On a public server, set the
   mode to Disabled unless you accept that: under the default, Optional, every new user who leaves

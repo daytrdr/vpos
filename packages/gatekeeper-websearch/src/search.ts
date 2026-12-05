@@ -43,20 +43,29 @@ const RESULT_SCHEMA = z.object({
 }) satisfies z.ZodType<WebSearchResult>;
 const RESPONSE_SCHEMA = z.object({ items: z.array(RESULT_SCHEMA) });
 
-// The results of an OpenRouter search are the message's URL citations; anything else is dropped.
+// The results of an OpenRouter search are the message's URL citations of public web pages;
+// anything else is dropped.
 const CITATION_SCHEMA = z.object({
   type: z.literal("url_citation"),
   url_citation: z.object({
-    url: z.string(),
+    url: z.string().refine(isWebUrl),
     title: z.string().optional(),
     content: z.string().optional(),
   }),
 });
+// OpenRouter can answer HTTP 200 with an error: top-level, or as a choice that finished with one.
 const COMPLETION_SCHEMA = z.object({
+  error: z.unknown().optional(),
   choices: z.array(z.object({
+    finish_reason: z.string().nullish(),
     message: z.object({ annotations: z.array(z.unknown()).nullish() }),
   })).min(1),
 });
+
+function isWebUrl(url: string): boolean {
+  const protocol = URL.parse(url)?.protocol;
+  return protocol === "https:" || protocol === "http:";
+}
 
 /** The bindings a search needs. */
 export interface SearchEnv {
@@ -90,22 +99,23 @@ export async function search(
 
 async function searchCeramic(env: SearchEnv, gatewayId: string, query: string)
     : Promise<WebSearchResult[]> {
-  const response = await env.AI.websearch({
+  const body = await okBody(() => env.AI.websearch({
     gatewayId, query, provider: CERAMIC_PROVIDER, limit: MAX_RESULTS,
-  });
-  return RESPONSE_SCHEMA.parse(await okBody(response)).items;
+  }));
+  return parseBody(RESPONSE_SCHEMA, body).items;
 }
 
 async function searchOpenRouter(env: SearchEnv, gatewayId: string, query: string)
     : Promise<WebSearchResult[]> {
-  const response = await env.AI.gateway(gatewayId).run({
+  const body = await okBody(() => env.AI.gateway(gatewayId).run({
     provider: "openrouter",
     endpoint: "v1/chat/completions",
     headers: { "content-type": "application/json" },
     query: {
       model: OPENROUTER_MODEL,
       max_tokens: OPENROUTER_MAX_TOKENS,
-      // One search per call: each one is billed.
+      // One search per call, since each is billed: `max_uses` is the tool's documented cap, and
+      // `max_tool_calls` the request's server-tool budget where the API honours it.
       max_tool_calls: 1,
       messages: [
         { role: "system", content: "Search the web exactly once, using the user's message word " +
@@ -114,14 +124,20 @@ async function searchOpenRouter(env: SearchEnv, gatewayId: string, query: string
       ],
       tools: [{
         type: "openrouter:web_search",
-        parameters: { engine: OPENROUTER_ENGINE, max_results: MAX_RESULTS },
+        parameters: {
+          engine: OPENROUTER_ENGINE, max_results: MAX_RESULTS, max_uses: 1,
+          max_total_results: MAX_RESULTS,
+        },
       }],
       tool_choice: "required",
       // Only model endpoints that retain no data. Exa's own terms govern the search itself.
       provider: { zdr: true },
     },
-  });
-  const completion = COMPLETION_SCHEMA.parse(await okBody(response));
+  }));
+  const completion = parseBody(COMPLETION_SCHEMA, body);
+  if (completion.error !== undefined || completion.choices[0].finish_reason === "error") {
+    throw new Error("Web search failed: the provider reported an error.");
+  }
   const results: WebSearchResult[] = [];
   const seen = new Set<string>();
   for (const annotation of completion.choices[0].message.annotations ?? []) {
@@ -135,13 +151,34 @@ async function searchOpenRouter(env: SearchEnv, gatewayId: string, query: string
   return results.slice(0, MAX_RESULTS);
 }
 
-// The JSON body of a successful response. A failure is reported by status alone: the body may
-// quote the query back.
-async function okBody(response: Response): Promise<unknown> {
+// The JSON body of a successful response to `send()`. A failure is reported by status alone, and
+// a failure to send or decode by nothing at all: the body, or an error quoting it, may quote the
+// query back.
+async function okBody(send: () => Promise<Response>): Promise<unknown> {
+  let response: Response;
+  try {
+    response = await send();
+  } catch {
+    throw new Error("Web search failed: the request could not be sent.");
+  }
   if (!response.ok) {
     throw new Error(`Web search failed with HTTP ${response.status}.`);
   }
-  return response.json();
+  try {
+    return await response.json();
+  } catch {
+    throw new Error("Web search failed: the response was not JSON.");
+  }
+}
+
+// `body` as `schema` describes it. A mismatch is reported without zod's issues, which may quote
+// values from the body.
+function parseBody<T>(schema: z.ZodType<T>, body: unknown): T {
+  const parsed = schema.safeParse(body);
+  if (!parsed.success) {
+    throw new Error("Web search failed: the response had an unexpected shape.");
+  }
+  return parsed.data;
 }
 
 // Built with the kit's builder, so the query is shown exactly: as a literal field, escaped as JSON

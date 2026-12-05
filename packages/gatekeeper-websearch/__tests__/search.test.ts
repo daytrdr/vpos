@@ -166,7 +166,10 @@ describe("search with OpenRouter", () => {
       query: {
         max_tool_calls: 1,
         tool_choice: "required",
-        tools: [{ type: "openrouter:web_search", parameters: { engine: "exa", max_results: 10 } }],
+        tools: [{
+          type: "openrouter:web_search",
+          parameters: { engine: "exa", max_results: 10, max_uses: 1, max_total_results: 10 },
+        }],
         provider: { zdr: true },
       },
     });
@@ -191,6 +194,10 @@ describe("search with OpenRouter", () => {
       { type: "file_citation", file_citation: { file_id: "f" } },
       citation("https://developers.cloudflare.com/workers/", "Duplicate", "Again."),
       citation("https://example.com/untitled"),
+      citation(""),
+      citation("not a url"),
+      citation("javascript:alert(1)", "Script"),
+      citation("ftp://example.com/file", "FTP"),
       ...Array.from({ length: 12 }, (_, i) => citation(`https://example.com/${i}`, `Page ${i}`)),
     ];
 
@@ -238,5 +245,36 @@ describe("search with OpenRouter", () => {
     await expect(search(openRouterEnv(async () => Response.json({ error: "x" })), "q", audit))
       .rejects.toThrow();
     expect(descriptions).toHaveLength(2);
+  });
+
+  it("reports an error the provider answered with HTTP 200, rather than no results", async () => {
+    const envelopes = [
+      Response.json({ error: { code: 502, message: "upstream failed" }, choices: [] }),
+      Response.json({
+        error: { code: 502, message: "upstream failed" },
+        choices: [{ message: { annotations: [] } }],
+      }),
+      Response.json({ choices: [{ finish_reason: "error", message: { annotations: [] } }] }),
+    ];
+    for (const envelope of envelopes) {
+      await expect(search(openRouterEnv(async () => envelope), "q", recorder().audit))
+        .rejects.toThrow(/^Web search failed/);
+    }
+  });
+
+  it("keeps the response's text out of every error", async () => {
+    const marker = "PRIVATE-MARKER-q";
+    const failures: GatewayRun[] = [
+      async () => new Response(`{"oops": ${marker}`, { status: 200 }),
+      async () => { throw new Error(`gateway said ${marker}`); },
+      async () => Response.json({ choices: [{ message: { annotations: marker } }] }),
+      async () => Response.json({ error: marker, choices: [{ message: {} }] }),
+    ];
+    for (const run of failures) {
+      const error = await search(openRouterEnv(run), "q", recorder().audit).then(
+          () => { throw new Error("expected a failure"); }, (e: unknown) => e as Error);
+      expect(error.message).toMatch(/^Web search failed/);
+      expect(`${error.message}\n${error.stack ?? ""}`).not.toContain(marker);
+    }
   });
 });
