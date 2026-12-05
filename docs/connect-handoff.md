@@ -41,7 +41,7 @@ ticket their own session cannot redeem.
 ## The nonce
 
 The ticket alone binds redemption to the *user*; the nonce binds it to the *popup the Workshop
-opened for that flow*. Every flow start (`connectAccount`, `reconnectAccount`,
+opened for that flow* (for a sign-in, to the tab that started it: see [Sign-in](#sign-in)). Every flow start (`connectAccount`, `reconnectAccount`,
 `ensureAccountResources`, `startGatekeeperLogin`) mints a second `newSecretToken()` server-side and
 returns its hex alongside the `url`. The Workshop tab writes it into the **popup's** sessionStorage,
 never its own: `openDisownedPopup` in `connectHandoff.ts` opens the popup empty
@@ -54,14 +54,14 @@ Why the popup's storage:
 - The nonce then exists in exactly two places, the server and that popup. A handoff link opened any
   other way — a fresh tab, a pasted URL, a `target=_blank` link from the Workshop, a link an
   attacker sends the victim — holds no nonce and redeems nothing. Without it, a public
-  `confirmLogin(ticket)` would let anyone holding a ticket push a login into the victim's tab with
+  `redeemLogin(ticket)` would let anyone holding a ticket push a login into the victim's tab with
   no click at all, and a public redemption endpoint would be a one-click oracle for whether a
   ticket is live.
 - sessionStorage is scoped per top-level browsing context and per origin. It survives the popup's
   trip through the gatekeeper and the provider (those documents, on other origins, see a different
   storage) and is readable again once the popup is back on the Workshop origin.
-- Every popup gets a fresh window name (`uniquePopupName('gadgets-connect')` /
-  `uniquePopupName('gatekeeper-login')`): `window.open('', existingName)` returns an existing window
+- Every popup gets a fresh window name (`uniquePopupName('gadgets-connect')`):
+  `window.open('', existingName)` returns an existing window
   *without navigating it*, and a popup still parked on a provider page is cross-origin, so the
   storage write would throw. The name carries a random suffix (`crypto.randomUUID()`) rather than a
   per-document counter: a reload resets a counter while an old disowned popup keeps its name.
@@ -80,8 +80,8 @@ nonce still spends the ticket, and a nonce cannot be retried against another tic
 the checks reject is dropped like an unredeemed one (`#dropPendingConnect`, which revokes the grant).
 
 For sign-in the nonce *addresses* the state: `startGatekeeperLogin` names the `PendingLogin` DO
-`idFromName(hash of nonce)`, so `confirmLogin(ticket, nonce)` can find the attempt while the login
-tab holds only the `attempt` capability and no id at all.
+`idFromName(hash of nonce)`, so `redeemLogin(ticket, nonce)` (and a native app's
+`confirmLogin(ticket, nonce)`) can find the attempt while the client holds no id at all.
 
 ## Account connect
 
@@ -101,7 +101,7 @@ tab holds only the `attempt` capability and no id at all.
 5. `/connect/handoff` is the Workshop SPA: route `src/routes/connect.handoff.tsx`, component
    `ConnectHandoffPage`, rendered standalone and header-less by `src/routes/__root.tsx`
    (`isHandoff`). The page reads the ticket from the fragment (`ticketFromHandoffFragment`) and the
-   nonce from its own sessionStorage (`readPopupHandoff`, which removes the record as it reads),
+   nonce from its own sessionStorage (`readStoredHandoff`, which removes the record as it reads),
    strips the fragment with `history.replaceState`, authenticates its own WebSocket RPC session the
    way any Workshop tab does (its own `useAuth`: the shared `localStorage` `authToken`, or the
    Cloudflare Access cookie in an Access deployment), and calls `completeConnectHandoff(ticket,
@@ -192,60 +192,69 @@ changing an install setting alone cannot register a different application's retu
 
 ## Sign-in
 
-The popup has no session, so the shape differs in who redeems what.
+There is no session yet, and no popup either: the flow runs in the tab that started it. A popup
+opened after the round trip that fetches the flow URL is one a phone's browser blocks, and a
+signed-out tab holds nothing a navigation would lose.
 
 1. The login tab calls `PublicApi.startGatekeeperLogin(vendorId)`, which mints the nonce, names a
    `PendingLogin` DO by its hash, calls `begin()` on it, hands the gatekeeper a
    `LoginConnectCallbackImpl`, and returns `{ url, nonce, attempt }`.
-2. `OAuthButtons` opens the same disowned popup (`openDisownedPopup(url,
-   uniquePopupName('gatekeeper-login'), { kind: 'login', nonce }, completeNative)`) and polls `attempt.receive()`
-   every second (`RECEIVE_POLL_MS`).
+2. `OAuthButtons` calls `startSignInHere(url, nonce, returnTo)`, which stores
+   `{ kind: 'login', nonce, returnTo }` under `HANDOFF_KEY` in the tab's own sessionStorage and
+   navigates the tab to `url` (`location.assign`). `returnTo` is the page the tab left, or the one
+   the caller names. `attempt` is disposed: it cannot survive the navigation.
 3. The gatekeeper calls `complete(user)`. `LoginConnectCallbackImpl` reads the verified email, mints
    a session, and parks the `"<email>:<secret>"` token in the `PendingLogin` DO under the hash of a
    fresh ticket (`deliver(token, ticketHash)`); `complete()` returns `{ targetOrigin, ticket }` and
-   the gatekeeper's final page navigates the popup to `/connect/handoff#<ticket>` as above.
-4. `ConnectHandoffPage` sees `kind: 'login'` and calls `PublicApi.confirmLogin(ticket, nonce)`. The
-   backend finds the DO by `idFromName(hash(nonce))` and calls `confirm(ticket)`, which marks the
-   delivered result confirmed if the ticket's hash matches; a wrong ticket throws without touching
-   the result, so it cannot consume what the right ticket is about to confirm.
-5. The login tab's next `receive()` returns the token (and clears the result, so a repeat gets no
-   second copy). The tab stores it in `localStorage.authToken` and re-authenticates.
+   the gatekeeper's final page navigates the tab to `/connect/handoff#<ticket>` as above.
+4. `ConnectHandoffPage` sees `kind: 'login'` and calls `PublicApi.redeemLogin(ticket, nonce)`. The
+   backend finds the DO by `idFromName(hash(nonce))` and calls `redeem(ticket)`, which releases the
+   delivered token if the ticket's hash matches and clears the result, so a repeat gets no second
+   copy; a wrong ticket throws without touching the result, so it cannot consume what the right
+   ticket is about to redeem.
+5. The page stores the token in `localStorage.authToken` and replaces itself with `returnTo`
+   (`readStoredHandoff` keeps it only as a path on this origin), where the app authenticates as any
+   tab does. On a failure it shows the server's message and a link back to `returnTo`.
 
-The popup never sees the token: the token is released only to the holder of the `attempt`
-capability, which never leaves the login tab. Holding `attempt` alone yields nothing either, since
-`receive()` returns null until a popup holding the nonce confirms the ticket.
+The nonce is in the starting tab's storage here, not a popup's, and the properties that matter
+carry over. The pages the tab passes through are on other origins and cannot read it. A handoff
+link opened anywhere else (another tab, a link an attacker sends) finds no nonce and redeems
+nothing, so nobody can be signed in to an account they did not start signing in to. And an attacker
+who starts a flow and talks a victim into finishing it holds the nonce but never the ticket, which
+the gatekeeper's final page delivered to the victim's browser. The token goes to a document on the
+Workshop's own origin, where it is stored either way.
+
+Going back from the provider can restore the login page from the back-forward cache as it was left,
+with its button pending and its connection closed; `OAuthButtons` reloads on such a restore.
 
 ```mermaid
 sequenceDiagram
-    participant Tab as Login tab (OAuthButtons)
+    participant Tab as Login tab (OAuthButtons, then ConnectHandoffPage)
     participant WS as Workshop backend
     participant PL as PendingLogin DO
-    participant Popup as Popup
     participant GK as Gatekeeper
     Tab->>WS: startGatekeeperLogin(vendorId)
     WS->>PL: idFromName(hash(nonce)).begin()
     WS-->>Tab: { url, nonce, attempt }
-    Tab->>Popup: window.open('', fresh name)
-    Tab->>Popup: opener = null
-    Tab->>Popup: sessionStorage[gadgets.handoff] = { kind: login, nonce }
-    Tab->>Popup: location.replace(url)
-    loop every second
-        Tab->>PL: attempt.receive()
-        PL-->>Tab: null
-    end
-    Popup->>GK: OAuth flow with the provider
+    Tab->>Tab: sessionStorage[gadgets.handoff] = { kind: login, nonce, returnTo }
+    Tab->>GK: location.assign(url): OAuth flow with the provider
     GK->>WS: callback.complete(user)
     WS->>PL: deliver(token, hash(ticket))
     WS-->>GK: { targetOrigin, ticket }
-    GK-->>Popup: connectHandoffPageHtml: location.replace(targetOrigin + /connect/handoff#35;ticket)
-    Popup->>WS: confirmLogin(ticket, nonce)
-    WS->>PL: idFromName(hash(nonce)).confirm(ticket)
-    WS-->>Popup: ok
-    Popup->>Popup: window.close()
-    Tab->>PL: attempt.receive()
+    GK-->>Tab: connectHandoffPageHtml: location.replace(targetOrigin + /connect/handoff#35;ticket)
+    Tab->>WS: redeemLogin(ticket, nonce)
+    WS->>PL: idFromName(hash(nonce)).redeem(ticket)
     PL-->>Tab: token (result cleared)
     Tab->>Tab: localStorage.authToken = token
+    Tab->>Tab: location.replace(returnTo)
 ```
+
+A native app's page stays put while the system browser runs the flow (see
+[Native system-browser transport](#native-system-browser-transport)), so it keeps a two-step shape:
+it calls `PublicApi.confirmLogin(ticket, nonce)` with the ticket the browser returned, which marks
+the delivered result confirmed, and polls `attempt.receive()` every second (`RECEIVE_POLL_MS`),
+which releases the token only once confirmed and only to the holder of the `attempt` capability.
+The system browser never sees the nonce or the token.
 
 ## Why the fragment is safe
 
@@ -304,12 +313,13 @@ which Workshops may bind to it at all.
 
 | What the user sees | Where the string lives |
 | --- | --- |
-| "Pop-up blocked. Please allow pop-ups and try again." | `openDisownedPopup` in `connectHandoff.ts`. Sign-in shows it in `OAuthButtons`' error banner; connect call sites log it and toast their own generic title: "Failed to start connection flow" / "Failed to start reconnect flow" (`GatekeeperModal.tsx`, `BlueprintLandingPage.tsx`), "Failed to start connection flow" / "Failed to start re-authentication flow" (`ResourcePicker.tsx`, `ObserverConfigModal.tsx`), "Failed to start connection" (`OnboardingWizard.tsx`, `routes/gatekeepers.tsx`), "Failed to start Cloudflare connection" (`OutOfCreditsModal.tsx`, `UsageSettings.tsx`). |
+| "Pop-up blocked. Please allow pop-ups and try again." | `openDisownedPopup` in `connectHandoff.ts`. Connect call sites log it and toast their own generic title: "Failed to start connection flow" / "Failed to start reconnect flow" (`GatekeeperModal.tsx`, `BlueprintLandingPage.tsx`), "Failed to start connection flow" / "Failed to start re-authentication flow" (`ResourcePicker.tsx`, `ObserverConfigModal.tsx`), "Failed to start connection" (`OnboardingWizard.tsx`, `routes/gatekeepers.tsx`), "Failed to start Cloudflare connection" (`OutOfCreditsModal.tsx`, `UsageSettings.tsx`). |
 | "This browser blocks storage in pop-ups, so the flow cannot complete. Allow site data for this site and try again." | `openDisownedPopup` in `connectHandoff.ts`, when the nonce cannot be written into the popup's `sessionStorage`; the popup is closed again and nothing is started, since the flow could never complete. Surfaced like the pop-up-blocked error above. |
-| "This link isn't valid" | `INVALID` in `ConnectHandoffPage.tsx`: the fragment holds no ticket, or the popup's storage holds no nonce record (the page was opened some other way, storage is unreadable there, or the Workshop tab predates the deploy that introduced the nonce and wrote none). Shown without a server call; the copy tells the user to reload the Workshop. |
+| "This link isn't valid" | `INVALID` in `ConnectHandoffPage.tsx`: the fragment holds no ticket, or the popup's storage holds no nonce record (the page was opened some other way, storage is unreadable there, or the Workshop tab predates the deploy that introduced the nonce and wrote none). Shown without a server call; the copy tells the user to reload the Workshop. A sign-in tab that arrives without a valid ticket also gets a "Back to sign in" link. |
 | "You're signed out" | `SIGNED_OUT` in `ConnectHandoffPage.tsx`: a connect popup whose `useAuth` found no `authToken` in `localStorage`. In a Cloudflare Access deployment `useAuth` always holds a pipelined stub, so a lapsed Access identity is rejected server-side and shows as "Could not complete the connection" with the auth error instead. |
 | "Could not complete the connection" + server message | `ConnectHandoffPage.tsx`; the message is `completeConnectHandoff`'s, "This connection attempt has expired. Please try again." from `user.ts` for an unknown, spent or expired ticket or nonce, or a mismatched pair. A redemption that failed because the popup's RPC connection dropped is presented again once the session reconnects (`main.tsx` publishes one replacement stub per outage, on which the page's `useAuth` re-authenticates); while the connection is down the page shows "Finishing up…" instead of the transport error. The retry is safe because ticket and nonce are single-use: a repeat of a call that did land is refused as expired. |
-| "Could not sign in" + server message | `ConnectHandoffPage.tsx`; the message is `EXPIRED_MESSAGE` from `login-flow.ts` ("This sign-in attempt has expired. Please try again.") or the reason `LoginConnectCallbackImpl` recorded with `PendingLogin.fail()` (no verified email, sign-ups disabled, "Sign-in failed. Please try again."). `PendingLogin.#result()` clears an expired or failed result as it reports it, so the reason goes to whichever of the popup's `confirmLogin()` or the login tab's `receive()` reads first, and the other surface (`OAuthButtons`' error banner in the tab, or the popup) shows `EXPIRED_MESSAGE`. |
+| "Could not sign in" + server message, with a "Back to sign in" link | `ConnectHandoffPage.tsx`; the message is `EXPIRED_MESSAGE` from `login-flow.ts` ("This sign-in attempt has expired. Please try again.") or the reason `LoginConnectCallbackImpl` recorded with `PendingLogin.fail()` (no verified email, sign-ups disabled, "Sign-in failed. Please try again."). `PendingLogin.#result()` clears an expired or failed result as it reports it, so a native app, which both confirms and polls, sees the reason on whichever of `confirmLogin()` and `receive()` reads first and `EXPIRED_MESSAGE` on the other, in `OAuthButtons`' error banner. |
+| "This browser blocks site data for this site, so sign-in cannot complete. Allow it and try again." | `startSignInHere` in `connectHandoff.ts`, when the nonce cannot be written into the tab's `sessionStorage`; the tab stays on the login page and `OAuthButtons` shows it in its error banner. |
 
 Expiry sweeps run without the user: the user DO's `alarm()` drops a staged connect whose ticket did
 not come back within `PENDING_HANDOFF_LIFETIME_MS` (revoking the grant via `#dropPendingConnect`)

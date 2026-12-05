@@ -42,23 +42,27 @@ what persists a usable connected account. `GatekeeperVendor.connectAccount` take
    `attempt` stub (a capability wrapping the `PendingLogin` DO — no login id is exposed to the
    client). The handoff that follows is the same one every connect flow uses; see
    [connect-handoff.md](connect-handoff.md).
-2. The client opens `url` as a disowned pop-up, writing the nonce into the pop-up's own
-   sessionStorage before navigating it (`openDisownedPopup` in `connectHandoff.ts`). No page in the
-   flow ever holds `window.opener`.
+2. The client records the nonce in its tab's own sessionStorage and navigates the tab to `url`
+   (`startSignInHere` in `connectHandoff.ts`). There is no pop-up: a phone's browser blocks one
+   opened after the round trip that fetches `url`, and a signed-out tab has nothing to keep.
 3. When the gatekeeper finishes, it calls `complete(user)`. The callback reads
    `user.getAuthenticatedEmail()`, resolves/creates the email-keyed `UserDurableObject`, mints a
    session, and parks the `"<email>:<secret>"` token in the `PendingLogin` DO under the hash of a
    fresh handoff ticket. `complete()` returns that ticket, and the gatekeeper's final page
-   (`connectHandoffPageHtml` in gatekeeper-kit) navigates the pop-up to the Workshop's
+   (`connectHandoffPageHtml` in gatekeeper-kit) navigates the tab to the Workshop's
    `/connect/handoff` page with the ticket in the URL fragment.
-4. That page calls `PublicApi.confirmLogin(ticket, nonce)`, which finds the `PendingLogin` DO by the
-   nonce's hash and marks the delivered token confirmed if the ticket matches. The login tab polls
-   `attempt.receive()`, which releases the token only once it is confirmed, once. This is what binds
-   the session to the browser that started the attempt: the sign-in URL is a bearer capability, so
-   whoever holds `attempt` without the pop-up holding the nonce (an attacker who phished a victim
-   into finishing the flow) gets nothing, and the unreceived token is wiped after two minutes. The
-   pop-up never sees the token.
-5. The client stores the token and authenticates as usual.
+4. That page calls `PublicApi.redeemLogin(ticket, nonce)`, which finds the `PendingLogin` DO by the
+   nonce's hash and releases the token if the ticket matches, once. This is what binds the session
+   to the browser that started the attempt: the sign-in URL is a bearer capability, so an attacker
+   who phished a victim into finishing the flow holds the nonce but never the ticket, which went to
+   the victim's browser, where there is no nonce to present it with; the unreceived token is wiped
+   after two minutes. `attempt` is not used: it did not survive the tab's navigation.
+5. The page stores the token and sends the tab back to where the sign-in started, which
+   authenticates as usual.
+
+A native app's flow runs in the system browser instead, while its page stays put: it keeps the
+nonce in-app, calls `confirmLogin(ticket, nonce)` with the ticket the browser returns, and polls
+`attempt.receive()`, which releases the token only once it is confirmed (see below).
 
 Sign-in does **not** persist a connected account: the minimal-scope grant is only used to read the
 email and is then discarded by the gatekeeper. To use a gatekeeper's capabilities (repos, Gmail/Docs)
@@ -213,11 +217,11 @@ Access. A session token from before Access was turned on is still accepted there
 
 ## Storage / bindings
 
-- `PendingLogin` (DO) — short-lived bridge between a gatekeeper login pop-up and the browser that
+- `PendingLogin` (DO) — short-lived bridge between a gatekeeper login flow and the browser that
   started the attempt, reached via `ctx.exports` (no explicit binding) and named by the hash of the
-  attempt's nonce. Stores the delivered token under the ticket's hash until the pop-up's
-  `confirmLogin()` confirms it and the login tab's `receive()` consumes it; an alarm wipes an
-  unreceived result after two minutes.
+  attempt's nonce. Stores the delivered token under the ticket's hash until `redeemLogin()` releases
+  it (or, for a native app, `confirmLogin()` confirms it and the app's `receive()` consumes it); an
+  alarm wipes an unreceived result after two minutes.
 
 ## Code layout
 
@@ -229,5 +233,6 @@ auth/
 ```
 
 Client-side: `ServerConfigContext` exposes `authVendors` and `passwordAuthEnabled`;
-`components/auth/OAuthButtons` renders the sign-in options (disowned pop-up carrying the nonce, polled
-`attempt.receive()`); `ConnectHandoffPage` is the pop-up's landing page (`confirmLogin(ticket, nonce)`).
+`components/auth/OAuthButtons` renders the sign-in options and takes the tab to the flow, leaving the
+nonce in its sessionStorage; `ConnectHandoffPage` is the page the flow lands the tab on
+(`redeemLogin(ticket, nonce)`).
