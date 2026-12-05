@@ -1616,12 +1616,6 @@
             "OpenCodeHarness"
           ],
           "tag": "v5"
-        },
-        {
-          "deleted_classes": [
-            "OpenCodeHarness"
-          ],
-          "tag": "v6"
         }
       ],
       "modules": [

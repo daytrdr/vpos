@@ -86,9 +86,8 @@ export const migrations: DurableObjectMigration[] = [
   { tag: "v3", new_sqlite_classes: ["UserDirectoryDurableObject"] },
   // The deployment-wide admin audit log (admin-audit.ts).
   { tag: "v4", new_sqlite_classes: ["AdminAuditDurableObject"] },
-  // A chat turn's OpenCode host, one per chat, wiped around each pass.
+  // A chat turn's OpenCode host, one per chat, wiped around each pass. It has since moved to the
+  // opencode-harness Worker, bound as OPENCODE_HARNESS; the class stays, empty (server.ts), until a
+  // `deleted_classes` migration retires it once the move has proven itself.
   { tag: "v5", new_sqlite_classes: ["OpenCodeHarness"] },
-  // ...which moved to the opencode-harness Worker, bound as OPENCODE_HARNESS. Its storage only
-  // ever held a pass's scratch data.
-  { tag: "v6", deleted_classes: ["OpenCodeHarness"] },
 ];

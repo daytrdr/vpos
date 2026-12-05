@@ -97,12 +97,6 @@
       "new_sqlite_classes": [
         "OpenCodeHarness"
       ]
-    },
-    {
-      "tag": "v6",
-      "deleted_classes": [
-        "OpenCodeHarness"
-      ]
     }
   ]
 }

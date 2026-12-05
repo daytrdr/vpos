@@ -26,7 +26,7 @@ import { OverseerDurableObject, GatekeeperLoopback, CodeModeTailLoopback, AgentS
 import { UserDirectoryDurableObject } from "./user-directory.js";
 import { AdminAuditDurableObject } from "./admin-audit.js";
 import { ExternalMessageGateway } from "./external-message-gateway";
-import { RpcStub as NativeRpcStub } from "cloudflare:workers";
+import { DurableObject, RpcStub as NativeRpcStub } from "cloudflare:workers";
 import { recordAnalytics } from "./analytics";
 import { handleClientErrorRequest } from "./client-errors.js";
 import { verifyCfAccessJwt } from "./access.js";
@@ -83,6 +83,14 @@ export { OverseerDurableObject, GatekeeperLoopback, GatekeeperHookLoopback,
 
 // Re-export service-binding entrypoint for external channel integrations.
 export { ExternalMessageGateway };
+
+/**
+ * The class this Worker hosted OpenCode turns in until they moved to the opencode-harness Worker,
+ * bound as OPENCODE_HARNESS. Nothing reaches it. It stays, empty, so that its namespace survives
+ * and a rollback to a version from before the move is still possible; a `deleted_classes`
+ * migration removes it once the move has proven itself in production.
+ */
+export class OpenCodeHarness extends DurableObject<Cloudflare.Env> {}
 
 // Declare optional environment variables here since they may be omitted from wrangler.jsonc.
 type Env = Cloudflare.Env & {
