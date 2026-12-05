@@ -100,8 +100,20 @@ export interface PublicApi extends RpcTarget {
    */
   confirmLogin(ticket: string, nonce: string): Promise<void>;
 
-  /** Authenticates the user using an auth token (typically stored in localStorage). */
+  /**
+   * Authenticates the user using an auth token (typically stored in localStorage). A token stops
+   * working once `logout()` ends its session or the session reaches the deployment's lifetime
+   * limit, and a connection authenticated with it is closed when that limit is reached.
+   */
   authenticate(token: string): Promise<AuthenticatedApi>;
+
+  /**
+   * Signs out: ends the session `token` authenticates, so the token is worthless wherever else it
+   * is held. Resolves whether or not the token still named a session. Forgetting the token is the
+   * client's own job; a deployment behind Cloudflare Access has no such token, and signs out through
+   * Access.
+   */
+  logout(token: string): Promise<void>;
 
   /**
    * Like authenticate() but the server is expected to be sitting behind Cloudflare Access, and the

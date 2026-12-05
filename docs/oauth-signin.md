@@ -147,6 +147,9 @@ AUTH_GATEKEEPERS=cloudflare,google,github,clerk   # which gatekeepers may sign u
 
 # Optional: gatekeeper sign-in only (hide username/password).
 DISABLE_PASSWORD_AUTH=true
+
+# Optional: how many hours a browser sign-in lasts (default: until signed out).
+SESSION_LIFETIME_HOURS=24
 ```
 
 OAuth app credentials live on the **gatekeeper Workers**, not the backend. Register each gatekeeper's
@@ -170,6 +173,23 @@ connect other than a sign-in. Besides its `CLIENT_ID`/`CLIENT_SECRET`, its Worke
 `CLERK_FRONTEND_API_URL`, the Clerk instance's Frontend API URL; until all three are set, its
 sign-in link shows a "not configured" page. Setup in the Clerk dashboard and the gatekeeper's
 limits are in [its README](../packages/gatekeeper-clerk/README.md).
+
+## How long a sign-in lasts
+
+A sign-in, by password or through a gatekeeper, gives the browser a session token, and the provider
+is not asked again while that token works. Two things end it:
+
+- **Signing out.** `PublicApi.logout(token)` deletes the session, so the token is worthless wherever
+  else it is held; the Workshop calls it when the user signs out.
+- **`SESSION_LIFETIME_HOURS`.** When set on the backend Worker, a session ends that many hours after
+  the sign-in that made it, and the user signs in again. This is what bounds how long someone
+  removed at the identity provider keeps their access. The limit is read when a token is presented,
+  so setting or shortening it also ends sessions made earlier, and a connection that is open when
+  its session ends is closed. A value that is not a positive number refuses every session rather
+  than letting them last forever. Unset, a session lasts until it is signed out.
+
+Neither applies behind Cloudflare Access, where Access owns the session. A native app's device
+session keeps its own 30-day expiry.
 
 ## Storage / bindings
 

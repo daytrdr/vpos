@@ -89,7 +89,8 @@ email. There is nothing to refresh, reconnect or revoke.
 
 - **Clerk owns only the moment of sign-in.** Afterwards the Workshop issues its own session, so
   banning or deleting a user in Clerk, or revoking their Clerk session, does not end a Workshop
-  session they already have.
+  session they already have. Set `SESSION_LIFETIME_HOURS` on the backend to bound how long that
+  session lasts before the user must come back through Clerk.
 - **Password accounts don't carry over.** A Clerk sign-in names its account by email, and a
   username/password account's name cannot contain `@`, so the two are always separate accounts.
   An admin who signs in with Clerk must be listed in the backend's `ADMINS` by email.

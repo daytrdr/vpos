@@ -25,6 +25,7 @@ import { deleteBlueprintContent } from "./blueprint-archive.js";
 import { isReservedBlueprintKey, readBlueprintKvRecord } from "./storage-schema/blueprints-kv.js";
 import { filterEnabledResources, isResourceDisabled, readAdminConfig } from "./admin-config.js";
 import { buildGatekeeperVendorMap } from "./auth/auth-vendors.js";
+import { getSessionLifetimeMs } from "./auth/config.js";
 import { CONNECT_FLOW_LIFETIME_MS, handoffTargetOrigin, hashPresentedSecret, hashSecret, newSecretToken, PENDING_HANDOFF_LIFETIME_MS } from "./connect-handoff.js";
 import {
   authorizeDevice, deliver, deliverBadge, registerAuthorizedDevice, registerDevice,
@@ -265,6 +266,19 @@ function isFullyCreated(g: GadgetRecord): g is WorkspaceMetadataWithTimestamps {
   return g.lastActive !== undefined;
 }
 
+// The id a session is stored under, which is the hash of its token. Undefined for a token that
+// is not Base64: it names no session, and must read as an invalid token rather than surface the
+// decoder's SyntaxError.
+async function sessionTokenId(token: string): Promise<string | undefined> {
+  let bytes: Uint8Array;
+  try {
+    bytes = Uint8Array.fromBase64(token);
+  } catch {
+    return undefined;
+  }
+  return hashSecret(bytes);
+}
+
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length != b.length) {
     return false;
@@ -433,31 +447,38 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
         });
   }
 
-  async authenticate(token: string): Promise<void> {
-    let tokenBytes: Uint8Array;
-    try {
-      tokenBytes = Uint8Array.fromBase64(token);
-    } catch {
-      // A corrupt (non-Base64) token must classify as an auth failure like any other bad token,
-      // not surface as the decoder's SyntaxError.
-      throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
-    }
-    let hash = await crypto.subtle.digest('SHA-256', tokenBytes);
-    let tokenId = new Uint8Array(hash).toHex();
-    let session = this.storage.sessions.get(tokenId);
+  /**
+   * Checks a session token.
+   * @returns When the session ends, in milliseconds since the epoch, or undefined if it lasts until
+   * it is signed out. A session with no expiry of its own is a browser sign-in, which ends
+   * SESSION_LIFETIME_HOURS after it was made, when that is set.
+   */
+  async authenticate(token: string): Promise<number | undefined> {
+    let tokenId = await sessionTokenId(token);
+    let session = tokenId === undefined ? undefined : this.storage.sessions.get(tokenId);
     if (!session) {
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
     const now = Date.now();
-    if ((session.expiresAt && session.expiresAt.getTime() <= now) ||
+    const lifetime = getSessionLifetimeMs(this.env);
+    const expiresAt = session.expiresAt?.getTime() ??
+        (lifetime === undefined ? undefined : session.created.getTime() + lifetime);
+    if ((expiresAt !== undefined && expiresAt <= now) ||
         (session.pendingUntil && session.pendingUntil.getTime() <= now)) {
-      this.storage.sessions.delete(tokenId);
+      this.storage.sessions.delete(session.tokenId);
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
     if (session.pendingUntil) {
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
     this.#syncDirectory(true);
+    return expiresAt;
+  }
+
+  /** Ends the session `token` names, if it names one: the token authenticates nothing afterwards. */
+  async endSession(token: string): Promise<void> {
+    let tokenId = await sessionTokenId(token);
+    if (tokenId !== undefined) this.storage.sessions.delete(tokenId);
   }
 
   /**

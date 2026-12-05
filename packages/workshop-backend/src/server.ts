@@ -109,6 +109,9 @@ type Env = Cloudflare.Env & {
 // The User-Agent `cf-os api` (packages/api-cli) sends: `cf-os-api/<version>`.
 const CF_OS_CLI_USER_AGENT = /^cf-os-api\//;
 
+/** The longest delay setTimeout() takes. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 const CLI_ADMINS_ONLY =
     "On this deployment the cf-os CLI is limited to deployment admins (anything goes on a local dev server).";
 
@@ -845,6 +848,8 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     await this.ctx.exports.PendingLogin.get(id).confirm(ticket);
   }
 
+  #sessionExpiry?: ReturnType<typeof setTimeout>;
+
   async authenticate(token: string): Promise<AuthenticatedApi> {
     let split = token.split(':');
     if (split.length !== 2) {
@@ -852,14 +857,29 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     }
 
     let userId = this.users.idFromName(split[0]);
-    await this.users.get(userId).authenticate(split[1]);
+    let expiresAt = await this.users.get(userId).authenticate(split[1]);
     this.#limitCli(userId);
+    // Close the connection when the session ends, so a tab left open does not outlast its sign-in.
+    // One timer per connection, for the session it last authenticated with. A timer holds no more
+    // than 2^31-1 ms, which is longer than a connection lives.
+    clearTimeout(this.#sessionExpiry);
+    let remaining = expiresAt === undefined ? Infinity : expiresAt - Date.now();
+    if (remaining <= MAX_TIMER_MS) {
+      this.#sessionExpiry =
+          setTimeout(() => this.abortSession(new Error("The session has expired.")), remaining);
+    }
     recordAnalytics(this.ctx, this.env, {
       event_name: "user_authenticated",
       user_id: userId.toString(),
       source: "session_token",
     });
     return new AuthenticatedApiImpl(this.ctx, this.env, userId, this.abortSession, this.via);
+  }
+
+  async logout(token: string): Promise<void> {
+    let split = token.split(':');
+    if (split.length !== 2) return;
+    await this.users.get(this.users.idFromName(split[0])).endSession(split[1]);
   }
 
   async authenticateFromCfAccess(): Promise<AuthenticatedApi> {
