@@ -175,17 +175,21 @@ export default function OAuthButtons({ rpcStub, vendors, siteName, onSuccess }: 
           onClick={() => start(vendor.vendorId)}
           loading={pending === vendor.vendorId}
           disabled={pending !== null}
-          className="w-full justify-center"
+          // A site's name can be long, and so the label too: it wraps and the button grows with
+          // it, rather than running past the edge of a narrow screen.
+          className="h-auto min-h-9 w-full justify-center py-1.5"
         >
           {!sole && vendor.logo && (
             <img
               src={vendor.logo.url}
               alt=""
-              className="mr-1"
+              className="mr-1 shrink-0"
               style={{ height: 18, width: 'auto' }}
             />
           )}
-          {sole ? `Sign in to ${siteName}` : `Continue with ${vendor.displayName}`}
+          <span className="min-w-0 text-center [overflow-wrap:anywhere]">
+            {sole ? `Sign in to ${siteName}` : `Continue with ${vendor.displayName}`}
+          </span>
         </Button>
       ))}
       {pending !== null && cancellable && nativeApp()?.authentication && (
