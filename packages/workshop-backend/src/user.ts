@@ -10,7 +10,8 @@ import { skipRpcValidation, validateRpc } from "capnweb-validate";
 import type { Singleton } from "@gadgets/typed-storage";
 import {
   makeUserStorage, type BlueprintUserRecord, type CloudflareBilling, type ConnectedAccountRecord,
-  type GadgetRecord, type PendingConnectFlow, type PendingDeviceHandoffRecord,
+  type GadgetRecord, type LoginSessionRecord, type PendingConnectFlow,
+  type PendingDeviceHandoffRecord,
   type PendingHandoffRecord, type UserAiModelRecord, type UserStorage, type WorkspaceOutputEntry,
   type ChatReadCursor,
 } from "./storage-schema/user-storage.js";
@@ -25,6 +26,7 @@ import { deleteBlueprintContent } from "./blueprint-archive.js";
 import { isReservedBlueprintKey, readBlueprintKvRecord } from "./storage-schema/blueprints-kv.js";
 import { filterEnabledResources, isResourceDisabled, readAdminConfig } from "./admin-config.js";
 import { buildGatekeeperVendorMap } from "./auth/auth-vendors.js";
+import { getSessionLifetimeMs } from "./auth/config.js";
 import { CONNECT_FLOW_LIFETIME_MS, handoffTargetOrigin, hashPresentedSecret, hashSecret, newSecretToken, PENDING_HANDOFF_LIFETIME_MS } from "./connect-handoff.js";
 import {
   authorizeDevice, deliver, deliverBadge, registerAuthorizedDevice, registerDevice,
@@ -265,6 +267,19 @@ function isFullyCreated(g: GadgetRecord): g is WorkspaceMetadataWithTimestamps {
   return g.lastActive !== undefined;
 }
 
+// The id a session is stored under, which is the hash of its token. Undefined for a token that
+// is not Base64: it names no session, and must read as an invalid token rather than surface the
+// decoder's SyntaxError.
+async function sessionTokenId(token: string): Promise<string | undefined> {
+  let bytes: Uint8Array;
+  try {
+    bytes = Uint8Array.fromBase64(token);
+  } catch {
+    return undefined;
+  }
+  return hashSecret(bytes);
+}
+
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length != b.length) {
     return false;
@@ -433,31 +448,51 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
         });
   }
 
-  async authenticate(token: string): Promise<void> {
-    let tokenBytes: Uint8Array;
-    try {
-      tokenBytes = Uint8Array.fromBase64(token);
-    } catch {
-      // A corrupt (non-Base64) token must classify as an auth failure like any other bad token,
-      // not surface as the decoder's SyntaxError.
-      throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
-    }
-    let hash = await crypto.subtle.digest('SHA-256', tokenBytes);
-    let tokenId = new Uint8Array(hash).toHex();
-    let session = this.storage.sessions.get(tokenId);
+  /**
+   * Checks a session token.
+   * @returns When the session ends, in milliseconds since the epoch, or undefined if it lasts until
+   * it is signed out.
+   */
+  async authenticate(token: string): Promise<number | undefined> {
+    let { expiresAt } = await this.#liveSession(token);
+    this.#syncDirectory(true);
+    return expiresAt;
+  }
+
+  // When `session` ends: at its own expiry (a device session has one) and SESSION_LIFETIME_HOURS
+  // after the sign-in it descends from, when that is set, whichever is first. Infinity when neither.
+  #sessionEnd(session: LoginSessionRecord): number {
+    const lifetime = getSessionLifetimeMs(this.env);
+    return Math.min(
+        session.expiresAt?.getTime() ?? Infinity,
+        lifetime === undefined
+            ? Infinity : (session.signedIn ?? session.created).getTime() + lifetime);
+  }
+
+  // The session `token` names and when it ends, or an auth error when it names none that still
+  // authenticates.
+  async #liveSession(token: string): Promise<{ session: LoginSessionRecord; expiresAt?: number }> {
+    let tokenId = await sessionTokenId(token);
+    let session = tokenId === undefined ? undefined : this.storage.sessions.get(tokenId);
     if (!session) {
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
     const now = Date.now();
-    if ((session.expiresAt && session.expiresAt.getTime() <= now) ||
-        (session.pendingUntil && session.pendingUntil.getTime() <= now)) {
-      this.storage.sessions.delete(tokenId);
+    const expiresAt = this.#sessionEnd(session);
+    if (expiresAt <= now || (session.pendingUntil && session.pendingUntil.getTime() <= now)) {
+      this.storage.sessions.delete(session.tokenId);
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
     if (session.pendingUntil) {
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
-    this.#syncDirectory(true);
+    return { session, expiresAt: expiresAt === Infinity ? undefined : expiresAt };
+  }
+
+  /** Ends the session `token` names, if it names one: the token authenticates nothing afterwards. */
+  async endSession(token: string): Promise<void> {
+    let tokenId = await sessionTokenId(token);
+    if (tokenId !== undefined) this.storage.sessions.delete(tokenId);
   }
 
   /**
@@ -494,12 +529,19 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * Stage an idempotent, single-use transfer without returning encrypted credentials to page
    * JavaScript. A Workshop session remains inactive until the HTTPS callback consumes the record;
    * an Access token is already bounded by its JWT expiry and is stored only inside `handoff`.
+   * `sourceToken` is the token of the session asking for the transfer, required without an
+   * `accessJwt`. A session that has ended since its connection authenticated enrolls nothing, and
+   * the device session ends no later than the asking one and counts the session lifetime from the
+   * same sign-in, so enrolling a device is a way around neither a sign-out nor the lifetime.
    */
-  async stageDeviceSessionHandoff(publicKey: string, state: string, accessJwt?: string)
+  async stageDeviceSessionHandoff(
+      publicKey: string, state: string, accessJwt?: string, sourceToken?: string)
       : Promise<DeviceSessionHandoffStart> {
     if (!this.storage.created.get()) {
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
+    // No token is no session: a Worker from before this argument existed sends none.
+    const source = accessJwt ? undefined : await this.#liveSession(sourceToken ?? "");
     if (!isDeviceHandoffState(state)) throw new Error("Invalid device sign-in state.");
     const stateHash = await hashSecret(new TextEncoder().encode(state));
     const existing = this.storage.pendingDeviceHandoffs.get(stateHash);
@@ -525,7 +567,8 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     } else {
       const { secret, hash } = await newSecretToken();
       sessionTokenId = hash;
-      deviceSessionExpiresAt = now + DEVICE_SESSION_LIFETIME_MS;
+      deviceSessionExpiresAt =
+          Math.min(now + DEVICE_SESSION_LIFETIME_MS, source?.expiresAt ?? Infinity);
       credential = {
         kind: "workshop",
         token: `${this.storage.profile.get().id}:${secret.toBase64()}`,
@@ -538,6 +581,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       this.storage.sessions.put({
         tokenId: sessionTokenId,
         created: new Date(now),
+        ...(source && { signedIn: source.session.signedIn ?? source.session.created }),
         expiresAt: new Date(deviceSessionExpiresAt),
         pendingUntil: new Date(handoffExpiresAt),
       });
@@ -575,7 +619,11 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     this.storage.pendingDeviceHandoffs.delete(stateHash);
     if (pending.sessionTokenId) {
       const session = this.storage.sessions.get(pending.sessionTokenId);
-      if (!session || !session.pendingUntil || session.pendingUntil.getTime() <= Date.now()) {
+      const now = Date.now();
+      // A session that ended while staged, as one enrolled by a session about to end can, is not
+      // handed over as though it worked.
+      if (!session || !session.pendingUntil || session.pendingUntil.getTime() <= now ||
+          this.#sessionEnd(session) <= now) {
         if (session) this.storage.sessions.delete(pending.sessionTokenId);
         await this.#armExpirySweep();
         return null;

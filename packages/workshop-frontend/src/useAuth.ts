@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { RpcStub } from 'capnweb'
 import { PublicApi, AuthenticatedApi } from '@gadgets/workshop-shared/api'
 import { setReportedUserId } from './errorReporting'
+import { classifyRpcError } from './rpcErrors'
 import { nativeApp } from './features/native-app/nativeApp'
 import { NativeConnectSession } from './features/native-app/connectSession'
 import { browserPushSupport, disableBrowserPush } from './features/notifications/browserPush'
@@ -49,6 +50,12 @@ export function useAuth(publicApi: RpcStub<PublicApi>) {
    * Nothing is cleared here. Cleanup also runs on unmount, and two instances of this hook can be
    * mounted at once — the blueprint page runs its own inside the root's — so an inner one going
    * away must not blank an identity the outer still holds. `logout` is the only thing that clears.
+   *
+   * This lookup is also the first call to reach the server on a session, so it is where a session
+   * the server no longer accepts shows: one that expired, or was ended from elsewhere. Only a new
+   * sign-in cures that. Another tab may already have made one and stored its token, which this
+   * then takes up; otherwise it signs out, which puts the login page back. Access mode is left
+   * alone: there the browser holds no session of its own to forget.
    */
   useEffect(() => {
     const authenticatedApi = authState.authenticatedApi
@@ -59,7 +66,13 @@ export function useAuth(publicApi: RpcStub<PublicApi>) {
     identity.then((info) => {
       // Only a real user account names a person: for a gadget author `id` is its owner's id.
       if (!cancelled && info.type === 'user') setReportedUserId(info.id)
-    }).catch(() => {})
+    }).catch((error) => {
+      if (cancelled || CF_ACCESS_MODE || classifyRpcError(error) !== 'auth') return
+      // The stored token is every tab's: signing out forgets it, so not while it is a newer one.
+      const stored = localStorage.getItem('authToken')
+      if (stored && stored !== authState.token) authenticateWithToken(stored)
+      else logout()
+    })
     return () => { cancelled = true; untrack() }
   }, [authState.authenticatedApi, nativeConnectSession])
 
@@ -71,7 +84,12 @@ export function useAuth(publicApi: RpcStub<PublicApi>) {
       if (storedToken) {
         authenticateWithToken(storedToken)
       } else {
-        setAuthState(prev => ({ ...prev, isLoading: false }))
+        // Nothing to sign in with, which on a reconnect means another tab signed out: the stub
+        // held from the connection this one replaces is dead, so the signed-in shell goes with it,
+        // and so does the name on error reports. Only where this hook was signed in: one mounting
+        // signed out must not blank an identity another instance holds.
+        if (authenticatedApiRef.current) setReportedUserId(undefined)
+        setAuthState({ token: null, authenticatedApi: null, isLoading: false, error: null })
       }
     }
     return () => {
@@ -143,6 +161,13 @@ export function useAuth(publicApi: RpcStub<PublicApi>) {
       ? disableBrowserPush().catch(error =>
           console.error('Failed to stop browser notifications:', error))
       : Promise.resolve()
+
+    // End the session on the server too, so a copy of the token is worth nothing. Forgetting it
+    // here does not wait on that: signing out must work while the server is unreachable.
+    if (authState.token) {
+      publicApi.logout(authState.token).catch(error =>
+        console.error('Failed to end the session on the server:', error))
+    }
 
     setAuthState(prev => {
       prev.authenticatedApi?.[Symbol.dispose]()

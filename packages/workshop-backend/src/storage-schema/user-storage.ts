@@ -78,6 +78,9 @@ export type UserAiModelRecord = {
 export type LoginSessionRecord = {
   tokenId: string,  // sha256 hash of token, hex-formatted
   created: Date,
+  /** When the sign-in this session descends from was made, where that is not `created`: a device
+   * session's, which the session lifetime measures from the sign-in that enrolled the device. */
+  signedIn?: Date,
   /** Device sessions expire server-side; legacy browser sessions have no expiry. */
   expiresAt?: Date,
   /** A staged device session cannot authenticate until its handoff is consumed. */

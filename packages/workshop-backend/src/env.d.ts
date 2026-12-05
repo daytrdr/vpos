@@ -105,6 +105,10 @@ declare global {
       // on to avoid locking everyone out).
       DISABLE_PASSWORD_AUTH?: string;
 
+      // How many hours a browser sign-in (password or gatekeeper) lasts before the user must sign in
+      // again, e.g. "24". Unset = until signed out. See getSessionLifetimeMs().
+      SESSION_LIFETIME_HOURS?: string;
+
       // Enables the Cloudflare free-tier limits + top-up flow when set to "true".
       ENABLE_CLOUDFLARE_LIMITS?: string;
 

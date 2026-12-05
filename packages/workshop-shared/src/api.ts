@@ -100,8 +100,21 @@ export interface PublicApi extends RpcTarget {
    */
   confirmLogin(ticket: string, nonce: string): Promise<void>;
 
-  /** Authenticates the user using an auth token (typically stored in localStorage). */
+  /**
+   * Authenticates the user using an auth token (typically stored in localStorage). A token stops
+   * working once `logout()` ends its session or the session reaches the deployment's lifetime
+   * limit. A connection is closed when the first session authenticated on it reaches that limit.
+   */
   authenticate(token: string): Promise<AuthenticatedApi>;
+
+  /**
+   * Signs out: ends the session `token` authenticates, so the token authenticates nobody again,
+   * wherever else it is held. A connection already authenticated with it is left open, but can no
+   * longer enroll a device (beginDeviceSessionHandoff() is refused). Resolves whether or not the
+   * token still named a session. Forgetting the token is the client's own job; a deployment behind
+   * Cloudflare Access has no such token, and signs out through Access.
+   */
+  logout(token: string): Promise<void>;
 
   /**
    * Like authenticate() but the server is expected to be sitting behind Cloudflare Access, and the
@@ -711,6 +724,8 @@ export interface AuthenticatedApi extends RpcTarget {
    * as unpadded base64url. The encrypted credential remains server-side until the browser POSTs
    * the returned ticket to `/api/device-session/callback`, which redirects to the fixed, claimed
    * HTTPS app link. Repeating a live state reissues its ticket and invalidates the previous one.
+   * The device's session ends no later than the one this connection authenticated with, and the
+   * call is refused with an auth error once that one has ended.
    */
   beginDeviceSessionHandoff(publicKey: string, state: string)
     : Promise<DeviceSessionHandoffStart>;
@@ -3026,8 +3041,10 @@ export type AdminUserModels = {
 export type AdminUserSession = {
   /** When it was created: a sign-in, or the staging of a device session. */
   created: Date;
-  /** When it stops working. Only a device session has one: a session a password or provider
-   * sign-in made, the CLI's included, does not expire. */
+  /** When it stops working at the latest. Only a device session has one. Any session also ends
+   * once the deployment's session lifetime has passed since its sign-in, when one is set
+   * (SESSION_LIFETIME_HOURS), which this does not show; without one, a session a password or
+   * provider sign-in made, the CLI's included, does not expire. */
   expiresAt?: Date;
   /** Present on a device session staged for a handoff its device has not completed: when that
    * handoff lapses. It cannot sign in meanwhile. */

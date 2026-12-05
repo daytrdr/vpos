@@ -147,6 +147,9 @@ AUTH_GATEKEEPERS=cloudflare,google,github,clerk   # which gatekeepers may sign u
 
 # Optional: gatekeeper sign-in only (hide username/password).
 DISABLE_PASSWORD_AUTH=true
+
+# Optional: how many hours a browser sign-in lasts (default: until signed out).
+SESSION_LIFETIME_HOURS=24
 ```
 
 OAuth app credentials live on the **gatekeeper Workers**, not the backend. Register each gatekeeper's
@@ -170,6 +173,38 @@ connect other than a sign-in. Besides its `CLIENT_ID`/`CLIENT_SECRET`, its Worke
 `CLERK_FRONTEND_API_URL`, the Clerk instance's Frontend API URL; until all three are set, its
 sign-in link shows a "not configured" page. Setup in the Clerk dashboard and the gatekeeper's
 limits are in [its README](../packages/gatekeeper-clerk/README.md).
+
+## How long a sign-in lasts
+
+A sign-in, by password or through a gatekeeper, gives the browser a session token, and the provider
+is not asked again while that token works. Two things end it:
+
+- **Signing out.** `PublicApi.logout(token)` deletes the session, so the token signs nobody in
+  again, wherever else it is held; the Workshop calls it when the user signs out. A connection
+  already signed in with that token, in another tab say, stays open until it next reconnects, but
+  can no longer enroll a device. A device enrolled earlier is a session of its own and stays signed
+  in. Signing out while the server cannot be reached only forgets the token in that browser.
+- **`SESSION_LIFETIME_HOURS`.** When set on the backend Worker, a session ends that many hours after
+  the sign-in that made it, and the user signs in again. This is what bounds how long someone
+  removed at the identity provider keeps their access. A connection is closed when the first
+  session signed in on it ends, and the Workshop then shows the sign-in page. Unset, a session lasts
+  until it is signed out.
+
+  The limit is read when a token is presented and is not stored with the session. Setting or
+  shortening it therefore also ends sessions made earlier, and raising or removing it lengthens
+  every session that has not yet been refused: whatever deploys the backend has to keep sending the
+  variable. A connection keeps the end it was given until it next reconnects: one open across a
+  change, and one opened while the change is still deploying. A value that is not a positive number fails every `/api` request rather than letting
+  sessions last forever.
+
+  A native app's device session lasts 30 days at most, and never outlasts the session that enrolled
+  the device: the limit counts from that session's sign-in, for a device enrolled before the limit
+  was set as well. (For a device session made by an earlier release, which did not record that
+  sign-in, it counts from the enrollment.) The end a device was given when it was enrolled stays
+  its latest, whatever the limit is raised to afterwards.
+
+Neither applies to a session Cloudflare Access owns, which is every sign-in made behind Access. A
+session token from before Access was turned on is still accepted there, and follows both.
 
 ## Storage / bindings
 
