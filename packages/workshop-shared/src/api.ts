@@ -3244,8 +3244,9 @@ export type AdminFormatPatch = {
 
 /**
  * A gatekeeper vendor offered as a sign-in method. The login/signup pages render a "Continue with
- * ..." button per entry, alongside (never replacing) username/password; a single vendor that is
- * the only way in reads "Sign in to <site name>" instead. Built from auth-capable gatekeepers
+ * ..." button per entry, beside the username/password form where that is enabled
+ * (ServerConfig.passwordAuthEnabled). Where it is not, a single vendor is the only way in and its
+ * button reads "Sign in to <site name>" instead. Built from auth-capable gatekeepers
  * (VendorDescription.providesAuth) that are in the deployment's auth allowlist.
  */
 export type AuthVendorInfo = {
