@@ -144,6 +144,13 @@ export function useAuth(publicApi: RpcStub<PublicApi>) {
           console.error('Failed to stop browser notifications:', error))
       : Promise.resolve()
 
+    // End the session on the server too, so a copy of the token is worth nothing. Forgetting it
+    // here does not wait on that: signing out must work while the server is unreachable.
+    if (authState.token) {
+      publicApi.logout(authState.token).catch(error =>
+        console.error('Failed to end the session on the server:', error))
+    }
+
     setAuthState(prev => {
       prev.authenticatedApi?.[Symbol.dispose]()
       return {

@@ -22,8 +22,14 @@ vi.mock('./features/notifications/nativeNotificationEnrollment', () => ({
 
 const person: AiChatAuthorInfo = { type: 'user', id: 'person@example.com', name: 'Person' }
 
-/** A public API whose authenticated stub resolves `whoami` to `author`, or rejects without one. */
-function stubPublicApi(author?: AiChatAuthorInfo): RpcStub<PublicApi> {
+/**
+ * A public API whose authenticated stub resolves `whoami` to `author`, or rejects without one.
+ * `logout` stands in for the server ending the session.
+ */
+function stubPublicApi(
+  author?: AiChatAuthorInfo,
+  logout: (token: string) => Promise<void> = async () => {},
+): RpcStub<PublicApi> {
   const authenticated = {
     onRpcBroken: () => {},
     whoami: async () => {
@@ -36,6 +42,7 @@ function stubPublicApi(author?: AiChatAuthorInfo): RpcStub<PublicApi> {
   return {
     authenticate: () => authenticated,
     authenticateFromCfAccess: () => authenticated,
+    logout,
   } as unknown as RpcStub<PublicApi>
 }
 
@@ -58,7 +65,9 @@ function deferredPublicApi(): {
     return { whoami: () => pending, onRpcBroken: () => {}, [Symbol.dispose]: () => {} }
   }
   return {
-    api: { authenticate, authenticateFromCfAccess: authenticate } as unknown as RpcStub<PublicApi>,
+    api: {
+      authenticate, authenticateFromCfAccess: authenticate, logout: async () => {},
+    } as unknown as RpcStub<PublicApi>,
     release: (nth, author) => releases[nth](author),
   }
 }
@@ -153,6 +162,27 @@ describe('useAuth error reporting identity', () => {
     act(() => controls.logout())
 
     expect(setReportedUserId).toHaveBeenLastCalledWith(undefined)
+  })
+
+  it('ends the session on the server on logout, and forgets the token even if that fails', async () => {
+    using _ = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const logout = vi.fn<(token: string) => Promise<void>>().mockRejectedValue(new Error('offline'))
+    localStorage.setItem('authToken', 'stored-token')
+    const { controls } = await mount(stubPublicApi(person, logout))
+
+    await act(async () => controls.logout())
+
+    expect(logout).toHaveBeenCalledExactlyOnceWith('stored-token')
+    expect(localStorage.getItem('authToken')).toBeNull()
+  })
+
+  it('asks the server to end nothing when no token was signed in', async () => {
+    const logout = vi.fn<(token: string) => Promise<void>>().mockResolvedValue(undefined)
+    const { controls } = await mount(stubPublicApi(person, logout))
+
+    act(() => controls.logout())
+
+    expect(logout).not.toHaveBeenCalled()
   })
 
   it('disconnects native push enrollment and ends the native session on CFOS logout', async () => {
