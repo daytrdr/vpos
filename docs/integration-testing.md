@@ -78,6 +78,15 @@ It is booted from a validated tree built before the test files start, as the Wor
 table also keys the eval cache, which this gatekeeper doesn't reach: watch mode reruns a hook suite
 on an edit there only once something else triggers the rerun, which rebuilds it.
 
+### A real gatekeeper for sign-in
+
+Signing in through an authentication gatekeeper crosses the same boundary from the other side: the
+Workshop's public API starts the flow before it knows who the user is, and the gatekeeper's account
+entrypoint answers with the email. `clerk-signin.test.ts` runs it with the real `gatekeeper-clerk`,
+built and booted as the GitHub one is (`clerkGatekeeper()` in `__tests__/clerk-fake.ts`), and with
+`AUTH_GATEKEEPERS=clerk` patched into the Workshop. Only Clerk's token and userinfo endpoints are
+faked.
+
 ### Real Context collections for sharing
 
 `__tests__/context-sharing.test.ts` boots the real `gatekeeper-context` beside the Workshop and
