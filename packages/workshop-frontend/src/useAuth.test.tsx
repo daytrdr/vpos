@@ -260,6 +260,29 @@ describe('useAuth error reporting identity', () => {
     expect(localStorage.getItem('authToken')).toBeNull()
   })
 
+  it('shows the sign-in page after a reconnect when another tab has signed out', async () => {
+    localStorage.setItem('authToken', 'stored-token')
+    let state: ReturnType<typeof useAuth> | undefined
+    const Consumer = ({ api }: { api: RpcStub<PublicApi> }) => {
+      state = useAuth(api)
+      return null
+    }
+    const container = document.createElement('div')
+    document.body.append(container)
+    containers.push(container)
+    const root = createRoot(container)
+    roots.push(root)
+    await act(async () => root.render(<Consumer api={stubPublicApi(person)} />))
+    expect(state!.isAuthenticated).toBe(true)
+
+    // The other tab's sign-out forgot the token every tab shares; then this one's connection drops.
+    localStorage.removeItem('authToken')
+    await act(async () => root.render(<Consumer api={stubPublicApi(person)} />))
+
+    expect(state!.isAuthenticated).toBe(false)
+    expect(state!.token).toBeNull()
+  })
+
   it('leaves an Access session alone when the server refuses it', async () => {
     vi.stubEnv('VITE_CF_ACCESS_MODE', 'true')
     vi.resetModules()

@@ -84,7 +84,9 @@ export function useAuth(publicApi: RpcStub<PublicApi>) {
       if (storedToken) {
         authenticateWithToken(storedToken)
       } else {
-        setAuthState(prev => ({ ...prev, isLoading: false }))
+        // Nothing to sign in with, which on a reconnect means another tab signed out: the stub
+        // held from the connection this one replaces is dead, so the signed-in shell goes with it.
+        setAuthState({ token: null, authenticatedApi: null, isLoading: false, error: null })
       }
     }
     return () => {
