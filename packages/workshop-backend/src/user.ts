@@ -1351,7 +1351,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
   /**
    * Offer a notification to visible clients, otherwise use push. The caller advances its
-   * notifiedThroughSequence only once this delivery succeeds or policy intentionally skips it.
+   * notifiedThroughSequence only once this delivery succeeds or policy intentionally skips it,
+   * as it skips every notification of a blocked account: what the account set going carries on,
+   * and nothing of it is sent to the devices of the person blocked.
    */
   async publishNotification(notification: UserNotification,
       retryUntil = Date.now() + NOTIFICATION_ATTEMPT_TIMEOUT_MS, retrySubscriptions?: string[], sequence?: number): Promise<void> {
@@ -1362,7 +1364,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       return sequence === undefined || !!this.storage.notificationOutbox.get(
         `${notification.workspaceId}:${chatKey(notification.chatId, sequence)}:${notification.id}`);
     };
-    if (!chatEnabled()) return;
+    if (!chatEnabled() || this.storage.blocked.get()) return;
     let mute = this.storage.gadgets.get(notification.workspaceId)?.notificationMute;
     if (notification.kind === "taskCompleted" && mute &&
         ("indefinite" in mute || mute.until.getTime() > Date.now())) {
