@@ -30,7 +30,7 @@ import { CONNECT_TIMEOUT_MS, NONCE_BYTES, generateNonce } from "@gadgets/gatekee
 import {
   connectHandoffPageHtml, errorPageHtml, htmlResponse, INVALID_LINK_HTML,
 } from "@gadgets/gatekeeper-kit/connect-pages";
-import { OAuthClient, createPkce } from "@gadgets/gatekeeper-kit/oauth-client";
+import { OAuthClient, OAuthResponseError, createPkce } from "@gadgets/gatekeeper-kit/oauth-client";
 import { PreviewOAuth, PreviewOAuthConfigurationError } from "@gadgets/gatekeeper-kit/preview-oauth";
 import { readTextCapped } from "@gadgets/gatekeeper-kit/response-body";
 import {
@@ -62,6 +62,24 @@ type AuthorizeState = {
 };
 
 /** The Clerk OAuth application's client: HTTP Basic credentials, as Clerk's metadata advertises. */
+/** The codes RFC 6749 §5.2 lets a token endpoint refuse with. */
+const TOKEN_ERROR_CODES = new Set([
+  "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type",
+  "invalid_scope",
+]);
+
+/**
+ * A failed code exchange as an error that is safe to log. The kit's error message carries whatever
+ * well-formed `error` code the token endpoint sent, and an email address or a token is well formed
+ * too, so the code is kept only when it is one the standard defines.
+ */
+function exchangeFailure(error: unknown): unknown {
+  if (!(error instanceof OAuthResponseError)) return error;
+  const code = error.oauthError !== undefined && TOKEN_ERROR_CODES.has(error.oauthError)
+    ? error.oauthError : "no standard error code";
+  return new Error(`Clerk refused the sign-in code (HTTP ${error.httpStatus}, ${code}).`);
+}
+
 function oauthClient(config: ClerkConfig): OAuthClient {
   return new OAuthClient({
     label: "Clerk",
@@ -173,7 +191,7 @@ export default {
       try {
         handoff = await attempt.acceptAuthCode(code, oauthNonce);
       } catch (error) {
-        // These errors name a status or an OAuth error code, never a token or a response body.
+        // These errors name a status or a standard OAuth error code, never a token or a response body.
         logger.error("clerk sign-in failed", { event: "clerk.signin.failed", error });
         return htmlResponse(SIGN_IN_FAILED_HTML, 502);
       }
@@ -273,7 +291,7 @@ export class SignInAttempt extends DurableObject<Env> {
       if (callback === undefined || config === null) throw new Error("The Clerk sign-in is not configured.");
       const tokens = await oauthClient(config).exchangeCode({
         code, redirectUri: state.redirectUri, codeVerifier: state.codeVerifier,
-      });
+      }).catch((error: unknown) => { throw exchangeFailure(error); });
       const identity = await fetchIdentity(config, tokens.accessToken);
       logger.info("clerk sign-in authenticated", {
         event: "clerk.signin.authenticated", outcome: identity.email === null ? "no_verified_email" : "ok",
@@ -286,11 +304,11 @@ export class SignInAttempt extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     // The sign-in was never finished.
-    await this.ctx.storage.deleteAll();
+    await this.#forget();
   }
 
+  /** Deletes everything in one step: `deleteAll()` takes the alarm with the stored attempt. */
   async #forget(): Promise<void> {
-    await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
   }
 }

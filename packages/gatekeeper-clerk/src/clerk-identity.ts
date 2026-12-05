@@ -9,15 +9,28 @@ export type ClerkIdentity = {
   email: string | null;
 };
 
-/** The longest address accepted: RFC 5321's limit on a path. */
-const MAX_EMAIL_LENGTH = 254;
+/** The longest address accepted: RFC 5321's limit on a path, in the octets it is sent as. */
+const MAX_EMAIL_BYTES = 254;
+
+const WORD = String.raw`\p{L}\p{N}\p{M}`;
+/** A run of the characters a mailbox name is made of: RFC 5322's `atext`, or a non-ASCII letter. */
+const ATOM = `[${WORD}!#$%&'*+/=?^_\`{|}~-]+`;
+/** One label of a domain name. */
+const LABEL = `[${WORD}](?:[${WORD}-]*[${WORD}])?`;
 
 /**
- * One address with something on each side of a single `@`, and no whitespace, control character
- * or `:`. The Workshop's session token is `<email>:<secret>`, so an address holding a colon could
- * not sign in.
+ * One mailbox at one domain: dot-separated atoms, `@`, and two or more dot-separated labels. That
+ * leaves out whitespace, a comma (two addresses), and `:`, which matters most: the Workshop's
+ * session token is `<email>:<secret>`, so an address holding a colon could not sign in.
  */
-const EMAIL = /^[^\s\p{Cc}:@]+@[^\s\p{Cc}:@]+$/u;
+const EMAIL = new RegExp(`^${ATOM}(?:\\.${ATOM})*@${LABEL}(?:\\.${LABEL})+$`, "u");
+
+/**
+ * The subaddress of a Clerk test address. In an instance's test mode, on by default for a
+ * development instance, Clerk verifies any such address with a fixed code and sends no email, so
+ * its `email_verified` proves nothing about who holds the mailbox.
+ */
+const TEST_SUBADDRESS = "+clerk_test";
 
 /**
  * The address a sign-in names its Workshop account by, or null when `raw` cannot name one. The
@@ -27,8 +40,10 @@ const EMAIL = /^[^\s\p{Cc}:@]+@[^\s\p{Cc}:@]+$/u;
  * ones, which would let a look-alike address reach another account.
  */
 export function signInEmail(raw: string): string | null {
-  if (raw.length > MAX_EMAIL_LENGTH || !EMAIL.test(raw)) return null;
-  return raw.replace(/[A-Z]/g, letter => letter.toLowerCase());
+  if (raw.length > MAX_EMAIL_BYTES || !EMAIL.test(raw)) return null;
+  if (new TextEncoder().encode(raw).length > MAX_EMAIL_BYTES) return null;
+  const email = raw.replace(/[A-Z]/g, letter => letter.toLowerCase());
+  return email.includes(TEST_SUBADDRESS) ? null : email;
 }
 
 /**

@@ -121,6 +121,7 @@ describe("signing in", () => {
     ["is missing", { email: undefined }],
     ["is not one address", { email: "alice@example.test, mallory@example.test" }],
     ["holds a colon, which a session token can't carry", { email: "alice:1@example.test" }],
+    ["is a Clerk test address, verified without a mailbox", { email: "alice+clerk_test@example.test" }],
   ])("signs nobody in on an email that %s", async (_name, claims) => {
     const clerk = new FakeClerk().install();
     const { response, completions } = await signIn(clerk, { ...ALICE, ...claims });
@@ -223,6 +224,27 @@ describe("a sign-in that doesn't finish", () => {
     expect(page).not.toContain("alice@example.test");
     expect(completions).toEqual([]);
     expect(await attemptIsEmpty(link)).toBe(true);
+  });
+
+  it("logs the refusal's status and standard code, and none of Clerk's own text", async () => {
+    const logged: string[] = [];
+    for (const level of ["log", "info", "warn", "error"] as const) {
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        logged.push(args.map(arg => typeof arg === "string" ? arg : JSON.stringify(arg)).join(" "));
+      });
+    }
+    const refuseWith = async (error: string) => {
+      const clerk = new FakeClerk().install();
+      clerk.tokenResponse = () => new Response(JSON.stringify({ error }), { status: 400 });
+      expect((await signIn(clerk, ALICE)).response.status).toBe(502);
+    };
+    await refuseWith("invalid_grant");
+    await refuseWith("alice@example.test");
+    const failures = logged.filter(line => line.includes("clerk.signin.failed"));
+    expect(failures).toHaveLength(2);
+    expect(failures[0]).toContain("HTTP 400, invalid_grant");
+    expect(failures[1]).toContain("HTTP 400, no standard error code");
+    expect(logged.join("\n")).not.toContain("alice@example.test");
   });
 
   it("is deleted by its alarm when the browser never comes back", async () => {

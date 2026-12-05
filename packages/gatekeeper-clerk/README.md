@@ -15,8 +15,9 @@ A sign-in is the authorization code flow with PKCE (S256), asking for the scopes
 `email`. The gatekeeper authenticates to Clerk's token endpoint with HTTP Basic
 (`client_secret_basic`), then asks the instance's `/oauth/userinfo` endpoint who signed in. It
 hands the Workshop the email only when `email_verified` is exactly `true`; otherwise the Workshop is
-told the user has no verified email, and the sign-in fails. ASCII letters in the address are
-lower-cased, so one mailbox always names one account.
+told the user has no verified email, and the sign-in fails. The same goes for an address that is
+not one plain mailbox at a domain, or that holds Clerk's test subaddress `+clerk_test`. ASCII
+letters in the address are lower-cased, so one mailbox always names one account.
 
 ## Setting up Clerk
 
@@ -34,6 +35,11 @@ Create an OAuth application on the Clerk instance whose users should sign in:
 
 The instance's **Frontend API URL** is on the dashboard's [API keys](https://dashboard.clerk.com/~/api-keys)
 page.
+
+Use a production Clerk instance for a live deployment, and leave its test mode off. In test mode,
+which a development instance has on by default, Clerk marks any `+clerk_test` address verified
+with a fixed code and no email. The gatekeeper refuses those addresses whatever the instance; a
+development instance is for trying the sign-in out.
 
 ## Settings
 
@@ -64,8 +70,8 @@ CLERK_OAUTH_CLIENT_SECRET=...
 CLERK_FRONTEND_API_URL=https://verb-noun-00.clerk.accounts.dev
 ```
 
-`pnpm dev-server` maps the first two into the Worker's `CLIENT_ID` and `CLIENT_SECRET`, and passes
-`CLERK_FRONTEND_API_URL` through. Add `http://localhost:8787/gatekeeper/clerk/oauth` to the OAuth
+`pnpm dev-server` maps `CLERK_OAUTH_CLIENT_ID` and `CLERK_OAUTH_CLIENT_SECRET` into the Worker's
+`CLIENT_ID` and `CLIENT_SECRET`, and passes `CLERK_FRONTEND_API_URL` through. Add `http://localhost:8787/gatekeeper/clerk/oauth` to the OAuth
 application's Redirect URIs.
 
 ## What it keeps
@@ -84,6 +90,12 @@ email. There is nothing to refresh, reconnect or revoke.
 - **Password accounts don't carry over.** A Clerk sign-in names its account by email, and a
   username/password account's name cannot contain `@`, so the two are always separate accounts.
   An admin who signs in with Clerk must be listed in the backend's `ADMINS` by email.
+- **An email-named account carries over only if its name is lower-case.** An account made through
+  Cloudflare Access or another sign-in gatekeeper is named by the email that method reported, and
+  a Clerk sign-in with the same address reaches it. The Workshop compares account names exactly,
+  though, and this gatekeeper lower-cases ASCII letters, so an existing account whose name holds
+  a capital letter (`Ada@example.com`) is not reached: that user gets a new account, or none while
+  sign-ups are closed.
 - **Who may sign up is decided in two places.** Clerk's own sign-up restrictions decide who can
   have a Clerk account; the Workshop's "signups enabled" admin setting still decides whether a
   first sign-in may create a Workshop account.

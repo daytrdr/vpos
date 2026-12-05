@@ -59,7 +59,7 @@
         },
         {
           "consoleUrl": "https://dashboard.clerk.com/~/api-keys",
-          "help": "The Frontend API URL of the Clerk instance the OAuth application belongs to, shown on the dashboard's API keys page. An https origin with no path, such as https://clerk.example.com for a production instance or https://verb-noun-00.clerk.accounts.dev for a development one.",
+          "help": "The Frontend API URL of the Clerk instance the OAuth application belongs to, shown on the dashboard's API keys page. An https origin with no path, such as https://clerk.example.com. Use a production instance for a live deployment: a development instance (https://verb-noun-00.clerk.accounts.dev) verifies Clerk test addresses without sending an email, and is for trying the sign-in out.",
           "kind": "var",
           "label": "Clerk Frontend API URL",
           "name": "CLERK_FRONTEND_API_URL"

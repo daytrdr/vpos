@@ -46,9 +46,29 @@ describe("signInEmail", () => {
   it.each([
     "", "alice", "@example.test", "alice@", "a@b@example.test", "alice @example.test", "alice@example.test\n",
     "alice:x@example.test", "alice@example.test:8080", `${"a".repeat(250)}@example.test`,
+    // Two addresses, an empty atom or label, a domain of one label, and a label edged with a hyphen.
+    "alice,bob@example.test", "alice;bob@example.test", "alice..smith@example.test", ".alice@example.test",
+    "alice.@example.test", "alice@example..test", "alice@.example.test", "alice@example.test.", "alice@localhost",
+    "alice@-example.test", "alice@example-.test", "<alice@example.test>", "\"alice\"@example.test",
+    // 252 characters, but 256 octets as it is sent.
+    `${"é".repeat(4)}${"a".repeat(235)}@example.test`,
   ])("refuses %j", raw => {
     expect(signInEmail(raw)).toBeNull();
   });
+
+  it.each([
+    "alice+inbox@example.test", "o'brien@example.test", "a_b-c.d@mail.example.co.uk", "josé@exämple.test",
+    "alice@xn--exmple-cua.test", "a@b.co",
+  ])("accepts %j", raw => {
+    expect(signInEmail(raw)).toBe(raw);
+  });
+
+  it.each([
+    "alice+clerk_test@example.test", "Alice+Clerk_Test@example.test", "alice+clerk_test_2@example.test",
+  ])("refuses the Clerk test address %j, which Clerk verifies without a mailbox", raw => {
+    expect(signInEmail(raw)).toBeNull();
+  });
+
 });
 
 describe("clerkConfig", () => {
