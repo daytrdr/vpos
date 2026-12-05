@@ -203,8 +203,8 @@ describe("device session lifecycle", () => {
 
   it("ends a device session with the session enrolling it, when a lifetime ends that first", async () => {
     const user = env.TEST_USER.getByName(`device-session-${++counter}`);
-    const browser = await user.loginOrCreateViaGatekeeper("erin@example.com", true);
     const before = Date.now();
+    const browser = await user.loginOrCreateViaGatekeeper("erin@example.com", true);
     const { credential, stored } = await enroll(user, browser!, state, "24");
     expect(credential.expiresAt).toBe(stored.expiresAt?.getTime());
     expect(credential.expiresAt).toBeGreaterThanOrEqual(before + 24 * HOUR);
