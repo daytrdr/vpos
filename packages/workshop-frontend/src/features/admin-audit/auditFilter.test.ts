@@ -68,6 +68,10 @@ describe('auditFilterOf', () => {
       .toEqual({ method: 'inspectUser', kind: 'user' })
   })
 
+  it.each(['signOutUser', 'setUserBlocked'] as const)('keeps the account action %s', (method) => {
+    expect(auditFilterOf({ method })).toEqual({ method })
+  })
+
   it('leaves out a kind that is not one, and a parameter that is no filter', () => {
     expect(auditFilterOf({ kind: 'content' })).toEqual({})
     expect(auditFilterOf({ kind: 1 })).toEqual({})
@@ -81,6 +85,7 @@ describe('AUDIT_METHOD_GROUPS', () => {
     const methods = AUDIT_METHOD_GROUPS.flatMap((group) => group.methods)
 
     expect(methods).toContain('inspectUser')
+    expect(methods).toEqual(expect.arrayContaining(['signOutUser', 'setUserBlocked']))
     expect(methods.filter((method) => method === 'describe')).toEqual(['describe'])
     expect(new Set(methods).size).toBe(methods.length)
   })

@@ -13,6 +13,7 @@ import AdminFormatsPanel from './components/format/AdminFormatsPanel'
 import { AdminModelsPanel } from './features/ai-models/AdminModelsPanel'
 import { AdminUpdatesPanel } from './features/deployment-updates/AdminUpdatesPanel'
 import { AdminAuditPanel } from './features/admin-audit/AdminAuditPanel'
+import { AdminUsersPanel } from './features/admin-users/AdminUsersPanel'
 import { auditSettingsOf, type AuditSettings } from './features/admin-audit/auditSettings'
 import { latestReads } from './features/deployment-updates/latestReads'
 import { probeRouterTag } from './features/deployment-updates/probeRouterTag'
@@ -495,7 +496,9 @@ export default function AdminPage() {
           { value: 'formats', label: 'Formats' },
           { value: 'models', label: 'Models' },
           { value: 'access', label: 'Access' },
-          ...(auditSettings !== null ? [{ value: 'audit', label: 'Audit' }] : []),
+          ...(auditSettings !== null
+            ? [{ value: 'users', label: 'Users' }, { value: 'audit', label: 'Audit' }]
+            : []),
           // Also listed while a requested Updates tab waits for the status, so it shows as selected.
           ...(activeTab === 'updates' || (updateStatus !== null && updateStatus !== 'pending')
             ? [{ value: 'updates', label: 'Updates' }]
@@ -519,6 +522,9 @@ export default function AdminPage() {
             />
           )
       )}
+
+      {/* Users: sign out everywhere, block and unblock */}
+      {activeTab === 'users' && <AdminUsersPanel admin={admin.api} />}
 
       {/* Admin audit log, inspection access and retention */}
       {activeTab === 'audit' && auditSettings !== null && (
