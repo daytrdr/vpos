@@ -44,6 +44,36 @@ agent to send a few specific keywords rather than a question, as
 of 36 questions, two graders scored Ceramic's results about 0.4 points higher out of 4 for queries
 written this way than for the queries a model wrote without the guidance.
 
+## OpenRouter backend (this fork's default)
+
+`BACKEND` in [`src/search.ts`](src/search.ts) picks where searches go. This fork sets it to
+`"openrouter"`, for a deployment that pays for models with an OpenRouter key stored on its AI
+Gateway and has no AI Gateway credits or Ceramic key for Cloudflare's Web Search API. Setting it
+back to `"ceramic"` restores everything described below, unchanged.
+
+With `"openrouter"`, `search.ts`:
+
+1. Checks the query's length and records it exactly as with Ceramic, before anything is sent.
+2. Calls `env.AI.gateway(CF_AI_GATEWAY ?? "default").run()` on the gateway's `openrouter` route,
+   so the stored OpenRouter key applies and the request shows in the gateway's logs. The request
+   is a Chat Completions call to a small model (`openai/gpt-4.1-nano`) that must make one call to
+   OpenRouter's `openrouter:web_search` server tool, engine pinned to Exa, 10 results, and that
+   OpenRouter may route only to zero-data-retention endpoints (`provider.zdr`).
+3. Returns the message's `url_citation` annotations as results (title, URL, and the page excerpt
+   as `description`), dropping duplicates and the model's own reply. `lastModifiedDate` is never
+   set.
+
+Differences from Ceramic:
+
+- **Cost.** About $0.007 per Exa search plus the model's tokens: roughly $0.0074 a search,
+  thirty times Ceramic's $0.00025.
+- **Retention.** `provider.zdr` covers the model endpoint only. Exa offers no zero data retention,
+  so a query that carries workspace text may be kept by Exa.
+- **Query.** The model, not the gatekeeper, writes the search call. It is told to use the query
+  word for word, so the recorded query is what was asked for, but the gatekeeper cannot see what
+  Exa received.
+- **Latency.** A model round trip comes before and after the search.
+
 ## How a search runs
 
 <p align="center"><img src="../../docs/images/web-search-flow.svg" alt="A search passes the gatekeeper's query check and is recorded in the Activity log before it goes through the Workers AI binding and the deployment's AI Gateway to Ceramic" width="860"></p>

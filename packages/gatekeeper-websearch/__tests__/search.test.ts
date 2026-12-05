@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ObservationDescription } from "@gadgets/workshop-shared/gatekeeper";
-import { search } from "../src/search.js";
+import { BACKEND, search, type SearchEnv } from "../src/search.js";
 
 type WebSearch = Ai["websearch"];
+type GatewayRun = AiGateway["run"];
 
 function respond(items: unknown[]): WebSearch {
   return async () => Response.json({ items, metadata: { query: "q", requestId: "r", latencyMs: 1 } });
@@ -23,12 +24,21 @@ function recorder() {
 
 const refuse = async () => { throw new Error("refused"); };
 
+const unusedGateway = (): AiGateway => { throw new Error("searched the wrong backend"); };
+const unusedWebsearch: WebSearch = async () => { throw new Error("searched the wrong backend"); };
+
 // A gateway other than "default", so a test can tell the configured one was used.
-function env(websearch: WebSearch) {
-  return { AI: { websearch }, CF_AI_GATEWAY: "instance-ai" };
+function env(websearch: WebSearch): SearchEnv {
+  return { AI: { websearch, gateway: unusedGateway }, CF_AI_GATEWAY: "instance-ai" };
 }
 
-describe("search", () => {
+// Each Ceramic search, through the Web Search API.
+function ceramic(env: SearchEnv, query: string,
+                 audit: (description: ObservationDescription) => Promise<void>) {
+  return search(env, query, audit, "ceramic");
+}
+
+describe("search with Ceramic", () => {
   it("searches the configured gateway with the pinned provider and keeps only the result fields",
       async () => {
     const websearch = vi.fn(respond([{
@@ -39,7 +49,7 @@ describe("search", () => {
       faviconUrl: "https://developers.cloudflare.com/favicon.png",
     }]));
 
-    const results = await search(env(websearch), "workers docs", recorder().audit);
+    const results = await ceramic(env(websearch), "workers docs", recorder().audit);
 
     expect(websearch).toHaveBeenCalledWith(
         { gatewayId: "instance-ai", query: "workers docs", provider: "ceramic", limit: 10 });
@@ -54,7 +64,7 @@ describe("search", () => {
   it("searches the default gateway when none is configured", async () => {
     const websearch = vi.fn(respond([]));
 
-    await search({ AI: { websearch } }, "q", recorder().audit);
+    await ceramic({ AI: { websearch, gateway: unusedGateway } }, "q", recorder().audit);
 
     expect(websearch).toHaveBeenCalledWith(expect.objectContaining({ gatewayId: "default" }));
   });
@@ -64,9 +74,9 @@ describe("search", () => {
     const { audit, descriptions } = recorder();
 
     for (const query of ["", "q".repeat(1025)]) {
-      await expect(search(env(websearch), query, audit)).rejects.toThrow("1 to 1024 characters");
+      await expect(ceramic(env(websearch), query, audit)).rejects.toThrow("1 to 1024 characters");
     }
-    await search(env(websearch), "q".repeat(1024), audit);
+    await ceramic(env(websearch), "q".repeat(1024), audit);
     expect(websearch).toHaveBeenCalledTimes(1);
     expect(descriptions).toHaveLength(1);
   });
@@ -74,7 +84,7 @@ describe("search", () => {
   it("records the exact query, restricted by nothing", async () => {
     const { audit, descriptions } = recorder();
 
-    await search(env(respond([])), "`code` and **markdown**", audit);
+    await ceramic(env(respond([])), "`code` and **markdown**", audit);
 
     expect(descriptions).toHaveLength(1);
     expect(descriptions[0]).toMatchObject({
@@ -86,7 +96,7 @@ describe("search", () => {
   it("sends nothing when the record is refused", async () => {
     const websearch = vi.fn(respond([]));
 
-    await expect(search(env(websearch), "q", refuse)).rejects.toThrow("refused");
+    await expect(ceramic(env(websearch), "q", refuse)).rejects.toThrow("refused");
     expect(websearch).not.toHaveBeenCalled();
   });
 
@@ -98,13 +108,135 @@ describe("search", () => {
     ];
     for (const websearch of failures) {
       const { audit, descriptions } = recorder();
-      await expect(search(env(websearch), "q", audit)).rejects.toThrow();
+      await expect(ceramic(env(websearch), "q", audit)).rejects.toThrow();
       expect(descriptions).toHaveLength(1);
     }
   });
 
   it("reports a failed search's status without the provider's body", async () => {
-    await expect(search(env(insufficientCredits), "q", recorder().audit))
+    await expect(ceramic(env(insufficientCredits), "q", recorder().audit))
       .rejects.toThrow(/^Web search failed with HTTP 402\.$/);
+  });
+});
+
+function completion(annotations: unknown[] | null): Response {
+  return Response.json({
+    choices: [{ message: { role: "assistant", content: "done", annotations } }],
+    usage: { cost: 0.007 },
+  });
+}
+
+function citation(url: string, title?: string, content?: string) {
+  return { type: "url_citation", url_citation: { url, title, content, start_index: 0, end_index: 0 } };
+}
+
+// A gateway whose `run` is `run`, recording which gateway it was asked for.
+function openRouterEnv(run: GatewayRun, gatewayIds: string[] = [], gateway = "instance-ai")
+    : SearchEnv {
+  return {
+    AI: {
+      websearch: unusedWebsearch,
+      gateway: (id: string) => {
+        gatewayIds.push(id);
+        return { run } as unknown as AiGateway;
+      },
+    },
+    CF_AI_GATEWAY: gateway,
+  };
+}
+
+describe("search with OpenRouter", () => {
+  it("is the backend searches use", () => {
+    expect(BACKEND).toBe("openrouter");
+  });
+
+  it("asks OpenRouter's Exa search for one search of the query, on the configured gateway",
+      async () => {
+    const run = vi.fn<GatewayRun>(async () => completion([]));
+    const gatewayIds: string[] = [];
+
+    await search(openRouterEnv(run, gatewayIds), "workers docs", recorder().audit);
+
+    expect(gatewayIds).toEqual(["instance-ai"]);
+    expect(run).toHaveBeenCalledTimes(1);
+    const [request] = run.mock.calls[0];
+    expect(request).toMatchObject({
+      provider: "openrouter",
+      endpoint: "v1/chat/completions",
+      query: {
+        max_tool_calls: 1,
+        tool_choice: "required",
+        tools: [{ type: "openrouter:web_search", parameters: { engine: "exa", max_results: 10 } }],
+        provider: { zdr: true },
+      },
+    });
+    const { messages } = (request as { query: { messages: { role: string; content: string }[] } })
+        .query;
+    expect(messages.at(-1)).toEqual({ role: "user", content: "workers docs" });
+  });
+
+  it("searches the default gateway when none is configured", async () => {
+    const gatewayIds: string[] = [];
+    const env = openRouterEnv(async () => completion([]), gatewayIds);
+    delete env.CF_AI_GATEWAY;
+
+    await search(env, "q", recorder().audit);
+
+    expect(gatewayIds).toEqual(["default"]);
+  });
+
+  it("returns the URL citations as results, once each and at most 10", async () => {
+    const annotations: unknown[] = [
+      citation("https://developers.cloudflare.com/workers/", "Cloudflare Workers", "Build apps."),
+      { type: "file_citation", file_citation: { file_id: "f" } },
+      citation("https://developers.cloudflare.com/workers/", "Duplicate", "Again."),
+      citation("https://example.com/untitled"),
+      ...Array.from({ length: 12 }, (_, i) => citation(`https://example.com/${i}`, `Page ${i}`)),
+    ];
+
+    const results = await search(openRouterEnv(async () => completion(annotations)), "q",
+        recorder().audit);
+
+    expect(results).toHaveLength(10);
+    expect(results.slice(0, 3)).toEqual([
+      { title: "Cloudflare Workers", url: "https://developers.cloudflare.com/workers/",
+        description: "Build apps." },
+      { title: "https://example.com/untitled", url: "https://example.com/untitled" },
+      { title: "Page 0", url: "https://example.com/0" },
+    ]);
+  });
+
+  it("returns no results for a completion with no citations", async () => {
+    expect(await search(openRouterEnv(async () => completion(null)), "q", recorder().audit))
+      .toEqual([]);
+  });
+
+  it("records the query and the route before sending, and sends nothing when refused",
+      async () => {
+    const run = vi.fn<GatewayRun>(async () => completion([]));
+    const { audit, descriptions } = recorder();
+
+    await search(openRouterEnv(run), "exact query", audit);
+    await expect(search(openRouterEnv(run), "q", refuse)).rejects.toThrow("refused");
+
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(descriptions).toHaveLength(1);
+    expect(descriptions[0]).toMatchObject({
+      fields: [{ label: "Query", kind: "inline", value: "exact query" }],
+      subresources: [],
+    });
+    expect(descriptions[0].description).toContain("OpenRouter");
+  });
+
+  it("reports a failed search's status without the provider's body, and keeps the record",
+      async () => {
+    const { audit, descriptions } = recorder();
+    const failed = openRouterEnv(async () => new Response("no credits for q", { status: 402 }));
+
+    await expect(search(failed, "q", audit))
+      .rejects.toThrow(/^Web search failed with HTTP 402\.$/);
+    await expect(search(openRouterEnv(async () => Response.json({ error: "x" })), "q", audit))
+      .rejects.toThrow();
+    expect(descriptions).toHaveLength(2);
   });
 });
