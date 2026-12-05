@@ -113,6 +113,56 @@ describe("a connection's registration with the account it signed in to", () => {
     await expect.poll(() => connection.closed).toBe(true);
   });
 
+  it("registers once when two sign-ins to an account are made at the same time", async () => {
+    const user = await account();
+    const track = vi.spyOn(UserDurableObject.prototype, "trackConnection");
+    const connection = await connect();
+    using first = connection.api.authenticate(user.token);
+    using second = connection.api.authenticate(user.token);
+    await Promise.all([first.whoami(), second.whoami()]);
+    const asked = track.mock.calls.length;
+    expect(asked).toBeLessThanOrEqual(2);
+
+    // Whichever asked second gave its registration up: a restart is answered by one, not two.
+    await expect(runInDurableObject(user.stub, (_instance, ctx) => ctx.abort("Restarted")))
+        .rejects.toThrow("Restarted");
+    await expect.poll(() => track.mock.calls.length).toBe(asked + 1);
+    await track.mock.results[asked]!.value;
+    expect((await first.whoami()).id).toBe(user.id);
+    expect(track).toHaveBeenCalledTimes(asked + 1);
+    track.mockRestore();
+    expect(connection.closed).toBe(false);
+  });
+
+  it("registers again with the latest sign-in's session, not one signed out since", async () => {
+    const user = await account();
+    const connection = await connect();
+    {
+      using session = connection.api.authenticate(user.token);
+      await session.whoami();
+    }
+    // The user signs out and back in without reconnecting.
+    await connection.api.logout(user.token);
+    const later = await connection.api.login(user.id, new Uint8Array([1, 2, 3]));
+    using session = connection.api.authenticate(later!);
+    await session.whoami();
+
+    const track = vi.spyOn(UserDurableObject.prototype, "trackConnection");
+    await expect(runInDurableObject(user.stub, (_instance, ctx) => ctx.abort("Restarted")))
+        .rejects.toThrow("Restarted");
+    const restarted = env.TEST_USER.getByName(user.id);
+    // The restarted object accepts the registration, which the signed-out session's token
+    // would have had refused, closing the connection.
+    await expect.poll(() => track.mock.calls.length).toBe(1);
+    await track.mock.results[0]!.value;
+    track.mockRestore();
+    expect((await session.whoami()).id).toBe(user.id);
+    expect(connection.closed).toBe(false);
+
+    await restarted.controlForAdmin(signOut(user.id));
+    await expect.poll(() => connection.closed).toBe(true);
+  });
+
   it("closes a connection whose account was blocked when its object restarted", async () => {
     const user = await account();
     const connection = await connect();

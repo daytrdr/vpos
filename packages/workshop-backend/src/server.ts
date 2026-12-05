@@ -869,9 +869,9 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     }
   }
 
-  // The handle of this connection's registration with each account signed in to on it, by the
-  // id of the account's object (see #track()).
-  #registrations = new Map<string, Disposable>();
+  // This connection's registration with each account signed in to on it, by the id of the
+  // account's object (see #track()): its handle, and the token of the latest sign-in.
+  #registrations = new Map<string, { handle: Disposable; token?: string }>();
   #closed = false;
 
   // Has the account's object close this connection should a deployment admin end the account's
@@ -879,28 +879,36 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
   // since it authenticated). One registration serves every sign-in to the account made here.
   async #track(userId: DurableObjectId, token?: string): Promise<void> {
     let key = userId.toString();
-    if (this.#registrations.has(key)) return;
+    let held = this.#registrations.get(key);
+    if (held) {
+      held.token = token;
+      return;
+    }
     let handle: Disposable | undefined;
     let close = Object.assign(
         () => this.abortSession(new Error("The session was ended by an administrator.")), {
       // The runtime calls this once the object no longer holds `close`. Unless this connection
       // let go first, the object restarted and holds nothing that closes it. The connection is
       // meant to outlive that (AuthenticatedApiImpl takes a fresh stub for each call), so it
-      // registers with the restarted object, which checks the session again, and closes only if
-      // it cannot.
+      // registers with the restarted object, which checks the latest sign-in's session again,
+      // and closes only if it cannot.
       [Symbol.dispose]: () => {
-        if (handle === undefined || this.#registrations.get(key) !== handle) return;
+        let held = this.#registrations.get(key);
+        if (handle === undefined || held?.handle !== handle) return;
         this.#registrations.delete(key);
-        this.#track(userId, token).catch(error => this.abortSession(error));
+        this.#track(userId, held.token).catch(error => this.abortSession(error));
       },
     });
     handle = await this.users.get(userId).trackConnection(close, token);
-    if (this.#closed || this.#registrations.has(key)) {
+    held = this.#registrations.get(key);
+    if (this.#closed || held) {
+      // Closed meanwhile, or a sign-in made at the same time registered first.
+      if (held) held.token = token;
       let spare = handle;
       handle = undefined;
       spare[Symbol.dispose]();
     } else {
-      this.#registrations.set(key, handle);
+      this.#registrations.set(key, { handle, token });
     }
   }
 
@@ -908,9 +916,9 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
   [Symbol.dispose](): void {
     this.#closed = true;
     clearTimeout(this.#deadlineTimer);
-    let handles = [...this.#registrations.values()];
+    let held = [...this.#registrations.values()];
     this.#registrations.clear();
-    for (let handle of handles) handle[Symbol.dispose]();
+    for (let { handle } of held) handle[Symbol.dispose]();
   }
 
   async authenticate(token: string): Promise<AuthenticatedApi> {
