@@ -208,6 +208,7 @@ export function readStoredHandoff(): StoredHandoff | null {
   } catch {
     return null
   }
-  if (target.origin !== window.location.origin) return null
+  // A page of this origin: a blob: URL shares the origin and is not one.
+  if (target.origin !== window.location.origin || !/^https?:$/.test(target.protocol)) return null
   return { kind, nonce, returnTo: target.href }
 }

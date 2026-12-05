@@ -203,6 +203,7 @@ describe('readStoredHandoff', () => {
     ['a sign-in going back to another host by a scheme-less URL', JSON.stringify({ kind: 'login', nonce: NONCE, returnTo: '//evil.example/' })],
     ['a sign-in going back to another host by backslashes', JSON.stringify({ kind: 'login', nonce: NONCE, returnTo: '/\\evil.example/' })],
     ['a sign-in going back to a script', JSON.stringify({ kind: 'login', nonce: NONCE, returnTo: 'javascript:alert(1)' })],
+    ['a sign-in going back to a blob of this origin', JSON.stringify({ kind: 'login', nonce: NONCE, returnTo: `blob:${window.location.origin}/0b9c7a52-6a3e-4a4b-9d0e-2f3c1a5b7d90` })],
   ])('returns null and removes the key for %s', (_label, stored) => {
     sessionStorage.setItem(HANDOFF_KEY, stored)
 

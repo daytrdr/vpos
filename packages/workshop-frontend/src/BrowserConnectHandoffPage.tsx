@@ -120,15 +120,24 @@ export default function BrowserConnectHandoffPage() {
     outcome = SIGNED_OUT
   }
 
+  // A sign-in ran in this tab, so there is no window to close and nothing behind it: a sign-in
+  // that did not finish is given the way back. So is a page with no record, which may be such a
+  // tab reloaded, its ticket and record already spent.
+  let wayBack: { href: string; label: string } | null = null
+  if (handoff?.kind === 'login') {
+    if (outcome === INVALID || outcome?.failed) wayBack = { href: handoff.returnTo, label: 'Back to sign in' }
+  } else if (handoff === null) {
+    wayBack = { href: '/', label: 'Open the Workshop' }
+  }
+
   return (
     <div className="flex min-h-full flex-col items-center justify-center gap-2 bg-kumo-base p-6 text-center">
       <h1 className="text-lg font-semibold text-kumo-default">{outcome?.title ?? 'Finishing up…'}</h1>
       {outcome && <p className="text-sm text-kumo-subtle">{outcome.detail}</p>}
-      {handoff?.kind === 'login' && (outcome === INVALID || outcome?.failed) && (
-        // The sign-in ran in this tab, so there is no window to close and nothing behind it. A
-        // full load, not a route change: the page that started the sign-in begins again.
-        <a href={handoff.returnTo} className="text-sm font-medium text-kumo-brand hover:underline">
-          Back to sign in
+      {wayBack && (
+        // A full load, not a route change: the page that started the flow begins again.
+        <a href={wayBack.href} className="text-sm font-medium text-kumo-brand hover:underline">
+          {wayBack.label}
         </a>
       )}
     </div>

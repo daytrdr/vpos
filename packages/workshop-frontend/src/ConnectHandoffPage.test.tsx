@@ -106,6 +106,8 @@ describe('ConnectHandoffPage', () => {
 
   const rerender = () => act(async () => { root!.render(tree()) })
 
+  const backLink = (page: HTMLElement) => page.querySelector('a')
+
   const signedIn = () => {
     testState.authenticatedApi = { completeConnectHandoff } as unknown as RpcStub<AuthenticatedApi>
   }
@@ -168,6 +170,8 @@ describe('ConnectHandoffPage', () => {
     expect(page.textContent).toContain('Could not complete the connection')
     expect(page.textContent).toContain('This connection attempt has expired.')
     expect(close).not.toHaveBeenCalled()
+    // A popup over the tab that started the connection: nothing to go back to.
+    expect(backLink(page)).toBeNull()
   })
 
   it('reports the link invalid and calls nothing without a storage record', async () => {
@@ -178,6 +182,9 @@ describe('ConnectHandoffPage', () => {
 
     expect(page.textContent).toContain("This link isn't valid")
     expect(page.textContent).toContain('Reload the Workshop and start the connection again.')
+    // This may be a sign-in's own tab reloaded mid-handoff: it needs a way out.
+    expect(backLink(page)?.textContent).toBe('Open the Workshop')
+    expect(backLink(page)?.getAttribute('href')).toBe('/')
     expect(completeConnectHandoff).not.toHaveBeenCalled()
     expect(redeemLogin).not.toHaveBeenCalled()
     expect(window.location.hash).toBe('')
@@ -204,7 +211,6 @@ describe('ConnectHandoffPage', () => {
     })
     return replace
   }
-  const backLink = (page: HTMLElement) => page.querySelector('a')
 
   it('redeems a sign-in ticket over the public API, stores the session and goes back', async () => {
     redeemLogin.mockResolvedValue(TOKEN)
@@ -257,7 +263,7 @@ describe('ConnectHandoffPage', () => {
 
     expect(page.textContent).toContain("This link isn't valid")
     expect(redeemLogin).not.toHaveBeenCalled()
-    expect(backLink(page)).toBeNull()
+    expect(backLink(page)?.getAttribute('href')).toBe('/')
   })
 
   it('tells a signed-out connect popup to sign in first, calling nothing', async () => {
