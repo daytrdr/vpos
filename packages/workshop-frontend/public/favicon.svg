@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Cloudflare OS">
-  <path
-    d="M32 8 52.8 20v24L32 56 11.2 44V20L32 8Z"
-    fill="none"
-    stroke="#ff4801"
-    stroke-width="7"
-    stroke-linejoin="round"
-  />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <title>Brandon AI</title>
+  <rect width="128" height="128" rx="28" fill="#0a1418"/>
+  <path fill="#88d8b0" stroke="#88d8b0" stroke-width="8" stroke-linejoin="round" d="M42.34 35.00 71.34 64.00 42.34 93.00 25.37 93.00 54.37 64.00 25.37 35.00Z"/>
+  <g fill="#e58d83">
+    <rect x="96" y="16" width="8" height="96" rx="4"/>
+    <rect x="88" y="34" width="24" height="60" rx="6"/>
+  </g>
 </svg>
