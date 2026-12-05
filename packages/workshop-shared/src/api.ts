@@ -3041,8 +3041,10 @@ export type AdminUserModels = {
 export type AdminUserSession = {
   /** When it was created: a sign-in, or the staging of a device session. */
   created: Date;
-  /** When it stops working. Only a device session has one: a session a password or provider
-   * sign-in made, the CLI's included, does not expire. */
+  /** When it stops working at the latest. Only a device session has one. Any session also ends
+   * once the deployment's session lifetime has passed since its sign-in, when one is set
+   * (SESSION_LIFETIME_HOURS), which this does not show; without one, a session a password or
+   * provider sign-in made, the CLI's included, does not expire. */
   expiresAt?: Date;
   /** Present on a device session staged for a handoff its device has not completed: when that
    * handoff lapses. It cannot sign in meanwhile. */

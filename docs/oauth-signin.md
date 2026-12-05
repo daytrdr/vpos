@@ -193,13 +193,15 @@ is not asked again while that token works. Two things end it:
   The limit is read when a token is presented and is not stored with the session. Setting or
   shortening it therefore also ends sessions made earlier, and raising or removing it lengthens
   every session that has not yet been refused: whatever deploys the backend has to keep sending the
-  variable. A value that is not a positive number fails every `/api` request rather than letting
+  variable. A connection that stays open across a change keeps the end it was given until it next
+  reconnects. A value that is not a positive number fails every `/api` request rather than letting
   sessions last forever.
 
   A native app's device session lasts 30 days at most, and never outlasts the session that enrolled
   the device: the limit counts from that session's sign-in, for a device enrolled before the limit
   was set as well. (For a device session made by an earlier release, which did not record that
-  sign-in, it counts from the enrollment.)
+  sign-in, it counts from the enrollment.) The end a device was given when it was enrolled stays
+  its latest, whatever the limit is raised to afterwards.
 
 Neither applies behind Cloudflare Access, where Access owns the session.
 

@@ -78,13 +78,14 @@ describe("device session callback", () => {
     ["desktop", `desktop-v1.49152.${"a".repeat(43)}`, "http://127.0.0.1:49152/oauthredirect"],
   ])("redeems a %s transfer through the Worker route exactly once", async (_kind, attemptState, destination) => {
     const user = env.TEST_USER.getByName(`device-session-route-${crypto.randomUUID()}`);
-    await user.authenticateFromCfAccess("route-user@example.com", true);
+    const browser = await user.loginOrCreateViaGatekeeper("route-user@example.com", true);
     const key = await crypto.subtle.generateKey(
         { name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]) as CryptoKeyPair;
     const publicKey = new Uint8Array(
         await crypto.subtle.exportKey("raw", key.publicKey) as ArrayBuffer)
         .toBase64({ alphabet: "base64url", omitPadding: true });
-    const start = await user.stageDeviceSessionHandoff(publicKey, attemptState);
+    const start = await user.stageDeviceSessionHandoff(
+        publicKey, attemptState, undefined, browser!);
     const body = new URLSearchParams({ ...start, state: attemptState });
 
     const response = await server.fetch(request(body), env, createExecutionContext());

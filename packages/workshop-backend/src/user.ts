@@ -459,9 +459,18 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     return expiresAt;
   }
 
+  // When `session` ends: at its own expiry (a device session has one) and SESSION_LIFETIME_HOURS
+  // after the sign-in it descends from, when that is set, whichever is first. Infinity when neither.
+  #sessionEnd(session: LoginSessionRecord): number {
+    const lifetime = getSessionLifetimeMs(this.env);
+    return Math.min(
+        session.expiresAt?.getTime() ?? Infinity,
+        lifetime === undefined
+            ? Infinity : (session.signedIn ?? session.created).getTime() + lifetime);
+  }
+
   // The session `token` names and when it ends, or an auth error when it names none that still
-  // authenticates. A session ends at its own expiry (a device session has one) and
-  // SESSION_LIFETIME_HOURS after the sign-in it descends from, when that is set, whichever is first.
+  // authenticates.
   async #liveSession(token: string): Promise<{ session: LoginSessionRecord; expiresAt?: number }> {
     let tokenId = await sessionTokenId(token);
     let session = tokenId === undefined ? undefined : this.storage.sessions.get(tokenId);
@@ -469,11 +478,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
     const now = Date.now();
-    const lifetime = getSessionLifetimeMs(this.env);
-    const expiresAt = Math.min(
-        session.expiresAt?.getTime() ?? Infinity,
-        lifetime === undefined
-            ? Infinity : (session.signedIn ?? session.created).getTime() + lifetime);
+    const expiresAt = this.#sessionEnd(session);
     if (expiresAt <= now || (session.pendingUntil && session.pendingUntil.getTime() <= now)) {
       this.storage.sessions.delete(session.tokenId);
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
@@ -524,10 +529,10 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * Stage an idempotent, single-use transfer without returning encrypted credentials to page
    * JavaScript. A Workshop session remains inactive until the HTTPS callback consumes the record;
    * an Access token is already bounded by its JWT expiry and is stored only inside `handoff`.
-   * `sourceToken` is the token of the session asking for the transfer. A session that has ended
-   * since its connection authenticated enrolls nothing, and the device session ends no later than
-   * the asking one and counts the session lifetime from the same sign-in, so enrolling a device is
-   * a way around neither a sign-out nor the lifetime.
+   * `sourceToken` is the token of the session asking for the transfer, required without an
+   * `accessJwt`. A session that has ended since its connection authenticated enrolls nothing, and
+   * the device session ends no later than the asking one and counts the session lifetime from the
+   * same sign-in, so enrolling a device is a way around neither a sign-out nor the lifetime.
    */
   async stageDeviceSessionHandoff(
       publicKey: string, state: string, accessJwt?: string, sourceToken?: string)
@@ -535,7 +540,8 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     if (!this.storage.created.get()) {
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
-    const source = sourceToken === undefined ? undefined : await this.#liveSession(sourceToken);
+    // No token is no session: a Worker from before this argument existed sends none.
+    const source = accessJwt ? undefined : await this.#liveSession(sourceToken ?? "");
     if (!isDeviceHandoffState(state)) throw new Error("Invalid device sign-in state.");
     const stateHash = await hashSecret(new TextEncoder().encode(state));
     const existing = this.storage.pendingDeviceHandoffs.get(stateHash);
@@ -617,7 +623,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       // A session that ended while staged, as one enrolled by a session about to end can, is not
       // handed over as though it worked.
       if (!session || !session.pendingUntil || session.pendingUntil.getTime() <= now ||
-          (session.expiresAt && session.expiresAt.getTime() <= now)) {
+          this.#sessionEnd(session) <= now) {
         if (session) this.storage.sessions.delete(pending.sessionTokenId);
         await this.#armExpirySweep();
         return null;

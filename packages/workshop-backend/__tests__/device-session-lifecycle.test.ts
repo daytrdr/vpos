@@ -113,18 +113,19 @@ async function enroll(
 describe("device session lifecycle", () => {
   it("stages idempotently, activates once, and enforces the device-session expiry", async () => {
     const user = env.TEST_USER.getByName(`device-session-${++counter}`);
-    await user.authenticateFromCfAccess("alice@example.com", true);
+    const browser = await user.loginOrCreateViaGatekeeper("alice@example.com", true);
     const { key, publicKey } = await appKey();
 
-    const first = await user.stageDeviceSessionHandoff(publicKey, state);
-    const second = await user.stageDeviceSessionHandoff(publicKey, state);
+    const first = await user.stageDeviceSessionHandoff(publicKey, state, undefined, browser!);
+    const second = await user.stageDeviceSessionHandoff(publicKey, state, undefined, browser!);
     expect(second.userDoId).toBe(first.userDoId);
     expect(second.ticket).not.toBe(first.ticket);
     expect(second.ticket).toMatch(/^[0-9a-f]{64}$/);
     const staged = await runInDurableObject(user, (instance: UserDurableObject) => {
       const internals = instance as UserInternals;
       expect([...internals.storage.pendingDeviceHandoffs.list()]).toHaveLength(1);
-      expect([...internals.storage.sessions.list()]).toHaveLength(1);
+      // The browser's session and one for the device, however often it was staged.
+      expect([...internals.storage.sessions.list()]).toHaveLength(2);
       const [pending] = [...internals.storage.pendingDeviceHandoffs.list()];
       expect(pending.ticketHash).toMatch(/^[0-9a-f]{64}$/);
       expect(pending.ticketHash).not.toBe(second.ticket);
@@ -143,17 +144,30 @@ describe("device session lifecycle", () => {
 
     await runInDurableObject(user, (instance: UserDurableObject) => {
       const internals = instance as UserInternals;
-      const [session] = [...internals.storage.sessions.list()];
+      const session = [...internals.storage.sessions.list()].find(s => s.expiresAt)!;
       internals.storage.sessions.put({ ...session, expiresAt: new Date(Date.now() - 1) });
     });
     expect(await authResult(user, token)).toBe("invalid");
   });
 
+  it("enrolls nothing without an Access JWT or the token of a session", async () => {
+    // What a Worker from before enrollment named its session sends.
+    const user = env.TEST_USER.getByName(`device-session-${++counter}`);
+    await user.loginOrCreateViaGatekeeper("hana@example.com", true);
+    const { publicKey } = await appKey();
+    await runInDurableObject(user, async (instance: UserDurableObject) => {
+      const internals = instance as UserInternals;
+      await expect(instance.stageDeviceSessionHandoff(publicKey, state))
+          .rejects.toThrow("invalid session token");
+      expect([...internals.storage.pendingDeviceHandoffs.list()]).toHaveLength(0);
+    });
+  });
+
   it("drops an unconsumed session when its server-side handoff expires", async () => {
     const user = env.TEST_USER.getByName(`device-session-${++counter}`);
-    await user.authenticateFromCfAccess("bob@example.com", true);
+    const browser = await user.loginOrCreateViaGatekeeper("bob@example.com", true);
     const { publicKey } = await appKey();
-    const start = await user.stageDeviceSessionHandoff(publicKey, state);
+    const start = await user.stageDeviceSessionHandoff(publicKey, state, undefined, browser!);
     await runInDurableObject(user, (instance: UserDurableObject) => {
       const internals = instance as UserInternals;
       const [pending] = [...internals.storage.pendingDeviceHandoffs.list()];
@@ -165,7 +179,8 @@ describe("device session lifecycle", () => {
     expect(await user.consumeDeviceSessionHandoff(state, start.ticket)).toBeNull();
     await runInDurableObject(user, (instance: UserDurableObject) => {
       const internals = instance as UserInternals;
-      expect([...internals.storage.sessions.list()]).toHaveLength(0);
+      // Only the browser's session is left.
+      expect([...internals.storage.sessions.list()].filter(s => s.expiresAt)).toHaveLength(0);
       expect([...internals.storage.pendingDeviceHandoffs.list()]).toHaveLength(0);
     });
   });
