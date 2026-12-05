@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { RpcStub } from 'capnweb'
 import { PublicApi, AuthenticatedApi } from '@gadgets/workshop-shared/api'
 import { setReportedUserId } from './errorReporting'
+import { classifyRpcError } from './rpcErrors'
 import { nativeApp } from './features/native-app/nativeApp'
 import { NativeConnectSession } from './features/native-app/connectSession'
 import { browserPushSupport, disableBrowserPush } from './features/notifications/browserPush'
@@ -49,6 +50,11 @@ export function useAuth(publicApi: RpcStub<PublicApi>) {
    * Nothing is cleared here. Cleanup also runs on unmount, and two instances of this hook can be
    * mounted at once — the blueprint page runs its own inside the root's — so an inner one going
    * away must not blank an identity the outer still holds. `logout` is the only thing that clears.
+   *
+   * This lookup is also the first call to reach the server on a session, so it is where a session
+   * the server no longer accepts shows: one that expired, or was ended from elsewhere. Only a new
+   * sign-in cures that, so it signs out here, which puts the login page back. Access mode is left
+   * alone: there the browser holds no session of its own to forget.
    */
   useEffect(() => {
     const authenticatedApi = authState.authenticatedApi
@@ -59,7 +65,9 @@ export function useAuth(publicApi: RpcStub<PublicApi>) {
     identity.then((info) => {
       // Only a real user account names a person: for a gadget author `id` is its owner's id.
       if (!cancelled && info.type === 'user') setReportedUserId(info.id)
-    }).catch(() => {})
+    }).catch((error) => {
+      if (!cancelled && !CF_ACCESS_MODE && classifyRpcError(error) === 'auth') logout()
+    })
     return () => { cancelled = true; untrack() }
   }, [authState.authenticatedApi, nativeConnectSession])
 

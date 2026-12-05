@@ -5,7 +5,10 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { RpcStub } from 'capnweb'
-import type { PublicApi, AuthenticatedApi, AiChatAuthorInfo } from '@gadgets/workshop-shared/api'
+import {
+  AUTH_ERROR_CODES, createAuthError,
+  type PublicApi, type AuthenticatedApi, type AiChatAuthorInfo,
+} from '@gadgets/workshop-shared/api'
 import { setReportedUserId } from './errorReporting'
 import { useAuth } from './useAuth'
 import { nativeConnectCompletion } from './features/native-app/connectSession'
@@ -53,24 +56,28 @@ function stubPublicApi(
  * Each authentication gets its own deferred, so `release(nth, ...)` can answer an earlier lookup
  * after a later one — the ordering a shared promise could not express.
  */
-function deferredPublicApi(): {
+function deferredPublicApi(logout: (token: string) => Promise<void> = async () => {}): {
   api: RpcStub<PublicApi>
   release: (nth: number, author: AiChatAuthorInfo) => void
+  refuse: (nth: number, error: Error) => void
 } {
-  const releases: ((author: AiChatAuthorInfo) => void)[] = []
+  const lookups: PromiseWithResolvers<AiChatAuthorInfo>[] = []
   const authenticate = () => {
-    let release: (author: AiChatAuthorInfo) => void = () => {}
-    const pending = new Promise<AiChatAuthorInfo>((resolve) => { release = resolve })
-    releases.push(release)
-    return { whoami: () => pending, onRpcBroken: () => {}, [Symbol.dispose]: () => {} }
+    const lookup = Promise.withResolvers<AiChatAuthorInfo>()
+    lookups.push(lookup)
+    return { whoami: () => lookup.promise, onRpcBroken: () => {}, [Symbol.dispose]: () => {} }
   }
   return {
     api: {
-      authenticate, authenticateFromCfAccess: authenticate, logout: async () => {},
+      authenticate, authenticateFromCfAccess: authenticate, logout,
     } as unknown as RpcStub<PublicApi>,
-    release: (nth, author) => releases[nth](author),
+    release: (nth, author) => lookups[nth].resolve(author),
+    refuse: (nth, error) => lookups[nth].reject(error),
   }
 }
+
+/** What the server answers for a session it no longer accepts. */
+const sessionRefused = () => createAuthError(AUTH_ERROR_CODES.invalidSessionToken)
 
 type Controls = { login: (token: string) => void; logout: () => void }
 
@@ -89,15 +96,19 @@ describe('useAuth error reporting identity', () => {
     vi.clearAllMocks()
   })
 
-  /** Mounts an independent `useAuth` instance, returning its login/logout handles. */
+  /**
+   * Mounts an independent `useAuth` instance, returning its login/logout handles and a reader for
+   * what it last rendered.
+   */
   async function mount(
     publicApi: RpcStub<PublicApi>,
     hook: typeof useAuth = useAuth,
-  ): Promise<{ controls: Controls; root: Root }> {
-    const captured: { controls?: Controls } = {}
+  ): Promise<{ controls: Controls; root: Root; state: () => ReturnType<typeof useAuth> }> {
+    const captured: { controls?: Controls; state?: ReturnType<typeof useAuth> } = {}
     function Consumer() {
-      const { login, logout } = hook(publicApi)
-      captured.controls = { login, logout }
+      const state = hook(publicApi)
+      captured.controls = { login: state.login, logout: state.logout }
+      captured.state = state
       return null
     }
 
@@ -107,7 +118,7 @@ describe('useAuth error reporting identity', () => {
     const root = createRoot(container)
     roots.push(root)
     await act(async () => root.render(<Consumer />))
-    return { controls: captured.controls!, root }
+    return { controls: captured.controls!, root, state: () => captured.state! }
   }
 
   it('names the user when a stored token authenticates on mount', async () => {
@@ -183,6 +194,59 @@ describe('useAuth error reporting identity', () => {
     act(() => controls.logout())
 
     expect(logout).not.toHaveBeenCalled()
+  })
+
+  it('signs out when the server no longer accepts the stored session', async () => {
+    // An expired session otherwise leaves the signed-in shell up, with every call failing.
+    localStorage.setItem('authToken', 'stored-token')
+    const logout = vi.fn<(token: string) => Promise<void>>().mockResolvedValue(undefined)
+    const { api, refuse } = deferredPublicApi(logout)
+    const { state } = await mount(api)
+    expect(state().isAuthenticated).toBe(true)
+
+    await act(async () => refuse(0, sessionRefused()))
+
+    expect(state().isAuthenticated).toBe(false)
+    expect(localStorage.getItem('authToken')).toBeNull()
+    expect(logout).toHaveBeenCalledExactlyOnceWith('stored-token')
+  })
+
+  it('stays signed in when the identity lookup fails for another reason', async () => {
+    localStorage.setItem('authToken', 'stored-token')
+    const { api, refuse } = deferredPublicApi()
+    const { state } = await mount(api)
+
+    await act(async () => refuse(0, new Error('Peer closed WebSocket')))
+
+    expect(state().isAuthenticated).toBe(true)
+    expect(localStorage.getItem('authToken')).toBe('stored-token')
+  })
+
+  it('keeps a newer sign-in when the session it replaced is refused late', async () => {
+    localStorage.setItem('authToken', 'stored-token')
+    const logout = vi.fn<(token: string) => Promise<void>>().mockResolvedValue(undefined)
+    const { api, refuse } = deferredPublicApi(logout)
+    const { controls, state } = await mount(api)
+    await act(async () => controls.login('fresh-token'))
+    localStorage.setItem('authToken', 'fresh-token')
+
+    await act(async () => refuse(0, sessionRefused()))
+
+    expect(state().isAuthenticated).toBe(true)
+    expect(localStorage.getItem('authToken')).toBe('fresh-token')
+    expect(logout).not.toHaveBeenCalled()
+  })
+
+  it('leaves an Access session alone when the server refuses it', async () => {
+    vi.stubEnv('VITE_CF_ACCESS_MODE', 'true')
+    vi.resetModules()
+    const { useAuth: cfAccessUseAuth } = await import('./useAuth')
+    const { api, refuse } = deferredPublicApi()
+    const { state } = await mount(api, cfAccessUseAuth)
+
+    await act(async () => refuse(0, sessionRefused()))
+
+    expect(state().isAuthenticated).toBe(true)
   })
 
   it('disconnects native push enrollment and ends the native session on CFOS logout', async () => {
