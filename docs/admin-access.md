@@ -425,9 +425,9 @@ enrollment is refused, and one already staged is not handed over.
 Open connections are closed through a callback. After a sign-in authenticates, the Workshop
 registers one with the account's object (`UserDurableObject.trackConnection()`), which checks the
 session or the block once more, so a connection whose session ended in between is refused rather
-than left open. One registration serves every sign-in to that account on the connection, and the
-Workshop releases it when the connection closes. The object keeps the callbacks in memory only, so
-a restart of the object loses them. The runtime then tells the Workshop that its callback was
+than left open. One registration serves every sign-in to that account on the connection, under
+the latest of them, and the Workshop releases it when the connection closes. The object keeps the
+callbacks in memory only, so a restart of the object loses them. The runtime then tells the Workshop that its callback was
 dropped, and the Workshop registers the connection again with the restarted object, which checks
 the session and the block as before: a connection whose session an admin ended meanwhile, or
 whose account is blocked, is closed, and any other carries on, as a connection is meant to across
@@ -437,7 +437,8 @@ An HTTP batch request already running is one request rather than a connection, a
 next one is refused.
 
 An admin who signs themselves out closes the connection their own call was made on before it can
-answer; the Users tab counts that as done.
+answer, which the Users tab cannot tell from a connection lost before the call arrived. It says
+that the outcome is unconfirmed; the sign-in page follows if the sign-out went through.
 
 ## Access levels and their bounds
 
