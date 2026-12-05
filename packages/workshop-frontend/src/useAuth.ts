@@ -53,7 +53,8 @@ export function useAuth(publicApi: RpcStub<PublicApi>) {
    *
    * This lookup is also the first call to reach the server on a session, so it is where a session
    * the server no longer accepts shows: one that expired, or was ended from elsewhere. Only a new
-   * sign-in cures that, so it signs out here, which puts the login page back. Access mode is left
+   * sign-in cures that. Another tab may already have made one and stored its token, which this
+   * then takes up; otherwise it signs out, which puts the login page back. Access mode is left
    * alone: there the browser holds no session of its own to forget.
    */
   useEffect(() => {
@@ -66,7 +67,11 @@ export function useAuth(publicApi: RpcStub<PublicApi>) {
       // Only a real user account names a person: for a gadget author `id` is its owner's id.
       if (!cancelled && info.type === 'user') setReportedUserId(info.id)
     }).catch((error) => {
-      if (!cancelled && !CF_ACCESS_MODE && classifyRpcError(error) === 'auth') logout()
+      if (cancelled || CF_ACCESS_MODE || classifyRpcError(error) !== 'auth') return
+      // The stored token is every tab's: signing out forgets it, so not while it is a newer one.
+      const stored = localStorage.getItem('authToken')
+      if (stored && stored !== authState.token) authenticateWithToken(stored)
+      else logout()
     })
     return () => { cancelled = true; untrack() }
   }, [authState.authenticatedApi, nativeConnectSession])

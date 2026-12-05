@@ -237,6 +237,29 @@ describe('useAuth error reporting identity', () => {
     expect(logout).not.toHaveBeenCalled()
   })
 
+  it('takes up a newer sign-in another tab stored, rather than signing it out', async () => {
+    localStorage.setItem('authToken', 'stored-token')
+    const logout = vi.fn<(token: string) => Promise<void>>().mockResolvedValue(undefined)
+    const { api, refuse, release } = deferredPublicApi(logout)
+    const { state } = await mount(api)
+    // Another tab signs in again while this one's lookup is still out.
+    localStorage.setItem('authToken', 'other-tab-token')
+
+    await act(async () => refuse(0, sessionRefused()))
+
+    expect(localStorage.getItem('authToken')).toBe('other-tab-token')
+    expect(logout).not.toHaveBeenCalled()
+    expect(state().token).toBe('other-tab-token')
+    await act(async () => release(1, person))
+    expect(setReportedUserId).toHaveBeenCalledExactlyOnceWith('person@example.com')
+
+    // Were that one refused too, there is nothing newer to take up, and it signs out.
+    await act(async () => state().login('other-tab-token'))
+    await act(async () => refuse(2, sessionRefused()))
+    expect(state().isAuthenticated).toBe(false)
+    expect(localStorage.getItem('authToken')).toBeNull()
+  })
+
   it('leaves an Access session alone when the server refuses it', async () => {
     vi.stubEnv('VITE_CF_ACCESS_MODE', 'true')
     vi.resetModules()
