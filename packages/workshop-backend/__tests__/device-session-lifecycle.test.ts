@@ -211,6 +211,24 @@ describe("device session lifecycle", () => {
     expect(credential.expiresAt).toBeLessThanOrEqual(Date.now() + 24 * HOUR);
   });
 
+  it("hands over nothing when the device session ended while it was staged", async () => {
+    const user = env.TEST_USER.getByName(`device-session-${++counter}`);
+    const browser = await user.loginOrCreateViaGatekeeper("gail@example.com", true);
+    const { publicKey } = await appKey();
+    const start = await user.stageDeviceSessionHandoff(publicKey, state, undefined, browser!);
+    // As when the session that enrolled it had less left than the handoff takes.
+    await runInDurableObject(user, (instance: UserDurableObject) => {
+      const { sessions } = (instance as UserInternals).storage;
+      const staged = [...sessions.list()].find(session => session.pendingUntil)!;
+      sessions.put({ ...staged, expiresAt: new Date(Date.now() - 1) });
+    });
+    expect(await user.consumeDeviceSessionHandoff(state, start.ticket)).toBeNull();
+    await runInDurableObject(user, (instance: UserDurableObject) => {
+      // Only the browser's session is left.
+      expect([...(instance as UserInternals).storage.sessions.list()]).toHaveLength(1);
+    });
+  });
+
   it("enrolls nothing from a session that has signed out", async () => {
     const user = env.TEST_USER.getByName(`device-session-${++counter}`);
     const browser = await user.loginOrCreateViaGatekeeper("frank@example.com", true);

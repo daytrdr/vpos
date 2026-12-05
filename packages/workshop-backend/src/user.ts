@@ -613,7 +613,11 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     this.storage.pendingDeviceHandoffs.delete(stateHash);
     if (pending.sessionTokenId) {
       const session = this.storage.sessions.get(pending.sessionTokenId);
-      if (!session || !session.pendingUntil || session.pendingUntil.getTime() <= Date.now()) {
+      const now = Date.now();
+      // A session that ended while staged, as one enrolled by a session about to end can, is not
+      // handed over as though it worked.
+      if (!session || !session.pendingUntil || session.pendingUntil.getTime() <= now ||
+          (session.expiresAt && session.expiresAt.getTime() <= now)) {
         if (session) this.storage.sessions.delete(pending.sessionTokenId);
         await this.#armExpirySweep();
         return null;
