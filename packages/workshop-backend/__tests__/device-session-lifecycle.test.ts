@@ -20,7 +20,9 @@ type UserInternals = UserDurableObject & {
       put(record: unknown): void;
     };
     sessions: {
-      list(): Iterable<{ tokenId: string; expiresAt?: Date; pendingUntil?: Date }>;
+      list(): Iterable<{
+        tokenId: string; signedIn?: Date; expiresAt?: Date; pendingUntil?: Date;
+      }>;
       get(tokenId: string): { tokenId: string; expiresAt?: Date; pendingUntil?: Date } | undefined;
       put(record: unknown): void;
     };
@@ -67,8 +69,14 @@ async function decrypt(
   return JSON.parse(new TextDecoder().decode(plaintext)) as DeviceSessionTransfer;
 }
 
-async function authResult(user: DurableObjectStub<UserDurableObject>, token: string) {
+const HOUR = 60 * 60_000;
+const otherState = "ABCDEFab-0000-0000-0000-000000000002";
+
+/** Whether `token` authenticates, on a deployment whose SESSION_LIFETIME_HOURS is `lifetime`. */
+async function authResult(
+    user: DurableObjectStub<UserDurableObject>, token: string, lifetime?: string) {
   return runInDurableObject(user, async (instance: UserDurableObject) => {
+    (instance as unknown as { env: unknown }).env = { ...env, SESSION_LIFETIME_HOURS: lifetime };
     try {
       await instance.authenticate(token);
       return "ok";
@@ -76,6 +84,30 @@ async function authResult(user: DurableObjectStub<UserDurableObject>, token: str
       return "invalid";
     }
   });
+}
+
+/**
+ * Enrolls a device from the session `sourceToken` names, on a deployment whose
+ * SESSION_LIFETIME_HOURS is `lifetime`: the credential the device receives, its session token, and
+ * the session record behind it.
+ */
+async function enroll(
+    user: DurableObjectStub<UserDurableObject>, sourceToken: string, handoffState: string,
+    lifetime?: string) {
+  const { key, publicKey } = await appKey();
+  const { ticket, staged } = await runInDurableObject(user, async (instance: UserDurableObject) => {
+    const internals = instance as UserInternals;
+    (instance as unknown as { env: unknown }).env = { ...env, SESSION_LIFETIME_HOURS: lifetime };
+    const known = new Set(Array.from(internals.storage.sessions.list(), session => session.tokenId));
+    const start = await instance.stageDeviceSessionHandoff(
+        publicKey, handoffState, undefined, sourceToken);
+    const [session] = [...internals.storage.sessions.list()].filter(s => !known.has(s.tokenId));
+    return { ticket: start.ticket, staged: session };
+  });
+  const handoff = await user.consumeDeviceSessionHandoff(handoffState, ticket);
+  const { credential } = await decrypt(handoff!, key, handoffState);
+  if (credential.kind !== "workshop") throw new Error("wrong credential kind");
+  return { credential, token: credential.token.split(":")[1]!, stored: staged };
 }
 
 describe("device session lifecycle", () => {
@@ -138,31 +170,60 @@ describe("device session lifecycle", () => {
     });
   });
 
-  it.each([
-    ["30 days, when the session enrolling it does not end", undefined, 30 * 24 * 60 * 60_000],
-    ["when the session enrolling it ends, if that is sooner", 60 * 60_000, 60 * 60_000],
-    ["30 days, when the session enrolling it ends later", 90 * 24 * 60 * 60_000, 30 * 24 * 60 * 60_000],
-  ])("ends a device session after %s", async (_name, sourceLifetime, expected) => {
+  it("bounds a device session by the session that enrolled it, and by a lifetime set later", async () => {
     const user = env.TEST_USER.getByName(`device-session-${++counter}`);
-    await user.authenticateFromCfAccess("carol@example.com", true);
-    const { key, publicKey } = await appKey();
-    const before = Date.now();
-    await user.stageDeviceSessionHandoff(
-        publicKey, state, undefined, sourceLifetime === undefined ? undefined : before + sourceLifetime);
-
-    const { handoff, stored } = await runInDurableObject(user, (instance: UserDurableObject) => {
-      const internals = instance as UserInternals;
-      return {
-        handoff: [...internals.storage.pendingDeviceHandoffs.list()][0].handoff,
-        stored: [...internals.storage.sessions.list()][0].expiresAt?.getTime(),
-      };
+    const browser = await user.loginOrCreateViaGatekeeper("dana@example.com", true);
+    const signedIn = Date.now() - 100 * HOUR;
+    await runInDurableObject(user, (instance: UserDurableObject) => {
+      const { sessions } = (instance as UserInternals).storage;
+      const [session] = [...sessions.list()];
+      sessions.put({ ...session, created: new Date(signedIn) });
     });
-    const { credential } = await decrypt(handoff, key);
-    if (credential.kind !== "workshop") throw new Error("wrong credential kind");
-    // The device is told the same end the server enforces.
-    expect(credential.expiresAt).toBe(stored);
-    expect(stored).toBeGreaterThanOrEqual(before + expected);
-    expect(stored).toBeLessThanOrEqual(Date.now() + expected);
+
+    // No lifetime: the device gets its 30 days, and is told the end the server enforces.
+    const before = Date.now();
+    const first = await enroll(user, browser!, state);
+    expect(first.credential.expiresAt).toBe(first.stored.expiresAt?.getTime());
+    expect(first.credential.expiresAt).toBeGreaterThanOrEqual(before + 30 * 24 * HOUR);
+    expect(first.stored.signedIn?.getTime()).toBe(signedIn);
+    expect(await authResult(user, first.token)).toBe("ok");
+
+    // A device enrolled from a device ends no later than that one, and descends from the same
+    // sign-in.
+    const second = await enroll(user, first.token, otherState);
+    expect(second.credential.expiresAt).toBe(first.credential.expiresAt);
+    expect(second.stored.signedIn?.getTime()).toBe(signedIn);
+
+    // A lifetime set afterwards counts from the browser sign-in, for the devices as for it.
+    expect(await authResult(user, second.token, "200")).toBe("ok");
+    expect(await authResult(user, second.token, "72")).toBe("invalid");
+    expect(await authResult(user, first.token, "72")).toBe("invalid");
+    expect(await authResult(user, browser!, "72")).toBe("invalid");
+  });
+
+  it("ends a device session with the session enrolling it, when a lifetime ends that first", async () => {
+    const user = env.TEST_USER.getByName(`device-session-${++counter}`);
+    const browser = await user.loginOrCreateViaGatekeeper("erin@example.com", true);
+    const before = Date.now();
+    const { credential, stored } = await enroll(user, browser!, state, "24");
+    expect(credential.expiresAt).toBe(stored.expiresAt?.getTime());
+    expect(credential.expiresAt).toBeGreaterThanOrEqual(before + 24 * HOUR);
+    expect(credential.expiresAt).toBeLessThanOrEqual(Date.now() + 24 * HOUR);
+  });
+
+  it("enrolls nothing from a session that has signed out", async () => {
+    const user = env.TEST_USER.getByName(`device-session-${++counter}`);
+    const browser = await user.loginOrCreateViaGatekeeper("frank@example.com", true);
+    await user.endSession(browser!);
+    const { publicKey } = await appKey();
+    // Its connection may still be open, but the session it authenticated with is gone.
+    await runInDurableObject(user, async (instance: UserDurableObject) => {
+      const internals = instance as UserInternals;
+      await expect(instance.stageDeviceSessionHandoff(publicKey, state, undefined, browser!))
+          .rejects.toThrow("invalid session token");
+      expect([...internals.storage.sessions.list()]).toHaveLength(0);
+      expect([...internals.storage.pendingDeviceHandoffs.list()]).toHaveLength(0);
+    });
   });
 
   it("keeps an Access JWT server-side until the single-use native callback", async () => {

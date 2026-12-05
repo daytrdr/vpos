@@ -181,8 +181,9 @@ is not asked again while that token works. Two things end it:
 
 - **Signing out.** `PublicApi.logout(token)` deletes the session, so the token signs nobody in
   again, wherever else it is held; the Workshop calls it when the user signs out. A connection
-  already signed in with that token, in another tab say, stays open until it next reconnects.
-  Signing out while the server cannot be reached only forgets the token in that browser.
+  already signed in with that token, in another tab say, stays open until it next reconnects, but
+  can no longer enroll a device. A device enrolled earlier is a session of its own and stays signed
+  in. Signing out while the server cannot be reached only forgets the token in that browser.
 - **`SESSION_LIFETIME_HOURS`.** When set on the backend Worker, a session ends that many hours after
   the sign-in that made it, and the user signs in again. This is what bounds how long someone
   removed at the identity provider keeps their access. A connection is closed when the first
@@ -195,8 +196,12 @@ is not asked again while that token works. Two things end it:
   variable. A value that is not a positive number fails every `/api` request rather than letting
   sessions last forever.
 
-Neither applies behind Cloudflare Access, where Access owns the session. A native app's device
-session lasts 30 days, or until the session that enrolled the device ends if that is sooner.
+  A native app's device session lasts 30 days at most, and never outlasts the session that enrolled
+  the device: the limit counts from that session's sign-in, for a device enrolled before the limit
+  was set as well. (For a device session made by an earlier release, which did not record that
+  sign-in, it counts from the enrollment.)
+
+Neither applies behind Cloudflare Access, where Access owns the session.
 
 ## Storage / bindings
 

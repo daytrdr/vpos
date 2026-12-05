@@ -55,9 +55,20 @@ it("ends a session when it signs out, and leaves the user's other sessions alone
   const second = await api.login(username!, passwordHash(username!));
   expect(await authenticates(first)).toBe(true);
 
+  // A connection the session already authenticated stays open across the sign-out, but can no
+  // longer enroll a device: that would be a new session made after the sign-out.
+  using open = await api.authenticate(first) as unknown as RpcStub<AuthenticatedApi>;
+  const appKey = await crypto.subtle.generateKey(
+      { name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const publicKey = Buffer.from(await crypto.subtle.exportKey("raw", appKey.publicKey))
+      .toString("base64url");
+
   await api.logout(first);
   expect(await authenticates(first)).toBe(false);
   expect(await authenticates(second!)).toBe(true);
+  expect(await open.whoami()).toMatchObject({ id: username });
+  await expect(open.beginDeviceSessionHandoff(publicKey, "ABCDEFab-0000-0000-0000-000000000001"))
+      .rejects.toThrow("invalid session token");
   // Signing out twice, or with something that names no session, is not an error.
   await api.logout(first);
   await api.logout("no-such-user:AAAA");

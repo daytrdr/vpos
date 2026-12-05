@@ -450,10 +450,18 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   /**
    * Checks a session token.
    * @returns When the session ends, in milliseconds since the epoch, or undefined if it lasts until
-   * it is signed out. A session with no expiry of its own is a browser sign-in, which ends
-   * SESSION_LIFETIME_HOURS after it was made, when that is set.
+   * it is signed out.
    */
   async authenticate(token: string): Promise<number | undefined> {
+    let { expiresAt } = await this.#liveSession(token);
+    this.#syncDirectory(true);
+    return expiresAt;
+  }
+
+  // The session `token` names and when it ends, or an auth error when it names none that still
+  // authenticates. A session ends at its own expiry (a device session has one) and
+  // SESSION_LIFETIME_HOURS after the sign-in it descends from, when that is set, whichever is first.
+  async #liveSession(token: string): Promise<{ session: LoginSessionRecord; expiresAt?: number }> {
     let tokenId = await sessionTokenId(token);
     let session = tokenId === undefined ? undefined : this.storage.sessions.get(tokenId);
     if (!session) {
@@ -461,18 +469,18 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     }
     const now = Date.now();
     const lifetime = getSessionLifetimeMs(this.env);
-    const expiresAt = session.expiresAt?.getTime() ??
-        (lifetime === undefined ? undefined : session.created.getTime() + lifetime);
-    if ((expiresAt !== undefined && expiresAt <= now) ||
-        (session.pendingUntil && session.pendingUntil.getTime() <= now)) {
+    const expiresAt = Math.min(
+        session.expiresAt?.getTime() ?? Infinity,
+        lifetime === undefined
+            ? Infinity : (session.signedIn ?? session.created).getTime() + lifetime);
+    if (expiresAt <= now || (session.pendingUntil && session.pendingUntil.getTime() <= now)) {
       this.storage.sessions.delete(session.tokenId);
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
     if (session.pendingUntil) {
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
-    this.#syncDirectory(true);
-    return expiresAt;
+    return { session, expiresAt: expiresAt === Infinity ? undefined : expiresAt };
   }
 
   /** Ends the session `token` names, if it names one: the token authenticates nothing afterwards. */
@@ -515,15 +523,18 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * Stage an idempotent, single-use transfer without returning encrypted credentials to page
    * JavaScript. A Workshop session remains inactive until the HTTPS callback consumes the record;
    * an Access token is already bounded by its JWT expiry and is stored only inside `handoff`.
-   * `sourceExpiresAt` is when the session asking for the transfer ends, if it does: the device
-   * session ends no later, so enrolling a device is not a way around the session lifetime.
+   * `sourceToken` is the token of the session asking for the transfer. A session that has ended
+   * since its connection authenticated enrolls nothing, and the device session ends no later than
+   * the asking one and counts the session lifetime from the same sign-in, so enrolling a device is
+   * a way around neither a sign-out nor the lifetime.
    */
   async stageDeviceSessionHandoff(
-      publicKey: string, state: string, accessJwt?: string, sourceExpiresAt?: number)
+      publicKey: string, state: string, accessJwt?: string, sourceToken?: string)
       : Promise<DeviceSessionHandoffStart> {
     if (!this.storage.created.get()) {
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
+    const source = sourceToken === undefined ? undefined : await this.#liveSession(sourceToken);
     if (!isDeviceHandoffState(state)) throw new Error("Invalid device sign-in state.");
     const stateHash = await hashSecret(new TextEncoder().encode(state));
     const existing = this.storage.pendingDeviceHandoffs.get(stateHash);
@@ -550,7 +561,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       const { secret, hash } = await newSecretToken();
       sessionTokenId = hash;
       deviceSessionExpiresAt =
-          Math.min(now + DEVICE_SESSION_LIFETIME_MS, sourceExpiresAt ?? Infinity);
+          Math.min(now + DEVICE_SESSION_LIFETIME_MS, source?.expiresAt ?? Infinity);
       credential = {
         kind: "workshop",
         token: `${this.storage.profile.get().id}:${secret.toBase64()}`,
@@ -563,6 +574,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       this.storage.sessions.put({
         tokenId: sessionTokenId,
         created: new Date(now),
+        ...(source && { signedIn: source.session.signedIn ?? source.session.created }),
         expiresAt: new Date(deviceSessionExpiresAt),
         pendingUntil: new Date(handoffExpiresAt),
       });

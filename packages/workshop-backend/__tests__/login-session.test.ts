@@ -13,7 +13,7 @@ declare module "cloudflare:workers" {
   }
 }
 
-type Session = { tokenId: string; created: Date; expiresAt?: Date };
+type Session = { tokenId: string; created: Date; signedIn?: Date; expiresAt?: Date };
 type UserInternals = {
   env: Record<string, unknown>;
   storage: { sessions: { list(): Iterable<Session>; put(record: Session): void } };
@@ -111,13 +111,21 @@ describe("a browser sign-in", () => {
     expect(await present(user, token, "24")).toMatchObject({ expiresAt: expect.any(Number) });
   });
 
-  it("leaves a session with an expiry of its own, a device's, to that expiry", async () => {
+  it("ends a session with an expiry of its own, a device's, at that expiry or the lifetime's, whichever is first", async () => {
     const { user, token } = await signedIn();
+    const created = Date.now() - 48 * HOUR;
     const expiresAt = Date.now() + 30 * 24 * HOUR;
     await rewriteSessions(user, session => ({
-      ...session, created: new Date(Date.now() - 48 * HOUR), expiresAt: new Date(expiresAt),
+      ...session, created: new Date(created), expiresAt: new Date(expiresAt),
     }));
-    expect(await present(user, token, "24")).toEqual({ expiresAt });
+    expect(await present(user, token)).toEqual({ expiresAt });
+    expect(await present(user, token, "10000")).toEqual({ expiresAt });
+    expect(await present(user, token, "72")).toEqual({ expiresAt: created + 72 * HOUR });
+
+    // The lifetime counts from the sign-in the session descends from, where the record names one.
+    await rewriteSessions(user, session => ({ ...session, signedIn: new Date(created - 12 * HOUR) }));
+    expect(await present(user, token, "72")).toEqual({ expiresAt: created + 60 * HOUR });
+    expect(await present(user, token, "60")).toEqual({ error: "invalid session token" });
   });
 });
 

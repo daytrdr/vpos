@@ -109,9 +109,10 @@ export interface PublicApi extends RpcTarget {
 
   /**
    * Signs out: ends the session `token` authenticates, so the token authenticates nobody again,
-   * wherever else it is held. A connection already authenticated with it is left open. Resolves
-   * whether or not the token still named a session. Forgetting the token is the client's own job; a
-   * deployment behind Cloudflare Access has no such token, and signs out through Access.
+   * wherever else it is held. A connection already authenticated with it is left open, but can no
+   * longer enroll a device (beginDeviceSessionHandoff() is refused). Resolves whether or not the
+   * token still named a session. Forgetting the token is the client's own job; a deployment behind
+   * Cloudflare Access has no such token, and signs out through Access.
    */
   logout(token: string): Promise<void>;
 
@@ -723,6 +724,8 @@ export interface AuthenticatedApi extends RpcTarget {
    * as unpadded base64url. The encrypted credential remains server-side until the browser POSTs
    * the returned ticket to `/api/device-session/callback`, which redirects to the fixed, claimed
    * HTTPS app link. Repeating a live state reissues its ticket and invalidates the previous one.
+   * The device's session ends no later than the one this connection authenticated with, and the
+   * call is refused with an auth error once that one has ended.
    */
   beginDeviceSessionHandoff(publicKey: string, state: string)
     : Promise<DeviceSessionHandoffStart>;

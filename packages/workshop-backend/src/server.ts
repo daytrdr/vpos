@@ -124,8 +124,8 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
       private abortSession: (reason: Error) => void,
       private via: AdminVia,
       private accessSession?: { jwt: string; expiresAt: number },
-      // When the session this was authenticated with ends, if it does.
-      private sessionExpiresAt?: number) {
+      // The token of the session this was authenticated with, when it was with one.
+      private sessionToken?: string) {
     super();
 
     this.#userId = userId;
@@ -173,7 +173,7 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
       throw new Error("The Access session has expired. Sign in again before connecting the app.");
     }
     const result = await this.#user.stageDeviceSessionHandoff(
-        publicKey, state, this.accessSession?.jwt, this.sessionExpiresAt);
+        publicKey, state, this.accessSession?.jwt, this.sessionToken);
     return result;
   }
   setOwnDisplayName(name: string): Promise<void> {
@@ -885,13 +885,15 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
       source: "session_token",
     });
     return new AuthenticatedApiImpl(
-        this.ctx, this.env, userId, this.abortSession, this.via, undefined, expiresAt);
+        this.ctx, this.env, userId, this.abortSession, this.via, undefined, split[1]);
   }
 
   async logout(token: string): Promise<void> {
     let split = token.split(':');
     if (split.length !== 2) return;
-    await this.users.get(this.users.idFromName(split[0])).endSession(split[1]);
+    let userId = this.users.idFromName(split[0]);
+    this.#limitCli(userId);
+    await this.users.get(userId).endSession(split[1]);
   }
 
   async authenticateFromCfAccess(): Promise<AuthenticatedApi> {
@@ -1075,9 +1077,6 @@ export default {
     }
 
     if (url.pathname === "/api") {
-      // A mistyped session lifetime stops the API here, before any sign-in can have an effect.
-      getSessionLifetimeMs(env);
-
       // Make sure the bundled blueprints are installed. The AdminSettings DO doesn't wake
       // merely because someone deployed, so the install needs a trigger; hanging it off API
       // traffic means a fresh deployment is provisioned by its first visitor. Fire-and-forget,
@@ -1119,6 +1118,10 @@ export default {
           payload,
           jwt: req.headers.get("cf-access-jwt-assertion")!,
         };
+      } else {
+        // A mistyped session lifetime stops the API here, before any sign-in can have an effect.
+        // Behind Access the setting applies to nothing.
+        getSessionLifetimeMs(env);
       }
 
       // HACK: Implement `abortSession` callback by closing the websocket.
