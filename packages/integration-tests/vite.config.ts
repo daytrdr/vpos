@@ -57,6 +57,7 @@ export default {
           'build:test-gatekeeper', 'build:upgrade-base',
           '@gadgets/github-gatekeeper#build:integration-worker',
           '@gadgets/google-gatekeeper#build:integration-worker',
+          '@gadgets/clerk-gatekeeper#build:integration-worker',
           '@gadgets/gatekeeper-context#build:integration-worker',
           '@gadgets/api-schema#generate',
         ],

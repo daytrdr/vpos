@@ -19,12 +19,14 @@ The primary account key is always the user's **verified email**. Signing in with
 gatekeeper that yields the same verified email resolves to the same account — its `UserDurableObject`
 is addressed by `idFromName(email)` (the same scheme as Cloudflare Access). Each gatekeeper must only
 return an email the provider has verified (Google `email_verified`, a GitHub primary+verified email,
-the Cloudflare account email); otherwise it returns null and can't be used to sign in.
+the Cloudflare account email, Clerk `email_verified`); otherwise it returns null and can't be used
+to sign in.
 
 ## Incremental scopes
 
 Sign-in requests only the **minimal scopes** needed to verify the user's email (e.g. GitHub
-`read:user user:email`, Google `openid email profile`, Cloudflare `offline_access user-details.read`),
+`read:user user:email`, Google `openid email profile`, Cloudflare `offline_access user-details.read`,
+Clerk `openid email`),
 and the gatekeeper grant created for login is **transient** — it self-destructs shortly after the
 email is read, so signing in never leaves a broad authorization lying around. The fuller capability
 scopes (repos, Gmail/Docs, AI Gateway billing) are requested only later, when the user explicitly
@@ -141,7 +143,7 @@ still need that cookie; encrypted JWT transfer does not bypass those policies.
 
 ```
 PUBLIC_BASE_URL=https://your-host
-AUTH_GATEKEEPERS=cloudflare,google,github   # which gatekeepers may sign users in (order = button order)
+AUTH_GATEKEEPERS=cloudflare,google,github,clerk   # which gatekeepers may sign users in (order = button order)
 
 # Optional: gatekeeper sign-in only (hide username/password).
 DISABLE_PASSWORD_AUTH=true
@@ -153,9 +155,21 @@ OAuth app with its own redirect URI:
 - Google: `${PUBLIC_BASE_URL}/gatekeeper/google/oauth`
 - GitHub: `${PUBLIC_BASE_URL}/gatekeeper/github/oauth`
 - Cloudflare: `${PUBLIC_BASE_URL}/gatekeeper/cloudflare/oauth`
+- Clerk: `${PUBLIC_BASE_URL}/gatekeeper/clerk/oauth`
 
 In local dev, `run-dev-server.ts` seeds each gatekeeper's `CLIENT_ID`/`CLIENT_SECRET` from
-`GOOGLE_*` / `GITHUB_*` / `CLOUDFLARE_OAUTH_*` shell vars.
+`GOOGLE_*` / `GITHUB_*` / `CLOUDFLARE_OAUTH_*` / `CLERK_OAUTH_*` shell vars, and passes
+`CLERK_FRONTEND_API_URL` through to the Clerk gatekeeper.
+
+### Clerk: sign-in only
+
+The Clerk gatekeeper (`clerk`) signs users in through a Clerk instance acting as an OpenID Connect
+provider, and does nothing else. Unlike the gatekeepers above, it has no capabilities to connect:
+it offers no resources, so it never appears among the Workshop's connectors, and it refuses any
+connect other than a sign-in. Besides its `CLIENT_ID`/`CLIENT_SECRET`, its Worker needs
+`CLERK_FRONTEND_API_URL`, the Clerk instance's Frontend API URL; until all three are set, its
+sign-in link shows a "not configured" page. Setup in the Clerk dashboard and the gatekeeper's
+limits are in [its README](../packages/gatekeeper-clerk/README.md).
 
 ## Storage / bindings
 

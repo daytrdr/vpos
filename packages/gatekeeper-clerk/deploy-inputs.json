@@ -1,0 +1,29 @@
+[
+  {
+    "name": "CLIENT_ID",
+    "kind": "secret",
+    "label": "OAuth Client ID",
+    "help": "An OAuth application on your Clerk instance, used only to sign users in to this deployment. Clerk decides who may sign in; the Workshop accepts only an email address Clerk has verified.",
+    "consoleUrl": "https://dashboard.clerk.com/~/oauth-applications",
+    "setupSteps": [
+      "In the Clerk dashboard, open OAuth applications, select Add application, then Create OAuth application.",
+      "Give it a name and select the scopes openid and email, then select Add.",
+      "Copy the Client Secret the dialog then shows. Clerk shows it only once.",
+      "In the application's settings, leave Public off, add the Redirect URI below under Redirect URIs, and copy the Client ID under Application credentials.",
+      "Paste the Client ID and Client Secret here."
+    ],
+    "redirectUriTemplate": "{PUBLIC_BASE_URL}/gatekeeper/clerk/oauth"
+  },
+  {
+    "name": "CLIENT_SECRET",
+    "kind": "secret",
+    "label": "OAuth Client Secret"
+  },
+  {
+    "name": "CLERK_FRONTEND_API_URL",
+    "kind": "var",
+    "label": "Clerk Frontend API URL",
+    "help": "The Frontend API URL of the Clerk instance the OAuth application belongs to, shown on the dashboard's API keys page. An https origin with no path, such as https://clerk.example.com. For a live deployment, use a production instance with test mode off: in test mode, which a development instance (https://verb-noun-00.clerk.accounts.dev) has on by default, Clerk verifies its test addresses without sending an email.",
+    "consoleUrl": "https://dashboard.clerk.com/~/api-keys"
+  }
+]
