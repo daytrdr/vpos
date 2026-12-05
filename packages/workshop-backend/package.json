@@ -22,7 +22,6 @@
     "@gadgets/observability": "workspace:*",
     "@gadgets/typed-storage": "workspace:*",
     "@gadgets/workshop-shared": "workspace:*",
-    "@opencode/sdk": "2.4.4",
     "capnweb": "catalog:",
     "capnweb-validate": "catalog:",
     "diff": "catalog:",
@@ -36,6 +35,7 @@
   "devDependencies": {
     "@cloudflare/vitest-plugin": "catalog:",
     "@gadgets/bundled-blueprints": "workspace:*",
+    "@gadgets/opencode-harness": "workspace:*",
     "@gadgets/scripts": "workspace:*",
     "dompurify": "^3.4.17",
     "esbuild": "^0.28.2",

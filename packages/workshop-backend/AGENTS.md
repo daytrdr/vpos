@@ -50,13 +50,16 @@ resumed turn, including one resumed after a decision, stays on it. Turns gadgets
 `runAgent` takes the loop to run: pi-agent-core's `runAgentLoopContinue`, or `openCodeLoop`
 (`src/opencode-loop.ts`), which stands in for it with the same events, so persistence, streaming,
 step commits and tracing don't know which harness ran. OpenCode runs in the `OpenCodeHarness`
-Durable Object (`src/opencode-harness.ts`), one per chat, wiped around each pass. It decides when
-to ask the model again and when to run the tools the model called; the kernel answers its every
-model request from its own transcript through the turn's `streamFn` (so routing, billing and
+Durable Object, one per chat, wiped around each pass, which is in a Worker of its own,
+`packages/opencode-harness`, bound here as `OPENCODE_HARNESS`: OpenCode is most of what a bundle
+holding it holds, and this Worker's isolates would each keep it in memory. The backend takes the
+harness's types from it (`@gadgets/opencode-harness/contract`, `OpenCodeTurn` implements its
+`HarnessTurn`) with `import type` only, so none of OpenCode reaches this bundle. OpenCode decides
+when to ask the model again and when to run the tools the model called; the kernel answers its
+every model request from its own transcript through the turn's `streamFn` (so routing, billing and
 caching are Pi's), and runs each step's tool calls in the model's order with pi's `runToolCall`.
-OpenCode is imported lazily, so only that object loads it, which is why the backend defines
-`import.meta.url` (see `cloudflare.config.ts`). Test it in `packages/integration-tests`
-(`workshop-opencode-harness.test.ts`).
+Test it in `packages/integration-tests` (`workshop-opencode-harness.test.ts`, whose harness boots
+the Worker with `opencodeHarness: true`).
 
 ## Auto-provisioned gatekeepers
 

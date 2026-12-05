@@ -118,7 +118,12 @@ test("worker entries carry the deploy contract", () => {
   // Full ordered migration history, verbatim from wrangler.jsonc.
   assert.equal(backend.migrations[0].tag, "v0");
   assert.ok(backend.migrations[0].new_sqlite_classes?.includes("UserDurableObject"));
-  // OpenCode turns run in a Durable Object of the opencode-harness worker.
+  // OpenCode turns run in a Durable Object of the opencode-harness worker, named by templated
+  // worker name as a service binding's target is.
+  assert.deepEqual(
+      backend.bindings.find((b) => b.name === "OPENCODE_HARNESS"),
+      { type: "durable_object_namespace", name: "OPENCODE_HARNESS", class_name: "OpenCodeHarness",
+        script_name: "$WORKER_NAME(opencode-harness)" });
   const harness = workers["opencode-harness"];
   assert.equal(harness.kind, "internal");
   assert.equal(harness.installable, false);

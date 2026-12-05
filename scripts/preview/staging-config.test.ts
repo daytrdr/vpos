@@ -243,6 +243,10 @@ test("the backend's per-preview resources carry no ids, so wrangler provisions t
   assert.deepEqual(previews.worker_loaders, [{ binding: "LOADER" }]);
   assert.deepEqual(previews.ai, { binding: "WORKERS_AI" });
   assert.deepEqual(previews.browser, { binding: "BROWSER" });
+  // A Durable Object binding names a Worker, never a preview, so it is the committed one.
+  assert.deepEqual(previews.durable_objects, { bindings: [
+    { name: "OPENCODE_HARNESS", class_name: "OpenCodeHarness", script_name: "opencode-harness" },
+  ] });
 
   // An id or bucket name here would point the preview at the shared baseline resource, so every
   // preview would read and write one another's blueprints.

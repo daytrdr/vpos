@@ -1,6 +1,15 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import capnwebValidate from "capnweb-validate/vite";
 import { defineConfig } from "vitest/config";
+import { COMPATIBILITY_DATE } from "@gadgets/scripts/worker-config";
+
+// The opencode-harness Worker, whose OpenCodeHarness class the config's OPENCODE_HARNESS binding
+// names, as an empty class: miniflare refuses a binding to a Worker it does not run, and no test
+// here runs an OpenCode turn (packages/integration-tests does, against the real Worker).
+const OPENCODE_HARNESS_STUB = `
+import { DurableObject } from "cloudflare:workers";
+export class OpenCodeHarness extends DurableObject {}
+`;
 
 const EXPECTED_OPEN_ERROR_CODES = new Set([
   "WORKSPACE_NOT_FOUND",
@@ -18,6 +27,15 @@ export default defineConfig({
       remoteBindings: false,
       wrangler: {
         configPath: "./wrangler.jsonc",
+      },
+      miniflare: {
+        workers: [{
+          name: "opencode-harness",
+          modules: true,
+          script: OPENCODE_HARNESS_STUB,
+          compatibilityDate: COMPATIBILITY_DATE,
+          durableObjects: { OPENCODE_HARNESS: { className: "OpenCodeHarness", useSQLite: true } },
+        }],
       },
     }),
   ],

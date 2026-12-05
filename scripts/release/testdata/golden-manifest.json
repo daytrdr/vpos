@@ -1552,6 +1552,12 @@
           "type": "worker_loader"
         },
         {
+          "class_name": "OpenCodeHarness",
+          "name": "OPENCODE_HARNESS",
+          "script_name": "$WORKER_NAME(opencode-harness)",
+          "type": "durable_object_namespace"
+        },
+        {
           "name": "WORKERS_AI",
           "type": "ai"
         }
@@ -1610,6 +1616,12 @@
             "OpenCodeHarness"
           ],
           "tag": "v5"
+        },
+        {
+          "deleted_classes": [
+            "OpenCodeHarness"
+          ],
+          "tag": "v6"
         }
       ],
       "modules": [
