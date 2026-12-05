@@ -188,8 +188,11 @@ export const AdminUsersPanel = ({ admin, selfId }: { admin: RpcStub<AdminApi>; s
       try {
         await admin.signOutUser(user.id, reason)
       } catch (err) {
-        // Signing yourself out closes the connection the call was made on before it can answer.
+        // Signing yourself out closes the connection the call was made on before it can answer,
+        // which looks the same from here as a connection lost before the call arrived.
         if (user.id !== selfId || classifyRpcError(err) !== 'connection') throw err
+        throw new Error('The connection closed before the server answered. If you were signed out, '
+          + 'the sign-in page will appear; if it doesn’t, try again.', { cause: err })
       }
       return
     }

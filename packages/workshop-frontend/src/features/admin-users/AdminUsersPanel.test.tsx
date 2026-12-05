@@ -313,24 +313,17 @@ describe('AdminUsersPanel', () => {
       expect(statusOf('Ada')).toBe('')
     })
 
-    it('counts the connection closing as done when an admin signs themselves out, and only then', async () => {
+    it('says the outcome is unconfirmed when an admin’s own sign-out closes the connection', async () => {
       const admin = fakeAdmin()
       admin.signOutUser.mockRejectedValue(new Error('Peer closed WebSocket'))
       await render(admin, GRACE.id)
 
+      // Their own sign-out closes the connection it was asked on, as a lost connection would.
       await click(button('Sign out everywhere: Grace'))
       await type(reasonField(), 'Lost laptop')
       await click(confirmButton('Sign out everywhere'))
-      expect(addToast).toHaveBeenCalledExactlyOnceWith({ title: 'Grace is signed out everywhere', variant: 'success' })
-      expect(dialog()).toBeNull()
-
-      // For anyone else a lost connection leaves the outcome unknown, and the dialog says so.
-      addToast.mockReset()
-      await click(button('Sign out everywhere: Ada'))
-      await type(reasonField(), 'Lost laptop')
-      await click(confirmButton('Sign out everywhere'))
       expect(addToast).not.toHaveBeenCalled()
-      expect(dialog()).not.toBeNull()
+      expect(dialog()?.textContent).toContain('If you were signed out, the sign-in page will appear')
     })
 
     it('says nothing of a Load more that fails after the panel is gone', async () => {
