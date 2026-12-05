@@ -55,9 +55,13 @@ export class SessionWatchers {
   }
 }
 
-/** The handle watchSession() returns: disposing it stops the watch. */
+/**
+ * The handle watchSession() returns: disposing it stops the watch. UserDurableObject's
+ * trackConnection() returns one too. The runtime calls the disposer once every stub of the handle
+ * is gone, which it does not do for a plain object's.
+ */
 @validateRpc()
-class WatchHandle extends RpcTarget {
+export class WatchHandle extends RpcTarget {
   #release: () => void;
 
   constructor(release: () => void) {

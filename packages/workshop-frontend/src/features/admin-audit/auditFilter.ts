@@ -1,5 +1,6 @@
 import {
   ADMIN_SETTING_METHODS,
+  ADMIN_USER_CONTROL_METHODS,
   ADMIN_USER_METHODS,
   ADMIN_WORKSPACE_METHODS,
   type AdminAuditKind,
@@ -47,6 +48,7 @@ export type AuditFilter = {
  */
 export const AUDIT_METHOD_GROUPS: { label: string; methods: readonly AuditMethod[] }[] = [
   { label: 'Inspection calls', methods: [...new Set([...ADMIN_WORKSPACE_METHODS, ...ADMIN_USER_METHODS])] },
+  { label: 'Account actions', methods: ADMIN_USER_CONTROL_METHODS },
   { label: 'Settings changes', methods: ADMIN_SETTING_METHODS },
 ]
 

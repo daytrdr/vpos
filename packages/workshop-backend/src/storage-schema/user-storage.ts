@@ -358,6 +358,9 @@ export function makeUserStorage(storage: DurableObjectStorage) {
       createdAt: <Date | null>null,
       // Epoch ms of the session start the directory last took (0 = none). See #syncDirectory().
       directoryLoginAt: 0,
+      // Whether a deployment admin has blocked the account (AdminApi.setUserBlocked()): while
+      // true no sign-in and no session is accepted.
+      blocked: false,
     }
   });
 }

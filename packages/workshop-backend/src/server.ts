@@ -869,6 +869,58 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     }
   }
 
+  // This connection's registration with each account signed in to on it, by the id of the
+  // account's object (see #track()): its handle, and the token of the latest sign-in.
+  #registrations = new Map<string, { handle: Disposable; token?: string }>();
+  #closed = false;
+
+  // Has the account's object close this connection should a deployment admin end the account's
+  // sessions while it is open (UserDurableObject.trackConnection(), which refuses a session ended
+  // since it authenticated). One registration serves every sign-in to the account made here.
+  async #track(userId: DurableObjectId, token?: string): Promise<void> {
+    let key = userId.toString();
+    let held = this.#registrations.get(key);
+    if (held) {
+      held.token = token;
+      return;
+    }
+    let handle: Disposable | undefined;
+    let close = Object.assign(
+        () => this.abortSession(new Error("The session was ended by an administrator.")), {
+      // The runtime calls this once the object no longer holds `close`. Unless this connection
+      // let go first, the object restarted and holds nothing that closes it. The connection is
+      // meant to outlive that (AuthenticatedApiImpl takes a fresh stub for each call), so it
+      // registers with the restarted object, which checks the latest sign-in's session again,
+      // and closes only if it cannot.
+      [Symbol.dispose]: () => {
+        let held = this.#registrations.get(key);
+        if (handle === undefined || held?.handle !== handle) return;
+        this.#registrations.delete(key);
+        this.#track(userId, held.token).catch(error => this.abortSession(error));
+      },
+    });
+    handle = await this.users.get(userId).trackConnection(close, token);
+    held = this.#registrations.get(key);
+    if (this.#closed || held) {
+      // Closed meanwhile, or a sign-in made at the same time registered first.
+      if (held) held.token = token;
+      let spare = handle;
+      handle = undefined;
+      spare[Symbol.dispose]();
+    } else {
+      this.#registrations.set(key, { handle, token });
+    }
+  }
+
+  // Cap'n Web calls this when a WebSocket session ends, and the /api route when a batch does.
+  [Symbol.dispose](): void {
+    this.#closed = true;
+    clearTimeout(this.#deadlineTimer);
+    let held = [...this.#registrations.values()];
+    this.#registrations.clear();
+    for (let { handle } of held) handle[Symbol.dispose]();
+  }
+
   async authenticate(token: string): Promise<AuthenticatedApi> {
     let split = token.split(':');
     if (split.length !== 2) {
@@ -878,6 +930,7 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     let userId = this.users.idFromName(split[0]);
     let expiresAt = await this.users.get(userId).authenticate(split[1]);
     this.#limitCli(userId);
+    await this.#track(userId, split[1]);
     if (expiresAt !== undefined) this.#closeAt(expiresAt);
     recordAnalytics(this.ctx, this.env, {
       event_name: "user_authenticated",
@@ -907,6 +960,7 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     let signupsEnabled = (await readAdminConfig(this.env)).signupsEnabled;
     let accountCreated =
         await this.users.get(userId).authenticateFromCfAccess(email, signupsEnabled);
+    await this.#track(userId);
     if (accountCreated) {
       recordAnalytics(this.ctx, this.env, {
         event_name: "account_created",
@@ -1141,10 +1195,13 @@ export default {
       let local = env.WORKSHOP_ENVIRONMENT === "development" || env.WORKSHOP_ENVIRONMENT === "test";
       let cli = CF_OS_CLI_USER_AGENT.test(req.headers.get("User-Agent") ?? "");
 
-      return await newWorkersRpcResponse(req,
-          new PublicApiImpl(ctx, env, abortSession, accessSession,
-              !local && cli, cli ? "cli" : "api"),
-          { abortSignal: abortController.signal });
+      let api = new PublicApiImpl(ctx, env, abortSession, accessSession,
+          !local && cli, cli ? "cli" : "api");
+      let response =
+          await newWorkersRpcResponse(req, api, { abortSignal: abortController.signal });
+      // A batch's session ends with its response, which Cap'n Web does not tell its main object.
+      if (req.method === "POST") api[Symbol.dispose]();
+      return response;
     }
 
     return new Response("Not Found", {status: 404});

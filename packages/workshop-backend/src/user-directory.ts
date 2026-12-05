@@ -125,6 +125,8 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
       created INTEGER,
       last_login INTEGER
     ) STRICT`);
+    // The accounts a deployment admin has blocked, as their user DOs last reported (syncUser()).
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS blocked_users (id TEXT PRIMARY KEY) STRICT");
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS workspaces (
       id TEXT PRIMARY KEY,
       title TEXT NOT NULL,
@@ -143,9 +145,16 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
    * text built from the clamped name and the id's first MAX_DIRECTORY_TEXT_LENGTH characters, the
    * id whole. `rev` is the user DO's profile revision: a record already at a higher revision is
    * left alone, so syncs that arrive out of order still converge on the newest profile.
-   * `activity` is merged whatever `rev` is, as UserDirectoryActivity says.
+   * `activity` is merged whatever `rev` is, as UserDirectoryActivity says. `blocked` is whether a
+   * deployment admin has blocked the account, for listUsers(): the user DO is the authority (it
+   * is what refuses the sign-ins), counts a change of it as a revision, and so it is kept as the
+   * profile is, from the newest revision only. A replay of that revision sets it again: the
+   * directory of an earlier release took the revision and ignored `blocked`.
+   * @returns true, which that earlier directory did not: a user DO takes any other answer to
+   * mean the directory has yet to be told.
    */
-  syncUser(record: UserDirectoryRecord, rev: number, activity?: UserDirectoryActivity): void {
+  syncUser(record: UserDirectoryRecord, rev: number, activity?: UserDirectoryActivity,
+      blocked = false): true {
     const name = clamp(record.name);
     this.ctx.storage.sql.exec(
       `INSERT INTO users (id, name, search_text, rev) VALUES (?, ?, ?, ?)
@@ -153,6 +162,14 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
          rev = excluded.rev
        WHERE excluded.rev > users.rev`,
       record.id, name, `${clamp(record.id)}\n${name}`.toLowerCase(), rev);
+    const newest = this.ctx.storage.sql.exec<{ rev: number }>(
+      "SELECT rev FROM users WHERE id = ?", record.id).one().rev === rev;
+    if (newest) {
+      this.ctx.storage.sql.exec(
+        blocked ? "INSERT OR IGNORE INTO blocked_users (id) VALUES (?)"
+                : "DELETE FROM blocked_users WHERE id = ?",
+        record.id);
+    }
     if (activity?.created || activity?.lastLogin) {
       this.ctx.storage.sql.exec(
         `INSERT INTO user_activity (id, created, last_login) VALUES (?, ?, ?)
@@ -162,6 +179,7 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
                             coalesce(excluded.last_login, user_activity.last_login))`,
         record.id, epochMs(activity.created), epochMs(activity.lastLogin));
     }
+    return true;
   }
 
   /**
@@ -238,7 +256,8 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
 
   /**
    * Users in id order after `cursor` (the previous page's last id, of any length), matching
-   * `query` as searchUsers() matches (blank matches all), with their activity and clamped names:
+   * `query` as searchUsers() matches (blank matches all), with their activity, whether they are
+   * blocked (see syncUser()) and clamped names:
    * at most `limit`, and fewer once the page's ids and names would pass a million characters
    * (never none while any remain). Rejects a `query` over 1000 characters or with a line break;
    * `limit` is validated by the caller (see adminListLimit()).
@@ -259,10 +278,12 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
     }
     const rows = this.ctx.storage.sql.exec<{
       id: string; name: string; created: number | null; last_login: number | null;
+      blocked: number;
     }>(
       `SELECT users.id AS id, users.name AS name, user_activity.created AS created,
-         user_activity.last_login AS last_login
+         user_activity.last_login AS last_login, blocked_users.id IS NOT NULL AS blocked
        FROM users LEFT JOIN user_activity ON user_activity.id = users.id
+         LEFT JOIN blocked_users ON blocked_users.id = users.id
        ${conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : ""}
        ORDER BY users.id LIMIT ?`,
       ...bindings, limit + 1);
@@ -271,6 +292,7 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
       name: clamp(row.name),
       ...row.created !== null && { created: new Date(row.created) },
       ...row.last_login !== null && { lastLogin: new Date(row.last_login) },
+      ...row.blocked === 1 && { blocked: true as const },
     }), user => user.id.length + user.name.length);
     return nextCursor === undefined ? { users: items } : { users: items, nextCursor };
   }

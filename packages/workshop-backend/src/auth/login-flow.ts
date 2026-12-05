@@ -40,6 +40,9 @@ import { createWorkshopLogger } from "../observability";
 import { CLOUDFLARE_VENDOR_ID, type UserDurableObject } from "../user.js";
 import { readAdminConfig } from "../admin-config.js";
 import {
+  AUTH_ERROR_CODES, AUTH_ERROR_MESSAGES, getAuthErrorCode,
+} from "@gadgets/workshop-shared/api";
+import {
   CONNECT_FLOW_LIFETIME_MS, handoffTargetOrigin, hashPresentedSecret, newSecretToken,
   PENDING_HANDOFF_LIFETIME_MS,
 } from "../connect-handoff.js";
@@ -242,6 +245,13 @@ export class LoginConnectCallbackImpl
         event: "gatekeeper.login.finished", outcome: "ok",
       });
     } catch (err) {
+      if (getAuthErrorCode(err) === AUTH_ERROR_CODES.accountBlocked) {
+        loginLogger.info("gatekeeper login finished", {
+          event: "gatekeeper.login.finished", outcome: "blocked",
+        });
+        await pending.fail(AUTH_ERROR_MESSAGES[AUTH_ERROR_CODES.accountBlocked]);
+        return;
+      }
       loginLogger.error("gatekeeper login failed", {
         event: "gatekeeper.login.failed", error: err,
       });

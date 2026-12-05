@@ -298,6 +298,30 @@ async function publish(notify?: () => Promise<void>): Promise<string[]> {
 }
 
 describe("UserDurableObject notifications", () => {
+  it("sends a blocked account's notifications nowhere, and sends them again once it is unblocked", async () => {
+    const fetcher = stubService();
+    const shown: string[] = [];
+    await inUser(async user => {
+      const { storage } = user as unknown as { storage: { blocked: { put(blocked: boolean): void } } };
+      await user.registerNotificationDevice("a".repeat(64));
+      // Neither an open tab, should one remain, nor a registered device.
+      await user.subscribeToNotifications(new RpcStub(new Subscriber(async notification => {
+        shown.push(notification.id);
+        throw new Error("Not visible");
+      })) as unknown as RpcStub<NotificationSubscriber>);
+
+      storage.blocked.put(true);
+      await user.publishNotification(NOTIFICATION);
+      expect(shown).toEqual([]);
+      expect(pushed(fetcher)).toEqual([]);
+
+      storage.blocked.put(false);
+      await user.publishNotification(NOTIFICATION);
+      expect(shown).toEqual([NOTIFICATION.id]);
+      expect(pushed(fetcher)).toHaveLength(1);
+    });
+  });
+
   it("retries only failed devices after eviction while later notifications complete", async () => {
     const fetcher = stubService();
     const stub = env.TEST_USER.getByName(crypto.randomUUID());

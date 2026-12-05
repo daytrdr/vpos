@@ -531,3 +531,84 @@ describe("AdminApiImpl audit log", () => {
     }
   });
 });
+
+describe("AdminApiImpl.signOutUser and setUserBlocked", () => {
+  const USER = "ada@example.test";
+  const acts = [
+    ["signOutUser", (api: AdminApiImpl, user: string, reason: string) =>
+        api.signOutUser(user, reason)],
+    ["setUserBlocked", (api: AdminApiImpl, user: string, reason: string) =>
+        api.setUserBlocked(user, true, reason)],
+  ] as const;
+
+  describe.each(acts)("%s", (_method, act) => {
+    it("rejects a bad reason before touching anything", async () => {
+      const { mint, calls } = deployment();
+      const api = mint();
+      for (let reason of ["", "   ", "r".repeat(501)]) {
+        expect(await rejection(act(api, USER, reason))).toBeInstanceOf(TypeError);
+      }
+      expect(calls).toEqual([]);
+    });
+
+    it("refuses a caller no longer an admin before touching anything", async () => {
+      const { mint, calls } = deployment();
+      const error = await rejection(act(mint("former@example.test"), USER, REASON));
+      expect(getAdminAccessErrorCode(error)).toBe(ADMIN_ACCESS_ERROR_CODES.notAdmin);
+      expect(calls).toEqual([]);
+    });
+
+    it("refuses an empty id as not found before touching anything", async () => {
+      const { mint, calls } = deployment();
+      const error = await rejection(act(mint(), "", REASON));
+      expect(getAdminAccessErrorCode(error)).toBe(ADMIN_ACCESS_ERROR_CODES.userNotFound);
+      expect(calls).toEqual([]);
+    });
+
+    it("passes on the account's refusal of an id that names none", async () => {
+      const { mint } = deployment({ handlers: { user: { controlForAdmin: () => {
+        throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.userNotFound);
+      } } } });
+      const error = await rejection(act(mint(), "No Such User", REASON));
+      expect(getAdminAccessErrorCode(error)).toBe(ADMIN_ACCESS_ERROR_CODES.userNotFound);
+    });
+  });
+
+  it.each([
+    ["signs out", "metadata" as const, undefined, {},
+      (api: AdminApiImpl) => api.signOutUser(USER, `  ${REASON}  `), "signOutUser"],
+    ["blocks", "metadata" as const, true, { blocked: "true" },
+      (api: AdminApiImpl) => api.setUserBlocked(USER, true, `  ${REASON}  `), "setUserBlocked"],
+    ["unblocks", "metadata" as const, false, { blocked: "false" },
+      (api: AdminApiImpl) => api.setUserBlocked(USER, false, `  ${REASON}  `), "setUserBlocked"],
+    // The access level bounds what admins read: it refuses neither, and is only noted.
+    ["signs out while access is off", "off" as const, undefined, {},
+      (api: AdminApiImpl) => api.signOutUser(USER, `  ${REASON}  `), "signOutUser"],
+  ])("%s through the account, which is handed the record to write first", async (
+      _label, access, blocked, args, act, method) => {
+    const { mint, calls, callsTo } = deployment({ config: { adminWorkspaceAccess: access } });
+    await act(mint());
+
+    // The account records the call itself, once it knows it exists: nothing is appended here.
+    expect(names(calls)).toEqual(
+        ["admin.committedAdminConfig", "users.getByName", "user.controlForAdmin"]);
+    expect(callsTo("users", "getByName")[0]!.args).toEqual([USER]);
+    expect(callsTo("user", "controlForAdmin")[0]!.args).toStrictEqual([{
+      kind: "user", at: expect.any(Date), admin: ADMIN, sessionId: expect.any(String),
+      via: "cli", userId: USER, method, args, reason: REASON, access,
+    }, blocked]);
+  });
+
+  it("refuses to block a deployment admin, and still signs one out or unblocks one", async () => {
+    const { mint, calls, callsTo } = deployment();
+    const api = mint();
+    expect(await rejection(api.setUserBlocked(ADMIN, true, REASON))).toMatchObject({
+      message: "A deployment admin cannot be blocked: remove them from ADMINS first.",
+    });
+    expect(calls).toEqual([]);
+
+    await api.signOutUser(ADMIN, REASON);
+    await api.setUserBlocked(ADMIN, false, REASON);
+    expect(callsTo("user", "controlForAdmin")).toHaveLength(2);
+  });
+});

@@ -378,6 +378,71 @@ A connected account whose gatekeeper is no longer bound is left out, of the list
 `describe()`'s count, as the user's own listing leaves it out. A restart of the account's Durable
 Object ends the view; inspect again.
 
+## Acting on an account
+
+An admin can end a user's access as well as read their account, from the admin page's Users tab or
+through `AdminApi`:
+
+- **`signOutUser(userId, reason)`** ends every session of the account, a browser's or a device's,
+  drops any device enrollment still under way, and closes the connections the account has open.
+  The user can sign in again. Behind Cloudflare Access the session is Access's, so the user is back
+  as soon as their browser reconnects: block them, or remove them from the Access policy.
+- **`setUserBlocked(userId, blocked, reason)`** blocks the account or unblocks it. Blocking does
+  what `signOutUser()` does and then refuses every sign-in: a password sign-in reads as a wrong
+  password, and a provider or Access sign-in is told the account is blocked (the `accountBlocked`
+  auth error). A blocked account is marked in `listUsers()` (`AdminUserRecord.blocked`). Unblocking
+  lets the user sign in again; the sessions the block ended stay ended.
+
+Blocking stops the person, not what their account already set going: its scheduled tasks and
+running agents carry on, and workspaces it shared stay open to the others. Nothing of that work
+is sent to the person meanwhile: a blocked account's notifications are dropped, for an open tab
+and for every device registered for push. A deployment admin
+cannot be blocked, so that admins cannot lock one another out: remove them from `ADMINS` first.
+
+Both take a `reason` under `inspectUser()`'s rules, re-check that the caller is still a deployment
+admin, and are refused (`userNotFound`) for an id that names no account, which they do not create.
+The access level bounds what admins read and refuses neither. The account's Durable Object does
+the work (`UserDurableObject.controlForAdmin()`), one call at a time for each account, in the order
+the calls arrive, so a block and an unblock sent together leave the account and the listing
+agreeing on whichever came last. Each call takes these steps in order:
+
+1. It appends the call's record to the deployment-wide log. A call whose record cannot be written
+   changes nothing. A record says an admin asked; the call's own answer says whether it took
+   effect.
+2. It changes the account in one step: it stores the block and, unless it unblocks, deletes every
+   session and drops every device enrollment under way.
+3. It tells every open connection to close, and waits for each to answer.
+4. For a block or an unblock, it tells the directory, which marks the account in `listUsers()`.
+
+The account is the authority and the directory a copy of what it has stored, sent as the profile
+is, under the account's revision (`#syncDirectory()`), so the list never shows a block the account
+does not hold. If the directory cannot be told, or does not confirm that it recorded the block (one
+from before this feature does not), the call fails although the account has changed, and the list
+catches up when the call is repeated, when the blocked user next tries to sign in, or at an
+unblocked user's next session.
+
+A blocked account can enroll no device either, over any connection it still has: starting an
+enrollment is refused, and one already staged is not handed over.
+
+Open connections are closed through a callback. After a sign-in authenticates, the Workshop
+registers one with the account's object (`UserDurableObject.trackConnection()`), which checks the
+session or the block once more, so a connection whose session ended in between is refused rather
+than left open. One registration serves every sign-in to that account on the connection, under
+the latest of them, and the Workshop releases it when the connection closes. The object keeps the
+callbacks in memory only, so a restart of the object loses them. The runtime then tells the Workshop that its callback was
+dropped, and the Workshop registers the connection again with the restarted object, which checks
+the session and the block as before: a connection whose session an admin ended meanwhile, or
+whose account is blocked, is closed, and any other carries on, as a connection is meant to across
+such a restart.
+
+An HTTP batch request already running is one request rather than a connection, and finishes. The
+next one is refused.
+
+An admin who signs themselves out closes the connection their own call was made on before it can
+answer, which the Users tab cannot tell from a connection lost before the call arrived. It says
+that the outcome is unconfirmed and points at the Audit tab, where the record shows whether the
+call arrived.
+
 ## Access levels and their bounds
 
 ### The levels
@@ -489,7 +554,9 @@ settings across deploys, while a variable only bounds what an admin session can 
   whole id; for an open refused before it reaches the account, the id the admin gave), `method`,
   the `reason` given at the open, `access` and `refused`, each as an `AdminAccessRecord` holds it,
   and its own `args`: only the open records one (`expiresAt`), since no user view method takes an
-  argument.
+  argument. `signOutUser()` and `setUserBlocked()` are recorded as this kind too
+  (`ADMIN_USER_CONTROL_METHODS`), before they act, the latter with `blocked` among its `args`;
+  their `access` is the level as the call found it, which refuses neither.
 - **`AdminSettingRecord`** (`kind: "setting"`): one `AdminApi` setter's change. It holds `at`,
   `admin`, `sessionId`, `via`, `method`, and `changes`, each naming a setting, an entry `key` for a
   map or list setting, and its value `before` and `after`.
@@ -683,6 +750,18 @@ Unit suites, in `packages/workshop-backend/__tests__/`:
   `TypeError`, listings and forwarding. For `inspectUser()`: the order of its checks, an empty
   id, an open at `"off"` recorded with the id as the admin gave it, the terms the account is
   handed, and the session id it shares with `inspectWorkspace()`.
+  For `signOutUser()` and `setUserBlocked()`: their checks, the record the account is handed, and
+  that a deployment admin is not blocked.
+- `admin-user-control.test.ts`: `UserDurableObject.controlForAdmin()` on a real account: what a
+  sign-out ends and closes, with connections registered over RPC and one released since left
+  alone; what a blocked account is refused and how, device enrollment included; what is recorded
+  and listed; a block or unblock that never reached the directory reaching it when the account is
+  next tried; overlapping calls applied in order; a record that cannot be written changing nothing;
+  and that an id naming no account changes and records nothing.
+- `connection-registration.test.ts`: through the `/api` route, a sign-out closing the user's
+  connection and nobody else's, one registration per account however often a connection signs in,
+  a connection registering again when its account's object restarts and closed if the account was
+  blocked meanwhile, and a refused sign-in closing nothing.
 - `cli-admins-only.test.ts`: the `via` a session's User-Agent gives its records.
 - `admin-view.test.ts`: `adminViewCall()`, the call discipline both views share: the order of its
   checks, its read of the setting, the read and the record before the answer; each call recorded
@@ -762,6 +841,10 @@ Integration suites, in `packages/integration-tests/__tests__/`:
   writes nothing; and an inspection that writes nothing to the account: the open, every method
   and the refusals each sit between two reads of the account's `total_changes()`, which must be
   equal, and the user then sees what they saw before.
+- `workshop-admin-user-control.test.ts`: a sign-out closing the user's open connections from the
+  server's side and ending their sessions while nobody else's is touched; a block refusing sign-in
+  until it is lifted, and listed meanwhile; each act recorded with its reason; and the refusals,
+  which record nothing and create no account.
 - `workshop-admin-audit.test.ts`: every setting change recorded before it takes effect, sessions,
   filters, stats across two admins, and a refused change when its record cannot be written.
 - `workshop-admin-bounds.test.ts`: the bounds' defaults, and a redeploy that tightens them (an
