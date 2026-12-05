@@ -63,3 +63,59 @@ export function identityFromUserInfo(body: unknown): ClerkIdentity {
   const verified = info.email_verified === true && typeof info.email === "string";
   return { userId, email: verified ? signInEmail(info.email as string) : null };
 }
+
+/** How far this Worker's clock and Clerk's may disagree about whether an ID token has expired. */
+const CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+/** The claims of a JWT, unverified, or null when `jwt` is not three parts around a JSON object. */
+function jwtClaims(jwt: string): Record<string, unknown> | null {
+  const parts = jwt.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const bytes = Uint8Array.from(atob(parts[1]!.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+    const claims: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes));
+    return typeof claims === "object" && claims !== null && !Array.isArray(claims)
+      ? claims as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The user an ID token names, once its claims say it is this sign-in's: issued by this Clerk
+ * instance, for this OAuth application, and not expired. OpenID Connect requires the userinfo
+ * answer to name the same user before it is believed (Core §5.3.2), which the caller checks.
+ *
+ * The signature is not checked. The token arrives in the answer to the code exchange, straight
+ * from the instance's token endpoint over TLS, which OpenID Connect accepts in place of checking
+ * the signature (Core §3.1.3.7); no token a browser carried is ever read here.
+ * @param idToken The `id_token` of the token response, if it had one.
+ * @param expected The instance's origin and the OAuth application's client ID.
+ * @param now The current time, in milliseconds.
+ * @returns The token's `sub`.
+ * @throws When the token is missing or is not this sign-in's. The message quotes none of it.
+ */
+export function idTokenSubject(
+    idToken: string | undefined, expected: { issuer: string; clientId: string }, now: number): string {
+  if (idToken === undefined) throw new Error("Clerk sent no ID token for the sign-in.");
+  const claims = jwtClaims(idToken);
+  if (claims === null) throw new Error("Clerk's ID token could not be read.");
+  let issuer: string | null = null;
+  try {
+    if (typeof claims.iss === "string") issuer = new URL(claims.iss).origin;
+  } catch {
+    // Not a URL: no issuer this instance could be.
+  }
+  if (issuer !== expected.issuer) throw new Error("Clerk's ID token names another issuer.");
+  const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (!audiences.includes(expected.clientId)) {
+    throw new Error("Clerk's ID token was issued to another application.");
+  }
+  if (typeof claims.exp !== "number" || claims.exp * 1000 + CLOCK_SKEW_MS <= now) {
+    throw new Error("Clerk's ID token has expired.");
+  }
+  if (typeof claims.sub !== "string" || claims.sub === "") {
+    throw new Error("Clerk's ID token names no user.");
+  }
+  return claims.sub;
+}

@@ -24,6 +24,19 @@ export const ALICE: FakeUser = {
 
 export type FakeRequest = { method: string; url: URL; headers: Headers; body: string };
 
+const base64url = (text: string) => btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+/** An ID token with `claims`. Unsigned: the gatekeeper reads it straight off the token endpoint. */
+export function idToken(claims: Record<string, unknown>): string {
+  return `${base64url(JSON.stringify({ alg: "RS256", typ: "JWT" }))}.${base64url(JSON.stringify(claims))}.signature`;
+}
+
+/** The claims Clerk puts in the ID token of a sign-in as `sub`. */
+export function idTokenClaims(sub: string): Record<string, unknown> {
+  const now = Math.floor(Date.now() / 1000);
+  return { iss: CLERK_ORIGIN, aud: "test-client-id", sub, iat: now, exp: now + 3600 };
+}
+
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
 }
@@ -36,6 +49,8 @@ export class FakeClerk {
   readonly tokens = new Map<string, FakeUser>();
   /** Answers the token endpoint instead of the built-in exchange. */
   tokenResponse?: () => Response;
+  /** The ID token a code exchange returns for `user`, instead of one naming that user. */
+  idTokenFor?: (user: FakeUser) => string | undefined;
   /** Answers the userinfo endpoint instead of the built-in lookup. */
   userInfoResponse?: () => Response;
   #next = 1;
@@ -103,7 +118,8 @@ export class FakeClerk {
     this.tokens.set(accessToken, issued.user);
     return json({
       access_token: accessToken, token_type: "Bearer", expires_in: 86400,
-      refresh_token: `refresh-${this.#next++}`, scope: "openid email", id_token: "header.payload.signature",
+      refresh_token: `refresh-${this.#next++}`, scope: "openid email",
+      id_token: this.idTokenFor ? this.idTokenFor(issued.user) : idToken(idTokenClaims(issued.user.sub)),
     });
   }
 }

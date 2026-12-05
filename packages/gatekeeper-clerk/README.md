@@ -13,7 +13,10 @@ the gatekeeper refuses any connect that is not a sign-in. See
 
 A sign-in is the authorization code flow with PKCE (S256), asking for the scopes `openid` and
 `email`. The gatekeeper authenticates to Clerk's token endpoint with HTTP Basic
-(`client_secret_basic`), then asks the instance's `/oauth/userinfo` endpoint who signed in. It
+(`client_secret_basic`), then asks the instance's `/oauth/userinfo` endpoint who signed in, and
+believes the answer only when it names the user of the ID token the code exchange returned, a token
+issued by this instance to this application and not expired. The ID token's signature is not
+checked: it is read from the token endpoint's own answer over TLS and never from the browser. It
 hands the Workshop the email only when `email_verified` is exactly `true`; otherwise the Workshop is
 told the user has no verified email, and the sign-in fails. The same goes for an address that is
 not one plain mailbox at a domain, or that holds Clerk's test subaddress `+clerk_test`. ASCII

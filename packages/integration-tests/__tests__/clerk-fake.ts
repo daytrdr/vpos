@@ -88,7 +88,14 @@ export class FakeClerk {
       }
       const accessToken = `access-${this.#next++}`;
       this.#tokens.set(accessToken, issued.user);
-      return Response.json({ access_token: accessToken, token_type: "Bearer", expires_in: 86400 });
+      // The ID token is unsigned: the gatekeeper reads it straight off this endpoint.
+      const now = Math.floor(Date.now() / 1000);
+      const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+      const claims = { iss: CLERK_ORIGIN, aud: CLIENT_ID, sub: issued.user.sub, iat: now, exp: now + 3600 };
+      return Response.json({
+        access_token: accessToken, token_type: "Bearer", expires_in: 86400,
+        id_token: `${part({ alg: "RS256", typ: "JWT" })}.${part(claims)}.signature`,
+      });
     }
     if (method === "GET" && url.pathname === "/oauth/userinfo") {
       const user = this.#tokens.get(headers.get("authorization")?.replace(/^Bearer /, "") ?? "");

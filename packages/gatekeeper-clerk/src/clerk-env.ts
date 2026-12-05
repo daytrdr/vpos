@@ -32,6 +32,8 @@ export const SCOPES = ["openid", "email"] as const;
 export type ClerkConfig = {
   clientId: string;
   clientSecret: string;
+  /** The instance's origin, which its ID tokens name as their issuer. */
+  issuer: string;
   authorizeUrl: string;
   tokenUrl: string;
   userInfoUrl: string;
@@ -61,6 +63,7 @@ export function clerkConfig(env: Env): ClerkConfig | null {
   return {
     clientId: env.CLIENT_ID,
     clientSecret: env.CLIENT_SECRET,
+    issuer: origin,
     authorizeUrl: `${origin}/oauth/authorize`,
     tokenUrl: `${origin}/oauth/token`,
     userInfoUrl: `${origin}/oauth/userinfo`,

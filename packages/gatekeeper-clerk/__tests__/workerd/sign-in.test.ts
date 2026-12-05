@@ -5,7 +5,7 @@
 import { SELF, env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { pkceChallenge } from "@gadgets/gatekeeper-kit/oauth-client";
-import { ALICE, CLERK_ORIGIN, FakeClerk, type FakeUser } from "./fake-clerk";
+import { ALICE, CLERK_ORIGIN, FakeClerk, idToken, idTokenClaims, type FakeUser } from "./fake-clerk";
 import type { Completion } from "./worker";
 
 afterEach(() => {
@@ -209,6 +209,24 @@ describe("a sign-in that doesn't finish", () => {
     }],
     ["Clerk's answer is not JSON", clerk => {
       clerk.userInfoResponse = () => new Response("<html>alice@example.test</html>");
+    }],
+    ["Clerk sends no ID token", clerk => {
+      clerk.idTokenFor = () => undefined;
+    }],
+    ["Clerk's ID token names another user than its userinfo answer", clerk => {
+      clerk.idTokenFor = () => idToken(idTokenClaims("user_mallory"));
+    }],
+    ["Clerk's ID token is another instance's", clerk => {
+      clerk.idTokenFor = user => idToken({ ...idTokenClaims(user.sub), iss: "https://clerk.elsewhere.test" });
+    }],
+    ["Clerk's ID token was issued to another application", clerk => {
+      clerk.idTokenFor = user => idToken({ ...idTokenClaims(user.sub), aud: "another-client" });
+    }],
+    ["Clerk's ID token has expired", clerk => {
+      clerk.idTokenFor = user => idToken({ ...idTokenClaims(user.sub), exp: Math.floor(Date.now() / 1000) - 3600 });
+    }],
+    ["Clerk's ID token is not a token", clerk => {
+      clerk.idTokenFor = () => "header.payload.signature";
     }],
     ["Clerk redirects the userinfo request elsewhere", clerk => {
       clerk.userInfoResponse = () =>

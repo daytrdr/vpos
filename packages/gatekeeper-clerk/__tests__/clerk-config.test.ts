@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { clerkConfig, getBasePath, getRedirectUri, type Env } from "../src/clerk-env";
-import { identityFromUserInfo, signInEmail } from "../src/clerk-identity";
+import { idTokenSubject, identityFromUserInfo, signInEmail } from "../src/clerk-identity";
 
 const env = (vars: Partial<Env>): Env => vars as Env;
 const CONFIGURED = { CLIENT_ID: "id", CLIENT_SECRET: "secret", CLERK_FRONTEND_API_URL: "https://clerk.example.test" };
@@ -71,11 +71,61 @@ describe("signInEmail", () => {
 
 });
 
+describe("idTokenSubject", () => {
+  const NOW = 1_800_000_000_000;
+  const EXPECTED = { issuer: "https://clerk.example.test", clientId: "client_1" };
+  const CLAIMS = { iss: "https://clerk.example.test", aud: "client_1", sub: "user_1", exp: NOW / 1000 + 60 };
+  const base64url = (text: string) =>
+    btoa(String.fromCharCode(...new TextEncoder().encode(text))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const encode = (value: unknown) => base64url(JSON.stringify(value));
+  const token = (claims: unknown) => `${encode({ alg: "RS256" })}.${encode(claims)}.signature`;
+
+  it("names the user of a token issued by this instance to this application", () => {
+    expect(idTokenSubject(token(CLAIMS), EXPECTED, NOW)).toBe("user_1");
+    expect(idTokenSubject(token({ ...CLAIMS, aud: ["other", "client_1"] }), EXPECTED, NOW)).toBe("user_1");
+    // An issuer written with a trailing slash is the same instance.
+    expect(idTokenSubject(token({ ...CLAIMS, iss: "https://clerk.example.test/" }), EXPECTED, NOW)).toBe("user_1");
+    // Non-ASCII claims decode as UTF-8.
+    expect(idTokenSubject(token({ ...CLAIMS, name: "José" }), EXPECTED, NOW)).toBe("user_1");
+  });
+
+  it("allows for a clock a few minutes apart from Clerk's, and no more", () => {
+    expect(idTokenSubject(token({ ...CLAIMS, exp: NOW / 1000 - 60 }), EXPECTED, NOW)).toBe("user_1");
+    expect(() => idTokenSubject(token({ ...CLAIMS, exp: NOW / 1000 - 600 }), EXPECTED, NOW)).toThrow(/expired/);
+  });
+
+  it.each<[string, unknown, RegExp]>([
+    ["another issuer", { ...CLAIMS, iss: "https://clerk.elsewhere.test" }, /another issuer/],
+    ["an issuer over plain http", { ...CLAIMS, iss: "http://clerk.example.test" }, /another issuer/],
+    ["an issuer that is not a URL", { ...CLAIMS, iss: "clerk" }, /another issuer/],
+    ["no issuer", { ...CLAIMS, iss: undefined }, /another issuer/],
+    ["another audience", { ...CLAIMS, aud: "client_2" }, /another application/],
+    ["no audience", { ...CLAIMS, aud: undefined }, /another application/],
+    ["no expiry", { ...CLAIMS, exp: undefined }, /expired/],
+    ["an expiry that is not a number", { ...CLAIMS, exp: "never" }, /expired/],
+    ["no subject", { ...CLAIMS, sub: undefined }, /names no user/],
+    ["an empty subject", { ...CLAIMS, sub: "" }, /names no user/],
+    ["claims that are a list", [CLAIMS], /could not be read/],
+  ])("refuses a token with %s", (_name, claims, message) => {
+    expect(() => idTokenSubject(token(claims), EXPECTED, NOW)).toThrow(message);
+  });
+
+  it.each(["", "not-a-token", "a.b", "a.b.c.d", "a.!!!.c", `a.${base64url("not json")}.c`])(
+    "refuses %j, which is not a token", raw => {
+      expect(() => idTokenSubject(raw, EXPECTED, NOW)).toThrow(/could not be read/);
+    });
+
+  it("refuses a sign-in with no ID token", () => {
+    expect(() => idTokenSubject(undefined, EXPECTED, NOW)).toThrow(/no ID token/);
+  });
+});
+
 describe("clerkConfig", () => {
   it("builds the instance's endpoints from its Frontend API URL", () => {
     expect(clerkConfig(env(CONFIGURED))).toEqual({
       clientId: "id",
       clientSecret: "secret",
+      issuer: "https://clerk.example.test",
       authorizeUrl: "https://clerk.example.test/oauth/authorize",
       tokenUrl: "https://clerk.example.test/oauth/token",
       userInfoUrl: "https://clerk.example.test/oauth/userinfo",

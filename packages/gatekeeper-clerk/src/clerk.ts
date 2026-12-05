@@ -37,7 +37,7 @@ import {
   SCOPES, VENDOR_ID, clerkConfig, getBasePath, getBaseUrl, getRedirectUri,
   type ClerkConfig, type Env,
 } from "./clerk-env";
-import { identityFromUserInfo, type ClerkIdentity } from "./clerk-identity";
+import { idTokenSubject, identityFromUserInfo, type ClerkIdentity } from "./clerk-identity";
 import { obsContext } from "./observability";
 
 const logger = obsContext.createLogger({ component: "gatekeeper.clerk", vendorId: VENDOR_ID });
@@ -292,7 +292,12 @@ export class SignInAttempt extends DurableObject<Env> {
       const tokens = await oauthClient(config).exchangeCode({
         code, redirectUri: state.redirectUri, codeVerifier: state.codeVerifier,
       }).catch((error: unknown) => { throw exchangeFailure(error); });
+      const subject = idTokenSubject(tokens.idToken, config, Date.now());
       const identity = await fetchIdentity(config, tokens.accessToken);
+      // The userinfo answer is believed only about the user the ID token named.
+      if (identity.userId !== subject) {
+        throw new Error("Clerk's answer about who signed in names another user than its ID token.");
+      }
       logger.info("clerk sign-in authenticated", {
         event: "clerk.signin.authenticated", outcome: identity.email === null ? "no_verified_email" : "ok",
       });
