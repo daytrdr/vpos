@@ -394,7 +394,9 @@ through `AdminApi`:
   lets the user sign in again; the sessions the block ended stay ended.
 
 Blocking stops the person, not what their account already set going: its scheduled tasks and
-running agents carry on, and workspaces it shared stay open to the others. A deployment admin
+running agents carry on, and workspaces it shared stay open to the others. Nothing of that work
+is sent to the person meanwhile: a blocked account's notifications are dropped, for an open tab
+and for every device registered for push. A deployment admin
 cannot be blocked, so that admins cannot lock one another out: remove them from `ADMINS` first.
 
 Both take a `reason` under `inspectUser()`'s rules, re-check that the caller is still a deployment
@@ -438,7 +440,8 @@ next one is refused.
 
 An admin who signs themselves out closes the connection their own call was made on before it can
 answer, which the Users tab cannot tell from a connection lost before the call arrived. It says
-that the outcome is unconfirmed; the sign-in page follows if the sign-out went through.
+that the outcome is unconfirmed and points at the Audit tab, where the record shows whether the
+call arrived.
 
 ## Access levels and their bounds
 
