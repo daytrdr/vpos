@@ -221,6 +221,7 @@ export default function SignupPage({ rpcStub }: SignupPageProps) {
               rpcStub={rpcStub}
               vendors={authVendors}
               siteName={passwordAuthEnabled ? undefined : siteName}
+              returnTo={deviceSessionDestination("/", window.location.search)}
               onSuccess={handleSignupSuccess}
             />
           </div>

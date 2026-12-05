@@ -3,8 +3,10 @@
 // popup carrying the flow's nonce in the popup's own sessionStorage. When the flow finishes, the
 // gatekeeper's final page navigates that popup to HANDOFF_PATH on this origin with the single-use
 // ticket in the URL fragment, and ConnectHandoffPage redeems ticket and nonce together over the
-// popup's own session. Native apps instead keep the nonce in-app and redeem on their current
-// authenticated connection when the system browser returns. Redeeming activates the grant.
+// popup's own session. Redeeming activates the grant. A sign-in is the same handoff run in the tab
+// that started it, with the nonce in that tab's sessionStorage (`startSignInHere`). Native apps
+// instead keep the nonce in-app and redeem on their current connection when the system browser
+// returns.
 
 import type { AuthenticatedApi, ConnectFlowStart } from '@gadgets/workshop-shared/api'
 import { AuthPopupCancelledError, NATIVE_AUTH_KEY, openNativeAuthPopup, type AuthPopup } from './features/native-app/authPopup'
@@ -46,15 +48,20 @@ export function ticketFromHandoffFragment(hash: string): string | null {
   return HEX_256_PATTERN.test(ticket) ? ticket : null
 }
 
-/** sessionStorage key under which the Workshop writes a `PopupHandoff` into a popup it opened. */
+/** sessionStorage key under which the Workshop writes a flow's `StoredHandoff`. */
 export const HANDOFF_KEY = 'gadgets.handoff'
 
 /**
- * The record the Workshop tab writes into a popup's own sessionStorage before navigating it: which
- * kind of flow the popup runs, and the flow's nonce, which the handoff page presents with the
- * ticket (`completeConnectHandoff` for a connect, `confirmLogin` for a sign-in).
+ * The record the Workshop writes into the sessionStorage of the browsing context that runs a flow,
+ * for the handoff page to read back there: the flow's nonce, which the page presents with the
+ * ticket, and which kind of flow it is. A connect runs in a popup, whose storage the Workshop tab
+ * writes before navigating it (`openDisownedPopup`; redeemed with `completeConnectHandoff`). A
+ * sign-in runs in the tab that started it (`startSignInHere`; redeemed with `redeemLogin`), so its
+ * record also says where that tab goes once it is signed in: a URL on this origin, or a path.
  */
-export type PopupHandoff = { kind: 'connect' | 'login'; nonce: string }
+export type StoredHandoff =
+  | { kind: 'connect'; nonce: string }
+  | { kind: 'login'; nonce: string; returnTo: string }
 
 /**
  * Opens `url` as a popup that holds `handoff` and nothing else of this tab. The popup is opened
@@ -79,7 +86,7 @@ export type PopupHandoff = { kind: 'connect' | 'login'; nonce: string }
  * A capable native shell instead uses the system browser and `completeNative`; its nonce stays
  * in the caller's closure, and `completion` settles after the ticket is redeemed back in-app.
  */
-export function openDisownedPopup(url: string, name: string, handoff: PopupHandoff,
+export function openDisownedPopup(url: string, name: string, handoff: StoredHandoff,
   completeNative: (ticket: string, signal: AbortSignal) => Promise<void>): AuthPopup {
   const native = openNativeAuthPopup(url, completeNative)
   if (native) return native
@@ -106,6 +113,30 @@ export function openDisownedPopup(url: string, name: string, handoff: PopupHando
  */
 export function uniquePopupName(prefix: string): string {
   return `${prefix}-${crypto.randomUUID()}`
+}
+
+/**
+ * Starts a sign-in in this tab: records the flow's nonce and where to come back to, then leaves for
+ * `url`. Not a popup: a phone's browser blocks one opened after the round trip that fetches `url`,
+ * and a signed-out tab has nothing to keep. The record survives the trip through the gatekeeper and
+ * the provider, whose pages on another origin cannot read it (a gatekeeper the router serves on
+ * this origin can, as it could a popup's: it is the deployment's own), and is there again when the
+ * flow lands this tab on HANDOFF_PATH; a handoff link opened anywhere else finds none. `returnTo`
+ * is a URL on this origin, or a path.
+ *
+ * Throws when the browser refuses the storage write: without the nonce the flow could never
+ * complete, so the tab stays where it is.
+ */
+export function startSignInHere(url: string, nonce: string, returnTo: string): void {
+  const handoff: StoredHandoff = { kind: 'login', nonce, returnTo }
+  try {
+    // As in a popup: a stale native relay record must not divert this tab's own redemption.
+    sessionStorage.removeItem(NATIVE_AUTH_KEY)
+    sessionStorage.setItem(HANDOFF_KEY, JSON.stringify(handoff))
+  } catch {
+    throw new Error('This browser blocks site data for this site, so sign-in cannot complete. Allow it and try again.')
+  }
+  window.location.assign(url)
 }
 
 // The connect popup this document opened last, closed before the next one opens: a stale popup
@@ -146,11 +177,12 @@ export async function openConnectWindow(flow: ConnectFlowStart,
 }
 
 /**
- * The `PopupHandoff` the Workshop tab wrote into this document's sessionStorage, removed as it is
- * read (single-use on the client as well as the server), or null when there is none, it is
- * malformed, or storage is unavailable.
+ * The `StoredHandoff` in this document's sessionStorage, removed as it is read (single-use on the
+ * client as well as the server), or null when there is none, it is malformed, or storage is
+ * unavailable. A sign-in's `returnTo` comes back as an absolute URL, and only if it is on this
+ * origin: the validated URL itself, since a path cut from it could name another host (`//host/…`).
  */
-export function readPopupHandoff(): PopupHandoff | null {
+export function readStoredHandoff(): StoredHandoff | null {
   let raw: string | null
   try {
     raw = sessionStorage.getItem(HANDOFF_KEY)
@@ -166,8 +198,17 @@ export function readPopupHandoff(): PopupHandoff | null {
     return null
   }
   if (typeof parsed !== 'object' || parsed === null) return null
-  const { kind, nonce } = parsed as { kind?: unknown; nonce?: unknown }
-  if (kind !== 'connect' && kind !== 'login') return null
+  const { kind, nonce, returnTo } = parsed as { kind?: unknown; nonce?: unknown; returnTo?: unknown }
   if (typeof nonce !== 'string' || !HEX_256_PATTERN.test(nonce)) return null
-  return { kind, nonce }
+  if (kind === 'connect') return { kind, nonce }
+  if (kind !== 'login' || typeof returnTo !== 'string') return null
+  let target: URL
+  try {
+    target = new URL(returnTo, window.location.origin)
+  } catch {
+    return null
+  }
+  // A page of this origin: a blob: URL shares the origin and is not one.
+  if (target.origin !== window.location.origin || !/^https?:$/.test(target.protocol)) return null
+  return { kind, nonce, returnTo: target.href }
 }

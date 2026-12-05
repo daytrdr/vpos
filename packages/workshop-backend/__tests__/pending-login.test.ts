@@ -57,6 +57,16 @@ async function confirm(stub: DurableObjectStub<PendingLogin>, ticket: string): P
   }
 }
 
+// Redeems over the stub the way the page a same-tab sign-in lands on does, reporting the outcome as
+// a value.
+async function redeem(stub: DurableObjectStub<PendingLogin>, ticket: string): Promise<string> {
+  try {
+    return `token:${await stub.redeem(ticket)}`;
+  } catch (err) {
+    return `error:${(err as Error).message}`;
+  }
+}
+
 // Polls over the stub the way the login tab does, reporting the outcome as a value.
 async function receive(stub: DurableObjectStub<PendingLogin>): Promise<string> {
   try {
@@ -98,6 +108,53 @@ describe("PendingLogin", () => {
     expect(await receive(stub)).toBe(EXPIRED);
     await runInDurableObject(stub, async (instance: PendingLogin) => {
       expect(await instance.ctx.storage.getAlarm()).toBeNull();
+      expect([...instance.ctx.storage.kv.list()]).toEqual([]);
+    });
+  });
+
+  it("releases the token once to whoever redeems the matching ticket", async () => {
+    const { stub } = await forNonce();
+    await stub.begin();
+    const { secret, hash } = await newSecretToken();
+    await stub.deliver("alice@example.com:session", hash);
+
+    expect(await redeem(stub, secret.toHex())).toBe("token:alice@example.com:session");
+    // Spent with the read: neither a repeat nor the attempt's holder gets a second copy.
+    expect(await redeem(stub, secret.toHex())).toBe(EXPIRED);
+    expect(await receive(stub)).toBe(EXPIRED);
+    await runInDurableObject(stub, async (instance: PendingLogin) => {
+      expect(await instance.ctx.storage.getAlarm()).toBeNull();
+      expect([...instance.ctx.storage.kv.list()]).toEqual([]);
+    });
+  });
+
+  it("redeems nothing for a wrong ticket, an early one, a failed or an expired attempt", async () => {
+    const stub = fresh();
+    await stub.begin();
+    // Before delivery there is no ticket to hold, so this is a guess: the attempt keeps waiting.
+    expect(await redeem(stub, (await newSecretToken()).secret.toHex())).toBe(EXPIRED);
+    expect(await receive(stub)).toBe("null");
+
+    const { secret, hash } = await newSecretToken();
+    await stub.deliver("alice@example.com:session", hash);
+    // A guess must not consume what the right ticket is about to redeem.
+    expect(await redeem(stub, (await newSecretToken()).secret.toHex())).toBe(EXPIRED);
+    expect(await redeem(stub, "not-a-ticket")).toBe(EXPIRED);
+    expect(await redeem(stub, secret.toHex())).toBe("token:alice@example.com:session");
+
+    const reason = "New sign-ups are currently disabled on this deployment.";
+    const failed = fresh();
+    await failed.fail(reason);
+    expect(await redeem(failed, "f".repeat(64))).toBe(`error:${reason}`);
+
+    const late = fresh();
+    await late.deliver("alice@example.com:session", hash);
+    await age(late);
+    expect(await redeem(late, secret.toHex())).toBe(EXPIRED);
+
+    const never = (await forNonce()).stub;
+    expect(await redeem(never, "f".repeat(64))).toBe(EXPIRED);
+    await runInDurableObject(never, async (instance: PendingLogin) => {
       expect([...instance.ctx.storage.kv.list()]).toEqual([]);
     });
   });

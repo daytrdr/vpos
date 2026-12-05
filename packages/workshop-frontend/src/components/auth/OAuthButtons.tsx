@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { RpcStub } from 'capnweb'
 import { PublicApi, AuthVendorInfo } from '@gadgets/workshop-shared/api'
 import { Button, Banner } from '@cloudflare/kumo'
-import { openDisownedPopup, uniquePopupName } from '../../connectHandoff'
-import type { AuthPopup } from '../../features/native-app/authPopup'
+import { startSignInHere } from '../../connectHandoff'
+import { openNativeAuthPopup, type AuthPopup } from '../../features/native-app/authPopup'
 import { nativeApp } from '../../features/native-app/nativeApp'
 
 interface OAuthButtonsProps {
@@ -15,6 +15,12 @@ interface OAuthButtonsProps {
    * there is nothing to tell it apart from. Several buttons each still name their provider.
    */
   siteName?: string
+  /**
+   * Where a browser's tab goes once signed in, as a path on this origin; by default, back to the
+   * page it left.
+   */
+  returnTo?: string
+  /** Run once a native app is signed in; by default the page reloads. A browser uses `returnTo`. */
   onSuccess?: () => void
 }
 
@@ -27,22 +33,23 @@ const RECEIVE_POLL_MS = 1000
 
 /**
  * Renders a sign-in button per auth-capable gatekeeper vendor. Clicking starts a login attempt and
- * opens the gatekeeper's OAuth URL as a disowned popup carrying the attempt's nonce in its own
+ * takes this tab to the gatekeeper's OAuth URL, leaving the attempt's nonce in the tab's own
  * sessionStorage (see connectHandoff.ts). When the flow finishes, the gatekeeper's final page lands
- * the popup on our /connect/handoff page, which confirms the single-use ticket together with the
- * nonce over the public API. That confirmation is what ties the session to this browser: the
- * sign-in URL alone can be finished by anyone. This component meanwhile polls
- * `attempt.receive()`, which releases the session token only once the ticket is confirmed and only
- * to the holder of the `attempt` capability; the popup never sees the token. On success the token
- * is stored and the app re-authenticates.
- * In native apps the same helper opens the system browser and returns its one-time ticket here
- * for confirmation with the retained nonce. The browser never receives that nonce or the token.
+ * the tab on our /connect/handoff page, which redeems the single-use ticket together with the nonce
+ * over the public API for the session token, and goes to `returnTo`. That pairing is what ties the
+ * session to this browser: the sign-in URL alone can be finished by anyone.
+ *
+ * In native apps the flow runs in the system browser instead, which returns its one-time ticket
+ * here for confirmation with the retained nonce; the browser never receives that nonce or the
+ * token. This component meanwhile polls `attempt.receive()`, which releases the session token only
+ * once the ticket is confirmed and only to the holder of the `attempt` capability. On success the
+ * token is stored and the app re-authenticates.
  *
  * A newer attempt waits for the previous one's in-flight `receive()` before tearing it down: the
  * server releases the token exactly once, so a call cancelled mid-flight could discard a token
  * that had already been handed out, leaving the user to sign in twice.
  */
-export default function OAuthButtons({ rpcStub, vendors, siteName, onSuccess }: OAuthButtonsProps) {
+export default function OAuthButtons({ rpcStub, vendors, siteName, returnTo, onSuccess }: OAuthButtonsProps) {
   const sole = siteName !== undefined && vendors.length === 1
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState<string | null>(null)
@@ -56,6 +63,16 @@ export default function OAuthButtons({ rpcStub, vendors, siteName, onSuccess }: 
   // so at most one attempt is ever polling.
   const attemptRef = useRef<(() => Promise<boolean>) | null>(null)
   const mountedRef = useRef(true)
+  // Whether this tab has left for the provider. Going back from there can restore the page as it
+  // was left, with its button pending and its connection gone; a reload starts it over.
+  const leftRef = useRef(false)
+  useEffect(() => {
+    const restored = (event: PageTransitionEvent) => {
+      if (event.persisted && leftRef.current) window.location.reload()
+    }
+    window.addEventListener('pageshow', restored)
+    return () => window.removeEventListener('pageshow', restored)
+  }, [])
   useEffect(() => {
     // Re-assert on (re)mount: under StrictMode the effect runs mount→cleanup→mount, and the cleanup
     // below sets this false. Without resetting here it would stay false for the component's whole
@@ -92,17 +109,23 @@ export default function OAuthButtons({ rpcStub, vendors, siteName, onSuccess }: 
         dispose()
         return
       }
-      // Disowned like connect popups: sign-in providers are admin-allowlisted, but the popup
-      // traverses provider pages all the same, and none of them gets a handle on this tab. The
-      // nonce rides along in the popup's own storage for the handoff page to present.
-      let popup: AuthPopup
+      // A native app signs in through the system browser and waits here for its ticket. A browser
+      // takes this tab to the provider, and the handoff page it comes back to redeems without the
+      // attempt; the button stays pending until the page is gone.
+      let native: AuthPopup | null
       try {
-        popup = openDisownedPopup(url, uniquePopupName('gatekeeper-login'), { kind: 'login', nonce },
-          ticket => rpcStub.confirmLogin(ticket, nonce))
+        native = openNativeAuthPopup(url, ticket => rpcStub.confirmLogin(ticket, nonce))
+        if (!native) startSignInHere(url, nonce, returnTo ?? window.location.href)
       } catch (err) {
         dispose()
         throw err
       }
+      if (!native) {
+        leftRef.current = true
+        dispose()
+        return
+      }
+      const popup = native
       // Resolve once the attempt releases the token; reject if it fails or is torn down.
       const token = await new Promise<string>((resolve, reject) => {
         let settled = false
@@ -112,13 +135,12 @@ export default function OAuthButtons({ rpcStub, vendors, siteName, onSuccess }: 
         let inflight: Promise<void> | null = null
         void popup.completion?.catch(err => finish(() => reject(err)))
         const poll = window.setInterval(() => {
-          // Not necessarily a cancellation: the popup closes itself after confirming, and a
-          // provider that swaps browsing context groups (COOP) reports it closed while the flow is
-          // still running. So just hand the buttons back and keep polling. If the user really
-          // closed it, nothing arrives: the poll ends with the next attempt, on unmount, or when
-          // the attempt expires server-side, which then shows as the expiry error. The buttons
-          // stay disabled while a receive() is in flight, though: a second click at that moment
-          // would tear down a call the server may be answering with the token.
+          // Not a cancellation, which rejects `completion`: the system browser reports closed once
+          // its ticket is confirmed, with the token still to be received. So just hand the buttons
+          // back and keep polling. If nothing arrives, the poll ends with the next attempt, on
+          // unmount, or when the attempt expires server-side, which then shows as the expiry error.
+          // The buttons stay disabled while a receive() is in flight, though: a second click at
+          // that moment would tear down a call the server may be answering with the token.
           if (popup.closed && inflight === null && mountedRef.current) setPending(null)
           // A receive() still in flight is not re-entered.
           if (inflight !== null) return

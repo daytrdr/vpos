@@ -52,7 +52,7 @@ const NOT_CONFIGURED_HTML = errorPageHtml(
   "Set this gatekeeper's Clerk OAuth client ID and secret, and its Clerk Frontend API URL.");
 
 const SIGN_IN_FAILED_HTML = errorPageHtml(
-  "Sign-in failed", "Close this window and start again from the sign-in page.");
+  "Sign-in failed", "Go back to the sign-in page and start again.");
 
 /** What a sign-in carries from the authorize redirect to the callback. */
 type AuthorizeState = {
@@ -183,7 +183,7 @@ export default {
         // The refusal ends the attempt: its nonce is consumed so a replayed callback cannot resume it.
         if (!await attempt.abandon(oauthNonce)) return htmlResponse(INVALID_LINK_HTML);
         return htmlResponse(errorPageHtml(
-          "Sign-in was not completed", "Close this window and start again from the sign-in page."), 400);
+          "Sign-in was not completed", "Go back to the sign-in page and start again."), 400);
       }
       const code = url.searchParams.get("code");
       if (!code) return new Response("Error: no 'code' provided", { status: 400 });

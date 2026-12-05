@@ -33,6 +33,10 @@ import { NATIVE_AUTH_KEY, nativeAuthStartUrl } from './features/native-app/authP
 
 const TICKET = 'a'.repeat(64)
 const NONCE = 'b'.repeat(64)
+const TOKEN = 'alice@example.com:secret'
+const RETURN_TO = '/workspace/7?tab=files'
+// What the page makes of it: the same place, as a whole URL on this origin.
+const RETURN_URL = window.location.origin + RETURN_TO
 
 // Lets the RPC promise settle and React flush.
 const settle = () => act(async () => { await Promise.resolve(); await Promise.resolve() })
@@ -41,8 +45,8 @@ describe('ConnectHandoffPage', () => {
   let root: Root | undefined
   let container: HTMLDivElement | undefined
   const completeConnectHandoff = vi.fn<(ticket: string, nonce: string) => Promise<void>>()
-  const confirmLogin = vi.fn<(ticket: string, nonce: string) => Promise<void>>()
-  const stub = { confirmLogin } as unknown as RpcStub<PublicApi>
+  const redeemLogin = vi.fn<(ticket: string, nonce: string) => Promise<string>>()
+  const stub = { redeemLogin } as unknown as RpcStub<PublicApi>
   const close = vi.fn<() => void>()
   // What the RpcContext provider hands the page; a reconnect replaces `stub` with a new object.
   let provider: { stub: RpcStub<PublicApi>; connectionLost: boolean }
@@ -57,7 +61,8 @@ describe('ConnectHandoffPage', () => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
     completeConnectHandoff.mockReset()
-    confirmLogin.mockReset()
+    redeemLogin.mockReset()
+    localStorage.clear()
     close.mockReset()
     vi.mocked(useAuth).mockClear()
     testState.isLoading = false
@@ -101,6 +106,8 @@ describe('ConnectHandoffPage', () => {
 
   const rerender = () => act(async () => { root!.render(tree()) })
 
+  const backLink = (page: HTMLElement) => page.querySelector('a')
+
   const signedIn = () => {
     testState.authenticatedApi = { completeConnectHandoff } as unknown as RpcStub<AuthenticatedApi>
   }
@@ -118,7 +125,7 @@ describe('ConnectHandoffPage', () => {
     })
     expect(page.textContent).toContain('Opening sign-in')
     expect(useAuth).not.toHaveBeenCalled()
-    expect(confirmLogin).not.toHaveBeenCalled()
+    expect(redeemLogin).not.toHaveBeenCalled()
     expect(completeConnectHandoff).not.toHaveBeenCalled()
   })
 
@@ -130,7 +137,7 @@ describe('ConnectHandoffPage', () => {
     await render({ strict: true })
     expect(replace).toHaveBeenCalledExactlyOnceWith(`https://os.cloudflare.app/authpopup#id=${id}&ticket=${TICKET}`)
     expect(sessionStorage.getItem(NATIVE_AUTH_KEY)).toBeNull()
-    expect(confirmLogin).not.toHaveBeenCalled()
+    expect(redeemLogin).not.toHaveBeenCalled()
     expect(completeConnectHandoff).not.toHaveBeenCalled()
   })
 
@@ -150,7 +157,7 @@ describe('ConnectHandoffPage', () => {
     expect(close).toHaveBeenCalledOnce()
     expect(page.textContent).toContain('Connected')
     expect(page.textContent).toContain('You can close this window.')
-    expect(confirmLogin).not.toHaveBeenCalled()
+    expect(redeemLogin).not.toHaveBeenCalled()
   })
 
   it('shows the server message when a connect ticket is rejected', async () => {
@@ -163,6 +170,8 @@ describe('ConnectHandoffPage', () => {
     expect(page.textContent).toContain('Could not complete the connection')
     expect(page.textContent).toContain('This connection attempt has expired.')
     expect(close).not.toHaveBeenCalled()
+    // A popup over the tab that started the connection: nothing to go back to.
+    expect(backLink(page)).toBeNull()
   })
 
   it('reports the link invalid and calls nothing without a storage record', async () => {
@@ -173,8 +182,11 @@ describe('ConnectHandoffPage', () => {
 
     expect(page.textContent).toContain("This link isn't valid")
     expect(page.textContent).toContain('Reload the Workshop and start the connection again.')
+    // This may be a sign-in's own tab reloaded mid-handoff: it needs a way out.
+    expect(backLink(page)?.textContent).toBe('Open the Workshop')
+    expect(backLink(page)?.getAttribute('href')).toBe('/')
     expect(completeConnectHandoff).not.toHaveBeenCalled()
-    expect(confirmLogin).not.toHaveBeenCalled()
+    expect(redeemLogin).not.toHaveBeenCalled()
     expect(window.location.hash).toBe('')
   })
 
@@ -189,28 +201,69 @@ describe('ConnectHandoffPage', () => {
     expect(sessionStorage.getItem(HANDOFF_KEY)).toBeNull()
   })
 
-  it('confirms a sign-in ticket over the public API and closes', async () => {
-    confirmLogin.mockResolvedValue(undefined)
-    arrive(TICKET, { kind: 'login', nonce: NONCE })
+  // A sign-in's tab as the gatekeeper's final page leaves it. The navigation that follows a sign-in
+  // is one jsdom cannot make, so the location is a stand-in that records it.
+  function arriveSignedOut(record: unknown = { kind: 'login', nonce: NONCE, returnTo: RETURN_TO }) {
+    arrive(TICKET, record)
+    const replace = vi.fn<(url: string) => void>()
+    vi.stubGlobal('location', {
+      origin: window.location.origin, pathname: HANDOFF_PATH, hash: '#' + TICKET, replace,
+    })
+    return replace
+  }
 
-    const page = await render()
+  it('redeems a sign-in ticket over the public API, stores the session and goes back', async () => {
+    redeemLogin.mockResolvedValue(TOKEN)
+    const replace = arriveSignedOut()
 
-    expect(confirmLogin).toHaveBeenCalledExactlyOnceWith(TICKET, NONCE)
+    const page = await render({ strict: true })
+    await rerender()
+    await settle()
+
+    expect(redeemLogin).toHaveBeenCalledExactlyOnceWith(TICKET, NONCE)
     expect(completeConnectHandoff).not.toHaveBeenCalled()
-    expect(close).toHaveBeenCalledOnce()
+    expect(localStorage.getItem('authToken')).toBe(TOKEN)
+    expect(replace).toHaveBeenCalledExactlyOnceWith(RETURN_URL)
+    expect(sessionStorage.getItem(HANDOFF_KEY)).toBeNull()
+    // This is the tab the user signed in from: it is not closed, and has nothing to go back to.
+    expect(close).not.toHaveBeenCalled()
     expect(page.textContent).toContain('Signed in')
-    expect(page.textContent).toContain('You can close this window.')
+    expect(backLink(page)).toBeNull()
   })
 
-  it('shows the server message when a sign-in ticket is rejected', async () => {
-    confirmLogin.mockRejectedValue(new Error('This sign-in attempt has expired.'))
-    arrive(TICKET, { kind: 'login', nonce: NONCE })
+  it('shows the server message when a sign-in ticket is rejected, with the way back', async () => {
+    redeemLogin.mockRejectedValue(new Error('New sign-ups are currently disabled on this deployment.'))
+    const replace = arriveSignedOut()
 
     const page = await render()
 
     expect(page.textContent).toContain('Could not sign in')
-    expect(page.textContent).toContain('This sign-in attempt has expired.')
-    expect(close).not.toHaveBeenCalled()
+    expect(page.textContent).toContain('New sign-ups are currently disabled on this deployment.')
+    expect(localStorage.getItem('authToken')).toBeNull()
+    expect(replace).not.toHaveBeenCalled()
+    expect(backLink(page)?.textContent).toBe('Back to sign in')
+    expect(backLink(page)?.getAttribute('href')).toBe(RETURN_URL)
+  })
+
+  it('offers a sign-in tab the way back when its link is not valid', async () => {
+    arrive('not-a-ticket', { kind: 'login', nonce: NONCE, returnTo: RETURN_TO })
+
+    const page = await render()
+
+    expect(page.textContent).toContain("This link isn't valid")
+    expect(redeemLogin).not.toHaveBeenCalled()
+    expect(backLink(page)?.getAttribute('href')).toBe(RETURN_URL)
+  })
+
+  it('redeems nothing for a sign-in record that names no way back', async () => {
+    // What a Workshop tab loaded before this flow existed wrote into its sign-in popup.
+    arriveSignedOut({ kind: 'login', nonce: NONCE })
+
+    const page = await render()
+
+    expect(page.textContent).toContain("This link isn't valid")
+    expect(redeemLogin).not.toHaveBeenCalled()
+    expect(backLink(page)?.getAttribute('href')).toBe('/')
   })
 
   it('tells a signed-out connect popup to sign in first, calling nothing', async () => {
@@ -221,7 +274,7 @@ describe('ConnectHandoffPage', () => {
     expect(page.textContent).toContain("You're signed out")
     expect(page.textContent).toContain('Sign in to the Workshop and start the connection again.')
     expect(completeConnectHandoff).not.toHaveBeenCalled()
-    expect(confirmLogin).not.toHaveBeenCalled()
+    expect(redeemLogin).not.toHaveBeenCalled()
   })
 
   it('waits for auth before redeeming a connect ticket', async () => {
@@ -263,7 +316,7 @@ describe('ConnectHandoffPage', () => {
     expect(page.textContent).not.toContain('Could not complete the connection')
     expect(completeConnectHandoff).toHaveBeenCalledOnce()
 
-    provider = { stub: { confirmLogin } as unknown as RpcStub<PublicApi>, connectionLost: false }
+    provider = { stub: { redeemLogin } as unknown as RpcStub<PublicApi>, connectionLost: false }
     signedIn()
     await rerender()
     await settle()
@@ -287,27 +340,50 @@ describe('ConnectHandoffPage', () => {
     expect(page.textContent).toContain('This connection attempt has expired.')
   })
 
-  it('retries a sign-in confirmation over the reconnected session', async () => {
-    confirmLogin
+  it('sends a sign-in back to start again when the retry finds the ticket already spent', async () => {
+    // The first call reached the server, which released the token, and the answer died with the
+    // socket: the token is gone, and the repeat over the next session is refused.
+    redeemLogin
       .mockRejectedValueOnce(new Error('RPC session was broken'))
-      .mockResolvedValueOnce(undefined)
-    arrive(TICKET, { kind: 'login', nonce: NONCE })
+      .mockRejectedValueOnce(new Error('This sign-in attempt has expired. Please try again.'))
+    const replace = arriveSignedOut()
 
     const page = await render()
-    expect(confirmLogin).toHaveBeenCalledExactlyOnceWith(TICKET, NONCE)
+    provider = { stub: { redeemLogin } as unknown as RpcStub<PublicApi>, connectionLost: false }
+    await rerender()
+    await settle()
+
+    expect(redeemLogin).toHaveBeenCalledTimes(2)
+    expect(page.textContent).toContain('Could not sign in')
+    expect(page.textContent).toContain('This sign-in attempt has expired. Please try again.')
+    expect(backLink(page)?.getAttribute('href')).toBe(RETURN_URL)
+    expect(localStorage.getItem('authToken')).toBeNull()
+    expect(replace).not.toHaveBeenCalled()
+  })
+
+  it('retries a sign-in redemption over the reconnected session', async () => {
+    redeemLogin
+      .mockRejectedValueOnce(new Error('RPC session was broken'))
+      .mockResolvedValueOnce(TOKEN)
+    const replace = arriveSignedOut()
+
+    const page = await render()
+    expect(redeemLogin).toHaveBeenCalledExactlyOnceWith(TICKET, NONCE)
     expect(page.textContent).toContain('Could not sign in')
 
     // The same session again: nothing is re-sent.
     await rerender()
     await settle()
-    expect(confirmLogin).toHaveBeenCalledOnce()
+    expect(redeemLogin).toHaveBeenCalledOnce()
 
-    provider = { stub: { confirmLogin } as unknown as RpcStub<PublicApi>, connectionLost: false }
+    provider = { stub: { redeemLogin } as unknown as RpcStub<PublicApi>, connectionLost: false }
     await rerender()
     await settle()
 
-    expect(confirmLogin).toHaveBeenCalledTimes(2)
-    expect(confirmLogin).toHaveBeenLastCalledWith(TICKET, NONCE)
+    expect(redeemLogin).toHaveBeenCalledTimes(2)
+    expect(redeemLogin).toHaveBeenLastCalledWith(TICKET, NONCE)
+    expect(localStorage.getItem('authToken')).toBe(TOKEN)
+    expect(replace).toHaveBeenCalledExactlyOnceWith(RETURN_URL)
     expect(page.textContent).toContain('Signed in')
   })
 })

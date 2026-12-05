@@ -2,8 +2,8 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  HANDOFF_KEY, HANDOFF_PATH, openConnectWindow, readPopupHandoff, ticketFromHandoffFragment,
-  uniquePopupName,
+  HANDOFF_KEY, HANDOFF_PATH, openConnectWindow, readStoredHandoff, startSignInHere,
+  ticketFromHandoffFragment, uniquePopupName,
 } from './connectHandoff'
 import { createRouter } from './router'
 import { NATIVE_AUTH_KEY } from './features/native-app/authPopup'
@@ -125,15 +125,69 @@ describe('uniquePopupName', () => {
   })
 })
 
-describe('readPopupHandoff', () => {
+describe('startSignInHere', () => {
+  const URL = 'https://workshop.example/gatekeeper/example/login'
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    sessionStorage.clear()
+  })
+
+  it('records the nonce and the way back in this tab, then leaves for the flow', () => {
+    const assign = vi.fn<(url: string) => void>()
+    vi.stubGlobal('location', { origin: 'https://workshop.example', assign })
+    const setItem = vi.spyOn(Storage.prototype, 'setItem')
+    sessionStorage.setItem(NATIVE_AUTH_KEY, 'stale')
+    setItem.mockClear()
+
+    startSignInHere(URL, NONCE, '/workspace/7?tab=files')
+
+    expect(assign).toHaveBeenCalledExactlyOnceWith(URL)
+    expect(setItem.mock.invocationCallOrder[0]).toBeLessThan(assign.mock.invocationCallOrder[0])
+    // A relay record left from a native flow would send the handoff page elsewhere.
+    expect(sessionStorage.getItem(NATIVE_AUTH_KEY)).toBeNull()
+    // What the handoff page reads back when the flow returns to this tab.
+    expect(readStoredHandoff())
+      .toEqual({ kind: 'login', nonce: NONCE, returnTo: 'https://workshop.example/workspace/7?tab=files' })
+  })
+
+  it('stays put when the browser refuses the storage write', () => {
+    const assign = vi.fn<(url: string) => void>()
+    vi.stubGlobal('location', { origin: 'https://workshop.example', assign })
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('denied') })
+
+    expect(() => startSignInHere(URL, NONCE, '/')).toThrow(/blocks site data/)
+    expect(assign).not.toHaveBeenCalled()
+  })
+})
+
+describe('readStoredHandoff', () => {
   afterEach(() => { sessionStorage.clear() })
 
   it('returns the record and removes it', () => {
-    sessionStorage.setItem(HANDOFF_KEY, JSON.stringify({ kind: 'login', nonce: NONCE }))
+    sessionStorage.setItem(HANDOFF_KEY, JSON.stringify({ kind: 'connect', nonce: NONCE }))
 
-    expect(readPopupHandoff()).toEqual({ kind: 'login', nonce: NONCE })
+    expect(readStoredHandoff()).toEqual({ kind: 'connect', nonce: NONCE })
     expect(sessionStorage.getItem(HANDOFF_KEY)).toBeNull()
-    expect(readPopupHandoff()).toBeNull()
+    expect(readStoredHandoff()).toBeNull()
+  })
+
+  it("gives a sign-in's way back as a URL on this origin", () => {
+    const origin = window.location.origin
+    const wayBack = (returnTo: string) => {
+      sessionStorage.setItem(HANDOFF_KEY, JSON.stringify({ kind: 'login', nonce: NONCE, returnTo }))
+      const handoff = readStoredHandoff()
+      return handoff?.kind === 'login' ? handoff.returnTo : handoff
+    }
+
+    expect(wayBack('/workspace/7?tab=files#notes')).toBe(`${origin}/workspace/7?tab=files#notes`)
+    expect(wayBack(`${origin}/blueprint/x`)).toBe(`${origin}/blueprint/x`)
+    // A page on this origin whose path begins with two slashes: cut down to that path, it would
+    // name another host. Whole, it still leads here.
+    const doubled = wayBack(`${origin}//evil.example/x`)
+    expect(doubled).toBe(`${origin}//evil.example/x`)
+    expect(new URL(doubled as string, origin).origin).toBe(origin)
   })
 
   it.each([
@@ -144,15 +198,21 @@ describe('readPopupHandoff', () => {
     ['a short nonce', JSON.stringify({ kind: 'connect', nonce: 'b'.repeat(63) })],
     ['a missing nonce', JSON.stringify({ kind: 'connect' })],
     ['a non-object', JSON.stringify('connect')],
+    ['a sign-in with nowhere to go back to', JSON.stringify({ kind: 'login', nonce: NONCE })],
+    ['a sign-in going back to another site', JSON.stringify({ kind: 'login', nonce: NONCE, returnTo: 'https://evil.example/' })],
+    ['a sign-in going back to another host by a scheme-less URL', JSON.stringify({ kind: 'login', nonce: NONCE, returnTo: '//evil.example/' })],
+    ['a sign-in going back to another host by backslashes', JSON.stringify({ kind: 'login', nonce: NONCE, returnTo: '/\\evil.example/' })],
+    ['a sign-in going back to a script', JSON.stringify({ kind: 'login', nonce: NONCE, returnTo: 'javascript:alert(1)' })],
+    ['a sign-in going back to a blob of this origin', JSON.stringify({ kind: 'login', nonce: NONCE, returnTo: `blob:${window.location.origin}/0b9c7a52-6a3e-4a4b-9d0e-2f3c1a5b7d90` })],
   ])('returns null and removes the key for %s', (_label, stored) => {
     sessionStorage.setItem(HANDOFF_KEY, stored)
 
-    expect(readPopupHandoff()).toBeNull()
+    expect(readStoredHandoff()).toBeNull()
     expect(sessionStorage.getItem(HANDOFF_KEY)).toBeNull()
   })
 
   it('returns null when nothing is stored', () => {
-    expect(readPopupHandoff()).toBeNull()
+    expect(readStoredHandoff()).toBeNull()
   })
 })
 
