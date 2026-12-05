@@ -177,7 +177,7 @@ limits are in [its README](../packages/gatekeeper-clerk/README.md).
 ## How long a sign-in lasts
 
 A sign-in, by password or through a gatekeeper, gives the browser a session token, and the provider
-is not asked again while that token works. Two things end it:
+is not asked again while that token works. Three things end it:
 
 - **Signing out.** `PublicApi.logout(token)` deletes the session, so the token signs nobody in
   again, wherever else it is held; the Workshop calls it when the user signs out. A connection
@@ -203,8 +203,13 @@ is not asked again while that token works. Two things end it:
   sign-in, it counts from the enrollment.) The end a device was given when it was enrolled stays
   its latest, whatever the limit is raised to afterwards.
 
-Neither applies to a session Cloudflare Access owns, which is every sign-in made behind Access. A
-session token from before Access was turned on is still accepted there, and follows both.
+- **A deployment admin.** From the admin page's Users tab an admin can sign a user out everywhere,
+  which ends all of their sessions and closes their open connections at once, or block the account,
+  which also refuses every later sign-in. See
+  [admin-access.md](admin-access.md#acting-on-an-account).
+
+The first two do not apply to a session Cloudflare Access owns, which is every sign-in made behind
+Access. A session token from before Access was turned on is still accepted there, and follows both.
 
 ## Storage / bindings
 

@@ -111,7 +111,9 @@ them:
   individual methods don't re-check, except for inspection: `inspectWorkspace()`, `inspectUser()`,
   the `openForAdmin()` of the Overseer and of the user object, and every `AdminWorkspaceView` and
   `AdminUserView` call re-check `isDeploymentAdmin()` and the view's expiry, and record each call
-  before anything it read leaves the server (`src/admin-view.ts`).
+  before anything it read leaves the server (`src/admin-view.ts`). `signOutUser()` and
+  `setUserBlocked()` re-check too, and the account's own object records each before acting on it
+  (`UserDurableObject.controlForAdmin()`).
 - Every `AdminApi` setter is recorded in the deployment-wide audit log before it takes effect: each
   `AdminSettings` mutator takes a trailing `AdminSettingActor` and writes through
   `#mutateAdminConfig()`, which records the diff before storing it (the site logo and featured

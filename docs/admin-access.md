@@ -378,6 +378,37 @@ A connected account whose gatekeeper is no longer bound is left out, of the list
 `describe()`'s count, as the user's own listing leaves it out. A restart of the account's Durable
 Object ends the view; inspect again.
 
+## Acting on an account
+
+An admin can end a user's access as well as read their account, from the admin page's Users tab or
+through `AdminApi`:
+
+- **`signOutUser(userId, reason)`** ends every session of the account, a browser's or a device's,
+  drops any device enrollment still under way, and closes the connections the account has open.
+  The user can sign in again. Behind Cloudflare Access the session is Access's, so the user is back
+  as soon as their browser reconnects: block them, or remove them from the Access policy.
+- **`setUserBlocked(userId, blocked, reason)`** blocks the account or unblocks it. Blocking does
+  what `signOutUser()` does and then refuses every sign-in: a password sign-in reads as a wrong
+  password, and a provider or Access sign-in is told the account is blocked (the `accountBlocked`
+  auth error). A blocked account is marked in `listUsers()` (`AdminUserRecord.blocked`). Unblocking
+  lets the user sign in again; the sessions the block ended stay ended.
+
+Blocking stops the person, not what their account already set going: its scheduled tasks and
+running agents carry on, and workspaces it shared stay open to the others. A deployment admin
+cannot be blocked, so that admins cannot lock one another out: remove them from `ADMINS` first.
+
+Both take a `reason` under `inspectUser()`'s rules, re-check that the caller is still a deployment
+admin, and are refused (`userNotFound`) for an id that names no account, which they do not create.
+The access level bounds what admins read and refuses neither. The account's Durable Object does
+the work (`UserDurableObject.controlForAdmin()`): it appends the call's record to the
+deployment-wide log first, so a call whose record cannot be written changes nothing, then stores
+the block, ends the sessions, and tells the directory.
+
+Open connections are closed through a callback each authentication hands the account's object,
+which the object keeps in memory. A connection it no longer reaches, because the object restarted
+since that connection authenticated, is not closed at once: it ends when it next reconnects, and
+its session is already gone.
+
 ## Access levels and their bounds
 
 ### The levels
@@ -489,7 +520,9 @@ settings across deploys, while a variable only bounds what an admin session can 
   whole id; for an open refused before it reaches the account, the id the admin gave), `method`,
   the `reason` given at the open, `access` and `refused`, each as an `AdminAccessRecord` holds it,
   and its own `args`: only the open records one (`expiresAt`), since no user view method takes an
-  argument.
+  argument. `signOutUser()` and `setUserBlocked()` are recorded as this kind too
+  (`ADMIN_USER_CONTROL_METHODS`), before they act, the latter with `blocked` among its `args`;
+  their `access` is the level as the call found it, which refuses neither.
 - **`AdminSettingRecord`** (`kind: "setting"`): one `AdminApi` setter's change. It holds `at`,
   `admin`, `sessionId`, `via`, `method`, and `changes`, each naming a setting, an entry `key` for a
   map or list setting, and its value `before` and `after`.
@@ -683,6 +716,11 @@ Unit suites, in `packages/workshop-backend/__tests__/`:
   `TypeError`, listings and forwarding. For `inspectUser()`: the order of its checks, an empty
   id, an open at `"off"` recorded with the id as the admin gave it, the terms the account is
   handed, and the session id it shares with `inspectWorkspace()`.
+  For `signOutUser()` and `setUserBlocked()`: their checks, the record the account is handed, and
+  that a deployment admin is not blocked.
+- `admin-user-control.test.ts`: `UserDurableObject.controlForAdmin()` on a real account: what a
+  sign-out ends and closes, what a blocked account is refused and how, what is recorded and listed,
+  and that an id naming no account changes and records nothing.
 - `cli-admins-only.test.ts`: the `via` a session's User-Agent gives its records.
 - `admin-view.test.ts`: `adminViewCall()`, the call discipline both views share: the order of its
   checks, its read of the setting, the read and the record before the answer; each call recorded
@@ -762,6 +800,10 @@ Integration suites, in `packages/integration-tests/__tests__/`:
   writes nothing; and an inspection that writes nothing to the account: the open, every method
   and the refusals each sit between two reads of the account's `total_changes()`, which must be
   equal, and the user then sees what they saw before.
+- `workshop-admin-user-control.test.ts`: a sign-out closing the user's open connections from the
+  server's side and ending their sessions while nobody else's is touched; a block refusing sign-in
+  until it is lifted, and listed meanwhile; each act recorded with its reason; and the refusals,
+  which record nothing and create no account.
 - `workshop-admin-audit.test.ts`: every setting change recorded before it takes effect, sessions,
   filters, stats across two admins, and a refused change when its record cannot be written.
 - `workshop-admin-bounds.test.ts`: the bounds' defaults, and a redeploy that tightens them (an
