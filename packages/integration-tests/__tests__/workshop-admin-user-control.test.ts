@@ -130,15 +130,17 @@ it("signs a user out everywhere, then blocks and unblocks them", async () => {
   expect(unrelated.closed).toBe(false);
 });
 
+/** The code, or else the message, that `call` is refused with. */
+async function refusal(call: Promise<unknown>) {
+  try {
+    await call;
+  } catch (error) {
+    return getAdminAccessErrorCode(error) ?? (error as Error).message;
+  }
+  throw new Error("Expected the call to be refused.");
+}
+
 it("refuses what it must, recording none of it", async () => {
-  const refusal = async (call: Promise<unknown>) => {
-    try {
-      await call;
-    } catch (error) {
-      return getAdminAccessErrorCode(error) ?? (error as Error).message;
-    }
-    throw new Error("Expected the call to be refused.");
-  };
   const [nobody] = nextUsernames("nobody");
   expect(await refusal(admin.signOutUser(nobody!, REASON)))
       .toBe(ADMIN_ACCESS_ERROR_CODES.userNotFound);

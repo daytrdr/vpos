@@ -125,7 +125,7 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
       created INTEGER,
       last_login INTEGER
     ) STRICT`);
-    // The accounts a deployment admin has blocked, as their user DOs report them.
+    // The accounts a deployment admin has blocked, as their user DOs last reported (syncUser()).
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS blocked_users (id TEXT PRIMARY KEY) STRICT");
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS workspaces (
       id TEXT PRIMARY KEY,
@@ -145,16 +145,27 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
    * text built from the clamped name and the id's first MAX_DIRECTORY_TEXT_LENGTH characters, the
    * id whole. `rev` is the user DO's profile revision: a record already at a higher revision is
    * left alone, so syncs that arrive out of order still converge on the newest profile.
-   * `activity` is merged whatever `rev` is, as UserDirectoryActivity says.
+   * `activity` is merged whatever `rev` is, as UserDirectoryActivity says. `blocked` is whether a
+   * deployment admin has blocked the account, for listUsers(): the user DO is the authority (it
+   * is what refuses the sign-ins), counts a change of it as a revision, and so it is kept as the
+   * profile is, from the newest revision only.
    */
-  syncUser(record: UserDirectoryRecord, rev: number, activity?: UserDirectoryActivity): void {
+  syncUser(record: UserDirectoryRecord, rev: number, activity?: UserDirectoryActivity,
+      blocked = false): void {
     const name = clamp(record.name);
-    this.ctx.storage.sql.exec(
+    const newest = this.ctx.storage.sql.exec(
       `INSERT INTO users (id, name, search_text, rev) VALUES (?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET name = excluded.name, search_text = excluded.search_text,
          rev = excluded.rev
-       WHERE excluded.rev > users.rev`,
-      record.id, name, `${clamp(record.id)}\n${name}`.toLowerCase(), rev);
+       WHERE excluded.rev > users.rev
+       RETURNING id`,
+      record.id, name, `${clamp(record.id)}\n${name}`.toLowerCase(), rev).toArray().length > 0;
+    if (newest) {
+      this.ctx.storage.sql.exec(
+        blocked ? "INSERT OR IGNORE INTO blocked_users (id) VALUES (?)"
+                : "DELETE FROM blocked_users WHERE id = ?",
+        record.id);
+    }
     if (activity?.created || activity?.lastLogin) {
       this.ctx.storage.sql.exec(
         `INSERT INTO user_activity (id, created, last_login) VALUES (?, ?, ?)
@@ -164,15 +175,6 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
                             coalesce(excluded.last_login, user_activity.last_login))`,
         record.id, epochMs(activity.created), epochMs(activity.lastLogin));
     }
-  }
-
-  /** Note whether a user's account is blocked, for listUsers(). The user DO is the authority (it
-   * is what refuses the sign-ins) and reports each change here. */
-  setUserBlocked(id: string, blocked: boolean): void {
-    this.ctx.storage.sql.exec(
-      blocked ? "INSERT OR IGNORE INTO blocked_users (id) VALUES (?)"
-              : "DELETE FROM blocked_users WHERE id = ?",
-      id);
   }
 
   /**
@@ -250,7 +252,7 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
   /**
    * Users in id order after `cursor` (the previous page's last id, of any length), matching
    * `query` as searchUsers() matches (blank matches all), with their activity, whether they are
-   * blocked (see setUserBlocked()) and clamped names:
+   * blocked (see syncUser()) and clamped names:
    * at most `limit`, and fewer once the page's ids and names would pass a million characters
    * (never none while any remain). Rejects a `query` over 1000 characters or with a line break;
    * `limit` is validated by the caller (see adminListLimit()).

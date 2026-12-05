@@ -37,6 +37,7 @@ type Internals = {
     sessions: { list(): Iterable<{ tokenId: string }> };
     pendingDeviceHandoffs: { list(): Iterable<unknown> };
     blocked: { get(): boolean; put(blocked: boolean): void };
+    profileRev: { get(): number; put(rev: number): void };
   };
 };
 
@@ -232,6 +233,33 @@ describe("blocking a user", () => {
     // The same ticket is good once the block is lifted, so it was the block that refused it.
     await setBlocked(false);
     expect(await stub.consumeDeviceSessionHandoff(STATE, ticket)).not.toBeNull();
+  });
+
+  it("tells the list of a block that a restart kept from it, when the account is next tried", async () => {
+    const { id, stub, tokens } = await account();
+    await runInDurableObject(stub, (user: UserDurableObject) => user.authenticate(tokens[0]));
+    await expect.poll(async () => (await env.TEST_USER_DIRECTORY.getByName("")
+        .listUsers({ query: id, limit: 10 })).users.length).toBe(1);
+    // What a block leaves when the account's object restarts before the directory is told.
+    await runInDurableObject(stub, (user: UserDurableObject) => {
+      const { storage } = user as unknown as Internals;
+      storage.blocked.put(true);
+      storage.profileRev.put(storage.profileRev.get() + 1);
+    });
+    expect(await listedBlocked(id)).toBe(false);
+
+    expect(await outcome(stub, user => user.login(PASSWORD_HASH))).toBe("null");
+    await expect.poll(() => listedBlocked(id)).toBe(true);
+
+    // The same for an unblock, which the user's next session reports.
+    await runInDurableObject(stub, (user: UserDurableObject) => {
+      const { storage } = user as unknown as Internals;
+      storage.blocked.put(false);
+      storage.profileRev.put(storage.profileRev.get() + 1);
+    });
+    const token = await stub.login(PASSWORD_HASH);
+    await runInDurableObject(stub, (user: UserDurableObject) => user.authenticate(token!));
+    await expect.poll(() => listedBlocked(id)).toBe(false);
   });
 
   it("applies overlapping calls one at a time, in the order they arrive", async () => {

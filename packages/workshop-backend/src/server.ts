@@ -869,20 +869,38 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     }
   }
 
-  // What the user's object calls should a deployment admin end the account's sessions while this
-  // connection is open, and the registrations of it, which end with the connection.
-  #ended = () => this.abortSession(new Error("The session was ended by an administrator."));
-  #registrations: Disposable[] = [];
+  // The handle of this connection's registration with each account signed in to on it, by the
+  // id of the account's object (see #track()).
+  #registrations = new Map<string, Disposable>();
   #closed = false;
 
-  // Registers `#ended` with the account a sign-in on this connection just authenticated as
-  // (UserDurableObject.trackConnection()), which refuses a session ended since.
-  async #track(user: DurableObjectStub<UserDurableObject>, token?: string): Promise<void> {
-    let registration: Disposable = await user.trackConnection(this.#ended, token);
-    if (this.#closed) {
-      registration[Symbol.dispose]();
+  // Has the account's object close this connection should a deployment admin end the account's
+  // sessions while it is open (UserDurableObject.trackConnection(), which refuses a session ended
+  // since it authenticated). One registration serves every sign-in to the account made here.
+  async #track(userId: DurableObjectId, token?: string): Promise<void> {
+    let key = userId.toString();
+    if (this.#registrations.has(key)) return;
+    let handle: Disposable | undefined;
+    let close = Object.assign(
+        () => this.abortSession(new Error("The session was ended by an administrator.")), {
+      // The runtime calls this once the object no longer holds `close`. Unless this connection
+      // let go first, the object restarted and holds nothing that closes it. The connection is
+      // meant to outlive that (AuthenticatedApiImpl takes a fresh stub for each call), so it
+      // registers with the restarted object, which checks the session again, and closes only if
+      // it cannot.
+      [Symbol.dispose]: () => {
+        if (handle === undefined || this.#registrations.get(key) !== handle) return;
+        this.#registrations.delete(key);
+        this.#track(userId, token).catch(error => this.abortSession(error));
+      },
+    });
+    handle = await this.users.get(userId).trackConnection(close, token);
+    if (this.#closed || this.#registrations.has(key)) {
+      let spare = handle;
+      handle = undefined;
+      spare[Symbol.dispose]();
     } else {
-      this.#registrations.push(registration);
+      this.#registrations.set(key, handle);
     }
   }
 
@@ -890,7 +908,9 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
   [Symbol.dispose](): void {
     this.#closed = true;
     clearTimeout(this.#deadlineTimer);
-    for (let registration of this.#registrations.splice(0)) registration[Symbol.dispose]();
+    let handles = [...this.#registrations.values()];
+    this.#registrations.clear();
+    for (let handle of handles) handle[Symbol.dispose]();
   }
 
   async authenticate(token: string): Promise<AuthenticatedApi> {
@@ -900,10 +920,9 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     }
 
     let userId = this.users.idFromName(split[0]);
-    let user = this.users.get(userId);
-    let expiresAt = await user.authenticate(split[1]);
+    let expiresAt = await this.users.get(userId).authenticate(split[1]);
     this.#limitCli(userId);
-    await this.#track(user, split[1]);
+    await this.#track(userId, split[1]);
     if (expiresAt !== undefined) this.#closeAt(expiresAt);
     recordAnalytics(this.ctx, this.env, {
       event_name: "user_authenticated",
@@ -931,9 +950,9 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     let userId = this.users.idFromName(email);
     this.#limitCli(userId);
     let signupsEnabled = (await readAdminConfig(this.env)).signupsEnabled;
-    let user = this.users.get(userId);
-    let accountCreated = await user.authenticateFromCfAccess(email, signupsEnabled);
-    await this.#track(user);
+    let accountCreated =
+        await this.users.get(userId).authenticateFromCfAccess(email, signupsEnabled);
+    await this.#track(userId);
     if (accountCreated) {
       recordAnalytics(this.ctx, this.env, {
         event_name: "account_created",
