@@ -56,7 +56,8 @@ export function signInEmail(raw: string): string | null {
  */
 export function identityFromUserInfo(body: unknown): ClerkIdentity {
   const info = typeof body === "object" && body !== null ? body as Record<string, unknown> : {};
-  const userId = typeof info.sub === "string" && info.sub !== "" ? info.sub : info.user_id;
+  // `sub` and nothing else: it is the claim OpenID Connect matches against the ID token's.
+  const userId = info.sub;
   if (typeof userId !== "string" || userId === "") {
     throw new Error("Clerk did not say which user signed in.");
   }
@@ -100,15 +101,14 @@ export function idTokenSubject(
   if (idToken === undefined) throw new Error("Clerk sent no ID token for the sign-in.");
   const claims = jwtClaims(idToken);
   if (claims === null) throw new Error("Clerk's ID token could not be read.");
-  let issuer: string | null = null;
-  try {
-    if (typeof claims.iss === "string") issuer = new URL(claims.iss).origin;
-  } catch {
-    // Not a URL: no issuer this instance could be.
+  // The instance's origin, as it is configured or with the one trailing slash a URL may carry.
+  if (claims.iss !== expected.issuer && claims.iss !== `${expected.issuer}/`) {
+    throw new Error("Clerk's ID token names another issuer.");
   }
-  if (issuer !== expected.issuer) throw new Error("Clerk's ID token names another issuer.");
-  const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-  if (!audiences.includes(expected.clientId)) {
+  // For this application alone, or for several with this one named as the party it was issued to.
+  const audiences: unknown[] = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (!audiences.includes(expected.clientId) ||
+      (audiences.length > 1 && claims.azp !== expected.clientId)) {
     throw new Error("Clerk's ID token was issued to another application.");
   }
   if (typeof claims.exp !== "number" || claims.exp * 1000 + CLOCK_SKEW_MS <= now) {

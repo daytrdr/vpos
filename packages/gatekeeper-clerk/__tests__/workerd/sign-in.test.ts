@@ -207,6 +207,11 @@ describe("a sign-in that doesn't finish", () => {
     ["Clerk's answer names no user", clerk => {
       clerk.userInfoResponse = () => new Response(JSON.stringify({ email: "alice@example.test", email_verified: true }));
     }],
+    ["Clerk's answer names the user as `user_id` alone, with no `sub` to match the ID token's", clerk => {
+      clerk.userInfoResponse = () => new Response(JSON.stringify({
+        user_id: ALICE.sub, email: "alice@example.test", email_verified: true,
+      }));
+    }],
     ["Clerk's answer is not JSON", clerk => {
       clerk.userInfoResponse = () => new Response("<html>alice@example.test</html>");
     }],

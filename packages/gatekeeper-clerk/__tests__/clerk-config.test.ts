@@ -22,11 +22,7 @@ describe("identityFromUserInfo", () => {
         .toBeNull();
     });
 
-  it("reads the user from `user_id` when there is no `sub`", () => {
-    expect(identityFromUserInfo({ user_id: "user_2" })).toEqual({ userId: "user_2", email: null });
-  });
-
-  it.each([[null], ["user_1"], [[]], [{}], [{ sub: "" }], [{ sub: 7 }]])(
+  it.each([[null], ["user_1"], [[]], [{}], [{ sub: "" }], [{ sub: 7 }], [{ user_id: "user_2" }], [{ sub: "", user_id: "user_2" }]])(
     "refuses an answer that names no user: %j", body => {
       expect(() => identityFromUserInfo(body)).toThrow(/which user signed in/);
     });
@@ -82,7 +78,10 @@ describe("idTokenSubject", () => {
 
   it("names the user of a token issued by this instance to this application", () => {
     expect(idTokenSubject(token(CLAIMS), EXPECTED, NOW)).toBe("user_1");
-    expect(idTokenSubject(token({ ...CLAIMS, aud: ["other", "client_1"] }), EXPECTED, NOW)).toBe("user_1");
+    expect(idTokenSubject(token({ ...CLAIMS, aud: ["client_1"] }), EXPECTED, NOW)).toBe("user_1");
+    // Several audiences, when this application is the party the token was issued to.
+    expect(idTokenSubject(token({ ...CLAIMS, aud: ["other", "client_1"], azp: "client_1" }), EXPECTED, NOW))
+      .toBe("user_1");
     // An issuer written with a trailing slash is the same instance.
     expect(idTokenSubject(token({ ...CLAIMS, iss: "https://clerk.example.test/" }), EXPECTED, NOW)).toBe("user_1");
     // Non-ASCII claims decode as UTF-8.
@@ -99,7 +98,12 @@ describe("idTokenSubject", () => {
     ["an issuer over plain http", { ...CLAIMS, iss: "http://clerk.example.test" }, /another issuer/],
     ["an issuer that is not a URL", { ...CLAIMS, iss: "clerk" }, /another issuer/],
     ["no issuer", { ...CLAIMS, iss: undefined }, /another issuer/],
+    ["a path under this instance as its issuer", { ...CLAIMS, iss: "https://clerk.example.test/other" }, /another issuer/],
+    ["an issuer that is not a string", { ...CLAIMS, iss: ["https://clerk.example.test"] }, /another issuer/],
     ["another audience", { ...CLAIMS, aud: "client_2" }, /another application/],
+    ["a second audience and no authorized party", { ...CLAIMS, aud: ["other", "client_1"] }, /another application/],
+    ["a second audience and another authorized party", { ...CLAIMS, aud: ["other", "client_1"], azp: "other" },
+      /another application/],
     ["no audience", { ...CLAIMS, aud: undefined }, /another application/],
     ["no expiry", { ...CLAIMS, exp: undefined }, /expired/],
     ["an expiry that is not a number", { ...CLAIMS, exp: "never" }, /expired/],
