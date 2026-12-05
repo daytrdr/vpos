@@ -148,18 +148,22 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
    * `activity` is merged whatever `rev` is, as UserDirectoryActivity says. `blocked` is whether a
    * deployment admin has blocked the account, for listUsers(): the user DO is the authority (it
    * is what refuses the sign-ins), counts a change of it as a revision, and so it is kept as the
-   * profile is, from the newest revision only.
+   * profile is, from the newest revision only. A replay of that revision sets it again: the
+   * directory of an earlier release took the revision and ignored `blocked`.
+   * @returns true, which that earlier directory did not: a user DO takes any other answer to
+   * mean the directory has yet to be told.
    */
   syncUser(record: UserDirectoryRecord, rev: number, activity?: UserDirectoryActivity,
-      blocked = false): void {
+      blocked = false): true {
     const name = clamp(record.name);
-    const newest = this.ctx.storage.sql.exec(
+    this.ctx.storage.sql.exec(
       `INSERT INTO users (id, name, search_text, rev) VALUES (?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET name = excluded.name, search_text = excluded.search_text,
          rev = excluded.rev
-       WHERE excluded.rev > users.rev
-       RETURNING id`,
-      record.id, name, `${clamp(record.id)}\n${name}`.toLowerCase(), rev).toArray().length > 0;
+       WHERE excluded.rev > users.rev`,
+      record.id, name, `${clamp(record.id)}\n${name}`.toLowerCase(), rev);
+    const newest = this.ctx.storage.sql.exec<{ rev: number }>(
+      "SELECT rev FROM users WHERE id = ?", record.id).one().rev === rev;
     if (newest) {
       this.ctx.storage.sql.exec(
         blocked ? "INSERT OR IGNORE INTO blocked_users (id) VALUES (?)"
@@ -175,6 +179,7 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
                             coalesce(excluded.last_login, user_activity.last_login))`,
         record.id, epochMs(activity.created), epochMs(activity.lastLogin));
     }
+    return true;
   }
 
   /**

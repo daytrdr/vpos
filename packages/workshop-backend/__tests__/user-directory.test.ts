@@ -197,16 +197,28 @@ describe("UserDirectoryDurableObject blocked accounts", () => {
     await stub.syncUser(user("ada@example.com", "Ada"), 1);
     expect(await blocked()).toEqual([false]);
 
-    await stub.syncUser(user("ada@example.com", "Ada"), 3, undefined, true);
+    expect(await stub.syncUser(user("ada@example.com", "Ada"), 3, undefined, true)).toBe(true);
     expect(await blocked()).toEqual([true]);
-    // An older snapshot, from before the block, that lost the race, and a replay of the block's.
+    // An older snapshot, from before the block, that lost the race.
     await stub.syncUser(user("ada@example.com", "Ada"), 2);
-    await stub.syncUser(user("ada@example.com", "Ada"), 3);
     expect(await blocked()).toEqual([true]);
 
     // A later revision that says nothing of a block is one of an account not blocked.
     await stub.syncUser(user("ada@example.com", "Ada"), 4);
     expect(await blocked()).toEqual([false]);
+  });
+
+  it("takes a block from a replay of the revision it holds", async () => {
+    // The directory of an earlier release kept a revision and ignored the block sent with it, so
+    // the user DO, which got no confirmation, sends the same revision again.
+    const stub = directory("blocked-replay");
+    const blocked = async () =>
+        (await stub.listUsers({ limit: 10 })).users.map(listed => listed.blocked ?? false);
+    await stub.syncUser(user("ada@example.com", "Ada"), 5);
+    expect(await blocked()).toEqual([false]);
+
+    await stub.syncUser(user("ada@example.com", "Ada"), 5, undefined, true);
+    expect(await blocked()).toEqual([true]);
   });
 });
 

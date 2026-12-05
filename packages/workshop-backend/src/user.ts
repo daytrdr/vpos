@@ -446,7 +446,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     };
     return this.ctx.exports.UserDirectoryDurableObject.getByName("")
         .syncUser({ id: profile.id, name: profile.name }, rev, activity, this.storage.blocked.get())
-        .then(() => {
+        .then(told => {
+          // A directory from before it kept blocks answers nothing, and is told again later.
+          if (!told) return;
           if (rev > this.storage.directoryRev.get()) this.storage.directoryRev.put(rev);
           if (reportLogin && now > this.storage.directoryLoginAt.get()) {
             this.storage.directoryLoginAt.put(now);

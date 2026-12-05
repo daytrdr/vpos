@@ -6,7 +6,7 @@
 // real AdminAuditDurableObject the account reaches through ctx.exports, read back through the
 // TEST_ADMIN_AUDIT binding, and the directory the real one behind TEST_USER_DIRECTORY.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import {
@@ -14,7 +14,7 @@ import {
   type AdminUserAccessRecord,
 } from "@gadgets/workshop-shared/api";
 import type { AdminAuditDurableObject } from "../src/admin-audit.js";
-import type { UserDirectoryDurableObject } from "../src/user-directory.js";
+import { UserDirectoryDurableObject } from "../src/user-directory.js";
 import type { UserDurableObject } from "../src/user.js";
 import "./test-worker.js";
 
@@ -260,6 +260,33 @@ describe("blocking a user", () => {
     const token = await stub.login(PASSWORD_HASH);
     await runInDurableObject(stub, (user: UserDurableObject) => user.authenticate(token!));
     await expect.poll(() => listedBlocked(id)).toBe(false);
+  });
+
+  it("fails, the account blocked all the same, when the directory does not confirm it was told", async () => {
+    const { id, stub, tokens } = await account();
+    await runInDurableObject(stub, (user: UserDurableObject) => user.authenticate(tokens[0]));
+    await expect.poll(async () => (await env.TEST_USER_DIRECTORY.getByName("")
+        .listUsers({ query: id, limit: 10 })).users.length).toBe(1);
+    // The directory of the release before this one: it keeps the revision, ignores the block
+    // sent with it, and answers nothing.
+    const original = UserDirectoryDurableObject.prototype.syncUser;
+    const earlier = vi.spyOn(UserDirectoryDurableObject.prototype, "syncUser")
+        .mockImplementation(function (this: UserDirectoryDurableObject, record, rev, activity) {
+          original.call(this, record, rev, activity);
+          return undefined as unknown as true;
+        });
+    try {
+      expect(await outcome(stub, user => user.controlForAdmin(
+          record(id, "setUserBlocked", { blocked: "true" }), true)))
+          .toContain("the list of users could not be told");
+    } finally {
+      earlier.mockRestore();
+    }
+    expect(await outcome(stub, user => user.login(PASSWORD_HASH))).toBe("null");
+    expect(await held(stub)).toEqual({ sessions: 0, handoffs: 0 });
+
+    // That refused sign-in told the directory again, at the revision it already held.
+    await expect.poll(() => listedBlocked(id)).toBe(true);
   });
 
   it("applies overlapping calls one at a time, in the order they arrive", async () => {
