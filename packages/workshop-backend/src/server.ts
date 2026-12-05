@@ -90,7 +90,12 @@ export { ExternalMessageGateway };
  * and a rollback to a version from before the move is still possible; a `deleted_classes`
  * migration removes it once the move has proven itself in production.
  */
-export class OpenCodeHarness extends DurableObject<Cloudflare.Env> {}
+export class OpenCodeHarness extends DurableObject<Cloudflare.Env> {
+  /** Wipes what a pass from before the move left, when the cleanup alarm it set goes off. */
+  override async alarm(): Promise<void> {
+    await this.ctx.storage.deleteAll();
+  }
+}
 
 // Declare optional environment variables here since they may be omitted from wrangler.jsonc.
 type Env = Cloudflare.Env & {

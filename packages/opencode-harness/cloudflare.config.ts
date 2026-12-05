@@ -10,7 +10,8 @@ export default defineGadgetsWorker({
   compatibilityFlags: ["nodejs_compat"],
   // The Workshop binds the OpenCodeHarness namespace as OPENCODE_HARNESS (its cloudflare.config.ts);
   // this Worker binds nothing.
-  observability: OBSERVABILITY,
+  // Traced like the Workshop, so a turn's spans include this side of its RPC and storage calls.
+  observability: { ...OBSERVABILITY, traces: { enabled: true, headSamplingRate: 0.5 } },
 });
 
 export const wrangler = {
