@@ -281,6 +281,18 @@ describe('useAuth error reporting identity', () => {
 
     expect(state!.isAuthenticated).toBe(false)
     expect(state!.token).toBeNull()
+    // Error reports stop naming the user who is no longer signed in here.
+    expect(setReportedUserId).toHaveBeenLastCalledWith(undefined)
+  })
+
+  it('keeps the identity another instance holds when one mounts signed out', async () => {
+    localStorage.setItem('authToken', 'stored-token')
+    await mount(stubPublicApi(person))
+    localStorage.removeItem('authToken')
+
+    await mount(stubPublicApi(person))
+
+    expect(setReportedUserId).toHaveBeenCalledExactlyOnceWith('person@example.com')
   })
 
   it('leaves an Access session alone when the server refuses it', async () => {

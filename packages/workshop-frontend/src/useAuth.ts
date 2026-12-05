@@ -85,7 +85,10 @@ export function useAuth(publicApi: RpcStub<PublicApi>) {
         authenticateWithToken(storedToken)
       } else {
         // Nothing to sign in with, which on a reconnect means another tab signed out: the stub
-        // held from the connection this one replaces is dead, so the signed-in shell goes with it.
+        // held from the connection this one replaces is dead, so the signed-in shell goes with it,
+        // and so does the name on error reports. Only where this hook was signed in: one mounting
+        // signed out must not blank an identity another instance holds.
+        if (authenticatedApiRef.current) setReportedUserId(undefined)
         setAuthState({ token: null, authenticatedApi: null, isLoading: false, error: null })
       }
     }
