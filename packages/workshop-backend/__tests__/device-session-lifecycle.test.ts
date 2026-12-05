@@ -244,6 +244,29 @@ describe("device session lifecycle", () => {
     });
   });
 
+  it("hands over nothing when a lifetime set while it was staged has already ended it", async () => {
+    const user = env.TEST_USER.getByName(`device-session-${++counter}`);
+    const browser = await user.loginOrCreateViaGatekeeper("ivan@example.com", true);
+    await runInDurableObject(user, (instance: UserDurableObject) => {
+      const { sessions } = (instance as UserInternals).storage;
+      const [session] = [...sessions.list()];
+      sessions.put({ ...session, created: new Date(Date.now() - 100 * HOUR) });
+    });
+    const { publicKey } = await appKey();
+    const start = await user.stageDeviceSessionHandoff(publicKey, state, undefined, browser!);
+
+    // The device session's own expiry is 30 days off; only the lifetime ends it.
+    const handoff = await runInDurableObject(user, (instance: UserDurableObject) => {
+      (instance as unknown as { env: unknown }).env = { ...env, SESSION_LIFETIME_HOURS: "72" };
+      return instance.consumeDeviceSessionHandoff(state, start.ticket);
+    });
+    expect(handoff).toBeNull();
+    await runInDurableObject(user, (instance: UserDurableObject) => {
+      expect([...(instance as UserInternals).storage.sessions.list()].filter(s => s.expiresAt))
+          .toHaveLength(0);
+    });
+  });
+
   it("enrolls nothing from a session that has signed out", async () => {
     const user = env.TEST_USER.getByName(`device-session-${++counter}`);
     const browser = await user.loginOrCreateViaGatekeeper("frank@example.com", true);
