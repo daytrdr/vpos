@@ -148,7 +148,8 @@ describe('startSignInHere', () => {
     // A relay record left from a native flow would send the handoff page elsewhere.
     expect(sessionStorage.getItem(NATIVE_AUTH_KEY)).toBeNull()
     // What the handoff page reads back when the flow returns to this tab.
-    expect(readStoredHandoff()).toEqual({ kind: 'login', nonce: NONCE, returnTo: '/workspace/7?tab=files' })
+    expect(readStoredHandoff())
+      .toEqual({ kind: 'login', nonce: NONCE, returnTo: 'https://workshop.example/workspace/7?tab=files' })
   })
 
   it('stays put when the browser refuses the storage write', () => {
@@ -172,16 +173,21 @@ describe('readStoredHandoff', () => {
     expect(readStoredHandoff()).toBeNull()
   })
 
-  it("keeps a sign-in's way back as a path on this origin", () => {
-    const stored = (returnTo: string) => {
+  it("gives a sign-in's way back as a URL on this origin", () => {
+    const origin = window.location.origin
+    const wayBack = (returnTo: string) => {
       sessionStorage.setItem(HANDOFF_KEY, JSON.stringify({ kind: 'login', nonce: NONCE, returnTo }))
-      return readStoredHandoff()
+      const handoff = readStoredHandoff()
+      return handoff?.kind === 'login' ? handoff.returnTo : handoff
     }
 
-    expect(stored('/workspace/7?tab=files#notes'))
-      .toEqual({ kind: 'login', nonce: NONCE, returnTo: '/workspace/7?tab=files#notes' })
-    expect(stored(`${window.location.origin}/blueprint/x`))
-      .toEqual({ kind: 'login', nonce: NONCE, returnTo: '/blueprint/x' })
+    expect(wayBack('/workspace/7?tab=files#notes')).toBe(`${origin}/workspace/7?tab=files#notes`)
+    expect(wayBack(`${origin}/blueprint/x`)).toBe(`${origin}/blueprint/x`)
+    // A page on this origin whose path begins with two slashes: cut down to that path, it would
+    // name another host. Whole, it still leads here.
+    const doubled = wayBack(`${origin}//evil.example/x`)
+    expect(doubled).toBe(`${origin}//evil.example/x`)
+    expect(new URL(doubled as string, origin).origin).toBe(origin)
   })
 
   it.each([

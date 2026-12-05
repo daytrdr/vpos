@@ -201,8 +201,8 @@ signed-out tab holds nothing a navigation would lose.
    `LoginConnectCallbackImpl`, and returns `{ url, nonce, attempt }`.
 2. `OAuthButtons` calls `startSignInHere(url, nonce, returnTo)`, which stores
    `{ kind: 'login', nonce, returnTo }` under `HANDOFF_KEY` in the tab's own sessionStorage and
-   navigates the tab to `url` (`location.assign`). `returnTo` is the page the tab left, or the one
-   the caller names. `attempt` is disposed: it cannot survive the navigation.
+   navigates the tab to `url` (`location.assign`). `returnTo` is the URL of the page the tab left,
+   or the path the caller names. `attempt` is disposed: it cannot survive the navigation.
 3. The gatekeeper calls `complete(user)`. `LoginConnectCallbackImpl` reads the verified email, mints
    a session, and parks the `"<email>:<secret>"` token in the `PendingLogin` DO under the hash of a
    fresh ticket (`deliver(token, ticketHash)`); `complete()` returns `{ targetOrigin, ticket }` and
@@ -213,11 +213,13 @@ signed-out tab holds nothing a navigation would lose.
    copy; a wrong ticket throws without touching the result, so it cannot consume what the right
    ticket is about to redeem.
 5. The page stores the token in `localStorage.authToken` and replaces itself with `returnTo`
-   (`readStoredHandoff` keeps it only as a path on this origin), where the app authenticates as any
-   tab does. On a failure it shows the server's message and a link back to `returnTo`.
+   (`readStoredHandoff` gives it back only as a URL on this origin: the validated absolute URL,
+   since a path cut from it could name another host), where the app authenticates as any tab does. On a failure it shows the server's message and a link back to `returnTo`.
 
 The nonce is in the starting tab's storage here, not a popup's, and the properties that matter
-carry over. The pages the tab passes through are on other origins and cannot read it. A handoff
+carry over. The provider's pages are on another origin and cannot read it; the gatekeeper's, which
+the router serves on the Workshop's origin, could, exactly as they could read a popup's, and are the
+deployment's own code. A handoff
 link opened anywhere else (another tab, a link an attacker sends) finds no nonce and redeems
 nothing, so nobody can be signed in to an account they did not start signing in to. And an attacker
 who starts a flow and talks a victim into finishing it holds the nonce but never the ticket, which

@@ -52,7 +52,7 @@ describe('OAuthButtons', () => {
   // A browser tab on a Workshop page, with the navigations a test may watch.
   function browserTab() {
     const tab = {
-      origin: 'https://workshop.example', pathname: '/workspace/7', search: '?tab=files', hash: '#notes',
+      origin: 'https://workshop.example', href: 'https://workshop.example/workspace/7?tab=files#notes',
       assign: vi.fn<(url: string) => void>(), reload: vi.fn<() => void>(),
     }
     vi.stubGlobal('location', tab)
@@ -134,7 +134,7 @@ describe('OAuthButtons', () => {
     await settle()
 
     expect(JSON.parse(sessionStorage.getItem(HANDOFF_KEY)!)).toEqual({
-      kind: 'login', nonce: NONCE, returnTo: '/workspace/7?tab=files#notes',
+      kind: 'login', nonce: NONCE, returnTo: 'https://workshop.example/workspace/7?tab=files#notes',
     })
     expect(tab.assign).toHaveBeenCalledExactlyOnceWith(URL)
     // The nonce is in place before the tab leaves.

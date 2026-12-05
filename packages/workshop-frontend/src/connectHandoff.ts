@@ -57,7 +57,7 @@ export const HANDOFF_KEY = 'gadgets.handoff'
  * ticket, and which kind of flow it is. A connect runs in a popup, whose storage the Workshop tab
  * writes before navigating it (`openDisownedPopup`; redeemed with `completeConnectHandoff`). A
  * sign-in runs in the tab that started it (`startSignInHere`; redeemed with `redeemLogin`), so its
- * record also says where that tab goes once it is signed in.
+ * record also says where that tab goes once it is signed in: a URL on this origin, or a path.
  */
 export type StoredHandoff =
   | { kind: 'connect'; nonce: string }
@@ -119,9 +119,10 @@ export function uniquePopupName(prefix: string): string {
  * Starts a sign-in in this tab: records the flow's nonce and where to come back to, then leaves for
  * `url`. Not a popup: a phone's browser blocks one opened after the round trip that fetches `url`,
  * and a signed-out tab has nothing to keep. The record survives the trip through the gatekeeper and
- * the provider, whose pages on other origins cannot read it, and is there again when the flow lands
- * this tab on HANDOFF_PATH; a handoff link opened anywhere else finds none. `returnTo` is a path on
- * this origin.
+ * the provider, whose pages on another origin cannot read it (a gatekeeper the router serves on
+ * this origin can, as it could a popup's: it is the deployment's own), and is there again when the
+ * flow lands this tab on HANDOFF_PATH; a handoff link opened anywhere else finds none. `returnTo`
+ * is a URL on this origin, or a path.
  *
  * Throws when the browser refuses the storage write: without the nonce the flow could never
  * complete, so the tab stays where it is.
@@ -178,7 +179,8 @@ export async function openConnectWindow(flow: ConnectFlowStart,
 /**
  * The `StoredHandoff` in this document's sessionStorage, removed as it is read (single-use on the
  * client as well as the server), or null when there is none, it is malformed, or storage is
- * unavailable. A sign-in's `returnTo` is kept only as a path on this origin.
+ * unavailable. A sign-in's `returnTo` comes back as an absolute URL, and only if it is on this
+ * origin: the validated URL itself, since a path cut from it could name another host (`//host/…`).
  */
 export function readStoredHandoff(): StoredHandoff | null {
   let raw: string | null
@@ -207,5 +209,5 @@ export function readStoredHandoff(): StoredHandoff | null {
     return null
   }
   if (target.origin !== window.location.origin) return null
-  return { kind, nonce, returnTo: target.pathname + target.search + target.hash }
+  return { kind, nonce, returnTo: target.href }
 }

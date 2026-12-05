@@ -35,6 +35,8 @@ const TICKET = 'a'.repeat(64)
 const NONCE = 'b'.repeat(64)
 const TOKEN = 'alice@example.com:secret'
 const RETURN_TO = '/workspace/7?tab=files'
+// What the page makes of it: the same place, as a whole URL on this origin.
+const RETURN_URL = window.location.origin + RETURN_TO
 
 // Lets the RPC promise settle and React flush.
 const settle = () => act(async () => { await Promise.resolve(); await Promise.resolve() })
@@ -215,7 +217,7 @@ describe('ConnectHandoffPage', () => {
     expect(redeemLogin).toHaveBeenCalledExactlyOnceWith(TICKET, NONCE)
     expect(completeConnectHandoff).not.toHaveBeenCalled()
     expect(localStorage.getItem('authToken')).toBe(TOKEN)
-    expect(replace).toHaveBeenCalledExactlyOnceWith(RETURN_TO)
+    expect(replace).toHaveBeenCalledExactlyOnceWith(RETURN_URL)
     expect(sessionStorage.getItem(HANDOFF_KEY)).toBeNull()
     // This is the tab the user signed in from: it is not closed, and has nothing to go back to.
     expect(close).not.toHaveBeenCalled()
@@ -234,7 +236,7 @@ describe('ConnectHandoffPage', () => {
     expect(localStorage.getItem('authToken')).toBeNull()
     expect(replace).not.toHaveBeenCalled()
     expect(backLink(page)?.textContent).toBe('Back to sign in')
-    expect(backLink(page)?.getAttribute('href')).toBe(RETURN_TO)
+    expect(backLink(page)?.getAttribute('href')).toBe(RETURN_URL)
   })
 
   it('offers a sign-in tab the way back when its link is not valid', async () => {
@@ -244,7 +246,7 @@ describe('ConnectHandoffPage', () => {
 
     expect(page.textContent).toContain("This link isn't valid")
     expect(redeemLogin).not.toHaveBeenCalled()
-    expect(backLink(page)?.getAttribute('href')).toBe(RETURN_TO)
+    expect(backLink(page)?.getAttribute('href')).toBe(RETURN_URL)
   })
 
   it('redeems nothing for a sign-in record that names no way back', async () => {
@@ -332,6 +334,27 @@ describe('ConnectHandoffPage', () => {
     expect(page.textContent).toContain('This connection attempt has expired.')
   })
 
+  it('sends a sign-in back to start again when the retry finds the ticket already spent', async () => {
+    // The first call reached the server, which released the token, and the answer died with the
+    // socket: the token is gone, and the repeat over the next session is refused.
+    redeemLogin
+      .mockRejectedValueOnce(new Error('RPC session was broken'))
+      .mockRejectedValueOnce(new Error('This sign-in attempt has expired. Please try again.'))
+    const replace = arriveSignedOut()
+
+    const page = await render()
+    provider = { stub: { redeemLogin } as unknown as RpcStub<PublicApi>, connectionLost: false }
+    await rerender()
+    await settle()
+
+    expect(redeemLogin).toHaveBeenCalledTimes(2)
+    expect(page.textContent).toContain('Could not sign in')
+    expect(page.textContent).toContain('This sign-in attempt has expired. Please try again.')
+    expect(backLink(page)?.getAttribute('href')).toBe(RETURN_URL)
+    expect(localStorage.getItem('authToken')).toBeNull()
+    expect(replace).not.toHaveBeenCalled()
+  })
+
   it('retries a sign-in redemption over the reconnected session', async () => {
     redeemLogin
       .mockRejectedValueOnce(new Error('RPC session was broken'))
@@ -354,7 +377,7 @@ describe('ConnectHandoffPage', () => {
     expect(redeemLogin).toHaveBeenCalledTimes(2)
     expect(redeemLogin).toHaveBeenLastCalledWith(TICKET, NONCE)
     expect(localStorage.getItem('authToken')).toBe(TOKEN)
-    expect(replace).toHaveBeenCalledExactlyOnceWith(RETURN_TO)
+    expect(replace).toHaveBeenCalledExactlyOnceWith(RETURN_URL)
     expect(page.textContent).toContain('Signed in')
   })
 })

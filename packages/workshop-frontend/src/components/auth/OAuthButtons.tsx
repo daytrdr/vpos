@@ -115,10 +115,7 @@ export default function OAuthButtons({ rpcStub, vendors, siteName, returnTo, onS
       let native: AuthPopup | null
       try {
         native = openNativeAuthPopup(url, ticket => rpcStub.confirmLogin(ticket, nonce))
-        if (!native) {
-          const here = window.location
-          startSignInHere(url, nonce, returnTo ?? here.pathname + here.search + here.hash)
-        }
+        if (!native) startSignInHere(url, nonce, returnTo ?? window.location.href)
       } catch (err) {
         dispose()
         throw err
