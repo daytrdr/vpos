@@ -1,6 +1,6 @@
 /** The admin page's tabs, in display order. */
 export const ADMIN_TABS = [
-  'general', 'gatekeepers', 'formats', 'models', 'access', 'users', 'audit', 'updates',
+  'general', 'gatekeepers', 'formats', 'models', 'access', 'users', 'activity', 'audit', 'updates',
 ] as const
 
 /** One of the admin page's tabs, as named in the URL's `tab` search parameter. */
@@ -17,7 +17,8 @@ export const isAdminTab = (value: unknown): value is AdminTab =>
  * the backend's settings carry the admin access settings (a backend older than the admin audit log
  * sends none); the settings load before any tab shows, so its availability is never pending. The
  * Users tab is held to the same: a backend older than the audit log can neither list users nor
- * record what an admin does to an account.
+ * record what an admin does to an account. Nor is the Activity tab offered beside such a backend,
+ * which has no activity report either.
  */
 export const resolveAdminTab = (
   requested: string | undefined,
@@ -25,6 +26,8 @@ export const resolveAdminTab = (
 ): AdminTab => {
   if (!isAdminTab(requested)) return 'general'
   if (requested === 'updates' && updatesAvailable === false) return 'general'
-  if ((requested === 'audit' || requested === 'users') && !auditAvailable) return 'general'
+  if ((requested === 'audit' || requested === 'users' || requested === 'activity') && !auditAvailable) {
+    return 'general'
+  }
   return requested
 }

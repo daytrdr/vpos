@@ -7,6 +7,7 @@ describe('resolveAdminTab', () => {
     expect(resolveAdminTab('updates', { updatesAvailable: true, auditAvailable: true })).toBe('updates')
     expect(resolveAdminTab('audit', { updatesAvailable: false, auditAvailable: true })).toBe('audit')
     expect(resolveAdminTab('users', { updatesAvailable: false, auditAvailable: true })).toBe('users')
+    expect(resolveAdminTab('activity', { updatesAvailable: false, auditAvailable: true })).toBe('activity')
   })
 
   it('shows General for no tab or an unknown one', () => {
@@ -30,5 +31,9 @@ describe('resolveAdminTab', () => {
   // Listing users and acting on an account came after the audit log, which records those actions.
   it('falls back to General for the Users tab when the backend has no admin audit log', () => {
     expect(resolveAdminTab('users', { updatesAvailable: 'pending', auditAvailable: false })).toBe('general')
+  })
+
+  it('falls back to General for the Activity tab when the backend has no admin audit log', () => {
+    expect(resolveAdminTab('activity', { updatesAvailable: 'pending', auditAvailable: false })).toBe('general')
   })
 })
