@@ -41,3 +41,6 @@ export class RpcStub<T> {
     this.target = target;
   }
 }
+
+/** The key of the method a Durable Object answers `ctx.restore(params)` with. */
+export const restore: unique symbol = Symbol("restore");

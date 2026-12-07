@@ -51,7 +51,7 @@ instantiation. A client may not import a library's server side (it would drag a 
 the iframe), and a library, reached by that subpath, is the one thing an import may reach outside
 `files/` for. The importer has to be TypeScript: a JavaScript module ships as written, with nothing
 at runtime to resolve the package name against, so it cannot import a library, and the build rejects
-the attempt. The Docs, Sheets and Slides blueprints are built on the `ui` and `sync` libraries, with
+the attempt. The Docs, Sheets, Slides and Workflows blueprints are built on the `ui` and `sync` libraries, with
 their own domain code in `files/`.
 
 ### TypeScript sources
@@ -62,7 +62,7 @@ each entry with its imports into the `client.js` / `server.js` the blueprint shi
 rather than minified -- so the installed gadget, and the agent that later edits it, see exactly one
 JavaScript file per side, the same as for a blueprint written in plain JavaScript. Those `lib/`
 modules are build input only and are not stored, and `.d.ts` files are dropped. The bundled Docs,
-Sheets and Slides blueprints are written this way, each with a `lib/protocol.ts` holding the types
+Sheets, Slides and Workflows blueprints are written this way, each with a `lib/protocol.ts` holding the types
 its client and server share (imported type-only, so nothing of it ships).
 
 Everything else under `files/` (the README, assets) passes through unchanged, and may be imported
@@ -158,7 +158,8 @@ Workshop backend's suite. Only `blueprint.json` and `files/` are read by the bui
 
 `blueprintId` is the install key. Never change it after deployment: the new ID would install a
 second blueprint while the old one remained. (TODO: the bundled IDs keep the historical `format.`
-prefix -- `format.document`, `format.spreadsheet`, `format.slides` -- for that reason; renaming them
+prefix -- `format.document`, `format.spreadsheet`, `format.slides` -- for that reason, and
+`format.workflow` follows them; renaming them
 needs an install-time migration keyed on the old id.) `version` is the blueprint's published content
 version, a counter for display: the content itself is stored under the commit of its files. The
 build fingerprints the files and the rest of the manifest, so direct edits under `files/` reinstall
