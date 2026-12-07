@@ -891,19 +891,47 @@ function mapStrings(value: JsonValue, path: string, depth: number, render: (text
 }
 
 /**
+ * Takes `value`'s length as JSON text (or a little under it) from `budget`, and throws once
+ * nothing is left: before the rest of the value is even looked at, so a value far over the
+ * budget costs no more to refuse than one just over it.
+ */
+function spend(value: JsonValue, budget: { left: number }): void {
+  if (typeof value === "string") budget.left -= value.length + 2;
+  else if (Array.isArray(value)) {
+    for (const item of value) {
+      budget.left -= 1;
+      spend(item, budget);
+    }
+  } else if (isObject(value)) {
+    for (const key of Object.keys(value)) {
+      budget.left -= key.length + 3;
+      spend(value[key] ?? null, budget);
+    }
+  } else budget.left -= 1;
+  if (budget.left < 0) throw new ExprError("The value would be longer than 1,000,000 characters once its expressions are filled in");
+}
+
+/**
  * A `json` setting's value. Text that is exactly one `{{ expression }}` (around spaces aside) is
  * that expression's value, its type intact; otherwise the text is parsed as JSON and each string
  * value in it rendered: one that is exactly one `{{ expression }}` becomes the value, any other is
- * rendered as a template. Empty text is null.
+ * rendered as a template. Empty text is null. An expression's value is taken as it is, not copied,
+ * so the same large value may be read many times over; what the expressions fill in is therefore
+ * measured as it is filled in, and all of it together may be as long as one text may.
  */
 export function renderJson(text: string, scope: Scope): JsonValue {
+  const budget = { left: MAX_TEXT_LENGTH };
+  const within = (value: JsonValue) => {
+    spend(value, budget);
+    return value;
+  };
   const leading = text.length - text.trimStart().length;
   const sole = soleExpression(text.trim(), leading);
-  if (sole) return evaluateNode(sole, scope);
+  if (sole) return within(evaluateNode(sole, scope));
   if (text.trim() === "") return null;
   return mapStrings(parseJsonText(text), "", 0, (string) => {
     const expression = soleExpression(string, 0);
-    return expression ? evaluateNode(expression, scope) : renderTemplate(string, scope);
+    return within(expression ? evaluateNode(expression, scope) : renderTemplate(string, scope));
   });
 }
 
@@ -968,14 +996,60 @@ export function renameInTemplate(text: string, from: string, to: string, bare: b
     .join("");
 }
 
-/** The names `text` reads from its scope, each once, in order of first use. Never throws. */
-export function referencedNames(text: string, bare: boolean): string[] {
+/**
+ * `renameInTemplate` for a `json` setting. Running the setting parses its JSON before reading the
+ * expressions in its strings, so `"{{ get(a, \"b\") }}"` holds the expression `get(a, "b")`: each
+ * string value is decoded, renamed in, and written back only when that changed it, which leaves the
+ * rest of the text laid out as it was. Text that is not JSON (one `{{ }}` for the whole setting, or
+ * something not yet valid) is renamed in as a template.
+ */
+export function renameInJson(text: string, from: string, to: string): string {
+  try {
+    JSON.parse(text);
+  } catch {
+    return renameInTemplate(text, from, to, false);
+  }
+  // Every string is matched whole, keys too, so that no match starts inside one. In valid JSON a
+  // string before a colon is a key, and a key is not a template.
+  return text.replace(/"(?:[^"\\]|\\.)*"(\s*:)?/g, (token: string, colon?: string) => {
+    if (colon !== undefined) return token;
+    const value = JSON.parse(token) as string;
+    const renamed = renameInTemplate(value, from, to, false);
+    return renamed === value ? token : JSON.stringify(renamed);
+  });
+}
+
+/** The texts a `json` setting's expressions sit in: its string values once decoded, or the text itself when it is not JSON. */
+function decodedStrings(text: string): string[] {
+  let parsed: JsonValue;
+  try {
+    parsed = JSON.parse(text) as JsonValue;
+  } catch {
+    return [text];
+  }
+  const strings: string[] = [];
+  const collect = (value: JsonValue): void => {
+    if (typeof value === "string") strings.push(value);
+    else if (Array.isArray(value)) value.forEach(collect);
+    else if (isObject(value)) Object.values(value).forEach(collect);
+  };
+  collect(parsed);
+  return strings;
+}
+
+/**
+ * The names `text` reads from its scope, each once, in order of first use: `text` being one
+ * expression when `bare`, a `json` setting when `json`, and a template otherwise. Never throws.
+ */
+export function referencedNames(text: string, bare: boolean, json = false): string[] {
   const names = new Set<string>();
-  for (const source of expressionsIn(text, bare)) {
-    try {
-      for (const token of rootNames(source)) names.add(token.source);
-    } catch {
-      // An expression that cannot be tokenized reads nothing known.
+  for (const part of json ? decodedStrings(text) : [text]) {
+    for (const source of expressionsIn(part, bare)) {
+      try {
+        for (const token of rootNames(source)) names.add(token.source);
+      } catch {
+        // An expression that cannot be tokenized reads nothing known.
+      }
     }
   }
   return [...names];

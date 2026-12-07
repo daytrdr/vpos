@@ -14,6 +14,8 @@ import type { Scope } from "./expr.ts";
 
 /** The longest output a step may hand on, as JSON text. */
 export const MAX_OUTPUT_CHARS = 256_000;
+/** How much output all of a run's steps may keep between them, as JSON text: `getRun` answers with it in one reply. */
+export const MAX_RUN_OUTPUT_CHARS = 6_000_000;
 /** How much of a step's input and output a run's summary carries. */
 export const PREVIEW_CHARS = 2_000;
 
@@ -27,16 +29,20 @@ export interface RunState {
   run: Run;
   graph: Graph;
   outputs: Record<string, JsonValue>;
+  /** The steps whose output the host has not kept yet. */
+  unsaved: Set<string>;
 }
 
 /** What the engine asks of whoever drives it. */
 export interface EngineHost {
   /** Runs one step. A rejection fails the step with the error's message. */
   execute(node: WorkflowNode, scope: Scope, run: Run): Promise<StepOutcome>;
-  /** Keeps the run as it now stands, and tells whoever watches. */
+  /**
+   * Keeps the run as it now stands together with the outputs of its `unsaved` steps, in one write,
+   * so that an output is never kept without the status that says its step finished; then empties
+   * `unsaved` and tells whoever watches.
+   */
   save(state: RunState): Promise<void>;
-  /** Keeps one step's output. Called before the `save` that reports the step finished. */
-  saveOutput(state: RunState, nodeId: string, output: JsonValue): Promise<void>;
   /** Whether someone asked for the run to stop. */
   cancelled(runId: string): boolean;
   now(): number;
@@ -46,21 +52,44 @@ export interface EngineHost {
 
 const MAX_DEPTH = 32;
 
+/** Thrown by `toJson` for a value longer than it was allowed to be. */
+export class TooLarge extends Error {
+  constructor() {
+    super("The value is too large to keep.");
+  }
+}
+
+/** `record[key]` when the record itself holds it: a step may be named like something every object inherits. */
+function own<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 /**
  * `value` as JSON, whatever it is: a step may return anything, and what the next step reads must
  * survive storage. A date becomes its ISO text, bytes a note of their length, and what JSON cannot
- * hold at all (a function, a remote object) a short placeholder.
+ * hold at all (a function, a remote object) a short placeholder. With a `limit`, throws `TooLarge`
+ * as soon as the value is seen to be longer than that as JSON text, before copying the rest.
  */
-export function toJson(value: unknown, depth = 0, seen: Set<object> = new Set()): JsonValue {
-  if (value === null || value === undefined) return null;
+export function toJson(value: unknown, limit = Infinity): JsonValue {
+  return convert(value, 0, new Set(), { left: limit });
+}
+
+function convert(value: unknown, depth: number, seen: Set<object>, budget: { left: number }): JsonValue {
+  // Never more than the value's length as JSON text: escapes only add to it.
+  const spend = (chars: number) => {
+    budget.left -= chars;
+    if (budget.left < 0) throw new TooLarge();
+  };
+  if (value === null || value === undefined) return spend(4), null;
   switch (typeof value) {
     case "string":
+      return spend(value.length + 2), value;
     case "boolean":
-      return value;
+      return spend(4), value;
     case "number":
-      return Number.isFinite(value) ? value : null;
+      return spend(1), Number.isFinite(value) ? value : null;
     case "bigint":
-      return value.toString();
+      return spend(1), value.toString();
     case "function":
       return "[remote object]";
     case "symbol":
@@ -74,19 +103,29 @@ export function toJson(value: unknown, depth = 0, seen: Set<object> = new Set())
   if (depth >= MAX_DEPTH) return "[nested too deeply]";
   if (seen.has(object)) return "[repeats an outer value]";
   seen.add(object);
+  spend(2);
+  const item = (each: unknown) => (spend(1), convert(each, depth + 1, seen, budget));
+  const entry = (key: unknown, each: unknown): [string, JsonValue] => (spend(String(key).length + 3), [String(key), item(each)]);
   try {
-    if (Array.isArray(object)) return object.map((item) => toJson(item, depth + 1, seen));
-    if (object instanceof Map) {
-      return Object.fromEntries(Array.from(object, ([key, item]) => [String(key), toJson(item, depth + 1, seen)]));
-    }
-    if (object instanceof Set) return Array.from(object, (item) => toJson(item, depth + 1, seen));
-    const result: { [key: string]: JsonValue } = {};
-    for (const [key, item] of Object.entries(object)) {
-      if (item !== undefined) result[key] = toJson(item, depth + 1, seen);
-    }
-    return result;
+    if (Array.isArray(object)) return object.map(item);
+    if (object instanceof Set) return Array.from(object, item);
+    // fromEntries defines own properties, so a "__proto__" key stays a key.
+    if (object instanceof Map) return Object.fromEntries(Array.from(object, ([key, each]) => entry(key, each)));
+    return Object.fromEntries(Object.entries(object).filter(([, each]) => each !== undefined).map(([key, each]) => entry(key, each)));
   } finally {
     seen.delete(object);
+  }
+}
+
+/** `value` as JSON with its length as JSON text, or null when it is longer than a step may hand on. */
+function handOn(value: unknown): { output: JsonValue; size: number } | null {
+  try {
+    const output = toJson(value, MAX_OUTPUT_CHARS);
+    const size = JSON.stringify(output).length;
+    return size > MAX_OUTPUT_CHARS ? null : { output, size };
+  } catch (error) {
+    if (error instanceof TooLarge) return null;
+    throw error;
   }
 }
 
@@ -104,9 +143,14 @@ export function errorMessage(error: unknown): string {
 
 /* ── Starting and reading a run ─────────────────────────────────────────── */
 
-/** A run of `graph` from `trigger`, whose output is `input`: started, with nothing run yet. */
+/**
+ * A run of `graph` from `trigger`, whose output is `input`: started, with nothing run yet and
+ * nothing kept. Throws when the input is too large to start a run with.
+ */
 export function startRun(graph: Graph, trigger: string, input: unknown, revision: number, id: string, now: number): RunState {
-  const output = toJson(input);
+  const kept = handOn(input);
+  if (!kept) throw new Error(`The run's input is too large: a run may start with ${MAX_OUTPUT_CHARS / 1000} KB.`);
+  const { output, size } = kept;
   return {
     run: {
       id,
@@ -114,10 +158,11 @@ export function startRun(graph: Graph, trigger: string, input: unknown, revision
       status: "running",
       startedAt: now,
       revision,
-      steps: { [trigger]: { status: "succeeded", startedAt: now, finishedAt: now, output: preview(output) } },
+      steps: { [trigger]: { status: "succeeded", startedAt: now, finishedAt: now, output: preview(output), size } },
     },
     graph,
     outputs: { [trigger]: output },
+    unsaved: new Set([trigger]),
   };
 }
 
@@ -127,8 +172,8 @@ export function startRun(graph: Graph, trigger: string, input: unknown, revision
  */
 export function scopeFor(state: RunState): Scope {
   const scope: Scope = {};
-  for (const node of state.graph.nodes) scope[node.id] = state.outputs[node.id] ?? null;
-  scope.trigger = state.outputs[state.run.trigger] ?? null;
+  for (const node of state.graph.nodes) scope[node.id] = own(state.outputs, node.id) ?? null;
+  scope.trigger = own(state.outputs, state.run.trigger) ?? null;
   scope.run = { id: state.run.id, startedAt: new Date(state.run.startedAt).toISOString() };
   return scope;
 }
@@ -144,7 +189,7 @@ function isLive(state: RunState, node: WorkflowNode): boolean {
   const byId = new Map(state.graph.nodes.map((each) => [each.id, each]));
   return state.graph.edges.some((edge) => {
     if (edge.to !== node.id) return false;
-    const step = state.run.steps[edge.from];
+    const step = own(state.run.steps, edge.from);
     const source = byId.get(edge.from);
     if (!source || !passed(step)) return false;
     return (step.port ?? kindSpec(source.kind).ports[0].id) === edge.port;
@@ -160,19 +205,29 @@ function finish(state: RunState, status: Run["status"], now: number, error?: str
   else state.run.error = error;
 }
 
-/** Records that `node`'s step finished with `output`. Throws when the output is too large to keep. */
-async function succeed(state: RunState, host: EngineHost, node: WorkflowNode, value: unknown, port: string | undefined): Promise<void> {
-  const output = toJson(value);
-  const size = JSON.stringify(output).length;
-  if (size > MAX_OUTPUT_CHARS) {
-    throw new Error(`Its output is too large to pass on: ${Math.round(size / 1000)} KB, and a step may hand on ${MAX_OUTPUT_CHARS / 1000} KB. Narrow it down in the step itself, or in a custom step.`);
-  }
-  await host.saveOutput(state, node.id, output);
+/** Notes `output` as `node`'s, for the next save to keep with the step's state. */
+function keep(state: RunState, node: WorkflowNode, output: JsonValue, size: number): void {
+  const step = state.run.steps[node.id];
   state.outputs[node.id] = output;
+  state.unsaved.add(node.id);
+  step.output = preview(output);
+  step.size = size;
+}
+
+/** Records that `node`'s step finished with `value`. Throws when the output is too large to keep. */
+function succeed(state: RunState, host: EngineHost, node: WorkflowNode, value: unknown, port: string | undefined): void {
+  const kept = handOn(value);
+  if (!kept) {
+    throw new Error(`Its output is too large to pass on: a step may hand on ${MAX_OUTPUT_CHARS / 1000} KB. Narrow it down in the step itself, or in a custom step.`);
+  }
+  const others = Object.entries(state.run.steps).reduce((sum, [id, each]) => sum + (id === node.id ? 0 : each.size ?? 0), 0);
+  if (others + kept.size > MAX_RUN_OUTPUT_CHARS) {
+    throw new Error(`The run's steps have handed on more than a run may keep: ${MAX_RUN_OUTPUT_CHARS / 1_000_000} MB between them. Have the earlier steps hand on less.`);
+  }
+  keep(state, node, kept.output, kept.size);
   const step = state.run.steps[node.id];
   step.status = "succeeded";
   step.finishedAt = host.now();
-  step.output = preview(output);
   delete step.wait;
   delete step.error;
   if (port === undefined) delete step.port;
@@ -180,7 +235,7 @@ async function succeed(state: RunState, host: EngineHost, node: WorkflowNode, va
 }
 
 /** Records that `node`'s step failed. Returns whether the run carries on past it. */
-async function fail(state: RunState, host: EngineHost, node: WorkflowNode, error: unknown): Promise<boolean> {
+function fail(state: RunState, host: EngineHost, node: WorkflowNode, error: unknown): boolean {
   const step = state.run.steps[node.id];
   const message = errorMessage(error);
   step.status = "failed";
@@ -189,10 +244,8 @@ async function fail(state: RunState, host: EngineHost, node: WorkflowNode, error
   delete step.wait;
   if (!node.continueOnError) return false;
   const output: JsonValue = { error: message };
-  await host.saveOutput(state, node.id, output);
-  state.outputs[node.id] = output;
+  keep(state, node, output, JSON.stringify(output).length);
   step.continued = true;
-  step.output = preview(output);
   // A branching step that failed takes its last port: the "no" of a condition or an approval.
   const ports = kindSpec(node.kind).ports;
   if (ports.length > 1) step.port = ports[ports.length - 1].id;
@@ -201,7 +254,9 @@ async function fail(state: RunState, host: EngineHost, node: WorkflowNode, error
 
 /**
  * Runs `state`'s run from where it stands until it finishes or has to wait. Returns once the run
- * is no longer `running`; every change on the way is saved through the host.
+ * is no longer `running`; every change on the way is saved through the host. Nothing is awaited
+ * between a step finishing and the next save, so that save keeps the step's output and its state
+ * together.
  */
 export async function advance(state: RunState, host: EngineHost): Promise<void> {
   const { run, graph } = state;
@@ -213,7 +268,7 @@ export async function advance(state: RunState, host: EngineHost): Promise<void> 
       finish(state, "cancelled", host.now());
       break;
     }
-    const nextId = order.find((id) => run.steps[id] === undefined || run.steps[id].status === "pending");
+    const nextId = order.find((id) => (own(run.steps, id)?.status ?? "pending") === "pending");
     if (nextId === undefined) {
       finish(state, "succeeded", host.now());
       break;
@@ -251,12 +306,12 @@ export async function advance(state: RunState, host: EngineHost): Promise<void> 
     }
     if (outcome) {
       try {
-        await succeed(state, host, node, outcome.output, outcome.port);
+        succeed(state, host, node, outcome.output, outcome.port);
       } catch (error) {
         failure = error;
       }
     }
-    if (failure !== undefined && !(await fail(state, host, node, failure))) {
+    if (failure !== undefined && !fail(state, host, node, failure)) {
       finish(state, "failed", host.now(), `${node.title}: ${step.error}`);
     }
     // A step that ran while the run was asked to stop keeps what it did -- a retry must not do
@@ -271,7 +326,7 @@ export async function advance(state: RunState, host: EngineHost): Promise<void> 
  */
 export async function resume(state: RunState, host: EngineHost, nodeId: string, outcome: { output: unknown; port?: string } | { error: unknown }): Promise<void> {
   const { run } = state;
-  const step = run.steps[nodeId];
+  const step = own(run.steps, nodeId);
   const node = state.graph.nodes.find((each) => each.id === nodeId);
   if (run.status !== "waiting" || !node || step?.status !== "waiting") {
     throw new Error("That run is not waiting on that step.");
@@ -280,12 +335,12 @@ export async function resume(state: RunState, host: EngineHost, nodeId: string, 
   let failure: unknown = "error" in outcome ? outcome.error ?? new Error("The step failed.") : undefined;
   if (!("error" in outcome)) {
     try {
-      await succeed(state, host, node, outcome.output, outcome.port);
+      succeed(state, host, node, outcome.output, outcome.port);
     } catch (error) {
       failure = error;
     }
   }
-  if (failure !== undefined && !(await fail(state, host, node, failure))) {
+  if (failure !== undefined && !fail(state, host, node, failure)) {
     finish(state, "failed", host.now(), `${node.title}: ${step.error}`);
   }
   await advance(state, host);

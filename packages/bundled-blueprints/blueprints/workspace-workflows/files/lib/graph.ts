@@ -13,7 +13,7 @@ import type {
   WorkflowEdge,
   WorkflowNode,
 } from "./protocol.ts";
-import { renameInTemplate } from "./expr.ts";
+import { renameInJson, renameInTemplate } from "./expr.ts";
 
 /* ── Kinds ──────────────────────────────────────────────────────────────── */
 
@@ -247,7 +247,8 @@ export function checkNodeId(value: unknown): string | null {
   if (typeof value !== "string" || !ID_PATTERN.test(value)) {
     return "A step's name starts with a lowercase letter and holds only lowercase letters, digits and underscores (at most 40).";
   }
-  if (RESERVED_IDS.has(value)) return `"${value}" is a reserved name.`;
+  // What every object inherits ("constructor") would read as a step that is already there.
+  if (RESERVED_IDS.has(value) || value in Object.prototype) return `"${value}" is a reserved name.`;
   return null;
 }
 
@@ -358,22 +359,26 @@ function renameInConfig(node: WorkflowNode, from: string, to: string): WorkflowN
   for (const field of kindSpec(node.kind).fields) {
     const value = config[field.key];
     if (typeof value !== "string") continue;
-    if (field.type === "template" || field.type === "json") config[field.key] = renameInTemplate(value, from, to, false);
+    if (field.type === "template") config[field.key] = renameInTemplate(value, from, to, false);
+    else if (field.type === "json") config[field.key] = renameInJson(value, from, to);
     else if (field.type === "expression") config[field.key] = renameInTemplate(value, from, to, true);
   }
   return { ...node, config };
 }
 
 /**
- * Applies `ops` in order to `graph` and returns the graph they leave and the ids of the nodes they
- * added. Nothing is applied when any op is refused or the result breaks a rule (see `checkGraph`):
- * the error says which.
+ * Applies `ops` in order to `graph` and returns the graph they leave, the ids of the nodes they
+ * added, and the ids they took from the nodes of `graph` that had them (by removing, renaming or
+ * replacing those nodes): a node the result holds under such an id is another node. Nothing is
+ * applied when any op is refused or the result breaks a rule (see `checkGraph`): the error says
+ * which.
  */
-export function applyOps(graph: Graph, ops: GraphOp[]): { graph: Graph; created: string[] } {
+export function applyOps(graph: Graph, ops: GraphOp[]): { graph: Graph; created: string[]; removed: string[] } {
   if (!Array.isArray(ops)) throw new Error("Pass a list of edits.");
   let nodes = new Map(graph.nodes.map((node) => [node.id, node]));
   let edges = graph.edges.slice();
   const created: string[] = [];
+  const taken = new Set<string>();
 
   for (const op of ops) {
     switch (op?.op) {
@@ -402,6 +407,7 @@ export function applyOps(graph: Graph, ops: GraphOp[]): { graph: Graph; created:
           if (problem) throw new Error(problem);
           if (nodes.has(patch.id)) throw new Error(`There is already a step named "${patch.id}".`);
           const renamed = patch.id;
+          taken.add(node.id);
           next = { ...next, id: renamed };
           // A node this batch added is reported by the name the batch leaves it with.
           if (created.includes(node.id)) created[created.indexOf(node.id)] = renamed;
@@ -430,7 +436,9 @@ export function applyOps(graph: Graph, ops: GraphOp[]): { graph: Graph; created:
       }
       case "removeNodes": {
         const gone = new Set((Array.isArray(op.ids) ? op.ids : [op.ids]).map(String));
-        for (const id of gone) nodes.delete(id);
+        for (const id of gone) {
+          if (nodes.delete(id)) taken.add(id);
+        }
         edges = edges.filter((edge) => !gone.has(edge.from) && !gone.has(edge.to));
         break;
       }
@@ -443,6 +451,7 @@ export function applyOps(graph: Graph, ops: GraphOp[]): { graph: Graph; created:
         break;
       }
       case "replace": {
+        for (const id of nodes.keys()) taken.add(id);
         nodes = new Map();
         edges = [];
         for (const input of Array.isArray(op.nodes) ? op.nodes : []) {
@@ -460,7 +469,8 @@ export function applyOps(graph: Graph, ops: GraphOp[]): { graph: Graph; created:
 
   const next: Graph = { nodes: Array.from(nodes.values()), edges };
   checkGraph(next);
-  return { graph: next, created: created.filter((id) => nodes.has(id)) };
+  const before = new Set(graph.nodes.map((node) => node.id));
+  return { graph: next, created: created.filter((id) => nodes.has(id)), removed: [...taken].filter((id) => before.has(id)) };
 }
 
 /** Throws when `graph` breaks a rule an edit must keep: its size, and that no path loops. */

@@ -6,6 +6,7 @@ import type {
   EditResult,
   GadgetHost,
   GadgetStub,
+  Graph,
   GraphOp,
   NodeKind,
   Run,
@@ -73,10 +74,20 @@ export function viewedRun(state: AppState): Run | undefined {
   return state.viewingRun === null ? undefined : state.runs.find((run) => run.id === state.viewingRun);
 }
 
-/** The selected node, when one is. */
-export function selectedNode(state: AppState): WorkflowNode | undefined {
+/**
+ * The graph the canvas and the step panel show: while a run is viewed, the one that run executes
+ * (its steps are named as they were when it started, and a waiting step is decided by that name);
+ * otherwise, and until the run's graph has loaded, the workflow as it is now.
+ */
+export function shownGraph(state: AppState): Graph {
+  const { runDetail } = state;
+  return state.viewingRun !== null && runDetail?.id === state.viewingRun ? runDetail.graph : state.workflow;
+}
+
+/** The selected node, when one is, in the shown graph (see `shownGraph`) or in `graph`. */
+export function selectedNode(state: AppState, graph: Graph = shownGraph(state)): WorkflowNode | undefined {
   const { selection } = state;
-  return selection?.type === "node" ? state.workflow.nodes.find((node) => node.id === selection.id) : undefined;
+  return selection?.type === "node" ? graph.nodes.find((node) => node.id === selection.id) : undefined;
 }
 
 const DAY_NAMES: Record<string, string> = { MO: "Mon", TU: "Tue", WE: "Wed", TH: "Thu", FR: "Fri", SA: "Sat", SU: "Sun" };

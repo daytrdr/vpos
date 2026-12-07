@@ -4,7 +4,7 @@
 // waiting step needs.
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
-import type { JsonValue, Run, StepState, WorkflowNode } from "./protocol.ts";
+import type { GraphOp, JsonValue, Run, StepState, WorkflowNode } from "./protocol.ts";
 import { type App, duration, selectedNode, viewedRun, visibleFields } from "./app.ts";
 import { type FieldSpec, checkNodeId, isTrigger, kindSpec, upstreamOf } from "./graph.ts";
 import { checkExpression, checkJson, checkTemplate, referencedNames } from "./expr.ts";
@@ -16,8 +16,12 @@ export interface StepPanel {
   readonly element: HTMLElement;
   /** Redraws from the app's state, keeping what is being typed. */
   render(): void;
-  /** Sends any change not yet saved. */
-  flush(): Promise<void>;
+  /**
+   * Sends every change not yet saved, and answers whether all of them are saved now. When one is
+   * not, a toast has said why and the changes are kept, in the controls too: they are sent again
+   * with the next change, the next flush, or when the editor reconnects.
+   */
+  flush(): Promise<boolean>;
 }
 
 /** How long after the last keystroke a setting is saved. */
@@ -32,6 +36,18 @@ interface Control {
   show(value: string | number | boolean): void;
 }
 
+/** A step's changes not yet saved: its title, and its settings by key. */
+interface Draft {
+  title?: string;
+  config: Record<string, string | number | boolean>;
+}
+
+/** `newer` laid over `older`, key by key. */
+function overlay(older: Draft | undefined, newer: Draft | undefined): Draft {
+  const title = newer?.title ?? older?.title;
+  return { ...(title !== undefined && { title }), config: { ...older?.config, ...newer?.config } };
+}
+
 const isCode = (field: FieldSpec) => field.type === "template" || field.type === "json" || field.type === "data" || field.type === "expression";
 
 /** A problem with what a templated setting says, or null. */
@@ -40,7 +56,7 @@ function problemIn(field: FieldSpec, text: string, known: Set<string>): string |
   if (field.type === "expression" && !text.trim()) return null;
   const syntax = field.type === "template" ? checkTemplate(text) : field.type === "json" ? checkJson(text) : checkExpression(text);
   if (syntax) return syntax;
-  const unknown = referencedNames(text, field.type === "expression").filter((name) => !known.has(name));
+  const unknown = referencedNames(text, field.type === "expression", field.type === "json").filter((name) => !known.has(name));
   return unknown.length ? `There is no step named ${unknown.map((name) => `"${name}"`).join(" or ")}.` : null;
 }
 
@@ -60,35 +76,65 @@ export function createStepPanel(app: App): StepPanel {
 
   // What the panel shows now: rebuilt when this changes, otherwise only refreshed in place.
   let shape = "";
+  let wired = "";
   let controls = new Map<string, Control>();
-  // The node the unsaved changes belong to, and the changes: a title, and settings by key.
-  let pendingFor: string | null = null;
-  let pendingTitle: string | undefined;
-  let pendingConfig: Record<string, string | number | boolean> = {};
+  // The changes not yet saved, by node id, and the ones being saved now. A change stays a draft
+  // until the server has taken it: a save that fails puts it back, under whatever was typed since.
+  let drafts = new Map<string, Draft>();
+  let sending = new Map<string, Draft>();
+  let saving: Promise<boolean> | null = null;
+  // Whether the last save failed. Its drafts are then sent again on the next change, an explicit
+  // flush or a reconnect, not on every redraw, so a refusal is shown once rather than on each event.
+  let failed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  const hasPending = () => pendingTitle !== undefined || Object.keys(pendingConfig).length > 0;
+  const draftOf = (id: string): Draft | undefined =>
+    drafts.has(id) || sending.has(id) ? overlay(sending.get(id), drafts.get(id)) : undefined;
 
-  async function flush(): Promise<void> {
+  async function send(): Promise<boolean> {
+    sending = drafts;
+    drafts = new Map();
+    const ops: GraphOp[] = [];
+    for (const [id, draft] of sending) {
+      // The step may have been removed meanwhile; then there is nothing to save.
+      if (!app.state.workflow.nodes.some((node) => node.id === id)) continue;
+      const patch = { ...(draft.title !== undefined && { title: draft.title }), ...(Object.keys(draft.config).length > 0 && { config: draft.config }) };
+      ops.push({ op: "updateNode", id, patch });
+    }
+    // One batch: the server takes every step's changes or none of them.
+    const saved = !ops.length || (await app.edit(ops)) !== null;
+    if (!saved) for (const [id, draft] of sending) drafts.set(id, overlay(draft, drafts.get(id)));
+    sending = new Map();
+    failed = !saved;
+    return saved;
+  }
+
+  async function flush(): Promise<boolean> {
     clearTimeout(timer);
     timer = undefined;
-    if (pendingFor === null || !hasPending()) return;
-    const id = pendingFor;
-    const patch = {
-      ...(pendingTitle !== undefined && { title: pendingTitle }),
-      ...(Object.keys(pendingConfig).length > 0 && { config: pendingConfig }),
-    };
-    pendingTitle = undefined;
-    pendingConfig = {};
-    // The step may have been removed meanwhile; then there is nothing to save.
-    if (app.state.workflow.nodes.some((node) => node.id === id)) await app.edit([{ op: "updateNode", id, patch }]);
+    for (;;) {
+      // One save at a time, so the server takes changes in the order they were made. A save that
+      // fails has put back what this flush would send, and has said why.
+      if (saving) {
+        if (!(await saving)) return false;
+        continue;
+      }
+      if (!drafts.size) return true;
+      saving = send().finally(() => { saving = null; });
+    }
+  }
+
+  // What a redraw sends: drafts a failed save left are kept for a change or an explicit flush.
+  function autosave(): void {
+    if (!failed) void flush();
   }
 
   function change(node: WorkflowNode, key: string | null, value: string | number | boolean, now = false): void {
-    if (pendingFor !== node.id) void flush();
-    pendingFor = node.id;
-    if (key === null) pendingTitle = String(value);
-    else pendingConfig[key] = value;
+    const draft = drafts.get(node.id) ?? { config: {} };
+    if (key === null) draft.title = String(value);
+    else draft.config[key] = value;
+    drafts.set(node.id, draft);
+    failed = false;
     clearTimeout(timer);
     if (now) void flush();
     else timer = setTimeout(() => void flush(), SAVE_DELAY_MS);
@@ -223,6 +269,88 @@ export function createStepPanel(app: App): StepPanel {
     };
   }
 
+  /* ── Connections ──────────────────────────────────────────────────────── */
+
+  // The step's connections as buttons and lists, so that they can be made and removed from the
+  // keyboard and read out, not only drawn with a pointer. Kept across rebuilds of the editor, and
+  // rebuilt on its own when only the connections change.
+  const wires = el("div", { class: "field wires", role: "group", "aria-labelledby": "wires-label" });
+
+  // A structural edit waits for the settings typed before it: the server takes them first.
+  async function rewire(ops: GraphOp[]): Promise<void> {
+    if (await flush()) await app.edit(ops);
+  }
+
+  function buildConnections(node: WorkflowNode): void {
+    const graph = app.state.workflow;
+    const ports = kindSpec(node.kind).ports;
+    const nameOf = (id: string) => {
+      const each = graph.nodes.find((candidate) => candidate.id === id);
+      // Two steps of a kind start with the same title; the name tells them apart.
+      return each ? (graph.nodes.some((other) => other !== each && other.title === each.title) ? `${each.title} (${each.id})` : each.title) : id;
+    };
+    // Each control names where the focus goes when a rebuild has removed it (see `render`).
+    const tag = <T extends HTMLElement>(control: T, key: string, fallback?: string): T => {
+      control.dataset.focus = key;
+      if (fallback) control.dataset.fallback = fallback;
+      return control;
+    };
+    const parts: HTMLElement[] = [el("div", { class: "label", id: "wires-label", tabindex: "-1", "data-focus": "wires-label", text: "Connections" })];
+
+    for (const port of ports) {
+      const heading = ports.length > 1 ? `If ${port.label.toLowerCase()}` : "Next steps";
+      const out = graph.edges.filter((edge) => edge.from === node.id && edge.port === port.id);
+      const rows = out.map((edge) => {
+        const remove = tag(el("button", { class: "btn", type: "button", text: "Remove", "aria-label": `Remove the connection to ${nameOf(edge.to)}` }), `out-${edge.id}`, `connect-${port.id}`);
+        remove.addEventListener("click", () => void rewire([{ op: "removeEdges", ids: [edge.id] }]));
+        return el("li", { class: "wire" }, [el("span", { class: "wire-name", text: nameOf(edge.to) }), remove]);
+      });
+      // Nothing connects into a trigger or into itself; the server refuses a loop, and says so.
+      const open = graph.nodes.filter((each) => each.id !== node.id && !isTrigger(each.kind) && !out.some((edge) => edge.to === each.id));
+      const target = tag(el("select", { class: "in", "aria-label": ports.length > 1 ? `Connect “${port.label}” to` : "Connect to", disabled: !open.length }), `connect-${port.id}`);
+      target.append(
+        el("option", { value: "", text: open.length ? "Connect to…" : "No other steps to connect to" }),
+        ...open.map((each) => el("option", { value: each.id, text: nameOf(each.id) })),
+      );
+      const connect = tag(el("button", { class: "btn", type: "button", text: "Connect", disabled: !open.length }), `connect-button-${port.id}`, `connect-${port.id}`);
+      connect.addEventListener("click", () => {
+        if (!target.value) return app.toast("Choose a step to connect to first.");
+        void rewire([{ op: "addEdge", from: node.id, port: port.id, to: target.value }]);
+      });
+      const add = tag(el("button", { class: "btn", type: "button", html: icon(UI_ICONS.plus), "aria-label": ports.length > 1 ? `Add a step if ${port.label.toLowerCase()}` : "Add a step after this one" }), `add-${port.id}`);
+      add.append("Add step");
+      add.addEventListener("click", () => {
+        const box = add.getBoundingClientRect();
+        app.offerSteps({ x: box.left, y: box.bottom + 6 }, { from: node.id, port: port.id });
+      });
+      const id = `wires-${port.id}`;
+      parts.push(el("div", { class: "wire-group", role: "group", "aria-labelledby": id }, [
+        el("div", { class: "help", id, text: heading }),
+        rows.length ? el("ul", { class: "wire-list" }, rows) : el("div", { class: "help", text: "Not connected yet." }),
+        el("div", { class: "wire" }, [target, connect]),
+        el("div", { class: "row" }, [add]),
+      ]));
+    }
+
+    if (!isTrigger(node.kind)) {
+      const into = graph.edges.filter((edge) => edge.to === node.id);
+      const rows = into.map((edge) => {
+        const source = graph.nodes.find((each) => each.id === edge.from);
+        const sourcePorts = source ? kindSpec(source.kind).ports : [];
+        const branch = sourcePorts.length > 1 ? sourcePorts.find((each) => each.id === edge.port)?.label : undefined;
+        const text = branch ? `${nameOf(edge.from)}, if ${branch.toLowerCase()}` : nameOf(edge.from);
+        const remove = tag(el("button", { class: "btn", type: "button", text: "Remove", "aria-label": `Remove the connection from ${text}` }), `in-${edge.id}`, "wires-label");
+        remove.addEventListener("click", () => void rewire([{ op: "removeEdges", ids: [edge.id] }]));
+        return el("li", { class: "wire" }, [el("span", { class: "wire-name", text }), remove]);
+      });
+      parts.push(el("div", { class: "wire-group", role: "group", "aria-labelledby": "wires-in" }, [
+        el("div", { class: "help", id: "wires-in", text: "Comes after" }),
+        rows.length ? el("ul", { class: "wire-list" }, rows) : el("div", { class: "help", text: "Nothing leads here yet, so no run reaches this step." }),
+      ]));
+    }
+    wires.replaceChildren(...parts);
+  }
+
   /* ── Editing a step ───────────────────────────────────────────────────── */
 
   function buildEditor(node: WorkflowNode): void {
@@ -247,7 +375,11 @@ export function createStepPanel(app: App): StepPanel {
       nameProblem.textContent = problem ?? "";
       nameProblem.hidden = !problem;
       if (problem) return;
-      await flush();
+      // Renamed with a change still unsaved, that change would be left under the old name.
+      if (!(await flush())) {
+        name.value = current.id;
+        return;
+      }
       const result = await app.edit([{ op: "updateNode", id: current.id, patch: { id: next } }]);
       if (result) app.select({ type: "node", id: next });
       else name.value = current.id;
@@ -277,8 +409,8 @@ export function createStepPanel(app: App): StepPanel {
       const button = el("button", { class: "btn", type: "button", text: registered ? "Register again" : "Register schedule" });
       button.addEventListener("click", async () => {
         button.disabled = true;
-        await flush();
-        const done = await app.attempt(() => app.gadget.registerSchedule(node.id));
+        // What is registered is the schedule as saved.
+        const done = await flush() && await app.attempt(() => app.gadget.registerSchedule(node.id));
         button.disabled = false;
         if (done) app.toast("Registered. Turn the hook on in the Connections tab, under Hooks.");
       });
@@ -290,10 +422,7 @@ export function createStepPanel(app: App): StepPanel {
     if (node.kind === "manual") {
       const run = el("button", { class: "btn primary", type: "button", html: icon(UI_ICONS.play) });
       run.append("Run with this input");
-      run.addEventListener("click", async () => {
-        await flush();
-        app.startRun(node.id);
-      });
+      run.addEventListener("click", () => app.startRun(node.id));
       parts.push(el("div", { class: "row" }, [run]));
     }
 
@@ -311,13 +440,14 @@ export function createStepPanel(app: App): StepPanel {
       });
       parts.push(controls.get("#continue")!.element);
     }
+    parts.push(wires);
 
     body.replaceChildren(...parts.filter((part): part is HTMLElement => !!part));
 
     const duplicate = el("button", { class: "btn grow", type: "button", html: icon(UI_ICONS.copy) });
     duplicate.append("Duplicate");
     duplicate.addEventListener("click", async () => {
-      await flush();
+      if (!(await flush())) return;
       const source = selectedNode(app.state);
       if (!source) return;
       const result = await app.edit([{
@@ -335,12 +465,12 @@ export function createStepPanel(app: App): StepPanel {
 
   function refreshEditor(node: WorkflowNode): void {
     // A setting changed here and not yet saved is newer than what the server last sent.
-    const mine = pendingFor === node.id;
-    controls.get("#title")?.show(mine && pendingTitle !== undefined ? pendingTitle : node.title);
+    const draft = draftOf(node.id);
+    controls.get("#title")?.show(draft?.title ?? node.title);
     controls.get("#name")?.show(node.id);
     controls.get("#continue")?.show(node.continueOnError === true);
     for (const field of visibleFields(node)) {
-      controls.get(field.key)?.show(mine && field.key in pendingConfig ? pendingConfig[field.key] : node.config[field.key]);
+      controls.get(field.key)?.show(draft && field.key in draft.config ? draft.config[field.key] : node.config[field.key]);
     }
   }
 
@@ -398,7 +528,7 @@ export function createStepPanel(app: App): StepPanel {
     if (state.panel !== "step" || !node) {
       element.hidden = true;
       shape = "";
-      void flush();
+      autosave();
       return;
     }
     element.hidden = false;
@@ -419,8 +549,19 @@ export function createStepPanel(app: App): StepPanel {
         state.workflow.nodes.map((each) => each.id),
         upstreamOf(state.workflow, node.id),
       ]);
+    // The connections, and every step's name and title, which the connections list.
+    const wiring = run ? "" : JSON.stringify([
+      state.workflow.edges.filter((edge) => edge.from === node.id || edge.to === node.id),
+      state.workflow.nodes.map((each) => [each.id, each.title, each.kind]),
+    ]);
+    // A rebuild takes the focus from the control that had it; it goes to that control's
+    // replacement, or, when the control went with what it did (a removed connection's button),
+    // to the one it names instead.
+    const focused = wires.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset : undefined;
+    const rewired = next !== shape || wiring !== wired;
+    wired = wiring;
     if (next !== shape) {
-      if (pendingFor !== node.id) void flush();
+      autosave();
       shape = next;
       const close = el("button", { class: "tb", type: "button", title: "Close", "aria-label": "Close", html: icon(UI_ICONS.close), onclick: () => app.openPanel("none") });
       head.replaceChildren(
@@ -430,6 +571,13 @@ export function createStepPanel(app: App): StepPanel {
       );
       if (run) buildRunStep(node, run, step);
       else buildEditor(node);
+    }
+    if (!run && rewired) {
+      buildConnections(node);
+      if (focused) {
+        const find = (key: string | undefined) => key === undefined ? null : wires.querySelector<HTMLElement>(`[data-focus="${key}"]:not(:disabled)`);
+        (find(focused.focus) ?? find(focused.fallback) ?? find("wires-label"))?.focus();
+      }
     }
     if (!run) refreshEditor(node);
   }

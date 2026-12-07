@@ -67,8 +67,9 @@ const detail = await flow.getRun(run.id); // detail.steps.post.status, detail.ou
 `{ nodes, edges, revision, lastModified }`.
 
 A node: `{ id, kind, title, x, y, config, continueOnError? }`. `id` is the
-name expressions read the step's output by: letters, digits and `_`, not
-starting with a digit, unique. `config` holds the kind's settings; every
+name expressions read the step's output by: lowercase letters, digits and
+`_`, starting with a letter, unique, and not one of `trigger`, `run`, `true`,
+`false`, `null`, `constructor`. `config` holds the kind's settings; every
 value is stored as text, a number or a boolean, and a setting left out takes
 its default.
 
@@ -85,7 +86,7 @@ nodes and 600 edges.
 | `manual` (trigger) | Starts a run from the Run button or `run()` | `input` (JSON used when a run gives no input) | the run's input |
 | `schedule` (trigger) | Starts a run on a timetable | `binding` (a Scheduled Tasks connection, default `SCHEDULER`), `cadence` (`interval`, `hourly`, `daily`, `weekly`), `everyMinutes`, `days` (`"MO,WE,FR"`), `hour`, `minute`, `timeZone` (IANA name) | the firing |
 | `event` (trigger) | Starts a run when a connection delivers an event | `description` (a note for people) | the event |
-| `call` | Calls one method of a connection | `binding`, `method` (`postMessage`, or `issues.create` to reach into the connection), `args` (a JSON array, one item per argument) | what the method returned |
+| `call` | Calls one method of a connection | `binding`, `method` (`postMessage`, or `issues.create` to reach into the connection's API), `args` (a JSON array, one item per argument) | what the method returned |
 | `ai` | Sends a prompt to an AI model connection | `binding`, `prompt`, `system`, `json` (parse the answer as JSON) | the answer |
 | `agent` | Starts an AI agent on a task | `binding` (an agent spawner connection), `title`, `prompt`, `wait` (pause the run until the agent reports its result; default on) | the agent's result, or `{ started: true }` |
 | `condition` | Branches on an expression | `expression` | `{ result }`; takes port `true` or `false` |
@@ -122,7 +123,8 @@ An expression reads `trigger` (the trigger's output), `run` (`id`,
 use a custom step for those.
 
 Renaming a step (`updateNode(id, { id: "new_name" })`) rewrites the
-expressions that read it.
+expressions that read it. It also ends the step's hooks, when it is a trigger
+(see Triggers).
 
 ## How a run goes
 
@@ -135,14 +137,20 @@ that waits (`approval`, or `agent` with `wait`) parks the run as `waiting`
 until it is answered; the run survives restarts in that state.
 
 Each run keeps the graph it started with, so editing the workflow never
-changes a run in progress. The last 50 finished runs are kept, at most 20 may
-be open at once, a step's output may be at most 256 KB, and one call may take
-10 minutes.
+changes a run in progress, and `getRun(id).graph` is that graph: a waiting
+step is answered by the name it has there. The last 50 finished runs are
+kept, and at most 20 may be open (in progress or waiting) at once: starting
+or retrying one more is refused until one finishes or is cancelled. A step's
+output may be at most 256 KB, all of a run's outputs 6 MB between them, what
+a setting's expressions fill in 1 MB, and one call may take 10 minutes.
 
 ## API
 
 Editing (each returns `{ workflow, created }`, `created` being the ids of the
 nodes it added):
+
+- Removing or renaming a trigger, or replacing the workflow, ends that
+  trigger's hooks: register a schedule again, and make an event hook again.
 
 - `addNode({ kind, id?, title?, config?, x?, y?, continueOnError? }, { from, port? }?)`
 - `updateNode(id, { title?, config?, id?, x?, y?, continueOnError? })` —
@@ -163,10 +171,13 @@ Running:
   the step it stopped at), `decide(runId, nodeId, { approved, comment? })`,
   `clearRuns()`.
 
-Another gadget can start this workflow by calling `run()` through a binding
-to it.
-
 ## Triggers
+
+A hook belongs to the trigger it was made for, as that step now exists.
+Removing the step, renaming it, or replacing the workflow with `setWorkflow`
+ends its hooks: they keep being delivered until the user deletes them under
+Connections, and start nothing. A step added later under the same name is
+another trigger, and needs its own.
 
 **Schedule.** The gadget needs a Scheduled Tasks connection (the `SCHEDULER`
 binding by default). `registerSchedule(nodeId)` registers the trigger as it
@@ -175,18 +186,22 @@ which the user turns on. After changing the trigger's timetable, register
 again and ask the user to delete the earlier hook: it no longer starts runs.
 
 **Events.** An `event` trigger is called by a connection's hook. From
-`executeCode`, make the trigger's persistent stub and hand it to the hook:
+`executeCode`, ask the gadget what to make the trigger's persistent stub
+from, make it, and hand it to the hook:
 
 ```js
 import { restore } from "cloudflare:workers";
 
-const hook = env.MY_WORKFLOW.rpc[restore]({ type: "trigger", node: "new_email" });
+const flow = env.MY_WORKFLOW.rpc;
+const hook = flow[restore](await flow.triggerParams("new_email"));
 await env.GMAIL.subscribeNewMessages(hook); // whichever hook the connection offers
 ```
 
 The stub answers to `onSchedule`, `receiveEmail`, `receiveMessage` and
 `receiveEvent`, and to `fire(payload)` for anything else. Each delivery starts
-a run whose `{{ trigger }}` is what was delivered.
+a run whose `{{ trigger }}` is what was delivered. A delivery the workflow has
+no room to run (20 runs are open) is refused, for the connection to deliver
+again. `triggerParams` works for a manual trigger too.
 
 ## Custom steps
 
@@ -216,7 +231,13 @@ output. What it returns is the step's output, and must be plain JSON data.
 - Every edit goes through `#edit`, in the mutation queue; code inside it must
   not call the public editing methods (that deadlocks).
 - The `[restore]` method must keep answering to the params already handed
-  out: `{ type: "trigger", node, key? }` and `{ type: "agentDone", run, node, attempt }`.
+  out: `{ type: "trigger", node, key }` and `{ type: "agentDone", run, node, attempt }`.
   Hooks registered with a connection hold them.
+- A run and the outputs of the steps that finished since its last write go to
+  storage in one `put` (`#saveRun`). Keep it one: a restart between two
+  writes must never find a step's output without the state that says the
+  step finished, or the other way round.
 - Storage: `workflow`, `runs` (ids, newest first), `run:<id>`,
-  `rungraph:<id>`, `out:<runId>:<nodeId>`, `schedules`, `firings`.
+  `rungraph:<id>`, `out:<runId>:<nodeId>`, `hooks` (by trigger id: the key
+  its stubs carry, and a schedule's registration), `firings`, `purge` (runs
+  dropped from the history whose records are still being deleted).

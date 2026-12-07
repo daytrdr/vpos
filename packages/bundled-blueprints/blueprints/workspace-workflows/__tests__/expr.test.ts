@@ -8,6 +8,7 @@ import {
   ExprError,
   FUNCTIONS,
   referencedNames,
+  renameInJson,
   renameInTemplate,
   renderJson,
   renderTemplate,
@@ -633,7 +634,35 @@ describe("renaming", () => {
   });
 });
 
+// A `json` setting's strings are read after the JSON is parsed, so an expression there is written
+// with its quotes escaped, and has to be renamed in as the expression it is once decoded.
+describe("renaming in a JSON setting", () => {
+  it("renames inside a string whose expression holds escaped quotes", () => {
+    const text = '["{{ get(fetch, \\"title\\") }}", "{{ fetch.n }} of {{ other }}"]';
+    const renamed = renameInJson(text, "fetch", "source");
+    expect(renamed).toBe('["{{ get(source, \\"title\\") }}", "{{ source.n }} of {{ other }}"]');
+    expect(renderJson(renamed, { source: { title: "T", n: 1 }, other: 2 })).toEqual(["T", "1 of 2"]);
+  });
+
+  it("leaves keys, strings that read nothing renamed, and the layout as they were", () => {
+    const text = '{\n  "{{ fetch }}": "{{ fetch.id }}",\n  "note": "fetch \\u00e9 {{ other }}",   "n": 1\n}';
+    expect(renameInJson(text, "fetch", "source")).toBe('{\n  "{{ fetch }}": "{{ source.id }}",\n  "note": "fetch \\u00e9 {{ other }}",   "n": 1\n}');
+  });
+
+  it("renames in text that is one expression, or not yet JSON, as in a template", () => {
+    expect(renameInJson("{{ fetch.items }}", "fetch", "source")).toBe("{{ source.items }}");
+    expect(renameInJson('["{{ fetch }}", ', "fetch", "source")).toBe('["{{ source }}", ');
+    expect(renameInJson("", "fetch", "source")).toBe("");
+  });
+});
+
 describe("referenced names", () => {
+  it("reads a JSON setting's names from its strings as decoded", () => {
+    const text = '{"a": "{{ get(fetch, \\"title\\") }}", "list": ["{{ other.n }}", 3], "{{ key }}": "plain"}';
+    expect(referencedNames(text, false, true)).toEqual(["fetch", "other"]);
+    expect(referencedNames("{{ fetch.items }}", false, true)).toEqual(["fetch"]);
+  });
+
   it("lists root names once each, in order of first use", () => {
     expect(referencedNames(`{{ b.x + a }} {{ length(c) }} {{ b }} {{ true && null }}`, false)).toEqual(["b", "a", "c"]);
   });
@@ -648,7 +677,20 @@ describe("referenced names", () => {
   });
 });
 
+/** A JSON list that reads `name` `times` times over. */
+const reading = (name: string, times: number) => JSON.stringify(Array.from({ length: times }, () => `{{ ${name} }}`));
+
 describe("limits", () => {
+  // An expression's value is taken as it is, not copied, so the same large value can be read any
+  // number of times for nothing: what a JSON setting fills in is counted as it is filled in.
+  it("refuses a JSON setting whose expressions fill in more than a text may hold between them", () => {
+    const big = { big: Array.from({ length: 200 }, () => "x".repeat(1_000)) };
+    expect(renderJson(reading("big", 4), big)).toHaveLength(4);
+    expect(() => renderJson(reading("big", 5), big)).toThrow(/In \[4\]: The value would be longer than 1,000,000 characters/);
+    expect(() => renderJson(JSON.stringify({ a: "{{ big }}", b: Array.from({ length: 9 }, () => "{{ big }} and more") }), big)).toThrow(/longer than 1,000,000/);
+    expect(() => renderJson("{{ split(text, '') }}", { text: "x".repeat(400_000) })).toThrow(/longer than 1,000,000/);
+  });
+
   it("refuses an expression over 2,000 characters", () => {
     const long = `"${"x".repeat(2_000)}"`;
     expect(checkExpression(long)).toBe("The expression is 2002 characters long; the limit is 2,000");

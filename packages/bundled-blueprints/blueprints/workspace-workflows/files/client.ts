@@ -9,7 +9,7 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { EditResult, GadgetHost, GadgetStub, GraphOp, NodeKind, Run, Snapshot, Workflow, WorkflowEvent } from "./lib/protocol.ts";
-import { type App, type AppState, type ConnectFrom, type Selection, selectedNode, viewedRun } from "./lib/app.ts";
+import { type App, type AppState, type ConnectFrom, type Selection, selectedNode, shownGraph, viewedRun } from "./lib/app.ts";
 import { createCanvas } from "./lib/canvas.ts";
 import { KINDS, isTrigger, kindSpec } from "./lib/graph.ts";
 import { type Point, autoLayout, nodeBox, placeNear, toScreen } from "./lib/geometry.ts";
@@ -168,7 +168,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   // Brings a node into view when it is outside what the canvas shows, or under a panel that lies
   // over the canvas (on a narrow screen the panels are sheets over its lower part).
   function reveal(id: string): void {
-    const node = state.workflow.nodes.find((each) => each.id === id);
+    const node = shownGraph(state).nodes.find((each) => each.id === id);
     const stage = canvas.element.getBoundingClientRect();
     if (!node || !stage.width || !stage.height) return;
     const panel = state.panel === "step" ? stepPanel.element : state.panel === "runs" ? runsPanel.element : null;
@@ -190,10 +190,12 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   function takeWorkflow(workflow: Workflow, always = false): void {
     if (!always && workflow.revision < state.workflow.revision) return;
     state.workflow = workflow;
+    // While a run is viewed, what is selected is a step of the run's graph, which an edit leaves be.
     const { selection } = state;
+    const shown = shownGraph(state);
     const stillThere = selection?.type === "node"
-      ? workflow.nodes.some((node) => node.id === selection.id)
-      : selection?.type === "edge" && workflow.edges.some((edge) => edge.id === selection.id);
+      ? shown.nodes.some((node) => node.id === selection.id)
+      : selection?.type === "edge" && shown.edges.some((edge) => edge.id === selection.id);
     if (selection && !stillThere) {
       state.selection = null;
       if (state.panel === "step") state.panel = "none";
@@ -224,8 +226,9 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     try {
       const detail = await gadget.getRun(id);
       if (state.viewingRun === id) {
+        // The canvas changes over to the run's graph, which may differ from the workflow's now.
         state.runDetail = detail;
-        stepPanel.render();
+        refresh();
       }
     } catch {
       // The previews the run already carries stay on show.
@@ -238,8 +241,26 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     }
   }
 
+  // The highest `seq` taken, from the last snapshot or an event since; and, while a subscribe is
+  // being answered, the events that arrived meanwhile, which may be older or newer than its snapshot.
+  let seq = 0;
+  let early: WorkflowEvent[] | null = null;
+
   function onEvent(event: WorkflowEvent): void {
     if (stopped) return;
+    // A gap in the count: an event went missing, and only a fresh snapshot holds what it said.
+    if (!early && event.seq > seq + 1) void connect();
+    if (early) {
+      early.push(event);
+      return;
+    }
+    if (takeEvent(event)) refresh();
+  }
+
+  // Applies `event` unless one at least as recent was taken already, and answers whether it did.
+  function takeEvent(event: WorkflowEvent): boolean {
+    if (event.seq <= seq) return false;
+    seq = event.seq;
     if (event.type === "workflow") takeWorkflow(event.workflow);
     else if (event.type === "run") takeRun(event.run);
     else if (event.type === "surroundings") state.surroundings = event.surroundings;
@@ -250,7 +271,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
         state.runDetail = null;
       }
     }
-    refresh();
+    return true;
   }
 
   /* ── Actions ──────────────────────────────────────────────────────────── */
@@ -298,7 +319,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   }
 
   async function addStep(kind: NodeKind, from?: ConnectFrom): Promise<void> {
-    await stepPanel.flush();
+    if (!(await stepPanel.flush())) return;
     // A schedule starts in the time zone of whoever adds it.
     const config = kind === "schedule" ? { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? "" } : undefined;
     const result = await attempt(() => from
@@ -316,16 +337,18 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
 
   function removeSelection(): void {
     const { selection } = state;
-    if (!selection) return;
+    // A viewed run's steps are named as they were then: the workflow's may differ.
+    if (!selection || state.viewingRun !== null) return;
     void edit([selection.type === "node" ? { op: "removeNodes", ids: [selection.id] } : { op: "removeEdges", ids: [selection.id] }]);
   }
 
   function startRun(trigger?: string): void {
-    const picked = selectedNode(state);
+    const picked = selectedNode(state, state.workflow);
     const from = trigger ?? (picked && isTrigger(picked.kind) ? picked.id : undefined);
     followNextRun = true;
+    // A run reads the settings as saved: one that could not be saved stops it, and its toast says why.
     void stepPanel.flush()
-      .then(() => attempt(() => gadget.run(from === undefined ? {} : { trigger: from })))
+      .then((saved) => saved ? attempt(() => gadget.run(from === undefined ? {} : { trigger: from })) : null)
       .then((run) => {
         followNextRun = false;
         // A run that failed to start was never announced; one that ran was, step by step.
@@ -392,11 +415,11 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   addButton.addEventListener("click", () => {
     if (menu) return closeMenu();
     const box = addButton.getBoundingClientRect();
-    const picked = selectedNode(state);
+    const picked = selectedNode(state, state.workflow);
     offerSteps({ x: box.left, y: box.bottom + 6 }, picked ? { from: picked.id, port: kindSpec(picked.kind).ports[0].id } : undefined);
   });
   tidyButton.addEventListener("click", async () => {
-    await stepPanel.flush();
+    if (!(await stepPanel.flush())) return;
     if (await edit([{ op: "moveNodes", positions: autoLayout(state.workflow) }])) canvas.fit();
   });
   zoomOut.addEventListener("click", () => canvas.zoom(-1));
@@ -409,11 +432,18 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   /* ── Connection ───────────────────────────────────────────────────────── */
 
   let shownOnce = false;
-  function takeSnapshot(snapshot: Snapshot): void {
+  // Takes a snapshot, then the events that arrived while it was on its way and happened after it.
+  function takeSnapshot(snapshot: Snapshot, later: WorkflowEvent[]): void {
     takeWorkflow(snapshot.workflow, true);
     state.runs = snapshot.runs;
     state.surroundings = { bindings: snapshot.bindings, customSteps: snapshot.customSteps, schedules: snapshot.schedules };
-    if (state.viewingRun !== null && !viewedRun(state)) state.viewingRun = null;
+    if (state.viewingRun !== null && !viewedRun(state)) {
+      state.viewingRun = null;
+      state.runDetail = null;
+    }
+    // A new snapshot may come from a restarted object, whose count starts again.
+    seq = snapshot.seq;
+    for (const event of later.toSorted((a, b) => a.seq - b.seq)) takeEvent(event);
     sync.hidden = true;
     refresh();
     if (!shownOnce) {
@@ -426,8 +456,15 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   function connect(): Promise<void> {
     connecting ??= (async () => {
       for (let tries = 0; !stopped; tries++) {
+        early = [];
         try {
-          takeSnapshot(await gadget.subscribe(onEvent, { clientId }));
+          const snapshot = await gadget.subscribe(onEvent, { clientId });
+          const later = early;
+          early = null;
+          if (stopped) return;
+          takeSnapshot(snapshot, later);
+          // Changes a failed save left unsaved go now that the gadget answers again.
+          void stepPanel.flush();
           return;
         } catch (error) {
           console.error("Workflow: could not reach the gadget", error);
@@ -435,23 +472,23 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
           await sleep(Math.min(10_000, 500 * 2 ** tries));
         }
       }
-    })().finally(() => { connecting = null; });
+    })().finally(() => {
+      connecting = null;
+      early = null;
+    });
     return connecting;
   }
 
   // The server calls a plain function back, so nothing tells this page when the server has
-  // forgotten it (the object restarted) or when an event went missing. It asks.
+  // forgotten it (the object restarted) or when an event went missing. It asks, and subscribes
+  // again for a fresh snapshot when either happened. An edit is broadcast as an event, so a
+  // revision this page has not seen is a missed event too.
   async function heartbeat(): Promise<void> {
     if (stopped || connecting || document.hidden) return;
     try {
       const pulse = await gadget.heartbeat(clientId);
-      if (!pulse.subscribed) {
+      if (!pulse.subscribed || pulse.seq > seq || pulse.revision > state.workflow.revision) {
         await connect();
-      } else if (pulse.revision !== state.workflow.revision) {
-        const [workflow, runs] = await Promise.all([gadget.getWorkflow(), gadget.listRuns()]);
-        takeWorkflow(workflow, true);
-        state.runs = runs;
-        refresh();
       } else {
         // Keeps "3 min ago" honest.
         runsPanel.render();

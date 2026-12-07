@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import client, { type Editor } from "../files/client.ts";
 import { applyOps, freshNodeId, starterGraph } from "../files/lib/graph.ts";
-import type { EditResult, GadgetStub, Graph, GraphOp, Pulse, Run, Subscriber, Workflow } from "../files/lib/protocol.ts";
+import type { EditResult, GadgetStub, Graph, GraphOp, Pulse, Run, Snapshot, Subscriber, Workflow, WorkflowEvent } from "../files/lib/protocol.ts";
+
+/** An event as a test describes it; the fake gadget numbers it. */
+type EventBody = { [K in WorkflowEvent["type"]]: Omit<Extract<WorkflowEvent, { type: K }>, "seq"> }[WorkflowEvent["type"]];
 
 const unused = async (): Promise<never> => { throw new Error("The test does not expect this call."); };
 
@@ -12,7 +15,21 @@ const unused = async (): Promise<never> => { throw new Error("The test does not 
 function fakeGadget(initial: Graph = starterGraph()) {
   let workflow: Workflow = { ...initial, revision: 1, lastModified: 0 };
   const runs: Run[] = [];
-  const state = { subscriber: undefined as Subscriber | undefined, pulse: undefined as Pulse | undefined };
+  // The graph each run executes, as the server keeps it beside the run.
+  const runGraphs = new Map<string, Graph>();
+  const state = { subscriber: undefined as Subscriber | undefined, pulse: undefined as Partial<Pulse> | undefined, seq: 0 };
+  // Numbers an event as the server does and sends it to the subscribed editor; a `lost` one is
+  // numbered and never arrives.
+  const emit = (body: EventBody, lost = false): WorkflowEvent => {
+    const event = { ...body, seq: ++state.seq } as WorkflowEvent;
+    if (!lost) state.subscriber?.(event);
+    return event;
+  };
+  const addRun = (run: Run, graph: Graph = workflow) => {
+    runs.unshift(run);
+    runGraphs.set(run.id, graph);
+    emit({ type: "run", run });
+  };
   const commit = (ops: GraphOp[]): EditResult => {
     const applied = applyOps(workflow, ops);
     workflow = { ...applied.graph, revision: workflow.revision + 1, lastModified: 0 };
@@ -21,9 +38,9 @@ function fakeGadget(initial: Graph = starterGraph()) {
   const gadget: GadgetStub = {
     subscribe: async (callback) => {
       state.subscriber = callback;
-      return { workflow, runs: [...runs], bindings: ["SLACK"], customSteps: [], schedules: {} };
+      return { workflow, runs: [...runs], bindings: ["SLACK"], customSteps: [], schedules: {}, seq: state.seq };
     },
-    heartbeat: async () => state.pulse ?? { revision: workflow.revision, subscribed: true },
+    heartbeat: async () => ({ revision: workflow.revision, seq: state.seq, subscribed: true, ...state.pulse }),
     getWorkflow: async () => workflow,
     applyOps: async (ops) => commit(ops),
     addNode: async (node, connectFrom) => {
@@ -42,12 +59,11 @@ function fakeGadget(initial: Graph = starterGraph()) {
         revision: workflow.revision,
         steps: { start: { status: "succeeded", startedAt: 1_000, finishedAt: 1_000, output: "{}" } },
       };
-      runs.unshift(run);
-      state.subscriber?.({ type: "run", run });
+      addRun(run);
       return run;
     },
     listRuns: async () => [...runs],
-    getRun: async (id) => ({ ...runs.find((run) => run.id === id)!, graph: workflow, outputs: { start: {} } }),
+    getRun: async (id) => ({ ...runs.find((run) => run.id === id)!, graph: runGraphs.get(id) ?? workflow, outputs: { start: {} } }),
     updateNode: unused,
     removeNode: unused,
     connectSteps: unused,
@@ -59,8 +75,9 @@ function fakeGadget(initial: Graph = starterGraph()) {
     decide: unused,
     clearRuns: unused,
     registerSchedule: unused,
+    triggerParams: unused,
   };
-  return { gadget, state, commit, workflow: () => workflow };
+  return { gadget, state, commit, emit, addRun, workflow: () => workflow };
 }
 
 const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
@@ -126,13 +143,13 @@ describe("showing the workflow", () => {
   });
 
   it("takes another editor's change, and ignores one older than what it shows", async () => {
-    const { state, commit, workflow } = await open();
+    const { emit, commit, workflow } = await open();
     const before = workflow();
     const { workflow: after } = commit([{ op: "addNode", node: { id: "note", kind: "set" } }]);
-    state.subscriber!({ type: "workflow", workflow: after });
+    emit({ type: "workflow", workflow: after });
     expect(nodeIds()).toEqual(["start", "note"]);
     // Events can overtake each other; an earlier revision must not undo a later one.
-    state.subscriber!({ type: "workflow", workflow: before });
+    emit({ type: "workflow", workflow: before });
     expect(nodeIds()).toEqual(["start", "note"]);
   });
 
@@ -240,14 +257,14 @@ describe("running", () => {
   });
 
   it("lists the runs, and counts the ones waiting on the toolbar", async () => {
-    const { state } = await open();
+    const { emit } = await open();
     const waiting: Run = { id: "r9", trigger: "start", status: "waiting", startedAt: Date.now(), revision: 1, steps: {} };
-    state.subscriber!({ type: "run", run: waiting });
+    emit({ type: "run", run: waiting });
     expect($('button[title="Runs"] .count')!.textContent).toBe("1");
     $('button[title="Runs"]')!.click();
     expect(visible('.panel[aria-label="Runs"]')).toHaveLength(1);
     expect($(".run-list")!.textContent).toContain("Waiting");
-    state.subscriber!({ type: "runsRemoved", ids: ["r9"] });
+    emit({ type: "runsRemoved", ids: ["r9"] });
     expect($('button[title="Runs"] .count')!.hidden).toBe(true);
   });
 });
@@ -257,17 +274,17 @@ describe("staying in step with the server", () => {
   it("subscribes again when the server no longer knows it", async () => {
     const { gadget, state } = await open();
     const subscribed = vi.spyOn(gadget, "subscribe");
-    state.pulse = { revision: 1, subscribed: false };
+    state.pulse = { subscribed: false };
     await tick(25_000);
     expect(subscribed).toHaveBeenCalledTimes(1);
   });
 
-  it("fetches the workflow again when it missed a change", async () => {
-    const { gadget, commit } = await open();
-    commit([{ op: "addNode", node: { id: "note", kind: "set" } }]);
-    const fetched = vi.spyOn(gadget, "getWorkflow");
+  it("subscribes again when it missed an event", async () => {
+    const { gadget, commit, emit } = await open();
+    const subscribed = vi.spyOn(gadget, "subscribe");
+    emit({ type: "workflow", workflow: commit([{ op: "addNode", node: { id: "note", kind: "set" } }]).workflow }, true);
     await tick(25_000);
-    expect(fetched).toHaveBeenCalled();
+    expect(subscribed).toHaveBeenCalledTimes(1);
     expect(nodeIds()).toEqual(["start", "note"]);
   });
 
@@ -282,5 +299,237 @@ describe("staying in step with the server", () => {
     expect(subscribe).toHaveBeenCalledTimes(2);
     expect(nodeIds()).toEqual(["start"]);
     expect($(".sync")!.hidden).toBe(true);
+  });
+});
+
+// Finds a shown button by what it says.
+function buttonSaying(text: string): HTMLButtonElement {
+  const found = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find((each) => each.textContent === text && !each.closest("[hidden]"));
+  if (!found) throw new Error(`No button says "${text}".`);
+  return found;
+}
+
+const toastText = () => ($(".toast")!.hidden ? null : $(".toast")!.textContent);
+
+function typeInto(selector: string, value: string): void {
+  const input = $<HTMLInputElement | HTMLTextAreaElement>(selector)!;
+  input.value = value;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+const waitingRun = (id: string): Run => ({ id, trigger: "start", status: "waiting", startedAt: Date.now(), revision: 1, steps: {} });
+
+describe("a viewed run", () => {
+  // A run executes the graph as it was when the run started; the step it waits on keeps the name
+  // it had then, whatever the editor has done to it since.
+  it("offers a waiting approval and decides it by the run's name for it, after the step was renamed or removed", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "approve", kind: "approval", x: 400, y: 120 } },
+      { op: "addEdge", from: "start", to: "approve" },
+    ]);
+    const { gadget, commit, emit, addRun } = await open(fake);
+    const waiting: Run = {
+      id: "r1",
+      trigger: "start",
+      status: "waiting",
+      startedAt: Date.now(),
+      revision: 2,
+      steps: { start: { status: "succeeded" }, approve: { status: "waiting", wait: { kind: "approval", message: "Ship it?" } } },
+    };
+    addRun(waiting);
+    emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "approve", patch: { id: "sign_off" } }]).workflow });
+    expect(nodeIds()).toEqual(["start", "sign_off"]);
+    expect($('button[title="Runs"] .count')!.textContent).toBe("1");
+
+    $('button[title="Runs"]')!.click();
+    $<HTMLElement>(".run-item")!.click();
+    await tick();
+    expect(nodeIds()).toEqual(["start", "approve"]);
+    expect($('.node[data-id="approve"]')!.classList.contains("st-waiting")).toBe(true);
+    tap("approve");
+    expect($('.panel[aria-label="Step"]')!.textContent).toContain("Ship it?");
+
+    // An edit that removes the step meanwhile leaves the run, and what is selected in it, be.
+    emit({ type: "workflow", workflow: commit([{ op: "removeNodes", ids: ["sign_off"] }]).workflow });
+    expect(nodeIds()).toEqual(["start", "approve"]);
+    const decided = vi.spyOn(gadget, "decide").mockResolvedValue({ ...waiting, status: "running" });
+    buttonSaying("Approve").click();
+    await tick();
+    expect(decided).toHaveBeenCalledWith("r1", "approve", { approved: true, comment: "" });
+
+    $<HTMLElement>('.banner button[title="Back to editing"]')!.click();
+    expect(nodeIds()).toEqual(["start"]);
+    expect(visible('.panel[aria-label="Step"]')).toHaveLength(0);
+  });
+});
+
+describe("saving settings", () => {
+  it("keeps a change the gadget did not take, starts no run on the settings before it, and saves it on the next try", async () => {
+    const { gadget, workflow } = await open();
+    const applied = vi.spyOn(gadget, "applyOps").mockRejectedValueOnce(new Error("The gadget cannot be reached."));
+    const ran = vi.spyOn(gadget, "run");
+    tap("start");
+    typeInto("#f-input", '{"n": 2}');
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    expect(applied).toHaveBeenCalledTimes(1);
+    expect(ran).not.toHaveBeenCalled();
+    expect(toastText()).toBe("The gadget cannot be reached.");
+    expect(workflow().nodes[0].config.input).toBe("{}");
+    expect($<HTMLTextAreaElement>("#f-input")!.value).toBe('{"n": 2}');
+
+    // Redraws do not send it again, so a refusal is shown once.
+    await tick(1_000);
+    expect(applied).toHaveBeenCalledTimes(1);
+
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    expect(applied).toHaveBeenCalledTimes(2);
+    expect(workflow().nodes[0].config.input).toBe('{"n": 2}');
+    expect(ran).toHaveBeenCalledWith({ trigger: "start" });
+  });
+
+  it("sends a change made while a save is on its way after it, over what that save put back", async () => {
+    const { gadget, workflow } = await open();
+    let fail!: (error: Error) => void;
+    const applied = vi.spyOn(gadget, "applyOps").mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    tap("start");
+    typeInto("#f-title", "One");
+    typeInto("#f-input", '{"a": 1}');
+    await tick(1_000);
+    expect(applied).toHaveBeenCalledTimes(1);
+    typeInto("#f-title", "Two");
+    await tick(1_000);
+    // Not sent beside the first: the server takes changes in the order they were made.
+    expect(applied).toHaveBeenCalledTimes(1);
+    fail(new Error("offline"));
+    await tick();
+    expect($<HTMLInputElement>("#f-title")!.value).toBe("Two");
+
+    $('button[title="Tidy the layout"]')!.click();
+    await tick();
+    expect(applied.mock.calls[1][0]).toEqual([{ op: "updateNode", id: "start", patch: { title: "Two", config: { input: '{"a": 1}' } } }]);
+    expect(workflow().nodes[0].title).toBe("Two");
+  });
+
+  it("saves a change left unsaved once it has reconnected", async () => {
+    const { gadget, state, workflow } = await open();
+    vi.spyOn(gadget, "applyOps").mockRejectedValueOnce(new Error("offline"));
+    tap("start");
+    typeInto("#f-title", "Kick off");
+    await tick(1_000);
+    expect(workflow().nodes[0].title).toBe("Run manually");
+    state.pulse = { subscribed: false };
+    await tick(20_000);
+    expect(workflow().nodes[0].title).toBe("Kick off");
+  });
+});
+
+describe("events and snapshots", () => {
+  it("takes the events that arrive during a subscribe only when they happened after its snapshot", async () => {
+    const fake = fakeGadget();
+    vi.spyOn(fake.gadget, "subscribe").mockImplementationOnce(async (callback): Promise<Snapshot> => {
+      fake.state.subscriber = callback;
+      // Sent while the snapshot is on its way: one it already holds, and one after it.
+      callback({ type: "run", run: waitingRun("before"), seq: 4 });
+      callback({ type: "run", run: waitingRun("after"), seq: 6 });
+      return { workflow: fake.workflow(), runs: [], bindings: [], customSteps: [], schedules: {}, seq: 5 };
+    });
+    const { state } = await open(fake);
+    $('button[title="Runs"]')!.click();
+    expect(Array.from(document.querySelectorAll(".run-item"))).toHaveLength(1);
+    expect($('button[title="Runs"] .count')!.textContent).toBe("1");
+
+    // One already taken is not taken again; the next one is.
+    state.subscriber!({ type: "runsRemoved", ids: ["after"], seq: 6 });
+    expect($('button[title="Runs"] .count')!.textContent).toBe("1");
+    state.subscriber!({ type: "run", run: waitingRun("next"), seq: 7 });
+    expect($('button[title="Runs"] .count')!.textContent).toBe("2");
+  });
+
+  // An event that arrives numbered past the next one expected says another went missing: the
+  // editor asks for a fresh snapshot rather than wait for the heartbeat to notice.
+  it("subscribes again at once when an event arrives numbered past the next", async () => {
+    const fake = fakeGadget();
+    const { gadget } = await open(fake);
+    const subscribed = vi.spyOn(gadget, "subscribe");
+    fake.addRun({ id: "seen", trigger: "start", status: "succeeded", startedAt: 1, revision: 1, steps: {} });
+    expect(subscribed).not.toHaveBeenCalled();
+
+    fake.emit({ type: "runsRemoved", ids: ["seen"] }, true);
+    fake.addRun({ id: "next", trigger: "start", status: "succeeded", startedAt: 2, revision: 1, steps: {} });
+    expect(subscribed).toHaveBeenCalledTimes(1);
+  });
+
+  it("subscribes again when the server has sent more events than it took", async () => {
+    const { gadget, state } = await open();
+    const subscribed = vi.spyOn(gadget, "subscribe");
+    await tick(20_000);
+    expect(subscribed).not.toHaveBeenCalled();
+    state.pulse = { seq: 3 };
+    await tick(20_000);
+    expect(subscribed).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("connections from the keyboard", () => {
+  it("connects a branch to a step, removes a connection, and adds a step on the False branch", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "check", kind: "condition", x: 300, y: 120 } },
+      { op: "addNode", node: { id: "post", kind: "call", x: 600, y: 120 } },
+      { op: "addEdge", from: "start", to: "check" },
+    ]);
+    const { gadget, workflow } = await open(fake);
+    const node = $<HTMLElement>('.node[data-id="check"]')!;
+    node.focus();
+    node.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    const panel = $('.panel[aria-label="Step"]')!;
+    expect(panel.hidden).toBe(false);
+    expect(panel.querySelector('[aria-label="Remove the connection from Run manually"]')).not.toBeNull();
+
+    const target = panel.querySelector<HTMLSelectElement>('select[aria-label="Connect “True” to"]')!;
+    expect(Array.from(target.options, (option) => option.value)).toEqual(["", "post"]);
+    target.value = "post";
+    const connect = target.parentElement!.querySelector<HTMLButtonElement>("button")!;
+    connect.focus();
+    connect.click();
+    await tick();
+    expect(workflow().edges).toContainEqual(expect.objectContaining({ from: "check", port: "true", to: "post" }));
+    // The section was rebuilt around the new connection, and the focus stayed in it.
+    expect(panel.querySelector(".wires")!.contains(document.activeElement)).toBe(true);
+
+    const remove = panel.querySelector<HTMLButtonElement>('[aria-label="Remove the connection to Call a connection"]')!;
+    remove.focus();
+    remove.click();
+    await tick();
+    expect(workflow().edges.some((edge) => edge.from === "check")).toBe(false);
+    expect(document.activeElement).toBe(panel.querySelector('select[aria-label="Connect “True” to"]'));
+
+    const added = vi.spyOn(gadget, "addNode");
+    panel.querySelector<HTMLButtonElement>('[aria-label="Add a step if false"]')!.click();
+    expect($(".menu .menu-group")!.textContent).toBe("After “Condition”");
+    Array.from(document.querySelectorAll<HTMLElement>(".menu .menu-item")).find((item) => item.textContent!.includes("Set data"))!.click();
+    await tick();
+    expect(added).toHaveBeenCalledWith(expect.objectContaining({ kind: "set" }), { from: "check", port: "false" });
+    expect(workflow().edges).toContainEqual(expect.objectContaining({ from: "check", port: "false", to: "set" }));
+  });
+
+  it("shows a refused connection's reason", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "a", kind: "set" } },
+      { op: "addNode", node: { id: "b", kind: "set" } },
+      { op: "addEdge", from: "a", to: "b" },
+    ]);
+    await open(fake);
+    tap("b");
+    const target = $<HTMLSelectElement>('select[aria-label="Connect to"]')!;
+    target.value = "a";
+    target.parentElement!.querySelector("button")!.click();
+    await tick();
+    expect(toastText()).toMatch(/loop/i);
+    expect(fake.workflow().edges).toHaveLength(1);
   });
 });

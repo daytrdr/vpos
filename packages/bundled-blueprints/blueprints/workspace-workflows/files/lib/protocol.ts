@@ -137,6 +137,8 @@ export interface StepState {
   /** The step's resolved settings and its output, as JSON text cut to a preview's length. */
   input?: string;
   output?: string;
+  /** How long the whole output is, as JSON text. */
+  size?: number;
   wait?: StepWait;
 }
 
@@ -194,14 +196,23 @@ export interface Snapshot extends Surroundings {
   workflow: Workflow;
   /** Most recent first. */
   runs: Run[];
+  /**
+   * The `seq` of the last event this snapshot already holds. An event with a higher one happened
+   * after it and applies on top; one at or below it is older than the snapshot and is dropped.
+   */
+  seq: number;
 }
 
-/** What the server tells each subscribed editor. */
-export type WorkflowEvent =
+/**
+ * What the server tells each subscribed editor. `seq` numbers the events in the order they
+ * happened, one apart, from when the object last started: a gap means one went missing.
+ */
+export type WorkflowEvent = (
   | { type: "workflow"; workflow: Workflow; senderId?: string }
   | { type: "run"; run: Run }
   | { type: "runsRemoved"; ids: string[] }
-  | { type: "surroundings"; surroundings: Surroundings };
+  | { type: "surroundings"; surroundings: Surroundings }
+) & { seq: number };
 
 /** The editor's callback: a plain function, passed to `subscribe` and called with each event. */
 export type Subscriber = (event: WorkflowEvent) => void;
@@ -223,8 +234,18 @@ export interface ApprovalDecision {
 /** What `heartbeat` answers: enough for an editor to tell it has fallen behind. */
 export interface Pulse {
   revision: number;
+  /** The last event's `seq`: an editor that has seen less missed some, and subscribes again. */
+  seq: number;
   /** Whether the editor is still subscribed; false after the object restarted. */
   subscribed: boolean;
+}
+
+/** What a trigger's persistent stub is restored from (see `triggerParams`). */
+export interface TriggerParams {
+  type: "trigger";
+  node: string;
+  /** Names this trigger as it now exists: removing the step, or renaming it, ends what holds an earlier one. */
+  key: string;
 }
 
 /** The gadget's RPC surface, as the editor's stub and an agent's `rpc` see it. */
@@ -248,6 +269,7 @@ export interface GadgetStub {
   decide(runId: string, nodeId: string, decision: ApprovalDecision): Promise<Run>;
   clearRuns(): Promise<void>;
   registerSchedule(nodeId: string): Promise<ScheduleState>;
+  triggerParams(nodeId: string): Promise<TriggerParams>;
 }
 
 /** What the Workshop gives a gadget's UI beside its server stub. */

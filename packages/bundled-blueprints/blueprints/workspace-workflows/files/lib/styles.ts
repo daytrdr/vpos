@@ -219,6 +219,7 @@ svg { display: block; }
 .viewing .node.st-running, .viewing .node.st-waiting, .viewing .node.st-succeeded, .viewing .node.st-failed { opacity: 1; }
 .viewing .node .node-state { display: grid; }
 .viewing .node:not([class*="st-"]) .node-state { display: none; }
+.viewing .port.out { display: none; }
 .node.st-succeeded .node-state { background: var(--ok); }
 .node.st-failed .node-state { background: var(--bad); }
 .node.st-failed { box-shadow: 0 0 0 2px var(--bad), var(--shadow-node); }
@@ -306,6 +307,12 @@ textarea.in.code, input.in.code { font-family: var(--font-mono); font-size: 12px
 .btn.grow { flex: 1 1 0; }
 .btn:disabled { opacity: .5; cursor: default; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.wires { gap: 12px; }
+.wire-group { display: flex; flex-direction: column; gap: 6px; }
+.wire-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.wire { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.wire-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wire select.in { flex: 1 1 auto; width: auto; }
 .note { padding: 9px 11px; border-radius: 9px; background: var(--field); font-size: 12.5px; color: var(--text-2); }
 .note.warn { background: color-mix(in srgb, var(--warn) 13%, transparent); color: var(--text); }
 .note.bad { background: color-mix(in srgb, var(--bad) 12%, transparent); color: var(--text); }

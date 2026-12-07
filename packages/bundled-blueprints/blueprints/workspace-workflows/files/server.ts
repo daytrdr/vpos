@@ -23,6 +23,7 @@ import type {
   Snapshot,
   Subscriber,
   Surroundings,
+  TriggerParams,
   Workflow,
   WorkflowEvent,
   WorkflowNode,
@@ -31,6 +32,7 @@ import { KINDS, applyOps, fieldApplies, freshNodeId, isTrigger, kindSpec, starte
 import { FUNCTIONS, evaluate, renderJson, renderTemplate, type Scope } from "./lib/expr.ts";
 import {
   MAX_OUTPUT_CHARS,
+  TooLarge,
   advance,
   errorMessage,
   halt,
@@ -87,8 +89,9 @@ export const CUSTOM_STEPS: Record<string, CustomStep> = {
 
 const WORKFLOW_KEY = "workflow";
 const RUN_IDS_KEY = "runs";
-const SCHEDULES_KEY = "schedules";
+const HOOKS_KEY = "hooks";
 const FIRINGS_KEY = "firings";
+const PURGE_KEY = "purge";
 const runKey = (id: string) => `run:${id}`;
 const graphKey = (id: string) => `rungraph:${id}`;
 const outputKey = (id: string, nodeId: string) => `out:${id}:${nodeId}`;
@@ -108,12 +111,26 @@ const KEY_BATCH = 100;
 
 const INTERRUPTED = "The run was interrupted before this step finished. Retry the run to carry on from here.";
 
-/** A schedule trigger's registration, as stored: `key` tells its firings from an older one's. */
-interface StoredSchedule {
-  scheduleId: string;
-  signature: string;
+/**
+ * What a trigger's persistent stubs are bound to, as stored by the trigger's node id. A stub
+ * starts runs only while it carries `key`, and the entry goes when the node is removed, renamed or
+ * replaced: a step later given the same name is another trigger, which its hooks must not start.
+ */
+interface StoredHook {
   key: string;
-  registeredAt: number;
+  /** A schedule trigger's registration with its Scheduled Tasks connection. */
+  schedule?: { scheduleId: string; signature: string; registeredAt: number };
+}
+
+/** An event as `#broadcast` is given it, before it is numbered. */
+type Unnumbered = WorkflowEvent extends infer Event ? (Event extends unknown ? Omit<Event, "seq"> : never) : never;
+
+/**
+ * Names every object or stub has apart from its connection's own API: a `call` step reaches only
+ * the API.
+ */
+function isInherited(name: string): boolean {
+  return name in Object.prototype || name in Function.prototype || ["prototype", "then", "catch", "finally", "dup", "onRpcBroken"].includes(name);
 }
 
 type Env = Record<string, unknown>;
@@ -209,6 +226,17 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   // The runs being driven by a call in progress, and those among them asked to stop.
   #driving = new Set<string>();
   #cancelling = new Set<string>();
+  // The runs started but not yet kept, with what the write that first keeps one holds beside it.
+  #unkept = new Map<string, { graph: Graph; firing: boolean }>();
+  // The runs dropped from the history whose records are still being deleted.
+  #purging = new Set<string>();
+  // The schedule firings that started a run, newest first, to start each once.
+  #firings: string[] = [];
+  // The schedule registrations waiting on their connection's answer, as key to node id.
+  #registering = new Map<string, string>();
+  // The editors' subscriptions by client id, and how many events they have been sent.
+  #editors = new Map<string, Subscriber>();
+  #seq = 0;
   // The agent steps whose agent is being started, as `run:node` to the attempt's token, and what
   // an agent reported before its step had finished starting it.
   #starting = new Map<string, string>();
@@ -218,7 +246,6 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   #host: EngineHost = {
     execute: (node, scope, run) => this.#execute(node, scope, run),
     save: (state) => this.#saveRun(state),
-    saveOutput: (state, nodeId, output) => this.ctx.storage.put(outputKey(state.run.id, nodeId), output),
     cancelled: (runId) => this.#cancelling.has(runId),
     now: () => Date.now(),
   };
@@ -232,6 +259,10 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   // object restarted), so it is failed where it stood, for a retry to carry on from.
   async #recover(): Promise<void> {
     try {
+      const dropped = (await this.ctx.storage.get<string[]>(PURGE_KEY)) ?? [];
+      for (const id of dropped) this.#purging.add(id);
+      await this.#purge(dropped);
+      this.#firings = (await this.ctx.storage.get<string[]>(FIRINGS_KEY)) ?? [];
       const ids = (await this.ctx.storage.get<string[]>(RUN_IDS_KEY)) ?? [];
       const stored = await this.#getMany<Run>(ids.map(runKey));
       for (const id of ids) {
@@ -240,7 +271,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         this.#runIds.push(id);
         this.#runs.set(id, run);
         if (run.status !== "running") continue;
-        halt({ run, graph: { nodes: [], edges: [] }, outputs: {} }, "failed", Date.now(), INTERRUPTED);
+        halt({ run, graph: { nodes: [], edges: [] }, outputs: {}, unsaved: new Set() }, "failed", Date.now(), INTERRUPTED);
         await this.ctx.storage.put(runKey(id), run);
       }
     } catch (error) {
@@ -261,8 +292,9 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     for (let at = 0; at < keys.length; at += KEY_BATCH) await this.ctx.storage.delete(keys.slice(at, at + KEY_BATCH));
   }
 
-  #broadcast(event: WorkflowEvent): void {
-    this.subscribers.broadcast((send) => send(event));
+  #broadcast(event: Unnumbered): void {
+    const numbered = { ...event, seq: ++this.#seq } as WorkflowEvent;
+    this.subscribers.broadcast((send) => send(numbered));
   }
 
   /* ── The graph ────────────────────────────────────────────────────────── */
@@ -292,11 +324,28 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       }
       if (JSON.stringify(graph).length > MAX_WORKFLOW_CHARS) throw new Error("The workflow is too large to save. Shorten its steps' settings.");
       const workflow: Workflow = { ...graph, revision: current.revision + 1, lastModified: Date.now() };
-      await this.ctx.storage.put(WORKFLOW_KEY, workflow);
+      await this.ctx.storage.put({ [WORKFLOW_KEY]: workflow, ...(await this.#withoutHooks(applied.removed)) });
       this.#broadcast({ type: "workflow", workflow, senderId: typeof senderId === "string" ? senderId : undefined });
       await this.#announceSurroundings(workflow);
       return { workflow, created: applied.created };
     });
+  }
+
+  // The stored hooks without those of the triggers an edit took away, to be written with the
+  // edit; nothing when it took none that had one. A registration still waiting on its connection
+  // is called off with them.
+  async #withoutHooks(removed: string[]): Promise<{ [HOOKS_KEY]?: Record<string, StoredHook> }> {
+    if (!removed.length) return {};
+    for (const [key, nodeId] of this.#registering) {
+      if (removed.includes(nodeId)) this.#registering.delete(key);
+    }
+    const hooks = await this.#hooks();
+    if (!removed.some((id) => Object.hasOwn(hooks, id))) return {};
+    return { [HOOKS_KEY]: Object.fromEntries(Object.entries(hooks).filter(([id]) => !removed.includes(id))) };
+  }
+
+  async #hooks(): Promise<Record<string, StoredHook>> {
+    return (await this.ctx.storage.get<Record<string, StoredHook>>(HOOKS_KEY)) ?? {};
   }
 
   /** Apply a batch of edits together: all of them, or none when one is refused. */
@@ -409,9 +458,21 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   /* ── Editors ──────────────────────────────────────────────────────────── */
 
   async subscribe(callback: Subscriber, client?: { clientId?: string }): Promise<Snapshot> {
-    this.subscribers.add(callback, { clientId: String(client?.clientId ?? "") });
-    const workflow = await this.#loadWorkflow();
-    return { workflow, runs: this.#listRuns(), ...(await this.#surroundings(workflow)) };
+    const clientId = String(client?.clientId ?? "");
+    // An editor that subscribes again (it missed an event) replaces its earlier subscription.
+    for (const [id, handle] of this.#editors) {
+      if (id === clientId) this.subscribers.remove(handle);
+      if (id === clientId || !this.subscribers.has(handle)) this.#editors.delete(id);
+    }
+    const handle = this.subscribers.add(callback, { clientId });
+    if (clientId) this.#editors.set(clientId, handle);
+    // Read in the edits' queue, so that no edit lands between the workflow and its surroundings;
+    // the runs and the count of events are read last and together, with nothing awaited between.
+    return this.mutations.run(async () => {
+      const workflow = await this.#loadWorkflow();
+      const surroundings = await this.#surroundings(workflow);
+      return { workflow, ...surroundings, runs: this.#listRuns(), seq: this.#seq };
+    });
   }
 
   // A function subscriber is not told when the object forgets it (a restart does), so an editor
@@ -420,12 +481,15 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const workflow = await this.#loadWorkflow();
     return {
       revision: workflow.revision,
+      seq: this.#seq,
       subscribed: this.subscribers.members().some((member) => member.clientId === clientId),
     };
   }
 
+  // The connections a step may call: the gadget's bindings but the two every gadget holds, to
+  // itself and to its own source.
   #bindingNames(): string[] {
-    return Object.keys(this.env ?? {}).filter((name) => name !== "GADGET").sort();
+    return Object.keys(this.env ?? {}).filter((name) => name !== "GADGET" && name !== "GIT").sort();
   }
 
   #customSteps(): CustomStepInfo[] {
@@ -433,10 +497,10 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   }
 
   async #surroundings(workflow: Workflow): Promise<Surroundings> {
-    const stored = (await this.ctx.storage.get<Record<string, StoredSchedule>>(SCHEDULES_KEY)) ?? {};
+    const hooks = await this.#hooks();
     const schedules: Record<string, ScheduleState> = {};
     for (const node of workflow.nodes) {
-      const registration = node.kind === "schedule" ? stored[node.id] : undefined;
+      const registration = node.kind === "schedule" && Object.hasOwn(hooks, node.id) ? hooks[node.id].schedule : undefined;
       if (!registration) continue;
       schedules[node.id] = {
         scheduleId: registration.scheduleId,
@@ -473,28 +537,48 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     return run;
   }
 
+  // A step's output is kept with the state that says the step handed one on (see #saveRun), so
+  // only those steps have one to read.
   async #loadState(run: Run): Promise<RunState> {
     const graph = (await this.ctx.storage.get<Graph>(graphKey(run.id))) ?? { nodes: [], edges: [] };
-    const stored = await this.#getMany<JsonValue>(Object.keys(run.steps).map((nodeId) => outputKey(run.id, nodeId)));
+    const finished = Object.keys(run.steps).filter((nodeId) => run.steps[nodeId].output !== undefined);
+    const stored = await this.#getMany<JsonValue>(finished.map((nodeId) => outputKey(run.id, nodeId)));
     const outputs: Record<string, JsonValue> = {};
-    for (const nodeId of Object.keys(run.steps)) {
+    for (const nodeId of finished) {
       const output = stored.get(outputKey(run.id, nodeId));
       if (output !== undefined) outputs[nodeId] = output;
     }
-    return { run, graph, outputs };
+    return { run, graph, outputs, unsaved: new Set() };
   }
 
-  /** One run with the graph it executes and every finished step's whole output. */
+  /**
+   * One run with the graph it executes and every finished step's whole output. A run's steps keep
+   * a bounded amount between them (the engine's MAX_RUN_OUTPUT_CHARS), so this fits one reply.
+   */
   async getRun(id: string): Promise<RunDetail> {
     const state = await this.#loadState(this.#requireRun(id));
     return { ...state.run, graph: state.graph, outputs: state.outputs };
   }
 
+  // One write holds the run and the outputs of the steps that finished since the last, so a
+  // restart finds a step's output exactly when it finds the step finished. A new run's first
+  // write holds its place in the history, its graph and its firing as well, so the run is there
+  // whole or not at all.
   async #saveRun(state: RunState): Promise<void> {
-    this.#runs.set(state.run.id, state.run);
-    await this.ctx.storage.put(runKey(state.run.id), state.run);
+    const { run } = state;
+    const outputs = [...state.unsaved];
+    const first = this.#unkept.get(run.id);
+    this.#runs.set(run.id, run);
+    await this.ctx.storage.put({
+      ...(first && { [RUN_IDS_KEY]: this.#runIds, [graphKey(run.id)]: first.graph }),
+      ...(first?.firing && { [FIRINGS_KEY]: this.#firings }),
+      [runKey(run.id)]: run,
+      ...Object.fromEntries(outputs.map((nodeId) => [outputKey(run.id, nodeId), state.outputs[nodeId]])),
+    });
+    this.#unkept.delete(run.id);
+    for (const nodeId of outputs) state.unsaved.delete(nodeId);
     // A copy: the engine goes on changing the run it was given.
-    this.#broadcast({ type: "run", run: structuredClone(state.run) });
+    this.#broadcast({ type: "run", run: structuredClone(run) });
   }
 
   // Runs `work` as the one driver of `run`, then drops the runs past the kept number. The run is
@@ -512,7 +596,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     } catch (error) {
       // Not a step's failure (the engine records those): the run itself could not be kept.
       console.error("Workflow: a run stopped unexpectedly", error);
-      state ??= { run, graph: { nodes: [], edges: [] }, outputs: {} };
+      state ??= { run, graph: { nodes: [], edges: [] }, outputs: {}, unsaved: new Set() };
       halt(state, "failed", Date.now(), errorMessage(error));
       await this.#saveRun(state).catch(() => {});
     } finally {
@@ -538,24 +622,37 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     throw new Error(`The workflow has several triggers. Say which to start from: ${candidates.map((node) => node.id).join(", ")}.`);
   }
 
-  async #launch(workflow: Workflow, trigger: WorkflowNode, input: unknown): Promise<Run> {
-    const open = this.#listRuns().filter((run) => run.status === "running" || run.status === "waiting").length;
+  // Refuses when as many runs as may be open are: in progress, waiting, or claimed by a call
+  // that is about to carry one on.
+  #requireRoom(): void {
+    const open = this.#listRuns().filter((run) => run.status === "running" || run.status === "waiting" || this.#driving.has(run.id)).length;
     if (open >= MAX_OPEN_RUNS) throw new Error(`${open} runs are in progress or waiting. Let some finish, or cancel them, before starting another.`);
+  }
+
+  // Starts a run and drives it. Everything up to the run being claimed happens before anything
+  // is awaited, so a refusal (no room, too large an input) leaves nothing behind. `firing` names
+  // the schedule firing the run answers: it is marked as delivered in the write that first keeps
+  // the run (see #saveRun), so a firing is marked exactly when its run exists.
+  async #launch(workflow: Workflow, trigger: WorkflowNode, input: unknown, firing?: string): Promise<Run> {
+    this.#requireRoom();
     const graph: Graph = structuredClone({ nodes: workflow.nodes, edges: workflow.edges });
     const state = startRun(graph, trigger.id, input, workflow.revision, newId("r"), Date.now());
     const { run } = state;
-    if (JSON.stringify(state.outputs[trigger.id]).length > MAX_OUTPUT_CHARS) {
-      throw new Error(`The run's input is too large: a run may start with ${MAX_OUTPUT_CHARS / 1000} KB.`);
-    }
     this.#runIds.unshift(run.id);
     this.#runs.set(run.id, run);
-    await this.ctx.storage.put({
-      [RUN_IDS_KEY]: this.#runIds,
-      [runKey(run.id)]: run,
-      [graphKey(run.id)]: graph,
-      [outputKey(run.id, trigger.id)]: state.outputs[trigger.id],
-    });
-    return this.#drive(run, (claimed) => advance(claimed, this.#host), state);
+    this.#unkept.set(run.id, { graph, firing: firing !== undefined });
+    if (firing !== undefined) this.#firings = [firing, ...this.#firings].slice(0, MAX_FIRINGS);
+    await this.#drive(run, () => advance(state, this.#host), state);
+    if (this.#unkept.delete(run.id)) {
+      // Storage took none of it, and the engine keeps a run before it runs a step: nothing
+      // happened, nothing is left, and the caller hears, so that a firing is delivered again.
+      this.#runs.delete(run.id);
+      this.#runIds = this.#runIds.filter((id) => id !== run.id);
+      this.#firings = this.#firings.filter((id) => id !== firing);
+      this.#broadcast({ type: "runsRemoved", ids: [run.id] });
+      throw new Error("The run could not be kept, so it was not started. Try again in a moment.");
+    }
+    return run;
   }
 
   /**
@@ -599,6 +696,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   async retryRun(id: string): Promise<Run> {
     const run = this.#requireRun(id);
     if (run.status !== "failed" && run.status !== "cancelled") throw new Error("Only a failed or cancelled run can be retried.");
+    this.#requireRoom();
     const finished = this.#drive(run, (state) => {
       prepareRetry(state);
       return advance(state, this.#host);
@@ -632,15 +730,29 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const gone = finished.slice(keep);
     if (!gone.length) return;
     const dropped = new Set(gone);
-    const keys: string[] = [];
     for (const id of gone) {
-      keys.push(runKey(id), graphKey(id), ...Object.keys(this.#runs.get(id)!.steps).map((nodeId) => outputKey(id, nodeId)));
       this.#runs.delete(id);
+      this.#purging.add(id);
     }
     this.#runIds = this.#runIds.filter((id) => !dropped.has(id));
-    await this.ctx.storage.put(RUN_IDS_KEY, this.#runIds);
-    await this.#deleteMany(keys);
+    // The history without them and the note of what is left to delete go in one write.
+    await this.ctx.storage.put({ [RUN_IDS_KEY]: this.#runIds, [PURGE_KEY]: [...this.#purging] });
     this.#broadcast({ type: "runsRemoved", ids: gone });
+    await this.#purge(gone);
+  }
+
+  // Deletes what is kept of runs the history no longer lists. Their ids stay noted in storage
+  // until it is done, and a run's record, which names the steps whose outputs are kept, is the
+  // last of its keys to go: a restart part-way through finds what is left and finishes.
+  async #purge(ids: string[]): Promise<void> {
+    if (!ids.length) return;
+    for (const id of ids) {
+      const run = await this.ctx.storage.get<Run>(runKey(id));
+      if (run) await this.#deleteMany([...Object.keys(run.steps).map((nodeId) => outputKey(id, nodeId)), graphKey(id), runKey(id)]);
+      this.#purging.delete(id);
+    }
+    if (this.#purging.size) await this.ctx.storage.put(PURGE_KEY, [...this.#purging]);
+    else await this.ctx.storage.delete(PURGE_KEY);
   }
 
   /** Forget every finished run. */
@@ -659,6 +771,17 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     return this.env[name];
   }
 
+  // What a connection answered, as the JSON a step hands on: refused as soon as it is seen to be
+  // too long, before the rest of it is copied.
+  #bounded(value: unknown): JsonValue {
+    try {
+      return toJson(value, MAX_OUTPUT_CHARS);
+    } catch (error) {
+      if (!(error instanceof TooLarge)) throw error;
+      throw new Error(`The answer is too large to pass on: a step may hand on ${MAX_OUTPUT_CHARS / 1000} KB. Ask the connection for less.`);
+    }
+  }
+
   // What each kind of step does. A rejection fails the step with its message.
   async #execute(node: WorkflowNode, scope: Scope, run: Run): Promise<StepOutcome> {
     const { config } = node;
@@ -669,15 +792,19 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         if (!path.every((part) => /^[A-Za-z_$][\w$]*$/.test(part))) {
           throw new Error("Give the method's name, like postMessage, or issues.create to reach into the connection.");
         }
+        const inherited = path.find(isInherited);
+        if (inherited !== undefined) throw new Error(`"${inherited}" is not part of a connection's API, so a step cannot call it.`);
         const args = renderJson(String(config.args), scope);
         if (!Array.isArray(args)) throw new Error("The arguments must be a JSON array, one item per argument: [] for none.");
         let target = binding;
-        for (const part of path.slice(0, -1)) target = target[part];
-        const method = target?.[path[path.length - 1]];
-        if (typeof method !== "function") throw new Error(`"${config.binding}" has no method "${config.method}".`);
-        const result = await withTimeout(method.apply(target, args), `${config.binding}.${config.method}`);
+        for (const part of path.slice(0, -1)) target = target?.[part];
+        const name = path[path.length - 1];
+        if (typeof target?.[name] !== "function") throw new Error(`"${config.binding}" has no method "${config.method}".`);
+        // Called where it is read, on its receiver: a connection is a remote stub, on which a
+        // method's own members (its `apply`) would be looked up remotely as well.
+        const result = await withTimeout(target[name](...args), `${config.binding}.${config.method}`);
         try {
-          return { output: toJson(result), input: { connection: config.binding, method: config.method, arguments: args } };
+          return { output: this.#bounded(result), input: { connection: config.binding, method: config.method, arguments: args } };
         } finally {
           release(result);
         }
@@ -688,7 +815,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         if (!prompt.trim()) throw new Error("The prompt is empty.");
         const systemPrompt = renderTemplate(String(config.system), scope);
         const answer = await withTimeout(model.run(systemPrompt.trim() ? { prompt, systemPrompt } : { prompt }), "The model");
-        const text = typeof answer === "string" ? answer : JSON.stringify(toJson(answer));
+        const text = typeof answer === "string" ? answer : JSON.stringify(this.#bounded(answer));
         return { output: config.json ? parseModelJson(text) : text, input: { prompt, systemPrompt } };
       }
       case "agent": {
@@ -763,64 +890,81 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const scheduler = this.#binding(node.config.binding, "a Scheduled Tasks connection");
     const { cadence } = node.config;
     const options = { title: node.title, description: `Starts a run of this workflow from its "${node.title}" trigger.` };
+    const timeZone = String(node.config.timeZone).trim();
+    const byDay = String(node.config.days).split(",").filter(Boolean);
+    if (cadence !== "interval" && !timeZone) throw new Error("Set the trigger's time zone first, such as America/Chicago.");
+    if (cadence === "weekly" && !byDay.length) throw new Error("Pick at least one day for the trigger.");
+
+    // A new key each time: the hook of an earlier registration stops starting runs.
     const key = newId("k");
-    const callback = await this.ctx.restore({ type: "trigger", node: node.id, key });
+    this.#registering.set(key, node.id);
+    try {
+      const callback = await this.ctx.restore({ type: "trigger", node: node.id, key } satisfies TriggerParams);
+      let scheduleId: unknown;
+      if (cadence === "interval") {
+        scheduleId = await scheduler.every(Number(node.config.everyMinutes) * 60_000, callback, options);
+      } else {
+        const minute = Number(node.config.minute);
+        const hour = Number(node.config.hour);
+        const rule = cadence === "hourly"
+          ? { timeZone, freq: "hourly", minute }
+          : cadence === "daily"
+            ? { timeZone, freq: "daily", hour, minute }
+            : { timeZone, freq: "weekly", byDay, hour, minute };
+        scheduleId = await scheduler.calendarAt(rule, callback, options);
+      }
 
-    let scheduleId: unknown;
-    if (cadence === "interval") {
-      scheduleId = await scheduler.every(Number(node.config.everyMinutes) * 60_000, callback, options);
-    } else {
-      const timeZone = String(node.config.timeZone).trim();
-      if (!timeZone) throw new Error("Set the trigger's time zone first, such as America/Chicago.");
-      const minute = Number(node.config.minute);
-      const hour = Number(node.config.hour);
-      const byDay = String(node.config.days).split(",").filter(Boolean);
-      if (cadence === "weekly" && !byDay.length) throw new Error("Pick at least one day for the trigger.");
-      const rule = cadence === "hourly"
-        ? { timeZone, freq: "hourly", minute }
-        : cadence === "daily"
-          ? { timeZone, freq: "daily", hour, minute }
-          : { timeZone, freq: "weekly", byDay, hour, minute };
-      scheduleId = await scheduler.calendarAt(rule, callback, options);
+      const schedule = { scheduleId: String(scheduleId), signature: scheduleSignature(node), registeredAt: Date.now() };
+      await this.mutations.run(async () => {
+        // The connection may have taken a while to answer, and an edit that removed, renamed or
+        // replaced the trigger meanwhile called this off: the hook is not that step's to keep.
+        if (!this.#registering.has(key)) {
+          throw new Error(`"${node.id}" was removed or renamed while it was being registered, so the hook made for it starts nothing. Delete that hook under Connections, and register the trigger as it now is.`);
+        }
+        await this.ctx.storage.put(HOOKS_KEY, { ...(await this.#hooks()), [node.id]: { key, schedule } satisfies StoredHook });
+        await this.#announceSurroundings(await this.#loadWorkflow());
+      });
+      return { scheduleId: schedule.scheduleId, current: true, registeredAt: schedule.registeredAt };
+    } finally {
+      this.#registering.delete(key);
     }
+  }
 
-    const registration: StoredSchedule = { scheduleId: String(scheduleId), signature: scheduleSignature(node), key, registeredAt: Date.now() };
-    await this.mutations.run(async () => {
-      const stored = (await this.ctx.storage.get<Record<string, StoredSchedule>>(SCHEDULES_KEY)) ?? {};
-      await this.ctx.storage.put(SCHEDULES_KEY, { ...stored, [node.id]: registration });
+  /**
+   * What to restore a manual or event trigger's persistent stub from, to hand a connection's hook
+   * (see the README, Triggers): `env.MY_WORKFLOW.rpc[restore](await rpc.triggerParams(nodeId))`.
+   * The stub starts runs from that trigger for as long as the step stays: removing or renaming
+   * the step ends it. A schedule trigger is registered with `registerSchedule` instead.
+   */
+  triggerParams(nodeId: string): Promise<TriggerParams> {
+    return this.mutations.run(async () => {
+      const node = (await this.#loadWorkflow()).nodes.find((each) => each.id === nodeId);
+      if (!node || !isTrigger(node.kind)) throw new Error(`There is no trigger named ${JSON.stringify(nodeId)}.`);
+      if (node.kind === "schedule") throw new Error("A schedule trigger is registered with registerSchedule(nodeId), which makes its hook.");
+      const hooks = await this.#hooks();
+      const key = Object.hasOwn(hooks, node.id) ? hooks[node.id].key : newId("k");
+      if (!Object.hasOwn(hooks, node.id)) await this.ctx.storage.put(HOOKS_KEY, { ...hooks, [node.id]: { key } satisfies StoredHook });
+      return { type: "trigger", node: node.id, key };
     });
-    await this.#announceSurroundings(await this.#loadWorkflow());
-    return { scheduleId: registration.scheduleId, current: true, registeredAt: registration.registeredAt };
   }
 
   // A trigger's event arrived: start a run from it, and wait for the run so that the call that
-  // delivered the event keeps this object running. A run that fails is in the history; the
-  // delivery itself succeeded, so nothing is thrown for the sender to retry.
+  // delivered the event keeps this object running. A run that fails is in the history, and the
+  // delivery itself succeeded. A run that could not be started at all (as many are open as may
+  // be) rejects the delivery instead, with nothing marked, for the sender to deliver again.
   async #fire(nodeId: string, key: unknown, payload: unknown, firing?: string): Promise<void> {
     const workflow = await this.#loadWorkflow();
     const node = workflow.nodes.find((each) => each.id === nodeId);
     if (!node || !isTrigger(node.kind)) return;
-    if (node.kind === "schedule") {
-      // Only the current registration starts runs: one made before the trigger's settings
-      // changed keeps firing at the old times until its hook is deleted.
-      const stored = (await this.ctx.storage.get<Record<string, StoredSchedule>>(SCHEDULES_KEY)) ?? {};
-      if (stored[node.id]?.key !== key) return;
-    }
-    if (firing !== undefined) {
-      // A delivery retried by the scheduler names the same firing: run it once.
-      const fresh = await this.mutations.run(async () => {
-        const seen = (await this.ctx.storage.get<string[]>(FIRINGS_KEY)) ?? [];
-        if (seen.includes(firing)) return false;
-        await this.ctx.storage.put(FIRINGS_KEY, [firing, ...seen].slice(0, MAX_FIRINGS));
-        return true;
-      });
-      if (!fresh) return;
-    }
-    try {
-      await this.#launch(workflow, node, payload);
-    } catch (error) {
-      console.error("Workflow: a trigger could not start a run", error);
-    }
+    // Only a stub made for this trigger as it now stands starts runs: not one made for a step
+    // since removed that had its name, nor a schedule's registration before its latest. (A
+    // registration made before the trigger's settings changed is still its latest, and keeps
+    // firing at the old times until its hook is deleted.)
+    const hooks = await this.#hooks();
+    if (typeof key !== "string" || !Object.hasOwn(hooks, node.id) || hooks[node.id].key !== key) return;
+    // A delivery retried by the scheduler names the same firing: run it once.
+    if (firing !== undefined && this.#firings.includes(firing)) return;
+    await this.#launch(workflow, node, payload, firing);
   }
 
   // An agent step's agent reported its outcome.

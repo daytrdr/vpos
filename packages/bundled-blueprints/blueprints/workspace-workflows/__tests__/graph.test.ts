@@ -125,6 +125,14 @@ const json = (value: unknown) => cleanConfig("ai", { json: value }).json;
 const schedule = (config: Record<string, unknown>) => cleanConfig("schedule", config);
 const days = (value: unknown) => cleanConfig("schedule", { days: value }).days;
 
+describe("checkNodeId: inherited names", () => {
+  // A run keeps its steps by name in a plain object, where "constructor" is always there to read.
+  it("refuses a name every object inherits", () => {
+    expect(checkNodeId("constructor")).toMatch(/reserved name/);
+    expect(() => build({ op: "addNode", node: { kind: "set", id: "constructor" } })).toThrow(/reserved name/);
+  });
+});
+
 describe("cleanConfig", () => {
   it("fills every declared setting with its default", () => {
     expect(cleanConfig("ai")).toEqual({ binding: "", prompt: "", system: "", json: false });
@@ -344,6 +352,17 @@ describe("applyOps: nodes", () => {
 
 const base = () => graphOf([{ kind: "manual" }, { kind: "condition", id: "check" }, { kind: "set", id: "a" }, { kind: "set", id: "b" }]);
 
+describe("applyOps: renaming in JSON settings", () => {
+  it("renames what a JSON setting reads, through its escaped quotes", () => {
+    const graph = graphOf(
+      [{ kind: "manual" }, { kind: "set", id: "fetch" }, { kind: "call", id: "post", config: { args: '["{{ get(fetch, \\"title\\") }}"]' } }],
+      [["start", "fetch"], ["fetch", "post"]],
+    );
+    const next = applyOps(graph, [{ op: "updateNode", id: "fetch", patch: { id: "source" } }]).graph;
+    expect(next.nodes.find((node) => node.id === "post")!.config.args).toBe('["{{ get(source, \\"title\\") }}"]');
+  });
+});
+
 describe("applyOps: edges", () => {
   it("connects from a node's first output unless told which", () => {
     const graph = applyOps(base(), [
@@ -401,6 +420,33 @@ describe("applyOps: replace", () => {
 
   it("refuses a replacement with an edge it cannot hold", () => {
     expect(() => applyOps(empty(), [{ op: "replace", nodes: [{ kind: "set", id: "a" }], edges: [{ from: "a", to: "b" }] }])).toThrow(/no step named "b"/);
+  });
+});
+
+// What an edit took away decides which triggers' hooks end: a node the result holds under a taken
+// id is another node.
+/** The ids `ops` take from the nodes of start → a, b. */
+function takenBy(...ops: GraphOp[]): string[] {
+  const graph = graphOf([{ kind: "manual" }, { kind: "set", id: "a" }, { kind: "set", id: "b" }], [["start", "a"]]);
+  return applyOps(graph, ops).removed.toSorted();
+}
+
+describe("applyOps: the ids an edit took", () => {
+
+  it("reports a removed node, and a renamed node's earlier name", () => {
+    expect(takenBy({ op: "removeNodes", ids: ["a", "nope"] })).toEqual(["a"]);
+    expect(takenBy({ op: "updateNode", id: "a", patch: { id: "c" } })).toEqual(["a"]);
+    expect(takenBy({ op: "updateNode", id: "a", patch: { title: "A", x: 5 } }, { op: "addEdge", from: "a", to: "b" })).toEqual([]);
+  });
+
+  it("reports an id taken and given to another node in the same batch", () => {
+    expect(takenBy({ op: "removeNodes", ids: ["a"] }, { op: "addNode", node: { kind: "set", id: "a" } })).toEqual(["a"]);
+    expect(takenBy({ op: "updateNode", id: "a", patch: { id: "c" } }, { op: "updateNode", id: "b", patch: { id: "a" } })).toEqual(["a", "b"]);
+  });
+
+  it("reports every node of a replaced graph, and none the batch itself added", () => {
+    expect(takenBy({ op: "replace", nodes: [{ kind: "manual" }, { kind: "set", id: "a" }], edges: [] })).toEqual(["a", "b", "start"]);
+    expect(takenBy({ op: "addNode", node: { kind: "set", id: "c" } }, { op: "removeNodes", ids: ["c"] })).toEqual([]);
   });
 });
 

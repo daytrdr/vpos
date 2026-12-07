@@ -5,7 +5,7 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { WorkflowEdge, WorkflowNode } from "./protocol.ts";
-import { type App, describeStep, summarize, viewedRun } from "./app.ts";
+import { type App, describeStep, shownGraph, summarize, viewedRun } from "./app.ts";
 import { isTrigger, kindSpec } from "./graph.ts";
 import {
   GRID,
@@ -133,7 +133,9 @@ export function createCanvas(app: App): Canvas {
     const at = dragged.get(node.id);
     return at ? { ...node, ...at } : node;
   };
-  const nodeById = (id: string) => app.state.workflow.nodes.find((node) => node.id === id);
+  const nodeById = (id: string) => shownGraph(app.state).nodes.find((node) => node.id === id);
+  // A viewed run is drawn as it ran, not as the workflow is now: nothing on it can be edited.
+  const viewing = () => app.state.viewingRun !== null;
 
   /* ── Drawing ──────────────────────────────────────────────────────────── */
 
@@ -171,7 +173,7 @@ export function createCanvas(app: App): Canvas {
     const { state } = app;
     const run = viewedRun(state);
     const seen = new Set<string>();
-    for (const node of state.workflow.nodes) {
+    for (const node of shownGraph(state).nodes) {
       seen.add(node.id);
       let view = nodeViews.get(node.id);
       if (!view || view.kind !== node.kind) {
@@ -215,7 +217,7 @@ export function createCanvas(app: App): Canvas {
     const run = viewedRun(state);
     const seen = new Set<string>();
     let selectedMiddle: Point | null = null;
-    for (const edge of state.workflow.edges) {
+    for (const edge of shownGraph(state).edges) {
       const points = ends(edge);
       if (!points) continue;
       seen.add(edge.id);
@@ -247,7 +249,7 @@ export function createCanvas(app: App): Canvas {
       view.group.remove();
       edgeViews.delete(id);
     }
-    removeEdge.hidden = selectedMiddle === null;
+    removeEdge.hidden = selectedMiddle === null || run !== undefined;
     if (selectedMiddle) {
       removeEdge.style.left = `${selectedMiddle.x}px`;
       removeEdge.style.top = `${selectedMiddle.y}px`;
@@ -344,7 +346,7 @@ export function createCanvas(app: App): Canvas {
       const id = card.getAttribute("data-id")!;
       const node = nodeById(id);
       if (!node) return;
-      if (port) {
+      if (port && !viewing()) {
         gesture = { type: "connect", from: id, port: port.getAttribute("data-port")!, start: at, moved: false, target: null };
         // The press must not move focus into the port, which is not a tab stop.
         event.preventDefault();
@@ -379,6 +381,8 @@ export function createCanvas(app: App): Canvas {
     if (gesture.type === "pan") {
       app.setView({ ...app.state.view, x: gesture.origin.x + dx, y: gesture.origin.y + dy });
     } else if (gesture.type === "drag") {
+      // Moving a step of a viewed run would move the workflow's step that has its name now.
+      if (viewing()) return;
       const { scale } = app.state.view;
       dragged.set(gesture.id, { x: snap(gesture.origin.x + dx / scale), y: snap(gesture.origin.y + dy / scale) });
       nodeViews.get(gesture.id)?.root.classList.add("dragging");
@@ -468,7 +472,7 @@ export function createCanvas(app: App): Canvas {
       if (gesture) endGesture();
       else app.select(null);
     } else if (event.key === "Delete" || event.key === "Backspace") {
-      if (!selection) return;
+      if (!selection || viewing()) return;
       app.removeSelection();
     } else if ((event.key === "Enter" || event.key === " ") && selection?.type === "node") {
       app.openPanel("step");
@@ -476,7 +480,7 @@ export function createCanvas(app: App): Canvas {
       const step = event.shiftKey ? GRID * 5 : GRID;
       const dx = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
       const dy = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
-      const node = selection?.type === "node" ? nodeById(selection.id) : undefined;
+      const node = selection?.type === "node" && !viewing() ? nodeById(selection.id) : undefined;
       if (node) void app.edit([{ op: "moveNodes", positions: { [node.id]: { x: node.x + dx * step, y: node.y + dy * step } } }]);
       else app.setView({ ...view, x: view.x - dx * step * 4, y: view.y - dy * step * 4 });
     } else return;
@@ -486,7 +490,7 @@ export function createCanvas(app: App): Canvas {
   /* ── The view ─────────────────────────────────────────────────────────── */
 
   function fit(readable = false): void {
-    const bounds = graphBounds(app.state.workflow.nodes);
+    const bounds = graphBounds(shownGraph(app.state).nodes);
     const port = viewport();
     const whole = fitView(bounds, port);
     if (!bounds || !readable || whole.scale >= READABLE_ZOOM) return app.setView(whole);

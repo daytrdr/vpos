@@ -5,6 +5,7 @@ import {
   errorMessage,
   halt,
   MAX_OUTPUT_CHARS,
+  MAX_RUN_OUTPUT_CHARS,
   prepareRetry,
   preview,
   PREVIEW_CHARS,
@@ -12,6 +13,7 @@ import {
   scopeFor,
   startRun,
   toJson,
+  TooLarge,
   type EngineHost,
   type RunState,
   type StepOutcome,
@@ -44,9 +46,12 @@ class FakeHost implements EngineHost {
   time = 2_000;
   executed: string[] = [];
   scopes: Record<string, Scope> = {};
+  /** Every step output kept so far. */
   outputs: Record<string, JsonValue> = {};
-  /** Each saved run, with the step outputs saved by then. */
-  saves: { run: Run; outputsSaved: string[] }[] = [];
+  /** Each save: the run as it was kept, and the steps whose outputs that save kept with it. */
+  saves: { run: Run; wrote: string[] }[] = [];
+  /** Called as a save is kept, for a test to act between two saves. */
+  onSave: (run: Run) => void = () => {};
 
   constructor(script: Record<string, Script> = {}) {
     this.script = script;
@@ -55,16 +60,15 @@ class FakeHost implements EngineHost {
   async execute(node: WorkflowNode, scope: Scope, run: Run): Promise<StepOutcome> {
     this.executed.push(node.id);
     this.scopes[node.id] = scope;
-    const step = this.script[node.id];
-    return step ? step(node, scope, run) : { output: `${node.id} done` };
+    return Object.hasOwn(this.script, node.id) ? this.script[node.id](node, scope, run) : { output: `${node.id} done` };
   }
 
   async save(state: RunState): Promise<void> {
-    this.saves.push({ run: structuredClone(state.run), outputsSaved: Object.keys(this.outputs) });
-  }
-
-  async saveOutput(_state: RunState, nodeId: string, output: JsonValue): Promise<void> {
-    this.outputs[nodeId] = output;
+    const wrote = [...state.unsaved];
+    for (const nodeId of wrote) this.outputs[nodeId] = structuredClone(state.outputs[nodeId]);
+    state.unsaved.clear();
+    this.saves.push({ run: structuredClone(state.run), wrote });
+    this.onSave(state.run);
   }
 
   cancelled(): boolean {
@@ -153,6 +157,29 @@ describe("toJson", () => {
     expect(toJson({ a: shared, b: [shared] })).toEqual({ a: { x: 1 }, b: [{ x: 1 }] });
   });
 
+  it("keeps a key every object inherits as the value's own", () => {
+    const parsed = JSON.parse('{"__proto__": {"x": 1}, "constructor": 2}');
+    const copy = toJson(parsed) as Record<string, JsonValue>;
+    expect(Object.keys(copy)).toEqual(["__proto__", "constructor"]);
+    expect(Object.getPrototypeOf(copy)).toBe(Object.prototype);
+    expect(toJson(new Map([["__proto__", 1]]))).toEqual(JSON.parse('{"__proto__": 1}'));
+  });
+
+  it("refuses a value longer than its limit without copying all of it", () => {
+    expect(toJson("x".repeat(98), 100)).toHaveLength(98);
+    expect(() => toJson("x".repeat(99), 100)).toThrow(TooLarge);
+    // The same long list a thousand times over is seen to be too long within the first.
+    let read = 0;
+    const counted = new Proxy(Array.from({ length: 1_000 }, () => "x".repeat(1_000)), {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) read++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    expect(() => toJson(Array.from({ length: 1_000 }, () => counted), MAX_OUTPUT_CHARS)).toThrow(TooLarge);
+    expect(read).toBeLessThan(1_000);
+  });
+
   it("stops 32 levels down", () => {
     // A plain value that deep is kept; a container is not opened.
     expect(dig(toJson(nest(32, "leaf")), 32)).toBe("leaf");
@@ -195,9 +222,12 @@ describe("startRun and scopeFor", () => {
       status: "running",
       startedAt: 1_000,
       revision: 7,
-      steps: { start: { status: "succeeded", startedAt: 1_000, finishedAt: 1_000, output: preview({ when: "1970-01-01T00:00:00.000Z" }) } },
+      steps: { start: { status: "succeeded", startedAt: 1_000, finishedAt: 1_000, output: preview({ when: "1970-01-01T00:00:00.000Z" }), size: 35 } },
     });
     expect(state.outputs).toEqual({ start: { when: "1970-01-01T00:00:00.000Z" } });
+    // Nothing is kept yet: the trigger's output goes with the run's first save.
+    expect([...state.unsaved]).toEqual(["start"]);
+    expect(() => startRun(linear(), "start", "x".repeat(MAX_OUTPUT_CHARS), 7, "run2", 1_000)).toThrow(/input is too large/);
   });
 
   it("gives every step a name in scope, null until it has an output", () => {
@@ -245,21 +275,28 @@ describe("advance", () => {
       finishedAt: 2_000,
       input: preview({ from: "a" }),
       output: preview({ got: "a done", input: { n: 1 } }),
+      size: JSON.stringify({ got: "a done", input: { n: 1 } }).length,
     });
-    expect(state.outputs).toEqual({ start: { n: 1 }, ...host.outputs });
+    expect(state.outputs).toEqual(host.outputs);
+    expect(Object.keys(host.outputs)).toEqual(["start", "a", "b", "c"]);
     expect(host.last).toEqual(state.run);
   });
 
-  // A reader that sees a step finished must be able to load its output.
-  it("saves each output before the save that reports its step finished", async () => {
+  // A restart between two writes must find a step's output exactly when it finds the step
+  // finished: with an output kept first, a step that ran would be run again; with the state kept
+  // first, a later step would read nothing.
+  it("keeps each step's output in the save that first reports the step finished", async () => {
     const state = begin(linear());
     const host = new FakeHost();
     await advance(state, host);
-    for (const { run, outputsSaved } of host.saves) {
-      for (const [id, step] of Object.entries(run.steps)) {
-        if (id !== "start" && step.status === "succeeded") expect(outputsSaved, id).toContain(id);
-      }
+    const reported = new Set<string>();
+    for (const { run, wrote } of host.saves) {
+      const finished = Object.keys(run.steps).filter((id) => run.steps[id].status === "succeeded" && !reported.has(id));
+      expect(wrote).toEqual(finished);
+      for (const id of finished) reported.add(id);
     }
+    expect([...reported]).toEqual(["start", "a", "b", "c"]);
+    expect(state.unsaved.size).toBe(0);
     // And each step is saved as running before it runs.
     for (const id of ["a", "b", "c"]) {
       expect(host.saves.some(({ run }) => run.steps[id]?.status === "running"), id).toBe(true);
@@ -325,7 +362,7 @@ describe("advance", () => {
       expect(state.run).toMatchObject({ status: "failed", error: "Step A: boom", finishedAt: 2_000 });
       expect(state.run.steps.a).toMatchObject({ status: "failed", error: "boom", finishedAt: 2_000 });
       expect(state.run.steps).not.toHaveProperty("b");
-      expect(host.outputs).toEqual({});
+      expect(host.outputs).toEqual({ start: { n: 1 } });
       expect(host.last).toEqual(state.run);
     });
 
@@ -341,7 +378,7 @@ describe("advance", () => {
       const host = new FakeHost({ a: fails("boom") });
       await advance(state, host);
       expect(host.executed).toEqual(["a", "b", "c"]);
-      expect(state.run.steps.a).toEqual({ status: "failed", startedAt: 2_000, finishedAt: 2_000, error: "boom", continued: true, output: preview({ error: "boom" }) });
+      expect(state.run.steps.a).toEqual({ status: "failed", startedAt: 2_000, finishedAt: 2_000, error: "boom", continued: true, output: preview({ error: "boom" }), size: 16 });
       expect(state.run.steps.a).not.toHaveProperty("port");
       expect(host.outputs.a).toEqual({ error: "boom" });
       expect(host.scopes.b.a).toEqual({ error: "boom" });
@@ -358,6 +395,34 @@ describe("advance", () => {
       expect(state.run.error).toMatch(/^Step B: Its output is too large/);
       expect(host.outputs).not.toHaveProperty("b");
       expect(state.outputs).not.toHaveProperty("b");
+    });
+
+    it("fails a step that would take the run past what all its steps may keep", async () => {
+      const state = begin(linear());
+      // As if the steps before had handed on all but 100 characters of it.
+      state.run.steps.start.size = MAX_RUN_OUTPUT_CHARS - 100;
+      const host = new FakeHost({ a: () => ({ output: "x".repeat(98) }), b: () => ({ output: "y" }) });
+      await advance(state, host);
+      expect(state.run.steps.a).toMatchObject({ status: "succeeded", size: 100 });
+      expect(state.run.steps.b).toMatchObject({ status: "failed", error: expect.stringMatching(/more than a run may keep/) });
+      expect(state.run.status).toBe("failed");
+    });
+
+    // "constructor" is what every object inherits: read without care, the run would take the
+    // step for one that had run already and finish without running it.
+    it("runs a step whose name every object inherits", async () => {
+      const graph = linear();
+      for (const node of graph.nodes) if (node.id === "a") node.id = "constructor";
+      for (const edge of graph.edges) {
+        if (edge.from === "a") edge.from = "constructor";
+        if (edge.to === "a") edge.to = "constructor";
+      }
+      const state = begin(graph);
+      const host = new FakeHost();
+      await advance(state, host);
+      expect(host.executed).toEqual(["constructor", "b", "c"]);
+      expect(host.scopes.b.constructor).toBe("constructor done");
+      expect(state.run.status).toBe("succeeded");
     });
   });
 
@@ -388,13 +453,13 @@ describe("advance", () => {
     it("stops between steps", async () => {
       const state = begin(linear());
       const host = new FakeHost();
-      host.saveOutput = async (_state, nodeId, output) => {
-        host.outputs[nodeId] = output;
-        if (nodeId === "a") host.stopped = true;
+      // Asked to stop as b starts: b finishes, and c never starts.
+      host.onSave = (run) => {
+        if (run.steps.b?.status === "running") host.stopped = true;
       };
       await advance(state, host);
-      expect(host.executed).toEqual(["a"]);
-      expect(statuses(state)).toEqual({ start: "succeeded", a: "succeeded" });
+      expect(host.executed).toEqual(["a", "b"]);
+      expect(statuses(state)).toEqual({ start: "succeeded", a: "succeeded", b: "succeeded" });
       expect(state.run.status).toBe("cancelled");
     });
 
@@ -413,7 +478,7 @@ describe("advance", () => {
       expect(host.executed).toEqual(["a"]);
       expect(state.run.steps.a).toMatchObject({ status: "succeeded", startedAt: 2_000, finishedAt: 3_000 });
       expect(state.run).toMatchObject({ status: "cancelled", finishedAt: 3_000 });
-      expect(host.outputs).toEqual({ a: "a done" });
+      expect(host.outputs).toEqual({ start: { n: 1 }, a: "a done" });
       expect(state.run.steps).not.toHaveProperty("b");
 
       prepareRetry(state);
@@ -460,9 +525,14 @@ describe("resume", () => {
     const { state, host } = await waiting(approval());
     host.time = 5_000;
     await resume(state, host, "ok", { output: { approved: true }, port: "approved" });
-    expect(state.run.steps.ok).toEqual({ status: "succeeded", startedAt: 2_000, finishedAt: 5_000, output: preview({ approved: true }), port: "approved" });
+    expect(state.run.steps.ok).toEqual({ status: "succeeded", startedAt: 2_000, finishedAt: 5_000, output: preview({ approved: true }), size: 17, port: "approved" });
     expect(statuses(state)).toMatchObject({ yes: "succeeded", no: "skipped" });
     expect(host.outputs.ok).toEqual({ approved: true });
+    // The answer is kept with the state that says the step was answered: a restart never finds
+    // the output of an approval it still shows as waiting.
+    const answered = host.saves.find(({ wrote }) => wrote.includes("ok"))!;
+    expect(answered.run.steps.ok).toMatchObject({ status: "succeeded", port: "approved" });
+    expect(host.saves.filter(({ run }) => run.steps.ok?.status === "waiting").every(({ wrote }) => !wrote.includes("ok"))).toBe(true);
     expect(state.run).toMatchObject({ status: "succeeded", finishedAt: 5_000 });
     expect(host.last).toEqual(state.run);
   });
