@@ -2193,15 +2193,16 @@ export type AdminAuditStats = {
  * The kinds of activity AdminApi.getActivityReport() counts, each one thing a person did:
  *   - "accountCreated":     created an account.
  *   - "signIn":             signed in with a password or a sign-in provider.
- *   - "session":            started a session without signing in: connected with a stored session,
- *                           or through Cloudflare Access, which signs a person in on every
- *                           connection. Counted per connection, so it measures visits, not people.
+ *   - "session":            authenticated without signing in: with a stored session, or through
+ *                           Cloudflare Access, which signs a person in on every connection. Counted
+ *                           per authentication, which a client normally makes once per connection,
+ *                           so it measures visits, not people.
  *   - "workspaceCreated":   created a workspace: blank, from a blueprint (a format in the New menu
  *                           among them) or by sending one an external message.
  *   - "workspaceOpened":    opened a workspace, their own or one shared with them.
  *   - "workspaceDeleted":   deleted a workspace.
  *   - "chatStarted":        started a chat.
- *   - "messageSent":        sent a chat message.
+ *   - "messageSent":        sent a chat message, the one a chat starts with included.
  *   - "changesMerged":      accepted a chat's changes.
  *   - "gadgetUiOpened":     opened a gadget's UI.
  *   - "gadgetCreated":      added a gadget to a workspace: created one, instantiated a blueprint, or
@@ -2233,9 +2234,7 @@ export type AdminActivityQuery = {
   /** The window: the last `days` UTC days, today included. A whole number from 1 to
    * MAX_ADMIN_AUDIT_STATS_DAYS, 7 when absent, as AdminAuditStatsQuery takes it. */
   days?: number;
-  /** The previous report's `nextCursor`, for the next page of `people`; absent for the first. */
-  cursor?: string;
-  /** How many people one page lists: a whole number from 1 to ADMIN_LIST_MAX_LIMIT,
+  /** How many people the report lists at most: a whole number from 1 to ADMIN_LIST_MAX_LIMIT,
    * ADMIN_LIST_DEFAULT_LIMIT when absent. */
   limit?: number;
 };
@@ -2255,8 +2254,9 @@ export type AdminActivityPerson = {
   total: number;
   /** Their activity in the window, by kind. */
   counts: AdminActivityCounts;
-  /** The last time in the window they did anything counted. */
-  lastActive: Date;
+  /** The last UTC day of the window on which they did anything counted, as YYYY-MM-DD: the day
+   * only, as the counts are kept by day. */
+  lastActiveDay: string;
 };
 
 /**
@@ -2276,18 +2276,17 @@ export type AdminActivityReport = {
    * the date as YYYY-MM-DD, `activeUsers` the people who did anything counted that day. */
   byDay: { day: string; activeUsers: number; counts: AdminActivityCounts }[];
   /** The window's gadgetCreated activity by the output format the gadget produces
-   * (BlueprintOutput.id, at most 40 characters; null for a gadget that declares none, a plain
-   * app), most first (ties by format), at most MAX_ADMIN_ACTIVITY_OUTPUTS formats: the rest of
-   * totals.gadgetCreated is spread over formats not listed. */
+   * (BlueprintOutput.id, at most 40 characters), most first (ties by format), at most
+   * MAX_ADMIN_ACTIVITY_OUTPUTS formats: the rest of totals.gadgetCreated is spread over formats
+   * not listed. `output` is null for a gadget that declares no format (a plain app), and for one
+   * whose format's id has the shape of a blueprint's id, as a format its blueprint does not
+   * declare has (its id is made from the blueprint's): a blueprint's id is a link to its code, so
+   * such an id is never counted. */
   gadgetsByOutput: { output: string | null; count: number }[];
-  /** One page of the people active in the window, most active first (ties by `account`): at most
-   * the query's `limit`, and fewer when their ids and names are long, as AdminApi.listUsers()'s
-   * pages are. */
+  /** The most active people in the window, most active first (ties by `account`): at most the
+   * query's `limit`, and fewer when their ids and names are long, as AdminApi.listUsers()'s pages
+   * are. `activeUsers` says how many there are in all. */
   people: AdminActivityPerson[];
-  /** Pass as `cursor`, with the same `days`, for the next page of `people`; absent once there is
-   * none. The ranking is read afresh for each page, so activity between pages can move a person
-   * across a page boundary. */
-  nextCursor?: string;
 };
 
 /**
@@ -2742,15 +2741,15 @@ export interface AdminApi {
   /**
    * What people did on the deployment over the last `days` UTC days, today included (7 by
    * default): how many were active, each kind of activity in total and per day, the gadgets
-   * created by output format, and one page of the people active, most active first (see
+   * created by output format, and the most active people, at most `limit` of them (see
    * AdminActivityReport). Counting began when the deployment started keeping the report; nothing
    * earlier is counted.
    *
    * An unrecorded read, like listUsers() and listWorkspaces(), and answered whatever the access
-   * level (AdminSettingsView.adminWorkspaceAccess): it returns counts, and the ids and names the
-   * directory already lists, and no title, message or other content of anyone's. Throws unless
-   * `days` is a whole number from 1 to MAX_ADMIN_AUDIT_STATS_DAYS and `limit` one from 1 to
-   * ADMIN_LIST_MAX_LIMIT, and for a malformed `cursor`.
+   * level (AdminSettingsView.adminWorkspaceAccess): it returns counts by UTC day, and the ids and
+   * names the directory already lists, and no time of day, title, message or other content of
+   * anyone's. Throws unless `days` is a whole number from 1 to MAX_ADMIN_AUDIT_STATS_DAYS and
+   * `limit` one from 1 to ADMIN_LIST_MAX_LIMIT.
    */
   getActivityReport(options?: AdminActivityQuery): Promise<AdminActivityReport>;
 

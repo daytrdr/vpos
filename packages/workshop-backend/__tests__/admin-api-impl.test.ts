@@ -491,7 +491,7 @@ describe("AdminApiImpl directory listings", () => {
 });
 
 describe("AdminApiImpl.getActivityReport", () => {
-  it("forwards only the query's fields, 7 days and the default page size when absent", async () => {
+  it("forwards only the query's fields, 7 days and the default limit when absent", async () => {
     const report = { days: 7 };
     const { mint, calls, callsTo } = deployment(
         { handlers: { directory: { activityReport: () => report } } });
@@ -500,9 +500,10 @@ describe("AdminApiImpl.getActivityReport", () => {
     await api.getActivityReport(
         { days: 90, cursor: "next", limit: 200, smuggled: true } as
             Parameters<AdminApiImpl["getActivityReport"]>[0]);
+    // A cursor is not part of the query (the report has no next page), so it is not forwarded.
     expect(callsTo("directory", "activityReport").map(call => call.args)).toStrictEqual([
-      [{ days: 7, cursor: undefined, limit: 50 }],
-      [{ days: 90, cursor: "next", limit: 200 }],
+      [{ days: 7, limit: 50 }],
+      [{ days: 90, limit: 200 }],
     ]);
     // An unrecorded read: nothing but the directory is reached, and no audit record is made.
     expect(calls.map(call => call.target)).toEqual(

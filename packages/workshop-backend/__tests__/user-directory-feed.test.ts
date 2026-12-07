@@ -83,17 +83,9 @@ describe("the user DO's directory feed", () => {
     // which account that id is.
     const token = await user.loginOrCreateViaGatekeeper(email, true);
     await user.authenticate(token!);
-    const person = async () => {
-      // Others in this file count into the same directory, so read every page.
-      let cursor: string | undefined;
-      do {
-        const report = await deploymentDirectory().activityReport({ days: 1, cursor, limit: 200 });
-        const found = report.people.find(entry => entry.account === user.id.toString());
-        if (found) return found;
-        cursor = report.nextCursor;
-      } while (cursor !== undefined);
-      return undefined;
-    };
+    // Others in this file count into the same directory, but fewer than the most it lists.
+    const person = async () => (await deploymentDirectory().activityReport({ days: 1, limit: 200 }))
+        .people.find(entry => entry.account === user.id.toString());
     await expect.poll(person).toMatchObject({
       user: { id: email, name: email.split("@")[0] },
       counts: { accountCreated: 1, signIn: 1 },

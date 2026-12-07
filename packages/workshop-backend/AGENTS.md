@@ -133,6 +133,9 @@ them:
   `toActivityCount()` (its test fails to type-check until you do); a new kind of activity is added
   to `ADMIN_ACTIVITY_KINDS` in the shared API, which is the closed list the directory checks when it
   writes. Never add a separate call site for the report, and never await the count.
+  `recordAnalytics()` drops a `workpiece_created` output id shaped as a blueprint's
+  (`isRandomBlueprintId()`), since a blueprint's id is a link to its code: keep any new source of
+  `output_id` passing through it.
 - `user.ts:#assertResourceEnabled()` is the single core chokepoint where disabled
   gatekeepers/resources are enforced before a capability is minted. Both mints call it:
   `getGatekeeperClassFor()` (gadget/agent code can't reach it directly) and

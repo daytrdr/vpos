@@ -130,8 +130,8 @@ describe("UserDirectoryDurableObject activity counts", () => {
     await runInDurableObject(stub, (_instance, state) => {
       for (let i = 0; i < 1005; i++) {
         state.storage.sql.exec(
-          `INSERT INTO activity (day, account, kind, output, count, last_at)
-           VALUES (?, ?, 'signIn', ?, 1, ?)`, stale - (i % 3), ada, `o${i}`, stale * DAY_MS);
+          `INSERT INTO activity (day, account, kind, output, count)
+           VALUES (?, ?, 'signIn', ?, 1)`, stale - (i % 3), ada, `o${i}`);
       }
     });
     const first = await stub.activityReport({ days: MAX_ADMIN_AUDIT_STATS_DAYS, limit: 50 });
@@ -223,15 +223,14 @@ describe("UserDirectoryDurableObject activity report: people", () => {
     expect(people).toEqual([
       {
         account: ada, user: { id: "ada@example.com", name: "Ada Lovelace" }, total: 3,
-        counts: counts({ messageSent: 2, chatStarted: 1 }), lastActive: new Date(dayStart(0) + 3),
+        counts: counts({ messageSent: 2, chatStarted: 1 }), lastActiveDay: dayKey(0),
       },
       {
         account: grace, user: { id: "grace", name: "Grace Hopper" }, total: 1,
-        counts: counts({ signIn: 1 }), lastActive: new Date(dayStart(1) + 4),
+        counts: counts({ signIn: 1 }), lastActiveDay: dayKey(1),
       },
       {
-        account: unknown, total: 1, counts: counts({ accountCreated: 1 }),
-        lastActive: new Date(dayStart(0) + 5),
+        account: unknown, total: 1, counts: counts({ accountCreated: 1 }), lastActiveDay: dayKey(0),
       },
     ]);
   });
@@ -243,33 +242,50 @@ describe("UserDirectoryDurableObject activity report: people", () => {
     expect(await stub.listUsers({ limit: 10 })).toEqual({ users: [] });
   });
 
-  it("pages people most active first, ties by account", async () => {
-    const stub = directory("paging");
+  it("keeps the day of each count and no finer time", async () => {
+    const stub = directory("days-only");
+    const ada = account("a");
+    await stub.countActivity(count(ada, "messageSent", dayStart(2) + 12_345));
+    await stub.countActivity(count(ada, "messageSent", dayStart(0) + 67_890));
+    const columns = await runInDurableObject(stub, (_instance, state) => state.storage.sql
+        .exec<{ name: string }>("SELECT name FROM pragma_table_info('activity')").toArray()
+        .map(row => row.name));
+    expect(columns).toEqual(["day", "account", "kind", "output", "count"]);
+    const [person] = (await stub.activityReport({ days: 7, limit: 50 })).people;
+    expect(person.lastActiveDay).toBe(dayKey(0));
+    expect(Object.keys(person).sort()).toEqual(["account", "counts", "lastActiveDay", "total"]);
+    // Someone last active two days ago is named by that day.
+    await stub.countActivity(count(account("b"), "signIn", dayStart(2) + 1));
+    const earlier = (await stub.activityReport({ days: 7, limit: 50 })).people
+        .find(p => p.account === account("b"));
+    expect(earlier?.lastActiveDay).toBe(dayKey(2));
+  });
+
+  it("lists the most active people up to the limit, ties by account, and no next page",
+      async () => {
+    const stub = directory("ranking");
     const people = ["a", "b", "c", "d", "e"].map(account);
     const totals = [1, 3, 3, 2, 1];
     for (const [i, who] of people.entries()) {
       for (let n = 0; n < totals[i]; n++) await stub.countActivity(count(who, "session"));
     }
-    const first = await stub.activityReport({ days: 1, limit: 2 });
-    expect(first.people.map(person => [person.account, person.total]))
+    const top = await stub.activityReport({ days: 1, limit: 2 });
+    expect(top.people.map(person => [person.account, person.total]))
         .toEqual([[people[1], 3], [people[2], 3]]);
-    expect(first.nextCursor).toBe(`3:${people[2]}`);
-    const second = await stub.activityReport({ days: 1, limit: 2, cursor: first.nextCursor });
-    expect(second.people.map(person => person.account)).toEqual([people[3], people[0]]);
-    const third = await stub.activityReport({ days: 1, limit: 2, cursor: second.nextCursor });
-    expect(third.people.map(person => person.account)).toEqual([people[4]]);
-    expect(third.nextCursor).toBeUndefined();
-    // Every page carries the whole window's figures.
-    expect(third.activeUsers).toBe(5);
-    expect(third.totals.session).toBe(10);
-
-    for (const cursor of ["", "3", `x:${people[0]}`, `3:${people[0]}x`, `03:${people[0]}`,
-        `-1:${people[0]}`, `3:${people[0].toUpperCase()}`]) {
-      await expectRejection(stub.activityReport({ days: 1, limit: 2, cursor }), "cursor");
-    }
+    expect("nextCursor" in top).toBe(false);
+    // The window's figures count everyone, listed or not.
+    expect(top.activeUsers).toBe(5);
+    expect(top.totals.session).toBe(10);
+    const all = await stub.activityReport({ days: 1, limit: 50 });
+    expect(all.people.map(person => person.account))
+        .toEqual([people[1], people[2], people[3], people[0], people[4]]);
+    // A cursor from an earlier version of the report is not a way to page.
+    const withCursor = await stub.activityReport(
+        { days: 1, limit: 2, cursor: `3:${people[2]}` } as { days: number; limit: number });
+    expect(withCursor.people).toEqual(top.people);
   });
 
-  it("clamps names and stops a page once its ids and names would pass a million characters",
+  it("clamps names and stops once the people's ids and names would pass a million characters",
       async () => {
     const stub = directory("bounds");
     const longId = "u".repeat(600_000);
@@ -281,11 +297,9 @@ describe("UserDirectoryDurableObject activity report: people", () => {
     await stub.countActivity(count(first, "signIn"));
     await stub.countActivity(count(second, "signIn"));
 
-    const page = await stub.activityReport({ days: 1, limit: 50 });
-    expect(page.people).toHaveLength(1);
-    expect(page.people[0].user?.name).toBe("n".repeat(MAX_DIRECTORY_TEXT_LENGTH));
-    expect(page.nextCursor).toBe(`2:${first}`);
-    const next = await stub.activityReport({ days: 1, limit: 50, cursor: page.nextCursor });
-    expect(next.people.map(person => person.user?.id)).toEqual([`${longId}2`]);
+    const report = await stub.activityReport({ days: 1, limit: 50 });
+    expect(report.people).toHaveLength(1);
+    expect(report.people[0].user?.name).toBe("n".repeat(MAX_DIRECTORY_TEXT_LENGTH));
+    expect(report.activeUsers).toBe(2);
   });
 });

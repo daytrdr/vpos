@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ActivityEventType } from "@gadgets/observability/metrics";
 import type { AdminActivityKind } from "@gadgets/workshop-shared/api";
+import { defaultOutputFormatId } from "../src/admin-config.js";
 import {
   recordAnalytics, toActivityCount, toActivityMetric, type ProductAnalyticsInput,
 } from "../src/analytics.js";
+import { isRandomBlueprintId, randomBlueprintId } from "../src/blueprint-archive.js";
 
 const USER = "a".repeat(64);
 const OWNER = "b".repeat(64);
@@ -170,5 +172,46 @@ describe("recordAnalytics' activity count", () => {
     const { ctx, getByName } = context(() => Promise.resolve());
     recordAnalytics(ctx, env, CASES.workpiece_proposed[0]);
     expect(getByName).not.toHaveBeenCalled();
+  });
+});
+
+describe("a format named by a blueprint's id", () => {
+  it("is recognised whatever randomBlueprintId() mints, and nothing a format declares is", () => {
+    for (let i = 0; i < 1000; i++) expect(isRandomBlueprintId(randomBlueprintId())).toBe(true);
+    for (const id of ["document", "format.document", "workflow", "a".repeat(31),
+        "a".repeat(33), "A".repeat(32), `${"a".repeat(31)}g`, ""]) {
+      expect(isRandomBlueprintId(id)).toBe(false);
+    }
+  });
+
+  it("is the id a format its blueprint does not declare is given", () => {
+    // A minted id is 32 characters, so defaultOutputFormatId() keeps it whole: its prefix-and-
+    // fingerprint branch, for ids over 40, is never given one (a bundled id is a public name).
+    for (let i = 0; i < 100; i++) {
+      const id = randomBlueprintId();
+      expect(defaultOutputFormatId(id)).toBe(id);
+      expect(isRandomBlueprintId(defaultOutputFormatId(id))).toBe(true);
+    }
+  });
+
+  it("reaches neither Pipelines nor the activity count, and the gadget is counted as no format",
+      () => {
+    const sent: { properties: Record<string, unknown> }[] = [];
+    const analyticsEnv = { PRODUCT_ANALYTICS: { send: vi.fn(async (records: typeof sent) => {
+      sent.push(...records);
+    }) } } as unknown as Cloudflare.Env;
+    const countActivity = vi.fn(() => Promise.resolve());
+    const { ctx } = context(countActivity);
+    const secret = defaultOutputFormatId(randomBlueprintId());
+    recordAnalytics(ctx, analyticsEnv, { ...CASES.workpiece_created[0], output_id: secret });
+    recordAnalytics(ctx, analyticsEnv, { ...CASES.workpiece_created[0], output_id: "workflow" });
+
+    expect(JSON.stringify(sent)).not.toContain(secret);
+    expect(sent.map(record => record.properties.output_id)).toEqual([undefined, "workflow"]);
+    expect(JSON.stringify(countActivity.mock.calls)).not.toContain(secret);
+    expect(countActivity.mock.calls).toEqual([
+      [{ account: USER, kind: "gadgetCreated", at: expect.any(Date) }],
+      [{ account: USER, kind: "gadgetCreated", output: "workflow", at: expect.any(Date) }],
+    ]);
   });
 });

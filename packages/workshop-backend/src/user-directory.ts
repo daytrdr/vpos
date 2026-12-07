@@ -28,8 +28,6 @@ const ACTIVITY_PRUNE_BATCH = 1000;
 const MAX_ACTIVITY_OUTPUT_LENGTH = 40;
 // A Durable Object id, as product analytics names an account by its user DO's.
 const OBJECT_ID = /^[0-9a-f]{64}$/;
-// An activity report's cursor: the last person's total and account.
-const ACTIVITY_CURSOR = /^(0|[1-9][0-9]{0,15}):([0-9a-f]{64})$/;
 
 /** How often a user DO or an Overseer reports activity to the directory at most: an hour, the
  * precision of AdminUserRecord.lastLogin and AdminWorkspaceRecord.lastActive. */
@@ -113,18 +111,17 @@ function epochMs(date: Date | undefined): number | null {
 // Collects rows into one page in the order a query yields them: at most `limit` (the query asks
 // for one more, to learn whether another page follows), and fewer once their text would pass
 // MAX_PAGE_TEXT_LENGTH, though never none while any remain. Rows are read one at a time, so none
-// past the first one left out is ever read. The next page starts after `cursorOf` the last item.
-function collectPage<Row, Item>(
+// past the first one left out is ever read.
+function collectPage<Row, Item extends { id: string }>(
     rows: Iterable<Row>, limit: number, toItem: (row: Row) => Item,
-    textLength: (item: Item) => number, cursorOf: (item: Item) => string)
-    : { items: Item[]; nextCursor?: string } {
+    textLength: (item: Item) => number): { items: Item[]; nextCursor?: string } {
   const items: Item[] = [];
   let text = 0;
   for (const row of rows) {
     const item = toItem(row);
     const length = textLength(item);
     if (items.length >= limit || (items.length > 0 && text + length > MAX_PAGE_TEXT_LENGTH)) {
-      return { items, nextCursor: cursorOf(items[items.length - 1]) };
+      return { items, nextCursor: items[items.length - 1].id };
     }
     items.push(item);
     text += length;
@@ -200,16 +197,15 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
       id TEXT NOT NULL
     ) STRICT`);
     // The activity report's counts (see countActivity()): `day` is the UTC day (epoch ms / DAY_MS),
-    // `output` '' unless a gadget created names its format, `last_at` the latest event in epoch ms.
-    // Its kinds are checked where it is written rather than by a CHECK, which SQLite cannot alter
-    // when a kind is added.
+    // `output` '' unless a gadget created names its format. Kept by day and no finer: the report
+    // gives counts, not when anyone did anything. Its kinds are checked where it is written rather
+    // than by a CHECK, which SQLite cannot alter when a kind is added.
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS activity (
       day INTEGER NOT NULL,
       account TEXT NOT NULL,
       kind TEXT NOT NULL,
       output TEXT NOT NULL,
       count INTEGER NOT NULL,
-      last_at INTEGER NOT NULL,
       PRIMARY KEY (day, account, kind, output)
     ) STRICT`);
   }
@@ -303,29 +299,23 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
     const output = count.kind === "gadgetCreated" && count.output !== undefined
         ? clamp(count.output.trim(), MAX_ACTIVITY_OUTPUT_LENGTH) : "";
     this.ctx.storage.sql.exec(
-      `INSERT INTO activity (day, account, kind, output, count, last_at) VALUES (?, ?, ?, ?, 1, ?)
-       ON CONFLICT (day, account, kind, output) DO UPDATE SET
-         count = activity.count + 1, last_at = max(activity.last_at, excluded.last_at)`,
-      day, count.account, count.kind, output, at);
+      `INSERT INTO activity (day, account, kind, output, count) VALUES (?, ?, ?, ?, 1)
+       ON CONFLICT (day, account, kind, output) DO UPDATE SET count = activity.count + 1`,
+      day, count.account, count.kind, output);
   }
 
   /**
    * The activity report (AdminActivityReport) for the last `days` UTC days of this object's
-   * clock, today included, with one page of the people active in it: at most `limit`, most
-   * active first, after `cursor` (the previous page's `nextCursor`), and fewer once their ids and
-   * names would pass a million characters, as listUsers()'s pages are. Each person is named
+   * clock, today included, with the people most active in it: at most `limit`, most active first,
+   * and fewer once their ids and names would pass a million characters, as listUsers()'s pages
+   * are. There is no next page: the ranking would be read afresh for it, and a person whose
+   * activity rose, or aged out, in between would be skipped or listed twice. Each person is named
    * through the account their Durable Object id reported (see syncUser()), with their display name
-   * clamped. Rejects a malformed `cursor`; `days` and `limit` are validated by the caller (see
-   * adminAuditStatsDays() and adminListLimit()).
+   * clamped. `days` and `limit` are validated by the caller (see adminAuditStatsDays() and
+   * adminListLimit()).
    */
-  activityReport(options: { days: number; cursor?: string; limit: number }): AdminActivityReport {
-    const { days, cursor, limit } = options;
-    let after: { total: number; account: string } | undefined;
-    if (cursor !== undefined) {
-      const match = ACTIVITY_CURSOR.exec(cursor);
-      if (!match) throw new TypeError("Malformed activity report cursor.");
-      after = { total: Number(match[1]), account: match[2] };
-    }
+  activityReport(options: { days: number; limit: number }): AdminActivityReport {
+    const { days, limit } = options;
     const sql = this.ctx.storage.sql;
     const today = Math.floor(Date.now() / DAY_MS);
     const first = today - (days - 1);
@@ -357,27 +347,32 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
        GROUP BY output ORDER BY n DESC, output LIMIT ${MAX_ADMIN_ACTIVITY_OUTPUTS}`, ...range,
     ).toArray().map(row => ({ output: row.output === "" ? null : row.output, count: row.n }));
 
-    const rows = sql.exec<{
-      account: string; total: number; last_at: number; id: string | null; name: string | null;
+    const people: AdminActivityPerson[] = [];
+    let text = 0;
+    for (const row of sql.exec<{
+      account: string; total: number; last_day: number; id: string | null; name: string | null;
     }>(
-      `SELECT ranked.account AS account, ranked.total AS total, ranked.last_at AS last_at,
+      `SELECT ranked.account AS account, ranked.total AS total, ranked.last_day AS last_day,
          user_accounts.id AS id, users.name AS name
-       FROM (SELECT account, SUM(count) AS total, MAX(last_at) AS last_at FROM activity
-             WHERE ${inWindow} GROUP BY account
-             ${after ? "HAVING total < ? OR (total = ? AND account > ?)" : ""}) AS ranked
+       FROM (SELECT account, SUM(count) AS total, MAX(day) AS last_day FROM activity
+             WHERE ${inWindow} GROUP BY account) AS ranked
          LEFT JOIN user_accounts ON user_accounts.account = ranked.account
          LEFT JOIN users ON users.id = user_accounts.id
-       ORDER BY ranked.total DESC, ranked.account LIMIT ?`,
-      ...range, ...after ? [after.total, after.total, after.account] : [], limit + 1);
-    const { items: people, nextCursor } = collectPage(rows, limit, (row): AdminActivityPerson => ({
-      account: row.account,
-      ...row.id !== null && { user: { id: row.id, name: clamp(row.name ?? row.id) } },
-      total: row.total,
-      counts: noActivity(),
-      lastActive: new Date(row.last_at),
-    }), person => person.account.length + (person.user
-        ? person.user.id.length + person.user.name.length : 0),
-    person => `${person.total}:${person.account}`);
+       ORDER BY ranked.total DESC, ranked.account LIMIT ?`, ...range, limit)) {
+      const person: AdminActivityPerson = {
+        account: row.account,
+        ...row.id !== null && { user: { id: row.id, name: clamp(row.name ?? row.id) } },
+        total: row.total,
+        counts: noActivity(),
+        lastActiveDay: utcDayKey(new Date(row.last_day * DAY_MS)),
+      };
+      const length = person.account.length +
+          (person.user ? person.user.id.length + person.user.name.length : 0);
+      // Never none while any remain, as collectPage() bounds a page.
+      if (people.length > 0 && text + length > MAX_PAGE_TEXT_LENGTH) break;
+      people.push(person);
+      text += length;
+    }
     if (people.length > 0) {
       const byAccount = new Map(people.map(person => [person.account, person]));
       for (const row of sql.exec<{ account: string; kind: string; n: number }>(
@@ -388,10 +383,7 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
       }
     }
 
-    const report: AdminActivityReport =
-        { days, activeUsers, totals, byDay, gadgetsByOutput, people };
-    if (nextCursor !== undefined) report.nextCursor = nextCursor;
-    return report;
+    return { days, activeUsers, totals, byDay, gadgetsByOutput, people };
   }
 
   /**
@@ -505,7 +497,7 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
       ...row.created !== null && { created: new Date(row.created) },
       ...row.last_login !== null && { lastLogin: new Date(row.last_login) },
       ...row.blocked === 1 && { blocked: true as const },
-    }), user => user.id.length + user.name.length, user => user.id);
+    }), user => user.id.length + user.name.length);
     return nextCursor === undefined ? { users: items } : { users: items, nextCursor };
   }
 
@@ -552,7 +544,7 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
       ...row.created !== null && { created: new Date(row.created) },
       ...row.last_active !== null && { lastActive: new Date(row.last_active) },
     }), workspace => workspace.id.length + workspace.title.length + workspace.owner.id.length
-        + workspace.owner.name.length, workspace => workspace.id);
+        + workspace.owner.name.length);
     return nextCursor === undefined ? { workspaces: items } : { workspaces: items, nextCursor };
   }
 }

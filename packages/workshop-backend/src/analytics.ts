@@ -1,5 +1,6 @@
 import { recordActivity, type ActivityMetricInput } from "@gadgets/observability/metrics";
 import type { AdminActivityKind } from "@gadgets/workshop-shared/api";
+import { isRandomBlueprintId } from "./blueprint-archive.js";
 import { createWorkshopLogger } from "./observability";
 import type { ActivityCount } from "./user-directory.js";
 
@@ -16,7 +17,8 @@ export type ProductAnalyticsConnectionType = "gatekeeper" | "ai_model" | "agent_
 // - user_authenticated: a user authenticated.
 // - gadget_created/opened/deleted: workspace lifecycle and open events ("gadget" here means the
 //   workspace; `gadget_id` is its id).
-// - gadget_interaction: chat, UI connection, and code merge interactions.
+// - gadget_interaction: chat, UI connection, and code merge interactions. A chat started with a
+//   message records chat_started and then chat_message_sent for that message.
 // - workpiece_created: a gadget workpiece became a permanent member of a workspace, whether
 //   created directly, instantiated from a blueprint, or promoted by merging a chat's changes.
 // - workpiece_proposed: a chat created a gadget workpiece that stays provisional to it until its
@@ -104,7 +106,8 @@ export type ProductAnalyticsGadgetInput =
       workpiece_id: number;
       /** Whether it was created directly, from a blueprint, or by merging a chat's changes. */
       source: "direct" | "blueprint" | "chat";
-      /** The output format the gadget produces (BlueprintOutput.id), if it declares one. */
+      /** The output format the gadget produces (BlueprintOutput.id), if it declares one.
+       * recordAnalytics() drops one shaped like a blueprint's id (isRandomBlueprintId()). */
       output_id?: string;
     }
   | {
@@ -137,6 +140,14 @@ export function recordAnalytics(
     ctx: ExecutionContext | DurableObjectState,
     env: Cloudflare.Env,
     event: ProductAnalyticsInput): void {
+  // A format its blueprint does not declare is grouped under the blueprint's id
+  // (defaultOutputFormatId()), which is a link to the blueprint's code: no sink below receives
+  // it, so such a gadget is counted with no format.
+  if (event.event_name === "workpiece_created" && event.output_id !== undefined &&
+      isRandomBlueprintId(event.output_id)) {
+    let { output_id: _, ...rest } = event;
+    event = rest;
+  }
   sendProductAnalytics(ctx, env, event);
   recordActivity(toActivityMetric(event));
   countActivity(ctx, event);
@@ -192,8 +203,9 @@ function activityKind(event: ProductAnalyticsInput): AdminActivityKind | null {
   switch (event.event_name) {
     case "account_created": return "accountCreated";
     case "user_authenticated":
-      // A stored session, or Cloudflare Access, authenticates every connection: a visit rather
-      // than a sign-in.
+      // Authenticating with a stored session, or through Cloudflare Access (which signs a person in
+      // on every connection), is a visit rather than a sign-in: one per authentication, which a
+      // client normally makes once per connection.
       return event.source === "session_token" || event.source === "cf_access"
           ? "session" : "signIn";
     case "blueprint_imported": return "blueprintImported";

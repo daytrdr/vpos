@@ -80,7 +80,8 @@ import type { CachedRequest } from "./ai-models";
 import { ChatCacheWarmer } from "./chat-cache-warming";
 import { ambientGatekeeperMode } from "./provisioning-policy";
 import {
-  blueprintContentKey, deleteBlueprintContent, readBlueprintRelease, sanitizeBlueprintOutput,
+  blueprintContentKey, deleteBlueprintContent, randomBlueprintId, readBlueprintRelease,
+  sanitizeBlueprintOutput,
 } from "./blueprint-archive";
 import {
   buildReleasePack, buildSnapshotRelease, encodeReleaseCommit, releaseMergeHeader,
@@ -7866,12 +7867,16 @@ class OverseerImpl implements AgentHooks {
       this.generateThreadTitle(chatId, titleMessage, userMeta.quickModel, userMeta.profile);
     }
 
-    this.recordGadgetAnalytics({
-      event_name: "gadget_interaction",
-      user_id: clientUser.id.toString(),
-      chat_id: chatId,
-      interaction_type: "chat_started",
-    });
+    // A chat started here always starts with the person's message (text, a slash command or
+    // attachments: an empty one is refused above), which is sent as much as any later one is.
+    for (let interaction_type of ["chat_started", "chat_message_sent"] as const) {
+      this.recordGadgetAnalytics({
+        event_name: "gadget_interaction",
+        user_id: clientUser.id.toString(),
+        chat_id: chatId,
+        interaction_type,
+      });
+    }
 
     return chatId;
   }
@@ -15139,10 +15144,7 @@ class GadgetClientImpl extends RpcTarget implements GadgetClient {
           "changes before creating a blueprint from it.");
     }
 
-    // Generate 128-bit random ID as hex.
-    let idBytes = new Uint8Array(16);
-    crypto.getRandomValues(idBytes);
-    let id = idBytes.toHex();
+    let id = randomBlueprintId();
 
     // Collect binding metadata (validates all annotations are configured).
     let bindings = this.impl.collectBindingMetadata(this.id);

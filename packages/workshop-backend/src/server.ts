@@ -576,6 +576,15 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     // 2. Create new Overseer DO (same as newWorkspace()).
     let id = this.overseers.newUniqueId().toString();
     await this.#user.newWorkspace(id, kvRecord.metadata.title);
+    // Recorded as soon as the workspace is the user's, as newWorkspace() records it: a setup step
+    // below that fails leaves the workspace, and the gadget it may already hold, in place.
+    recordAnalytics(this.ctx, this.env, {
+      event_name: "gadget_created",
+      user_id: this.#userId.toString(),
+      gadget_id: id,
+      blueprint_id: blueprintId,
+      source: "blueprint",
+    });
     let overseerResult = await this.#openWorkspaceInternal(id);
 
     // 3. Initialize from the blueprint's code. The Overseer reads it for itself, as the version
@@ -667,14 +676,6 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
       using gk = await overseerResult.newAgentSpawnerGatekeeper(config);
       await gadget.bind(bindingName, await gk.getId());
     }
-
-    recordAnalytics(this.ctx, this.env, {
-      event_name: "gadget_created",
-      user_id: this.#userId.toString(),
-      gadget_id: id,
-      blueprint_id: blueprintId,
-      source: "blueprint",
-    });
 
     // @ts-expect-error Cap'n Web RPC stubs and native RPC stubs are compatible but the type
     //     system doesn't know this.

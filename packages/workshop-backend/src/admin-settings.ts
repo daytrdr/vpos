@@ -1706,8 +1706,7 @@ export class AdminApiImpl extends RpcTarget implements AdminApi {
   async getActivityReport(options: AdminActivityQuery = {}): Promise<AdminActivityReport> {
     let days = adminAuditStatsDays(options.days);
     let limit = adminListLimit(options.limit);
-    return await this.directories.getByName("").activityReport(
-        { days, cursor: options.cursor, limit });
+    return await this.directories.getByName("").activityReport({ days, limit });
   }
 
   // The retention the committed config and the environment give now: the log prunes with it, so a
