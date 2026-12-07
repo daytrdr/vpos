@@ -1,12 +1,15 @@
 import { useNavigate } from '@tanstack/react-router'
 import { DropdownMenu } from '@cloudflare/kumo'
+import { ArrowSquareOut } from '@phosphor-icons/react'
 import { useAuthenticatedApi } from '../AuthContext'
+import { useAccountLinks } from '../ServerConfigContext'
 import { useAvatar } from '../useAvatar'
 import { MENU_CONTENT, MENU_ITEM, MENU_ITEM_DANGER, MENU_POSITIONER_STYLE } from './menuStyles'
 
 export default function UserMenu() {
   const { authenticatedApi, logout, currentUser, isAdmin } = useAuthenticatedApi()
   const navigate = useNavigate()
+  const accountLinks = useAccountLinks()
 
   const avatarUrl = useAvatar(authenticatedApi, currentUser?.id)
 
@@ -52,6 +55,18 @@ export default function UserMenu() {
             Admin
           </DropdownMenu.Item>
         )}
+        {accountLinks.map((link) => (
+          <DropdownMenu.LinkItem
+            key={link.vendorId}
+            href={link.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={MENU_ITEM}
+          >
+            {link.label}
+            <ArrowSquareOut aria-hidden className="ml-auto size-3.5 text-kumo-subtle" />
+          </DropdownMenu.LinkItem>
+        ))}
         <DropdownMenu.Separator />
         <DropdownMenu.Item
           variant="danger"
