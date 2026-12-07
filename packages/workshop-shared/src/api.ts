@@ -3274,6 +3274,11 @@ export type AuthVendorInfo = {
   displayName: string;
   logo?: AvatarImage;
   color?: string;
+  /**
+   * The vendor's page where a user manages the account they sign in with, always an `https` URL
+   * (VendorDescription.accountUrl). The user menu links to it; absent when the vendor has none.
+   */
+  accountUrl?: string;
 };
 
 /**

@@ -71,6 +71,13 @@ export type VendorDescription = {
   providesAuth?: boolean;
 
   /**
+   * For a vendor that signs users in (`providesAuth`): the `https` URL of the vendor's own page
+   * where a user manages the account they sign in with, such as its sign-in methods and sessions.
+   * The Workshop links to it from the user menu. Omitted when the vendor has no such page.
+   */
+  accountUrl?: string;
+
+  /**
    * If set, this vendor can mint a connected account with no OAuth flow (see
    * GatekeeperVendor.createAccount) and recommends the Workshop auto-provision one account per user.
    * The account — not the vendor — declares whether it provides an agent singleton and/or a

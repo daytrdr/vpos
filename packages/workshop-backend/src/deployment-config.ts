@@ -13,6 +13,18 @@ import { siteLogoImage } from "./site-logo.js";
 const logger = createWorkshopLogger("workshop.deployment.config");
 
 /**
+ * `raw` as the client may link to it: the URL it parses to, when that is `https` and holds no
+ * credentials. The parsed form is what is handed on, because a browser resolves the same text
+ * against the page it is on, where `https:host/path` is a path on the Workshop's own origin.
+ * `raw` is what a gatekeeper answered, so it is not trusted to be text: a bad link is dropped,
+ * and the vendor still signs users in.
+ */
+function publicHttpsUrl(raw: unknown): string | undefined {
+  const url = typeof raw === "string" ? URL.parse(raw) : null;
+  return url?.protocol === "https:" && !url.username && !url.password ? url.href : undefined;
+}
+
+/**
  * Resolve the auth-capable, allowlisted gatekeeper vendors offered as sign-in methods, querying
  * each gatekeeper's describe() for display info. Skips vendors with no binding, that don't advertise
  * providesAuth, or that error.
@@ -28,7 +40,10 @@ export async function getAuthVendors(env: Cloudflare.Env): Promise<AuthVendorInf
     try {
       const desc = await binding.describe();
       if (!desc.providesAuth) return null;
-      return { vendorId, displayName: desc.displayName, logo: desc.logo, color: desc.color };
+      return {
+        vendorId, displayName: desc.displayName, logo: desc.logo, color: desc.color,
+        accountUrl: publicHttpsUrl(desc.accountUrl),
+      };
     } catch (err) {
       logger.error("failed to describe auth gatekeeper", {
         event: "auth.gatekeeper.describe.failed", vendorId, error: err,

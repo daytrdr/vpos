@@ -131,7 +131,33 @@ describe("clerkConfig", () => {
       authorizeUrl: "https://clerk.example.test/oauth/authorize",
       tokenUrl: "https://clerk.example.test/oauth/token",
       userInfoUrl: "https://clerk.example.test/oauth/userinfo",
+      accountUrl: "https://accounts.example.test/user",
     });
+  });
+
+  it.each([
+    ["a production instance", "https://clerk.ai.example.test", "https://accounts.ai.example.test/user"],
+    ["a development instance", "https://verb-noun-00.clerk.accounts.dev", "https://verb-noun-00.accounts.dev/user"],
+    ["a Frontend API under another name", "https://auth.example.test", undefined],
+    ["a host that only resembles a development instance", "https://a.b.clerk.accounts.dev", undefined],
+    ["a host with no domain after `clerk.`", "https://clerk.test", undefined],
+    ["a Frontend API on a port of its own", "https://clerk.example.test:8443", undefined],
+  ])("names the Account Portal's user page for %s", (_name, frontendApi, accountUrl) => {
+    expect(clerkConfig(env({ ...CONFIGURED, CLERK_FRONTEND_API_URL: frontendApi }))?.accountUrl).toBe(accountUrl);
+  });
+
+  it.each([
+    ["an https URL, which replaces the portal's", " https://example.test/account ", "https://example.test/account"],
+    ["`none`, for no page", "none", undefined],
+    ["a URL that is not https, for no page", "http://example.test/account", undefined],
+    ["an empty value, for no page", " ", undefined],
+    ["a JSON value that is not text, for no page", false, undefined],
+    ["a JSON null, for no page", null, undefined],
+  ])("takes CLERK_ACCOUNT_URL as %s", (_name, override, accountUrl) => {
+    const config = clerkConfig(env({ ...CONFIGURED, CLERK_ACCOUNT_URL: override }));
+    // Whatever the value, the sign-in itself stays configured.
+    expect(config?.tokenUrl).toBe("https://clerk.example.test/oauth/token");
+    expect(config?.accountUrl).toBe(accountUrl);
   });
 
   it("accepts a trailing slash and surrounding space", () => {

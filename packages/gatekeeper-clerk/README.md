@@ -51,8 +51,9 @@ development instance is for trying the sign-in out.
 | `CLIENT_ID` | Secret | The OAuth application's Client ID. |
 | `CLIENT_SECRET` | Secret | The OAuth application's Client Secret. |
 | `CLERK_FRONTEND_API_URL` | Variable | The instance's Frontend API URL: an `https` origin with no path, such as `https://clerk.example.com` for a production instance or `https://verb-noun-00.clerk.accounts.dev` for a development one. |
+| `CLERK_ACCOUNT_URL` | Variable, optional | The page users manage their Clerk account on; see [Managing the account](#managing-the-account). Unset, the instance's Account Portal. |
 
-`BASE_URL` is set by the deployment, as for every gatekeeper. The deploy wizard asks for the other
+`BASE_URL` is set by the deployment, as for every gatekeeper. The deploy wizard asks for the first
 three. Until all three are set, and the URL is an `https` origin, the sign-in link shows a "Clerk
 sign-in is not configured" page.
 
@@ -76,6 +77,28 @@ CLERK_FRONTEND_API_URL=https://verb-noun-00.clerk.accounts.dev
 `pnpm dev-server` maps `CLERK_OAUTH_CLIENT_ID` and `CLERK_OAUTH_CLIENT_SECRET` into the Worker's
 `CLIENT_ID` and `CLIENT_SECRET`, and passes `CLERK_FRONTEND_API_URL` through. Add `http://localhost:8787/gatekeeper/clerk/oauth` to the OAuth
 application's Redirect URIs.
+
+## Managing the account
+
+A signed-in user's menu in the Workshop has a **Manage account** link (**Manage Clerk account**
+where another sign-in provider has an account page too), which opens the user profile page of the
+instance's [Account Portal](https://clerk.com/docs/guides/account-portal/overview) in a new tab. That page is Clerk's own: the user's email addresses, connected accounts (Google, GitHub
+and the like), passkeys, and the devices they are signed in on. Which ways of signing in Clerk
+offers there, and on its sign-in page, is the instance's configuration in the Clerk dashboard; the
+gatekeeper reads only the verified email of whoever Clerk signed in.
+
+By default the link is derived from `CLERK_FRONTEND_API_URL`: `https://accounts.example.com/user`
+for a production instance at `https://clerk.example.com`, and
+`https://verb-noun-00.accounts.dev/user` for a development one. A Frontend API served under any
+other name, or on a port of its own, gets no link.
+
+An instance with its [Account Portal turned off](https://clerk.com/docs/guides/account-portal/disable-account-portal)
+has no page there. Set `CLERK_ACCOUNT_URL` to the `https` URL of the page that replaces it, or to
+`none` to show no link; once set, any value that is not an `https` URL shows no link, and so does
+a URL that holds a user name or password, which the Workshop will not hand to browsers. Set it where
+the deployment keeps this Worker's variables, since a deploy replaces whatever the Cloudflare
+dashboard holds: for a deployment made with the starter, under `gatekeepers.clerk.vars` in
+`deployment.jsonc`, beside `CLERK_FRONTEND_API_URL`.
 
 ## What it keeps
 

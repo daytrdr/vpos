@@ -5,7 +5,9 @@ import {
 
 /**
  * No `vars`: the OAuth application is the `CLIENT_ID` and `CLIENT_SECRET` secrets, and the Clerk
- * instance it belongs to is the `CLERK_FRONTEND_API_URL` variable, each set per deployment.
+ * instance it belongs to is the `CLERK_FRONTEND_API_URL` variable, each set per deployment. A
+ * deployment may also set `CLERK_ACCOUNT_URL`, the page users manage their Clerk account on, which
+ * defaults to the instance's Account Portal.
  */
 export default defineGadgetsWorker({
   name: "gatekeeper-clerk",

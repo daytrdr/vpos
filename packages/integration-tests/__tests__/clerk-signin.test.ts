@@ -54,7 +54,9 @@ async function signInAs(api: RpcStub<PublicApi>, user: ClerkUser) {
 it("offers Clerk on the login page", async () => {
   using api = connect(harness.url);
   expect((await api.getServerConfig()).authVendors).toEqual([
-    expect.objectContaining({ vendorId: CLERK_VENDOR_ID, displayName: "Clerk" }),
+    expect.objectContaining({
+      vendorId: CLERK_VENDOR_ID, displayName: "Clerk", accountUrl: "https://accounts.example.test/user",
+    }),
   ]);
 });
 

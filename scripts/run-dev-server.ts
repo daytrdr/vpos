@@ -540,7 +540,8 @@ const PASSTHROUGH_GATEKEEPER_VARS: Record<string, string[]> = {
   // (unset, every site).
   "gatekeeper-microsoft": ["MICROSOFT_TENANT_ID", "MICROSOFT_ALLOWED_TENANT_IDS", "MICROSOFT_SHAREPOINT_ACCESS", "MICROSOFT_SHAREPOINT_SITES", "MICROSOFT_OUTLOOK_ACCESS", "MICROSOFT_CALENDAR_ACCESS"],
   // The Clerk instance to sign users in through, its Frontend API URL; unset, sign-in is refused.
-  "gatekeeper-clerk": ["CLERK_FRONTEND_API_URL"],
+  // And the page users manage their Clerk account on (unset, the instance's Account Portal).
+  "gatekeeper-clerk": ["CLERK_FRONTEND_API_URL", "CLERK_ACCOUNT_URL"],
 };
 
 for (const gk of gatekeepers) {

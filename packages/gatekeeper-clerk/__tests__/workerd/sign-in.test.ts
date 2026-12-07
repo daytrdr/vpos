@@ -51,7 +51,9 @@ async function attemptIsEmpty(link: string): Promise<boolean> {
 describe("the vendor", () => {
   it("offers sign-in and no resources, which keeps it out of the connectors", async () => {
     const { description, resources } = await workshop().describeVendor();
-    expect(description).toMatchObject({ displayName: "Clerk", providesAuth: true });
+    expect(description).toMatchObject({
+      displayName: "Clerk", providesAuth: true, accountUrl: "https://accounts.example.test/user",
+    });
     expect(resources).toEqual([]);
   });
 
