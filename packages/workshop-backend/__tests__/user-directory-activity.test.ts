@@ -253,7 +253,7 @@ describe("UserDirectoryDurableObject activity report: people", () => {
     expect(columns).toEqual(["day", "account", "kind", "output", "count"]);
     const [person] = (await stub.activityReport({ days: 7, limit: 50 })).people;
     expect(person.lastActiveDay).toBe(dayKey(0));
-    expect(Object.keys(person).sort()).toEqual(["account", "counts", "lastActiveDay", "total"]);
+    expect(Object.keys(person).toSorted()).toEqual(["account", "counts", "lastActiveDay", "total"]);
     // Someone last active two days ago is named by that day.
     await stub.countActivity(count(account("b"), "signIn", dayStart(2) + 1));
     const earlier = (await stub.activityReport({ days: 7, limit: 50 })).people
