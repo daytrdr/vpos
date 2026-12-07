@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import client, { type Editor } from "../files/client.ts";
 import { applyOps, bornAfter, freshNodeId, starterGraph } from "../files/lib/graph.ts";
-import type { EditResult, GadgetStub, Graph, GraphOp, Pulse, Run, Snapshot, Subscriber, Workflow, WorkflowEvent } from "../files/lib/protocol.ts";
+import type { EditResult, GadgetStub, Graph, GraphOp, Pulse, Run, ScheduleState, Snapshot, Subscriber, Workflow, WorkflowEvent } from "../files/lib/protocol.ts";
 
 /** An event as a test describes it; the fake gadget numbers it. */
 type EventBody = { [K in WorkflowEvent["type"]]: Omit<Extract<WorkflowEvent, { type: K }>, "seq"> }[WorkflowEvent["type"]];
@@ -379,6 +379,27 @@ describe("a viewed run", () => {
 });
 
 describe("saving settings", () => {
+  // A setting longer than one may hold is refused, not cut short and saved as something nobody
+  // wrote. The page says so beside the text, keeps what was typed, and saves it once it fits.
+  it("says a setting is too long to save, keeps what was typed, and saves it once it fits", async () => {
+    const { workflow } = await open();
+    tap("start");
+    const fits = JSON.stringify({ text: "x".repeat(19_989) });
+    expect(fits).toHaveLength(20_000);
+    const long = JSON.stringify({ text: "x".repeat(20_000) });
+    typeInto("#f-input", long);
+    expect($(".panel .problem:not([hidden])")!.textContent).toBe("This is 11 characters too long to save: a setting may hold 20,000.");
+    await tick(1_000);
+    expect(toastText()).toMatch(/is too long: a setting may hold 20,000 characters, and this is 20,011\. It was not saved\.$/);
+    expect(workflow().nodes[0].config.input).toBe("{}");
+    expect($<HTMLTextAreaElement>("#f-input")!.value).toBe(long);
+
+    typeInto("#f-input", fits);
+    expect($(".panel .problem:not([hidden])")).toBeNull();
+    await tick(1_000);
+    expect(workflow().nodes[0].config.input).toBe(fits);
+  });
+
   it("keeps a change the gadget did not take, starts no run on the settings before it, and saves it on the next try", async () => {
     const { gadget, workflow } = await open();
     const applied = vi.spyOn(gadget, "applyOps").mockRejectedValueOnce(new Error("The gadget cannot be reached."));
@@ -1617,15 +1638,27 @@ describe("the step an action is for", () => {
     await tick();
     expect(toastText()).toMatch(/was changed while it was being registered/);
     // Registered, it says which hook to turn on: the trigger's earlier hooks look the same.
-    registered.mockResolvedValueOnce({ scheduleId: "s2", label: "K7QF", current: true, registeredAt: 2 });
+    // Registered, it says which hook to turn on, and which to delete: by their marks, since
+    // this trigger's earlier hooks, and another trigger's, may look the same otherwise.
+    const first: ScheduleState = { scheduleId: "s2", label: "K7QF", superseded: [], current: true, registeredAt: 2 };
+    registered.mockResolvedValueOnce(first);
     buttonSaying("Register schedule").click();
     await tick();
-    expect(toastText()).toBe("Registered. In the Connections tab, under Hooks, turn on the hook marked K7QF, and delete this trigger's earlier hooks.");
-    // And so does the step's panel, for as long as that registration stands.
-    emit({ type: "surroundings", surroundings: { bindings: [], customSteps: [], schedules: { nightly: { scheduleId: "s2", label: "K7QF", current: true, registeredAt: 2 } } } });
-    expect($(".panel .note")!.textContent).toMatch(/turn on the hook marked K7QF if you have not yet, and delete any other hook of this trigger/);
-    emit({ type: "surroundings", surroundings: { bindings: [], customSteps: [], schedules: { nightly: { scheduleId: "s2", label: "K7QF", current: false, registeredAt: 2 } } } });
-    expect($(".panel .note")!.textContent).toMatch(/Register it again, then delete the hook marked K7QF/);
+    expect(toastText()).toBe("Registered. In the Connections tab, under Hooks, turn on the hook marked K7QF.");
+    const told = (state: ScheduleState) => {
+      emit({ type: "surroundings", surroundings: { bindings: [], customSteps: [], schedules: { nightly: state } } });
+      return $(".panel .note")!.textContent;
+    };
+    expect(told(first)).toBe("Registered. In the Connections tab, under Hooks, turn on the hook marked K7QF if you have not yet.");
+    // Changed since: the hook made for the old times still runs at them.
+    expect(told({ ...first, current: false })).toMatch(/the hook marked K7QF, if it is on, still starts runs at the old times\. Register again, then turn on the new hook and delete the earlier one\.$/);
+
+    const second: ScheduleState = { scheduleId: "s3", label: "M2XW", superseded: ["K7QF"], current: true, registeredAt: 3 };
+    registered.mockResolvedValueOnce(second);
+    buttonSaying("Register again").click();
+    await tick();
+    expect(toastText()).toBe("Registered. In the Connections tab, under Hooks, turn on the hook marked M2XW. Delete the hook marked K7QF: it was this trigger's earlier registration and starts nothing now.");
+    expect(told({ ...second, superseded: ["K7QF", "A2B3", "C4D5"] })).toMatch(/turn on the hook marked M2XW if you have not yet\. Delete the hooks marked K7QF, A2B3 and C4D5: they were this trigger's earlier registrations and start nothing now\.$/);
   });
 
   // A run whose graph could not be fetched is asked for again when the workflow next changes,

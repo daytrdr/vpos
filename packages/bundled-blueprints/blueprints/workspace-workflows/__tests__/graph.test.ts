@@ -196,10 +196,23 @@ describe("cleanConfig", () => {
     expect(cleanConfig("manual", { input: [1, 2] }).input).toBe(JSON.stringify([1, 2], null, 2));
   });
 
-  it("takes other settings as text, cut to 20,000 characters", () => {
+  // A setting cut short would be saved as something its author never wrote: JSON broken off
+  // mid-value, a prompt without its end. One too long is refused instead.
+  it("takes other settings as text, and refuses one longer than 20,000 characters", () => {
     expect(cleanConfig("call", { method: 42 }).method).toBe("42");
-    expect(cleanConfig("ai", { prompt: "x".repeat(30_000) }).prompt).toBe("x".repeat(20_000));
-    expect(cleanConfig("set", { value: "y".repeat(30_000) }).value).toBe("y".repeat(20_000));
+    expect(cleanConfig("ai", { prompt: "x".repeat(20_000) }).prompt).toBe("x".repeat(20_000));
+    expect(() => cleanConfig("ai", { prompt: "x".repeat(20_001) })).toThrow("Prompt is too long: a setting may hold 20,000 characters, and this is 20,001. It was not saved.");
+    expect(() => cleanConfig("set", { value: Array.from({ length: 5_000 }, (_, n) => n) })).toThrow(/Value is too long: a setting may hold 20,000 characters/);
+    // What is already saved is not measured again when another setting changes.
+    expect(cleanConfig("ai", { system: "Be brief." }, { prompt: "x".repeat(20_000) }).prompt).toHaveLength(20_000);
+  });
+
+  it("leaves a step as it was when an edit gives it a setting that is too long", () => {
+    const before = applyOps(starterGraph(), [{ op: "addNode", node: { id: "ask", kind: "ai", title: "Ask", config: { prompt: "Hello" } } }]).graph;
+    expect(() => applyOps(before, [
+      { op: "updateNode", id: "ask", patch: { title: "Changed", config: { prompt: "x".repeat(20_001) } } },
+    ])).toThrow(/Prompt is too long/);
+    expect(before.nodes.find((node) => node.id === "ask")).toMatchObject({ title: "Ask", config: { prompt: "Hello" } });
   });
 });
 

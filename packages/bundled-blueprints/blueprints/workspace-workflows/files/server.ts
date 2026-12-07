@@ -128,7 +128,14 @@ const INTERRUPTED = "The run was interrupted before this step finished. The step
 interface StoredHook {
   key: string;
   /** A schedule trigger's registration with its Scheduled Tasks connection. */
-  schedule?: { scheduleId: string; signature: string; registeredAt: number; label?: string };
+  schedule?: {
+    scheduleId: string;
+    signature: string;
+    registeredAt: number;
+    label?: string;
+    /** The labels of the trigger's registrations before this one, newest first: their hooks start nothing now. */
+    superseded?: string[];
+  };
 }
 
 /** An event as `#broadcast` is given it, before it is numbered. */
@@ -217,13 +224,25 @@ function parseModelJson(answer: string): JsonValue {
   throw new Error(`The model did not answer with JSON. It said: ${text.slice(0, 200)}`);
 }
 
-/** What of a schedule node's settings its registration depends on. */
-// A mark for one registration's hook: four characters, none easily taken for another.
-function newLabel(): string {
+/** How many of a trigger's earlier registrations are remembered by their labels, for their hooks to be named. */
+const MAX_SUPERSEDED = 8;
+
+// A mark for one registration's hook: four characters, none easily taken for another, and not
+// one of `taken`.
+function newLabel(taken: string[]): string {
   const letters = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  return Array.from(crypto.getRandomValues(new Uint8Array(4)), (byte) => letters[byte % letters.length]).join("");
+  for (;;) {
+    const label = Array.from(crypto.getRandomValues(new Uint8Array(4)), (byte) => letters[byte % letters.length]).join("");
+    if (!taken.includes(label)) return label;
+  }
 }
 
+// The labels of the registrations that `earlier`, a trigger's registration, and those before it were.
+function labelsOf(earlier: StoredHook["schedule"]): string[] {
+  return earlier ? [earlier.label ?? "", ...(earlier.superseded ?? [])].filter(Boolean) : [];
+}
+
+/** What of a schedule node's settings its registration depends on. */
 function scheduleSignature(node: WorkflowNode): string {
   const fields = kindSpec("schedule").fields.filter((field) => fieldApplies(field, node.config));
   return JSON.stringify(fields.map((field) => [field.key, node.config[field.key]]));
@@ -547,6 +566,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       schedules[node.id] = {
         scheduleId: registration.scheduleId,
         label: registration.label ?? "",
+        superseded: registration.superseded ?? [],
         current: registration.signature === scheduleSignature(node),
         registeredAt: registration.registeredAt,
       };
@@ -955,8 +975,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   /**
    * Register a schedule trigger with its Scheduled Tasks connection, as the trigger is now set.
    * The registration is a hook the user then enables under Connections; the answer's `label` is
-   * the mark that hook carries there, which tells it from the trigger's other hooks, and
-   * `describe()` gives the registration that stands. Registering again after a
+   * the mark that hook carries there, `superseded` the marks of the trigger's earlier hooks,
+   * which start nothing from now on, and `describe()` gives the registration that stands. Registering again after a
    * change makes a new hook; the earlier one stops starting runs and can be deleted there. A
    * registration refused (the trigger changed while it was made) leaves the earlier one as it
    * was. With `born`, refused unless the trigger is still the step that came to be at that revision.
@@ -970,9 +990,11 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const { cadence } = node.config;
     const timeZone = String(node.config.timeZone).trim();
     const byDay = String(node.config.days).split(",").filter(Boolean);
-    // Every registration of a trigger makes a hook of the same title, and the user is to turn on
-    // the latest and delete the others: each is marked, where the Connections tab shows it.
-    const label = newLabel();
+    // Every registration of a trigger makes a hook, and the user is to turn on the latest and
+    // delete the others, which look alike and may look like another trigger's: each is marked
+    // where the Connections tab shows it, first in its title, and says whose it is. No two
+    // registrations this gadget knows of share a mark.
+    const label = newLabel(Object.values(await this.#hooks()).flatMap((hook) => labelsOf(hook.schedule)));
     const at = `${String(node.config.hour).padStart(2, "0")}:${String(node.config.minute).padStart(2, "0")} ${timeZone}`;
     const timetable = cadence === "interval"
       ? `every ${node.config.everyMinutes} minutes`
@@ -980,8 +1002,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         ? `hourly at minute ${node.config.minute}, ${timeZone}`
         : cadence === "daily" ? `daily at ${at}` : `${byDay.join(", ")} at ${at}`;
     const options = {
-      title: `${node.title.slice(0, 80)} (${label})`,
-      description: `Registration ${label}, ${timetable}. Starts a run of this workflow from its "${node.title}" trigger.`,
+      title: `${label} · ${node.title.slice(0, 80)}`,
+      description: `Registration ${label} of the trigger "${node.id}", ${timetable}. Starts a run of this workflow.`,
     };
     if (cadence !== "interval" && !timeZone) throw new Error("Set the trigger's time zone first, such as America/Chicago.");
     if (cadence === "weekly" && !byDay.length) throw new Error("Pick at least one day for the trigger.");
@@ -1006,7 +1028,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         scheduleId = await scheduler.calendarAt(rule, callback, options);
       }
 
-      const schedule = { scheduleId: String(scheduleId), signature: scheduleSignature(node), registeredAt: Date.now(), label };
+      const made = { scheduleId: String(scheduleId), signature: scheduleSignature(node), registeredAt: Date.now(), label };
       return await this.mutations.run(async () => {
         // The connection may have taken a while to answer, and an edit that removed, renamed or
         // replaced the trigger meanwhile called this off: the hook is not that step's to keep.
@@ -1022,15 +1044,19 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         // registration before it, whose hook may be the one that is turned on.
         const now = await this.#loadWorkflow();
         const trigger = now.nodes.find((each) => each.id === node.id);
-        if (!trigger || scheduleSignature(trigger) !== schedule.signature) {
+        if (!trigger || scheduleSignature(trigger) !== made.signature) {
           throw new Error(`"${node.id}" was changed while it was being registered, so the hook just made (marked ${label}) starts nothing, and what was registered before stands. Delete that hook under Connections, and register the trigger as it now is.`);
         }
         const hooks = await this.#hooks();
+        // The registration this one takes the place of, and those before it, start nothing from
+        // now on: their labels are kept, to say which hooks those are.
+        const superseded = labelsOf(Object.hasOwn(hooks, node.id) ? hooks[node.id].schedule : undefined).slice(0, MAX_SUPERSEDED);
+        const schedule = { ...made, superseded };
         await this.ctx.storage.put(HOOKS_KEY, { ...hooks, [node.id]: { key, schedule } satisfies StoredHook });
         if (Object.hasOwn(hooks, node.id)) await this.#forgetFirings([hooks[node.id].key]);
         this.#registered.set(node.id, order);
         await this.#announceSurroundings(now);
-        return { scheduleId: schedule.scheduleId, label, current: true, registeredAt: schedule.registeredAt };
+        return { scheduleId: schedule.scheduleId, label, superseded, current: true, registeredAt: schedule.registeredAt };
       });
     } finally {
       this.#registering.delete(key);

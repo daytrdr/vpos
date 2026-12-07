@@ -194,7 +194,15 @@ export interface ScheduleState {
    * registration made before hooks were marked.
    */
   label: string;
-  /** Whether the node's settings still match what was registered. */
+  /**
+   * The labels of the trigger's registrations before this one, newest first (the last few): their
+   * hooks start nothing now, and are the ones to delete.
+   */
+  superseded: string[];
+  /**
+   * Whether the node's settings still match what was registered. When they do not, the
+   * registration still stands, and its hook, if turned on, starts runs at the old times.
+   */
   current: boolean;
   registeredAt: number;
 }

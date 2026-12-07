@@ -253,7 +253,16 @@ export function fieldApplies(field: FieldSpec, config: NodeConfig): boolean {
 export const MAX_NODES = 200;
 export const MAX_EDGES = 600;
 const MAX_TITLE = 80;
-const MAX_TEXT = 20_000;
+/** The longest text one setting may hold. A longer one is refused, never cut short. */
+export const MAX_SETTING_CHARS = 20_000;
+
+// `text`, a value for `field`, when it is no longer than a setting may be.
+function fitting(field: FieldSpec, text: string): string {
+  if (text.length > MAX_SETTING_CHARS) {
+    throw new Error(`${field.label} is too long: a setting may hold ${MAX_SETTING_CHARS.toLocaleString("en-US")} characters, and this is ${text.length.toLocaleString("en-US")}. It was not saved.`);
+  }
+  return text;
+}
 const MAX_COORD = 100_000;
 const ID_PATTERN = /^[a-z][a-z0-9_]{0,39}$/;
 /** Names an expression reads something else by, which a node therefore cannot take. */
@@ -298,13 +307,16 @@ function cleanField(field: FieldSpec, value: unknown): string | number | boolean
     case "json":
     case "data":
       // An agent may pass the value itself rather than its JSON text.
-      return (typeof value === "string" ? value : JSON.stringify(value, null, 2)).slice(0, MAX_TEXT);
+      return fitting(field, typeof value === "string" ? value : JSON.stringify(value, null, 2));
     default:
-      return String(value).slice(0, MAX_TEXT);
+      return fitting(field, String(value));
   }
 }
 
-/** A kind's settings from whatever was given: every declared field, nothing else. */
+/**
+ * A kind's settings from whatever was given: every declared field, nothing else. Throws when a
+ * setting's text is longer than one may be (`MAX_SETTING_CHARS`).
+ */
 export function cleanConfig(kind: NodeKind, given: Record<string, unknown> = {}, base: NodeConfig = {}): NodeConfig {
   const config: NodeConfig = {};
   for (const field of kindSpec(kind).fields) {

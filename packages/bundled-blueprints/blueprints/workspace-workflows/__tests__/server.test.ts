@@ -1400,18 +1400,19 @@ describe("schedule triggers", () => {
     await gadget.setWorkflow(scheduleFlow({ cadence: "interval", everyMinutes: 15 }));
 
     const state = await gadget.registerSchedule("tick");
-    expect(state).toEqual({ scheduleId: "sched-1", label: expect.stringMatching(/^[A-Z2-9]{4}$/), current: true, registeredAt: expect.any(Number) });
+    expect(state).toEqual({ scheduleId: "sched-1", label: expect.stringMatching(/^[A-Z2-9]{4}$/), superseded: [], current: true, registeredAt: expect.any(Number) });
     expect(env.SCHEDULER.every).toHaveBeenCalledWith(15 * 60_000, expect.anything(), {
-      title: `Tick (${state.label})`,
-      description: `Registration ${state.label}, every 15 minutes. Starts a run of this workflow from its "Tick" trigger.`,
+      title: `${state.label} · Tick`,
+      description: `Registration ${state.label} of the trigger "tick", every 15 minutes. Starts a run of this workflow.`,
     });
     expect(restored).toEqual([{ type: "trigger", node: "tick", key: expect.any(String) }]);
   });
 
-  // Every registration of a trigger makes a hook of the same title in the Connections tab, and
-  // only the latest starts runs. Each hook carries its registration's mark, and the gadget says
-  // which registration stands, so the one to turn on can be told from the ones to delete.
-  it("marks each registration's hook, and says which registration stands", async () => {
+  // Every registration of a trigger makes a hook in the Connections tab, and only the latest
+  // starts runs. Each hook carries its registration's mark and its trigger's name, and the gadget
+  // says which registration stands and which it took the place of: the hook to turn on and the
+  // hooks to delete can be told from each other, and from another trigger's of the same title.
+  it("marks each registration's hook, and says which registration stands and which it replaced", async () => {
     const { gadget, env } = await open();
     await gadget.setWorkflow(scheduleFlow({ cadence: "interval", everyMinutes: 15 }));
     const schedules = async () => ((await gadget.describe()) as { schedules: Record<string, unknown> }).schedules;
@@ -1423,15 +1424,43 @@ describe("schedule triggers", () => {
     const second = await gadget.registerSchedule("tick");
     expect(second.label).not.toBe(first.label);
     expect(env.SCHEDULER.every.mock.calls.map(([, , options]) => options)).toEqual([
-      { title: `Tick (${first.label})`, description: expect.stringContaining(`Registration ${first.label}, every 15 minutes.`) },
-      { title: `Tick (${second.label})`, description: expect.stringContaining(`Registration ${second.label}, every 30 minutes.`) },
+      { title: `${first.label} · Tick`, description: expect.stringContaining(`Registration ${first.label} of the trigger "tick", every 15 minutes.`) },
+      { title: `${second.label} · Tick`, description: expect.stringContaining(`Registration ${second.label} of the trigger "tick", every 30 minutes.`) },
     ]);
+    expect(second.superseded).toEqual([first.label]);
     expect(await schedules()).toEqual({ tick: second });
 
     // A calendar cadence says when, and where.
     await gadget.updateNode("tick", { config: { cadence: "weekly", days: "MO,FR", hour: 7, minute: 5, timeZone: "Europe/Paris" } });
     const third = await gadget.registerSchedule("tick");
-    expect(env.SCHEDULER.calendarAt.mock.calls[0][2]).toMatchObject({ description: expect.stringContaining(`Registration ${third.label}, MO, FR at 07:05 Europe/Paris.`) });
+    expect(env.SCHEDULER.calendarAt.mock.calls[0][2]).toMatchObject({ description: expect.stringContaining(`Registration ${third.label} of the trigger "tick", MO, FR at 07:05 Europe/Paris.`) });
+    expect(third.superseded).toEqual([second.label, first.label]);
+
+    // Another schedule of the same title and timetable is another trigger's: its hook says so,
+    // and is among nobody's to delete.
+    await gadget.addNode({ id: "tock", kind: "schedule", title: "Tick", config: { cadence: "weekly", days: "MO,FR", hour: 7, minute: 5, timeZone: "Europe/Paris" } });
+    const other = await gadget.registerSchedule("tock");
+    expect(env.SCHEDULER.calendarAt.mock.calls[1][2]).toEqual({
+      title: `${other.label} · Tick`,
+      description: `Registration ${other.label} of the trigger "tock", MO, FR at 07:05 Europe/Paris. Starts a run of this workflow.`,
+    });
+    expect(other.superseded).toEqual([]);
+    const again = await gadget.registerSchedule("tick");
+    expect(again.superseded).toEqual([third.label, second.label, first.label]);
+    expect((await schedules()).tock).toEqual(other);
+  });
+
+  // An edit that gives a setting more text than one may hold is refused whole: nothing of it is
+  // saved, cut short or otherwise.
+  it("refuses a setting that is too long, and keeps what was saved", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(chain(start(), { id: "post", kind: "call", title: "Post", config: { binding: "SLACK", method: "postMessage", args: '["short"]' } }));
+    const long = JSON.stringify(["x".repeat(20_000)]);
+    await expect(gadget.updateNode("post", { title: "Changed", config: { args: long } })).rejects.toThrow(/Arguments is too long: a setting may hold 20,000 characters, and this is 20,004\. It was not saved\./);
+    await expect(gadget.addNode({ kind: "ai", config: { prompt: "y".repeat(20_001) } })).rejects.toThrow(/Prompt is too long/);
+    const { nodes } = await gadget.getWorkflow();
+    expect(nodes.map((node) => node.id)).toEqual(["start", "post"]);
+    expect(nodes[1]).toMatchObject({ title: "Post", config: { args: '["short"]' } });
   });
 
   // A calendar cadence registers with calendarAt(), with the rule built from the trigger's settings.

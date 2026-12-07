@@ -99,17 +99,25 @@ await flow.addNode(
 const run = await flow.run({ trigger: "start", born: start }); // with the trigger's test input
 const detail = await flow.getRun(run.id); // detail.steps.send.status, detail.outputs.send
 
-// Later, changing steps that were read rather than just added. The new text
-// reads `summary`, so the batch checks that step too: an update with an empty
-// patch changes nothing, and refuses the whole batch if the step is another.
+// Later, changing steps that were read rather than just added. A step is
+// found by its `id` (titles repeat, ids do not) and named with the `born`
+// read with it. The new text reads `summary`, so the batch checks that step
+// too: an update with an empty patch changes nothing, and refuses the whole
+// batch if the step is another.
 const { nodes, born } = await flow.getWorkflow();
-const send = nodes.find((node) => node.title === "Email the summary");
+const send = nodes.find((node) => node.id === "send" && node.kind === "call");
+if (!send) throw new Error("The workflow has no call step named send any more.");
 await flow.applyOps([
   { op: "updateNode", id: "summary", born: born.summary, patch: {} },
-  { op: "updateNode", id: send.id, born: born[send.id],
+  { op: "updateNode", id: "send", born: born.send,
     patch: { config: { args: '[["oncall@example.com"], "This week in Workers", "{{ summary }}"]' } } },
 ]);
 ```
+
+The addresses are placeholders: put the user's own in before a run that is
+to send. A connection may hold a write (an email, a label) for the user's
+approval; the step's output is then what the connection answered, not proof
+that the message went.
 
 A step runs when any one connection into it is live. `send` hangs off the
 condition's `true` port alone, which is what keeps it from running when there
@@ -134,7 +142,8 @@ name expressions read the step's output by: lowercase letters, digits and
 `_`, starting with a letter, unique, and not one of `trigger`, `run`, `true`,
 `false`, `null`, `constructor`. `config` holds the kind's settings; every
 value is stored as text, a number or a boolean, and a setting left out takes
-its default.
+its default. A setting's text may be 20,000 characters: an edit that gives a
+longer one is refused whole, and what was saved stays as it was.
 
 An edge: `{ id, from, port, to }`, from one node's output port to another
 node. Most kinds have one port, `out`. A `condition` has `true` and `false`,
@@ -269,39 +278,70 @@ another trigger, and needs its own.
 **Schedule.** The gadget needs a Scheduled Tasks connection (the `SCHEDULER`
 binding by default). `registerSchedule(nodeId, born?)` registers the trigger
 as it is now set; that creates a hook, listed in this gadget's Connections
-tab, which the user turns on. It answers `{ scheduleId, label, current,
-registeredAt }`. Every registration of a trigger makes a hook of the same
-title, so each hook carries its registration's `label` (four characters,
-such as `K7QF`) at the end of its title and in its description, with the
-timetable it was made for. After changing the trigger's timetable, register
-again and ask the user to delete the earlier hook: it no longer starts runs.
-Ask the user to turn a hook on only once `registerSchedule` has answered for
-it, and name the hook by that answer's `label`: “turn on the hook marked
-K7QF, and delete this trigger's other hooks”. A registration is refused when a later one was kept before
-it was answered, or when the trigger's settings changed while it was being
-made: the hook it made starts nothing and is to be deleted, and whatever was
-registered before stands as it was. When several were asked for at once and
-more than one answered, the last to answer is the one that stands:
+tab, which the user turns on. It answers `{ scheduleId, label, superseded,
+current, registeredAt }`.
+
+Hooks look alike in the Connections tab, so each schedule hook says whose it
+is: its title begins with its registration's `label` (four characters, such
+as `K7QF`), and its description reads “Registration K7QF of the trigger
+"tick", every 15 minutes”. Tell the user which rows to act on by those
+labels, never by title:
+
+- Turn on the hook marked with the answer's `label`.
+- Delete the hooks marked with the labels in `superseded`: they are this
+  trigger's earlier registrations, and start nothing now. Leave every other
+  hook alone; another trigger's hook may have the same title and timetable.
+
+After changing a trigger's timetable, register again. Until that succeeds
+the earlier registration stands, with `current: false`, and its hook, if it
+is on, goes on starting runs at the old times: say so, and do not ask the
+user to turn on a hook whose registration is not `current`. A registration
+is refused when a later one was kept before it was answered, or when the
+trigger's settings changed while it was being made; the error names the
+label of the hook it made, which starts nothing and is to be deleted, and
+whatever was registered before stands as it was. At any time
 `(await describe()).schedules[nodeId]` is the registration that stands
-(`{ scheduleId, label, current, registeredAt }`, absent when there is none),
-its `label` marks the hook to turn on, and the others' hooks are to be
-deleted.
+(`{ scheduleId, label, superseded, current, registeredAt }`, absent when
+there is none): when several were asked for at once, read it rather than
+trusting the order the answers came in.
 
 **Events.** An `event` trigger is called by a connection's hook. From
-`executeCode`, ask the gadget what to make the trigger's persistent stub
-from, make it, and hand it to the hook:
+`executeCode`, find the trigger, ask the gadget what to make its persistent
+stub from, make it, and hand it to the connection:
 
 ```js
 import { restore } from "cloudflare:workers";
 
 const flow = env.MY_WORKFLOW.rpc;
-const { born } = await flow.getWorkflow(); // as read when the trigger was found
-const hook = flow[restore](await flow.triggerParams("new_email", born.new_email));
+// The trigger the user means, by its id, read from the workflow rather than
+// assumed. With several event triggers, ask which, giving ids and titles.
+const { nodes, born } = await flow.getWorkflow();
+const events = nodes.filter((node) => node.kind === "event");
+if (events.length !== 1) throw new Error(`Which trigger? ${events.map((node) => `${node.id} (${node.title})`).join(", ") || "There is none yet."}`);
+const [trigger] = events;
+const hook = flow[restore](await flow.triggerParams(trigger.id, born[trigger.id]));
 await env.GMAIL.subscribeNewMessages(hook); // whichever hook the connection offers
 ```
 
-That makes a hook in the Connections tab, turned off: ask the user to turn it
-on there. Nothing is delivered until they do.
+Read the connection's API for what it can watch. Gmail delivers new mail for
+a whole-mailbox binding (mail arriving in the inbox) or a label binding (mail
+arriving with the label); a search binding cannot watch for mail, and the
+deployment must have Gmail hooks set up, or `subscribeNewMessages` throws.
+
+Each such call makes a new hook in the Connections tab, turned off, and
+nothing is delivered until the user turns it on. A connection labels its
+hooks by what they watch, so two hooks on the same inbox look the same
+there. Keep one hook per connection for this workflow, so there is never a
+second row to mistake it for:
+
+- Before subscribing, ask the user whether Connections already lists a hook
+  for that connection from this gadget. One made for a trigger that was
+  since removed, renamed or replaced starts nothing: have them delete it
+  first, then subscribe, then ask them to turn on the row that appears.
+- Do not subscribe two triggers to the same mailbox, label or repository.
+  Use one event trigger and branch after it with a `condition`.
+- To move a hook to another trigger, have the old row deleted before making
+  the new one, for the same reason.
 
 The stub answers to `onSchedule`, `receiveEmail`, `receiveMessage` and
 `receiveEvent`, and to `fire(payload, id?)` for anything else. Each delivery
@@ -314,8 +354,8 @@ trigger; so with `fire` when it is given an `id`. Each trigger remembers the
 last 1,000 ids of each kind of hook delivered to it (fewer when the ids are
 long, and none longer than 256 characters), whatever is delivered to other
 triggers meanwhile; they are forgotten when the trigger's hook ends. An
-inbound email has no id, and each delivery of one starts a run. A delivery the workflow has no
-room to run (20 runs are open) is refused, for the connection to deliver
+inbound email has no id, and each delivery of one starts a run. A delivery
+the workflow has no room to run (20 runs are open) is refused, for the connection to deliver
 again. `triggerParams` works for a manual trigger too.
 
 ## Custom steps
@@ -355,7 +395,7 @@ export const CUSTOM_STEPS = {
           issue[Symbol.dispose]();
         }
       }
-      return { labeled: numbers.length };
+      return { requested: numbers.length }; // the connection may hold each label for approval
     },
   },
 };

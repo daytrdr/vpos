@@ -4,9 +4,9 @@
 // waiting step needs.
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
-import type { GraphOp, JsonValue, Run, StepState, WorkflowNode } from "./protocol.ts";
+import type { GraphOp, JsonValue, Run, ScheduleState, StepState, WorkflowNode } from "./protocol.ts";
 import { type App, bornOf as bornIn, duration, selectedNode, viewedRun, visibleFields } from "./app.ts";
-import { type FieldSpec, checkNodeId, isTrigger, kindSpec, upstreamOf } from "./graph.ts";
+import { type FieldSpec, MAX_SETTING_CHARS, checkNodeId, isTrigger, kindSpec, upstreamOf } from "./graph.ts";
 import { checkExpression, checkJson, checkTemplate, referencedNames } from "./expr.ts";
 import { nodeSize } from "./geometry.ts";
 import { KIND_ICONS, UI_ICONS } from "./icons.ts";
@@ -67,8 +67,20 @@ function syntaxProblem(field: FieldSpec, text: string): string | null {
   return field.type === "template" ? checkTemplate(text) : field.type === "json" ? checkJson(text) : checkExpression(text);
 }
 
+/** What to do with the hooks of a trigger's registrations before `registered`, when it had any; else nothing. */
+function earlierHooks(registered: ScheduleState): string {
+  const labels = registered.superseded;
+  if (!labels.length) return "";
+  const named = labels.length === 1 ? labels[0] : `${labels.slice(0, -1).join(", ")} and ${labels[labels.length - 1]}`;
+  return ` Delete ${labels.length === 1 ? "the hook" : "the hooks"} marked ${named}: ${labels.length === 1 ? "it was this trigger's earlier registration and starts" : "they were this trigger's earlier registrations and start"} nothing now.`;
+}
+
 /** A problem with what a templated setting says, or null. */
 function problemIn(field: FieldSpec, text: string, known: Set<string>): string | null {
+  // Longer than a setting may be, it is refused whole when saved.
+  if (text.length > MAX_SETTING_CHARS) {
+    return `This is ${(text.length - MAX_SETTING_CHARS).toLocaleString("en-US")} characters too long to save: a setting may hold ${MAX_SETTING_CHARS.toLocaleString("en-US")}.`;
+  }
   if (field.type === "data") return checkJson(text, false);
   if (field.type === "expression" && !text.trim()) return null;
   const syntax = syntaxProblem(field, text);
@@ -524,14 +536,14 @@ export function createStepPanel(app: App): StepPanel {
 
     if (node.kind === "schedule") {
       const registered = app.state.surroundings.schedules[node.id];
-      // Each registration made a hook of this trigger's title, and only the latest starts runs:
-      // the mark it carries in the Connections tab says which that is.
+      // Each registration made a hook, and only the latest starts runs: the mark a hook's title
+      // begins with in the Connections tab says which registration's it is.
       const marked = registered?.label ? `the hook marked ${registered.label}` : "its hook";
       const text = !registered
         ? "Not registered yet. Registering makes a hook in this gadget's Connections tab, which you then turn on."
         : registered.current
-          ? `Registered. In the Connections tab, under Hooks, turn on ${marked} if you have not yet, and delete any other hook of this trigger: those start nothing.`
-          : `The schedule changed since it was registered. Register it again, then delete ${marked} in the Connections tab.`;
+          ? `Registered. In the Connections tab, under Hooks, turn on ${marked} if you have not yet.${earlierHooks(registered)}`
+          : `The schedule changed since it was registered: ${marked}, if it is on, still starts runs at the old times. Register again, then turn on the new hook and delete the earlier one.${earlierHooks(registered)}`;
       const button = el("button", { class: "btn", type: "button", text: registered ? "Register again" : "Register schedule" });
       button.addEventListener("click", async () => {
         button.disabled = true;
@@ -540,7 +552,7 @@ export function createStepPanel(app: App): StepPanel {
         const done = await flush() && await app.attempt(() => app.gadget.registerSchedule(node.id, born));
         button.disabled = false;
         // (A registration the schedule was changed during is refused, and says what to do.)
-        if (done) app.toast(`Registered. In the Connections tab, under Hooks, turn on the hook marked ${done.label}, and delete this trigger's earlier hooks.`);
+        if (done) app.toast(`Registered. In the Connections tab, under Hooks, turn on the hook marked ${done.label}.${earlierHooks(done)}`);
       });
       parts.push(el("div", { class: `note${registered?.current ? "" : " warn"}`, text }), el("div", { class: "row" }, [button]));
     }
