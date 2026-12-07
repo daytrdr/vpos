@@ -1,0 +1,443 @@
+// The board's Durable Object. It keeps the board in storage (one key for the columns, labels and
+// people, one per card), applies every edit through lib/model.ts in the mutation queue with its
+// own clock, tells every open editor what changed, relays who is here, and answers the reports
+// (lib/metrics.ts) and the CSV export (lib/csv.ts). The queue and the subscriber registry are the
+// sync library's.
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { MutationQueue, SubscriberRegistry, normalizeCollaborator } from "@gadgets/bundled-blueprints/libraries/sync/server";
+import { boardCsv } from "./lib/csv.ts";
+import { RANGES, calendarFor, computeMetrics } from "./lib/metrics.ts";
+import { BoardError, LIMITS, applyOps, matches, parseOps, starterMeta, summarize } from "./lib/model.ts";
+import type {
+  BoardData,
+  BoardMeta,
+  BoardOp,
+  BoardState,
+  Card,
+  CardFilter,
+  CardInput,
+  CardPatch,
+  CardSummary,
+  Category,
+  ChangeEvent,
+  EditResult,
+  GadgetStub,
+  Label,
+  LabelColor,
+  Metrics,
+  MetricsOptions,
+  Person,
+  Position,
+  Pulse,
+  Snapshot,
+  Subscriber,
+} from "./lib/protocol.ts";
+
+/* ── Storage ────────────────────────────────────────────────────────────── */
+
+const META_KEY = "meta";
+const CARD_PREFIX = "card:";
+const cardKey = (id: string) => CARD_PREFIX + id;
+/** The most text the board keeps, as JSON, cards and all: an edit that would pass it is refused. */
+const MAX_BOARD_CHARS = 3_000_000;
+// The storage API reads, writes and deletes at most 128 keys in one call.
+const KEY_BATCH = 100;
+const LIST_PAGE = 500;
+
+/** Who an open editor is, as the others are told: kept up to date by `setPresence`. */
+interface Present {
+  clientId: string;
+  name: string;
+  color: string;
+  cardId: string | null;
+}
+
+type Env = Record<string, unknown>;
+
+function newId(prefix: string): string {
+  const letters = "abcdefghijkmnpqrstuvwxyz23456789";
+  return prefix + Array.from(crypto.getRandomValues(new Uint8Array(8)), (byte) => letters[byte % letters.length]).join("");
+}
+
+function chunks<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let at = 0; at < items.length; at += size) out.push(items.slice(at, at + size));
+  return out;
+}
+
+const charsOf = (value: unknown) => JSON.stringify(value).length;
+
+/**
+ * Makes a stored board whole again where a write it never finished could have left it inconsistent:
+ * a column naming a card that is not stored, or a card on the board that no column holds.
+ */
+export function repair(meta: BoardMeta, cards: Map<string, Card>): BoardMeta {
+  const fixed = structuredClone(meta);
+  const placed = new Set<string>();
+  for (const state of fixed.states) {
+    fixed.order[state.id] = (fixed.order[state.id] ?? []).filter((id) => {
+      const card = cards.get(id);
+      if (!card || card.archived || card.state !== state.id || placed.has(id)) return false;
+      placed.add(id);
+      return true;
+    });
+  }
+  for (const key of Object.keys(fixed.order)) {
+    if (!fixed.states.some((state) => state.id === key)) delete fixed.order[key];
+  }
+  for (const card of cards.values()) {
+    if (card.archived || placed.has(card.id)) continue;
+    const state = fixed.states.find((each) => each.id === card.state) ?? fixed.states[0];
+    fixed.order[state.id].push(card.id);
+  }
+  return fixed;
+}
+
+/* ── The Durable Object ─────────────────────────────────────────────────── */
+
+export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
+  mutations = new MutationQueue();
+  subscribers = new SubscriberRegistry<Subscriber, Present>({
+    // A newcomer hears of each person already here with the card they have open.
+    join: (subscriber, who) => subscriber({ type: "presence", presence: { type: "cursor", ...who } }),
+    leave: (subscriber, who) => subscriber({ type: "presence", presence: { type: "leave", clientId: who.clientId } }),
+  });
+
+  #data: BoardData = { meta: starterMeta(), cards: new Map() };
+  // Each card's stored size, and the board's, kept to bound what is stored.
+  #sizes = new Map<string, number>();
+  #chars = 0;
+  // The editors' subscriptions by client id, and how many events they have been sent.
+  #editors = new Map<string, Subscriber>();
+  #seq = 0;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(() => this.#load());
+  }
+
+  // Reads the whole board into memory, where every read is answered from and every edit applied.
+  // A start that cannot read it fails, and the next call starts the object again.
+  async #load(): Promise<void> {
+    const meta = (await this.ctx.storage.get<BoardMeta>(META_KEY)) ?? starterMeta();
+    const cards = new Map<string, Card>();
+    let startAfter: string | undefined;
+    for (;;) {
+      const page = await this.ctx.storage.list<Card>({ prefix: CARD_PREFIX, limit: LIST_PAGE, ...(startAfter !== undefined && { startAfter }) });
+      for (const [key, card] of page) {
+        cards.set(card.id, card);
+        startAfter = key;
+      }
+      if (page.size < LIST_PAGE) break;
+    }
+    this.#data = { meta: repair(meta, cards), cards };
+    this.#sizes = new Map([...cards].map(([id, card]) => [id, charsOf(card)]));
+    this.#chars = charsOf(this.#data.meta) + [...this.#sizes.values()].reduce((sum, each) => sum + each, 0);
+  }
+
+  #broadcast(event: ChangeEvent): void {
+    this.subscribers.broadcast((send) => send(event));
+  }
+
+  /* ── Editing ──────────────────────────────────────────────────────────── */
+
+  // Every edit goes through here, in the queue's order. The batch is checked before it queues; it
+  // is applied to the board as the edits before it left it, with the server's clock; what it
+  // changed is written in one batch of storage calls issued together (which the runtime commits
+  // atomically), and only then taken as the board and told to the editors.
+  async #edit(input: unknown, senderId?: unknown): Promise<EditResult> {
+    const ops = parseOps(input);
+    const sender = typeof senderId === "string" ? senderId.slice(0, 100) : undefined;
+    return this.mutations.run(async () => {
+      const result = applyOps(this.#data, ops, { now: Date.now(), newId });
+      const revision = result.data.meta.revision;
+      if (result.conflicts.length) return { revision, created: [], conflicts: result.conflicts, change: null };
+      if (result.data === this.#data) return { revision, created: result.created, conflicts: [], change: null };
+      const { meta, cards } = result.data;
+
+      const sizes = new Map(this.#sizes);
+      for (const id of result.changed) sizes.set(id, charsOf(cards.get(id)));
+      for (const id of result.removed) sizes.delete(id);
+      const chars = charsOf(meta) + [...sizes.values()].reduce((sum, each) => sum + each, 0);
+      if (chars > MAX_BOARD_CHARS && chars > this.#chars) {
+        throw new BoardError(`The board is too large to save this: it would hold ${chars.toLocaleString("en-US")} characters, more than ${MAX_BOARD_CHARS.toLocaleString("en-US")}. Shorten descriptions or delete archived cards.`);
+      }
+
+      const writes = [[META_KEY, meta] as const, ...result.changed.map((id) => [cardKey(id), cards.get(id)] as const)];
+      const calls = [
+        ...chunks(writes, KEY_BATCH).map((batch) => this.ctx.storage.put(Object.fromEntries(batch))),
+        ...chunks(result.removed.map(cardKey), KEY_BATCH).map((batch) => this.ctx.storage.delete(batch)),
+      ];
+      await Promise.all(calls);
+
+      this.#data = result.data;
+      this.#sizes = sizes;
+      this.#chars = chars;
+      const change: ChangeEvent = {
+        type: "change",
+        seq: ++this.#seq,
+        revision,
+        ...(result.metaChanged && { meta }),
+        cards: result.changed.map((id) => cards.get(id)!),
+        removed: result.removed,
+        ...(sender !== undefined && { senderId: sender }),
+      };
+      this.#broadcast(change);
+      return { revision, created: result.created, conflicts: [], change };
+    });
+  }
+
+  /** Apply a batch of operations: all of them, or none when one is refused (see README.md). */
+  applyOps(ops: BoardOp[], senderId?: string): Promise<EditResult> {
+    return this.#edit(ops, senderId);
+  }
+
+  /** Add a card; `result.created[0]` is its id. */
+  addCard(card: CardInput, position?: Position): Promise<EditResult> {
+    return this.#edit([{ op: "addCard", card, ...(position ?? {}) }]);
+  }
+
+  /** Change a card's fields; label and assignee lists may be replaced, added to or taken from. */
+  updateCard(id: string, patch: CardPatch): Promise<EditResult> {
+    return this.#edit([{ op: "updateCard", ...(patch ?? {}), id }]);
+  }
+
+  /** Move a card to `state` (default: its own column), where `position` says (default: the bottom). */
+  moveCard(id: string, state?: string, position?: Position): Promise<EditResult> {
+    return this.#edit([{ op: "moveCard", id, ...(state !== undefined && { state }), ...(position ?? {}) }]);
+  }
+
+  archiveCard(id: string): Promise<EditResult> {
+    return this.#edit([{ op: "archiveCard", id }]);
+  }
+
+  restoreCard(id: string, state?: string): Promise<EditResult> {
+    return this.#edit([{ op: "restoreCard", id, ...(state !== undefined && { state }) }]);
+  }
+
+  deleteCard(id: string): Promise<EditResult> {
+    return this.#edit([{ op: "deleteCard", id }]);
+  }
+
+  addState(state: { name: string; category: Category; wipLimit?: number | null }, index?: number): Promise<EditResult> {
+    return this.#edit([{ op: "addState", state, ...(index !== undefined && { index }) }]);
+  }
+
+  updateState(id: string, patch: { name?: string; category?: Category; wipLimit?: number | null }): Promise<EditResult> {
+    return this.#edit([{ op: "updateState", ...(patch ?? {}), id }]);
+  }
+
+  moveState(id: string, index: number): Promise<EditResult> {
+    return this.#edit([{ op: "moveState", id, index }]);
+  }
+
+  deleteState(id: string, moveTo?: string): Promise<EditResult> {
+    return this.#edit([{ op: "deleteState", id, ...(moveTo !== undefined && { moveTo }) }]);
+  }
+
+  addLabel(label: { name: string; color: LabelColor }): Promise<EditResult> {
+    return this.#edit([{ op: "addLabel", label }]);
+  }
+
+  updateLabel(id: string, patch: { name?: string; color?: LabelColor }): Promise<EditResult> {
+    return this.#edit([{ op: "updateLabel", ...(patch ?? {}), id }]);
+  }
+
+  deleteLabel(id: string): Promise<EditResult> {
+    return this.#edit([{ op: "deleteLabel", id }]);
+  }
+
+  addPerson(name: string): Promise<EditResult> {
+    return this.#edit([{ op: "addPerson", person: { name } }]);
+  }
+
+  renamePerson(id: string, name: string): Promise<EditResult> {
+    return this.#edit([{ op: "updatePerson", id, name }]);
+  }
+
+  removePerson(id: string): Promise<EditResult> {
+    return this.#edit([{ op: "removePerson", id }]);
+  }
+
+  /* ── Reading ──────────────────────────────────────────────────────────── */
+
+  /** The board as it stands: everything, archived cards and histories included. */
+  async snapshot(): Promise<Snapshot> {
+    return { meta: this.#data.meta, cards: [...this.#data.cards.values()], seq: this.#seq };
+  }
+
+  /** The columns, labels and people, and each column's cards top first (without their histories). */
+  async getBoard(): Promise<{ revision: number; states: BoardState[]; labels: Label[]; people: Person[]; columns: { state: string; cards: CardSummary[] }[] }> {
+    const { meta, cards } = this.#data;
+    return {
+      revision: meta.revision,
+      states: meta.states,
+      labels: meta.labels,
+      people: meta.people,
+      columns: meta.states.map((state) => ({ state: state.id, cards: (meta.order[state.id] ?? []).map((id) => summarize(cards.get(id)!)) })),
+    };
+  }
+
+  /** The cards passing `filter`, without their histories: the board's by default, in board order. */
+  async listCards(filter?: CardFilter): Promise<CardSummary[]> {
+    const checked = this.#filter(filter);
+    const { meta, cards } = this.#data;
+    const onBoard = meta.states.flatMap((state) => meta.order[state.id] ?? []);
+    const archived = [...cards.values()].filter((card) => card.archived).sort((a, b) => b.updatedAt - a.updatedAt).map((card) => card.id);
+    return [...onBoard, ...archived].map((id) => cards.get(id)!).filter((card) => matches(meta, card, checked)).map(summarize);
+  }
+
+  #filter(input: unknown): CardFilter {
+    if (input === undefined || input === null) return {};
+    if (typeof input !== "object" || Array.isArray(input)) throw new BoardError("listCards: expected a filter object.");
+    const raw = input as Record<string, unknown>;
+    const out: CardFilter = {};
+    for (const key of Object.keys(raw)) {
+      if (!["state", "label", "assignee", "text", "archived"].includes(key)) throw new BoardError(`listCards: unknown filter "${key}".`);
+    }
+    for (const key of ["state", "label", "assignee", "text"] as const) {
+      if (raw[key] === undefined) continue;
+      if (typeof raw[key] !== "string" || (raw[key] as string).length > 200) throw new BoardError(`listCards: ${key} must be text of at most 200 characters.`);
+      out[key] = raw[key] as string;
+    }
+    if (raw.archived !== undefined) {
+      if (raw.archived !== true && raw.archived !== false && raw.archived !== "all") throw new BoardError('listCards: archived must be true, false or "all".');
+      out.archived = raw.archived;
+    }
+    return out;
+  }
+
+  /** One card, with its history. */
+  async getCard(id: string): Promise<Card> {
+    const card = typeof id === "string" ? this.#data.cards.get(id) : undefined;
+    if (!card) throw new BoardError(`There is no card "${String(id).slice(0, 60)}".`);
+    return card;
+  }
+
+  /** The flow reports for a range (see README.md for every definition). */
+  async getMetrics(options?: MetricsOptions): Promise<Metrics> {
+    const raw = (options ?? {}) as Record<string, unknown>;
+    if (typeof raw !== "object" || Array.isArray(raw)) throw new BoardError("getMetrics: expected an options object.");
+    for (const key of Object.keys(raw)) {
+      if (!["days", "label", "timeZone"].includes(key)) throw new BoardError(`getMetrics: unknown option "${key}".`);
+    }
+    const days = raw.days ?? null;
+    if (!RANGES.includes(days as number | null)) throw new BoardError("getMetrics: days must be 7, 14, 30, 90, or null for all time.");
+    const { meta } = this.#data;
+    let label: string | null = null;
+    if (raw.label !== undefined && raw.label !== null) {
+      const key = String(raw.label).slice(0, LIMITS.ref);
+      const found = meta.labels.find((each) => each.id === key) ?? meta.labels.find((each) => each.name.toLowerCase() === key.trim().toLowerCase());
+      if (!found) throw new BoardError(`getMetrics: there is no label "${key}".`);
+      label = found.id;
+    }
+    const timeZone = raw.timeZone ?? "UTC";
+    if (typeof timeZone !== "string" || timeZone.length > 64) throw new BoardError("getMetrics: timeZone must be an IANA time zone name.");
+    try {
+      calendarFor(timeZone);
+    } catch {
+      throw new BoardError(`getMetrics: unknown time zone "${timeZone}".`);
+    }
+    return computeMetrics({ meta, cards: [...this.#data.cards.values()], now: Date.now(), days: days as number | null, label, timeZone });
+  }
+
+  /** The cards as CSV, archived ones included: what the CSV export downloads. */
+  async exportCsv(): Promise<string> {
+    return boardCsv(this.#data.meta, [...this.#data.cards.values()]);
+  }
+
+  /** What the board is made of and what it accepts. */
+  async describe(): Promise<unknown> {
+    const { meta, cards } = this.#data;
+    return {
+      states: meta.states.map((state) => ({ ...state, cards: (meta.order[state.id] ?? []).length })),
+      labels: meta.labels,
+      people: meta.people,
+      cards: { onBoard: meta.states.reduce((sum, state) => sum + (meta.order[state.id] ?? []).length, 0), total: cards.size },
+      categories: {
+        todo: "Not started (a backlog or to-do column). Time here counts toward lead time only.",
+        doing: "In progress. A card's first arrival in one starts its cycle time.",
+        done: "Shipped. A card's arrival here ends its lead and cycle time; moved out again, it is no longer shipped.",
+      },
+      labelColors: ["gray", "red", "orange", "amber", "green", "teal", "blue", "indigo", "purple", "pink"],
+      limits: { ...LIMITS, boardChars: MAX_BOARD_CHARS },
+      ops: ["addCard", "updateCard", "moveCard", "archiveCard", "restoreCard", "deleteCard", "addState", "updateState", "moveState", "deleteState", "addLabel", "updateLabel", "deleteLabel", "addPerson", "updatePerson", "removePerson"],
+      reports: "getMetrics({ days: 7 | 14 | 30 | 90 | null, label?, timeZone? })",
+    };
+  }
+
+  /* ── Editors ──────────────────────────────────────────────────────────── */
+
+  /**
+   * Subscribe an editor: `callback` hears every change and who comes and goes, and the answer is
+   * the board as of the last event it will not hear.
+   */
+  async subscribe(callback: Subscriber, client?: { clientId?: string; name?: string; color?: string }): Promise<Snapshot> {
+    const who = normalizeCollaborator(client ?? {});
+    const present: Present = { ...who, cardId: null };
+    // An editor that subscribes again (it missed an event) replaces its earlier subscription.
+    for (const [id, handle] of this.#editors) {
+      if (id === who.clientId) this.subscribers.remove(handle);
+      if (id === who.clientId || !this.subscribers.has(handle)) this.#editors.delete(id);
+    }
+    const handle = this.subscribers.add(callback, present);
+    if (who.clientId) this.#editors.set(who.clientId, handle);
+    // Read in the edits' queue, so that the board and the count of events agree.
+    return this.mutations.run(async () => this.snapshot());
+  }
+
+  /**
+   * Tell the others who this editor is and which card it has open. Sent on a heartbeat, which is
+   * also what keeps it in their list of who is here.
+   */
+  async setPresence(clientId: string, presence: { name?: string; color?: string; cardId?: string | null }): Promise<void> {
+    const id = String(clientId ?? "");
+    const present = this.subscribers.members().find((member) => member.clientId === id);
+    if (!present) return;
+    const who = normalizeCollaborator({ clientId: id, name: presence?.name ?? present.name, color: presence?.color ?? present.color });
+    const cardId = presence?.cardId;
+    present.name = who.name;
+    present.color = who.color;
+    present.cardId = typeof cardId === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(cardId) ? cardId : null;
+    this.subscribers.broadcast((send) => send({ type: "presence", presence: { type: "cursor", ...present, at: Date.now() } }));
+  }
+
+  // A function subscriber is not told when the object forgets it (a restart does), so an editor
+  // asks now and then, and subscribes again when the answer is no.
+  async heartbeat(clientId: string): Promise<Pulse> {
+    return {
+      revision: this.#data.meta.revision,
+      seq: this.#seq,
+      subscribed: this.subscribers.members().some((member) => member.clientId === clientId),
+    };
+  }
+}
+
+/* ── Export ─────────────────────────────────────────────────────────────── */
+
+/** An export format as the Workshop lists it. */
+interface ExportFormat {
+  id: string;
+  label: string;
+  mode: "server" | "browser";
+  contentType: string;
+  fileExtension: string;
+}
+
+const BOARD_EXPORT_FORMATS: ExportFormat[] = [
+  { id: "csv", label: "Cards (CSV)", mode: "server", contentType: "text/csv", fileExtension: ".csv" },
+  { id: "pdf", label: "PDF", mode: "browser", contentType: "application/pdf", fileExtension: ".pdf" },
+];
+
+export class ExportHandler extends WorkerEntrypoint {
+  async getExportFormats(): Promise<ExportFormat[]> {
+    return BOARD_EXPORT_FORMATS;
+  }
+
+  // Every card with its timestamps and its lead and cycle time.
+  async export(gadget: GadgetStub, id: string): Promise<ReadableStream<Uint8Array>> {
+    if (id !== "csv") throw new Error("Unsupported board export format: " + id);
+    const csv = await gadget.exportCsv();
+    return new Response(csv).body!;
+  }
+}
