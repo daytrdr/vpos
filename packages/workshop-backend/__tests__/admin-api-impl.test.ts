@@ -490,6 +490,38 @@ describe("AdminApiImpl directory listings", () => {
   });
 });
 
+describe("AdminApiImpl.getActivityReport", () => {
+  it("forwards only the query's fields, 7 days and the default page size when absent", async () => {
+    const report = { days: 7 };
+    const { mint, calls, callsTo } = deployment(
+        { handlers: { directory: { activityReport: () => report } } });
+    const api = mint();
+    expect(await api.getActivityReport()).toBe(report);
+    await api.getActivityReport(
+        { days: 90, cursor: "next", limit: 200, smuggled: true } as
+            Parameters<AdminApiImpl["getActivityReport"]>[0]);
+    expect(callsTo("directory", "activityReport").map(call => call.args)).toStrictEqual([
+      [{ days: 7, cursor: undefined, limit: 50 }],
+      [{ days: 90, cursor: "next", limit: 200 }],
+    ]);
+    // An unrecorded read: nothing but the directory is reached, and no audit record is made.
+    expect(calls.map(call => call.target)).toEqual(
+        ["directorys", "directory", "directorys", "directory"]);
+  });
+
+  it("rejects a window or a page size out of range before asking the directory", async () => {
+    const { mint, calls } = deployment();
+    const api = mint();
+    for (let days of [0, 367, 2.5]) {
+      expect(await rejection(api.getActivityReport({ days }))).toBeInstanceOf(TypeError);
+    }
+    for (let limit of [0, 201, 1.5]) {
+      expect(await rejection(api.getActivityReport({ limit }))).toBeInstanceOf(TypeError);
+    }
+    expect(calls).toEqual([]);
+  });
+});
+
 describe("AdminApiImpl audit log", () => {
   it("forwards a listing's filters, with the retention the environment holds up", async () => {
     const page = { records: [] };

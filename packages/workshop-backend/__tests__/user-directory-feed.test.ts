@@ -74,6 +74,32 @@ describe("the user DO's directory feed", () => {
     });
   });
 
+  it("tells the directory its object id, which names the account in the activity report",
+      async () => {
+    const email = `feed-${crypto.randomUUID()}@example.com`;
+    const user = env.TEST_USER.getByName(email);
+    // A sign-in through a provider counts the account's creation and the sign-in itself, under
+    // the object's id. It makes no sync: the session it hands out starts with one, which reports
+    // which account that id is.
+    const token = await user.loginOrCreateViaGatekeeper(email, true);
+    await user.authenticate(token!);
+    const person = async () => {
+      // Others in this file count into the same directory, so read every page.
+      let cursor: string | undefined;
+      do {
+        const report = await deploymentDirectory().activityReport({ days: 1, cursor, limit: 200 });
+        const found = report.people.find(entry => entry.account === user.id.toString());
+        if (found) return found;
+        cursor = report.nextCursor;
+      } while (cursor !== undefined);
+      return undefined;
+    };
+    await expect.poll(person).toMatchObject({
+      user: { id: email, name: email.split("@")[0] },
+      counts: { accountCreated: 1, signIn: 1 },
+    });
+  });
+
   it("returns a workspace's stored record, its creation time included", async () => {
     const { user } = await newAccount();
     const before = Date.now();

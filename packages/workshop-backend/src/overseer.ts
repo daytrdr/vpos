@@ -4849,6 +4849,7 @@ class OverseerImpl implements AgentHooks {
           user_id: clientUserId,
           workpiece_id: gadget.id,
           source: "chat",
+          output_id: gadget.type === "gadget" ? gadget.output?.id : undefined,
         });
       }
     }
@@ -12308,12 +12309,6 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
     // Blueprint instantiation still creates a fresh workspace containing one auto-created gadget,
     // recorded as the default gadget (see ensureDefaultGadget).
     let gadgetId = this.impl.ensureDefaultGadget(commitId);
-    this.impl.recordGadgetAnalytics({
-      event_name: "workpiece_created",
-      user_id: ownerId,
-      workpiece_id: gadgetId,
-      source: "blueprint",
-    });
 
     // The gadget follows the blueprint, from the release it was built from. It also inherits the
     // blueprint's declared format, so it is named and drawn as a Document (or whatever it
@@ -12324,6 +12319,13 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
       record.output = output;
     }
     this.impl.storage.gadgets.put(record);
+    this.impl.recordGadgetAnalytics({
+      event_name: "workpiece_created",
+      user_id: ownerId,
+      workpiece_id: gadgetId,
+      source: "blueprint",
+      output_id: output?.id,
+    });
 
     // Mark gadget as non-provisional (it has code, so it should appear in the gadget list).
     // (A write, so deliberately not retried -- a reset can't distinguish "never applied" from

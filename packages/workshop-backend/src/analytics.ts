@@ -1,12 +1,15 @@
 import { recordActivity, type ActivityMetricInput } from "@gadgets/observability/metrics";
+import type { AdminActivityKind } from "@gadgets/workshop-shared/api";
 import { createWorkshopLogger } from "./observability";
+import type { ActivityCount } from "./user-directory.js";
 
 const logger = createWorkshopLogger("workshop.analytics");
 
 export type ProductAnalyticsConnectionType = "gatekeeper" | "ai_model" | "agent_spawner";
 
 // The record written to Pipelines stream. Each event is also recorded as an `activity/v1` metric
-// (see toActivityMetric).
+// (see toActivityMetric), and counted toward the admin activity report in the user directory (see
+// toActivityCount).
 //
 // Events:
 // - account_created: an account was created.
@@ -101,6 +104,8 @@ export type ProductAnalyticsGadgetInput =
       workpiece_id: number;
       /** Whether it was created directly, from a blueprint, or by merging a chat's changes. */
       source: "direct" | "blueprint" | "chat";
+      /** The output format the gadget produces (BlueprintOutput.id), if it declares one. */
+      output_id?: string;
     }
   | {
       event_name: "workpiece_proposed";
@@ -134,6 +139,74 @@ export function recordAnalytics(
     event: ProductAnalyticsInput): void {
   sendProductAnalytics(ctx, env, event);
   recordActivity(toActivityMetric(event));
+  countActivity(ctx, event);
+}
+
+// Counts the event toward the admin activity report, in the deployment-wide user directory. Like
+// the sends above, it is best-effort: the call is not awaited (the runtime is asked to wait for
+// it), and a failure is logged with the event's name alone and dropped, so that counting never
+// fails, delays or reorders what it counts.
+function countActivity(ctx: ExecutionContext | DurableObjectState, event: ProductAnalyticsInput)
+    : void {
+  try {
+    let count = toActivityCount(event, new Date());
+    if (!count) return;
+    ctx.waitUntil(ctx.exports.UserDirectoryDurableObject.getByName("").countActivity(count)
+        .catch((error: unknown) => {
+          logger.warn("activity count failed", {
+            event: "analytics.activity.count.failed", eventName: event.event_name, error,
+          });
+        }));
+  } catch (error) {
+    logger.warn("activity count failed", {
+      event: "analytics.activity.count.failed", eventName: event.event_name, error,
+    });
+  }
+}
+
+/**
+ * What a product analytics event counts toward the admin activity report (see
+ * AdminApi.getActivityReport()), dated `at`, or null when it counts nothing: a proposal, which is
+ * counted when it is accepted, and an event that names no user.
+ */
+export function toActivityCount(event: ProductAnalyticsInput, at: Date): ActivityCount | null {
+  let kind = activityKind(event);
+  if (kind === null || event.user_id === undefined) return null;
+  let count: ActivityCount = { account: event.user_id, kind, at };
+  if (event.event_name === "workpiece_created" && event.output_id !== undefined) {
+    count.output = event.output_id;
+  }
+  return count;
+}
+
+const INTERACTION_KINDS: Record<
+    Extract<ProductAnalyticsInput, { event_name: "gadget_interaction" }>["interaction_type"],
+    AdminActivityKind> = {
+  chat_started: "chatStarted",
+  chat_message_sent: "messageSent",
+  code_merged: "changesMerged",
+  gadget_ui_connected: "gadgetUiOpened",
+};
+
+function activityKind(event: ProductAnalyticsInput): AdminActivityKind | null {
+  switch (event.event_name) {
+    case "account_created": return "accountCreated";
+    case "user_authenticated":
+      // A stored session, or Cloudflare Access, authenticates every connection: a visit rather
+      // than a sign-in.
+      return event.source === "session_token" || event.source === "cf_access"
+          ? "session" : "signIn";
+    case "blueprint_imported": return "blueprintImported";
+    case "gadget_created": return "workspaceCreated";
+    case "gadget_opened": return "workspaceOpened";
+    case "gadget_deleted": return "workspaceDeleted";
+    case "gadget_interaction": return INTERACTION_KINDS[event.interaction_type];
+    case "connection_created": return "connectionCreated";
+    case "connection_removed": return "connectionRemoved";
+    case "blueprint_created": return "blueprintPublished";
+    case "workpiece_created": return "gadgetCreated";
+    case "workpiece_proposed": return null;
+  }
 }
 
 function sendProductAnalytics(

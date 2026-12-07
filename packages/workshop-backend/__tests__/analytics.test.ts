@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ActivityEventType } from "@gadgets/observability/metrics";
-import { toActivityMetric, type ProductAnalyticsInput } from "../src/analytics.js";
+import type { AdminActivityKind } from "@gadgets/workshop-shared/api";
+import {
+  recordAnalytics, toActivityCount, toActivityMetric, type ProductAnalyticsInput,
+} from "../src/analytics.js";
 
 const USER = "a".repeat(64);
 const OWNER = "b".repeat(64);
@@ -67,5 +70,105 @@ describe("toActivityMetric", () => {
     expect(toActivityMetric(CASES.workpiece_created[0]))
         .toMatchObject({ gadgetId: 4, detail: "chat" });
     expect(toActivityMetric(CASES.workpiece_proposed[0])).toMatchObject({ gadgetId: 4 });
+  });
+});
+
+// What each event counts toward the admin activity report, keyed as CASES is so that a new event
+// fails to type-check until it is mapped here.
+const ACTIVITY: { [N in ProductAnalyticsInput["event_name"]]: AdminActivityKind | null } = {
+  account_created: "accountCreated",
+  user_authenticated: "signIn",
+  blueprint_imported: "blueprintImported",
+  gadget_created: "workspaceCreated",
+  gadget_opened: "workspaceOpened",
+  gadget_deleted: "workspaceDeleted",
+  gadget_interaction: "chatStarted",
+  connection_created: "connectionCreated",
+  connection_removed: "connectionRemoved",
+  blueprint_created: "blueprintPublished",
+  workpiece_created: "gadgetCreated",
+  workpiece_proposed: null,
+};
+
+describe("toActivityCount", () => {
+  const at = new Date("2026-03-04T05:06:07Z");
+
+  it.each(Object.entries(CASES))("maps %s", (name, [event]) => {
+    const kind = ACTIVITY[name as ProductAnalyticsInput["event_name"]];
+    expect(toActivityCount(event, at)).toEqual(kind === null ? null : { account: USER, kind, at });
+  });
+
+  it("tells a sign-in from a session a stored token or Cloudflare Access starts", () => {
+    const kinds = (["password", "gatekeeper", "session_token", "cf_access"] as const).map(source =>
+        toActivityCount({ event_name: "user_authenticated", user_id: USER, source }, at)?.kind);
+    expect(kinds).toEqual(["signIn", "signIn", "session", "session"]);
+  });
+
+  it("maps every chat and gadget interaction", () => {
+    const kinds = (["chat_started", "chat_message_sent", "code_merged", "gadget_ui_connected"] as
+        const).map(interaction_type => toActivityCount(
+            { event_name: "gadget_interaction", ...workspace, interaction_type }, at)?.kind);
+    expect(kinds).toEqual(["chatStarted", "messageSent", "changesMerged", "gadgetUiOpened"]);
+  });
+
+  it("carries a created gadget's output format", () => {
+    expect(toActivityCount({ ...CASES.workpiece_created[0], output_id: "workflow" }, at))
+        .toEqual({ account: USER, kind: "gadgetCreated", output: "workflow", at });
+  });
+
+  it("counts nothing for an event that names no user", () => {
+    expect(toActivityCount(
+        { event_name: "workpiece_created", gadget_id: WORKSPACE, workpiece_id: 1,
+          source: "chat" } as unknown as ProductAnalyticsInput, at)).toBeNull();
+  });
+});
+
+// A context whose directory answers countActivity() with `countActivity`, keeping what it is asked
+// to wait for.
+function context(countActivity: () => Promise<void>) {
+  const waited: Promise<unknown>[] = [];
+  const getByName = vi.fn(() => ({ countActivity }));
+  const ctx = {
+    waitUntil: (promise: Promise<unknown>) => { waited.push(promise); },
+    exports: { UserDirectoryDurableObject: { getByName } },
+  } as unknown as ExecutionContext;
+  return { ctx, waited, getByName };
+}
+
+describe("recordAnalytics' activity count", () => {
+  const env = {} as Cloudflare.Env;
+  const event: ProductAnalyticsInput =
+      { event_name: "gadget_interaction", ...workspace, interaction_type: "chat_message_sent" };
+
+  it("sends the count to the deployment's directory without awaiting it", async () => {
+    let release!: () => void;
+    const countActivity = vi.fn(() => new Promise<void>(resolve => { release = resolve; }));
+    const { ctx, waited, getByName } = context(countActivity);
+    expect(recordAnalytics(ctx, env, event)).toBeUndefined();
+    expect(getByName).toHaveBeenCalledWith("");
+    expect(countActivity).toHaveBeenCalledWith(
+        { account: USER, kind: "messageSent", at: expect.any(Date) });
+    expect(waited).toHaveLength(1);
+    release();
+    await expect(waited[0]).resolves.toBeUndefined();
+  });
+
+  it("drops a failed count, never throwing into the caller", async () => {
+    const { ctx, waited } = context(() => Promise.reject(new Error("directory overloaded")));
+    expect(() => recordAnalytics(ctx, env, event)).not.toThrow();
+    await expect(waited[0]).resolves.toBeUndefined();
+  });
+
+  it("drops a count whose store cannot be reached at all", () => {
+    const throwing = { waitUntil: () => {}, get exports(): never { throw new Error("no exports"); } };
+    expect(() => recordAnalytics(throwing as unknown as ExecutionContext, env, event)).not.toThrow();
+    const absent = { waitUntil: () => {}, exports: {} } as unknown as ExecutionContext;
+    expect(() => recordAnalytics(absent, env, event)).not.toThrow();
+  });
+
+  it("sends nothing for an event that counts nothing", () => {
+    const { ctx, getByName } = context(() => Promise.resolve());
+    recordAnalytics(ctx, env, CASES.workpiece_proposed[0]);
+    expect(getByName).not.toHaveBeenCalled();
   });
 });
