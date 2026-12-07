@@ -34,9 +34,22 @@ passing each step's output to the steps after it.
    first, then name it in the step's `binding`.
 4. **Test it.** `run()` starts a run and answers when the run finishes or has
    to wait; read the result with `getRun(run.id)`: each step's status, error,
-   and whole output. Fix the step that failed and `retryRun(id)`, or run again.
+   and whole output. A run executes the workflow as it was when the run
+   started, so after fixing a step's settings start a new run with `run()`.
+   `retryRun(id)` carries the same run on with the steps as they were, which
+   is for a failure that was not the workflow's (a connection that was down).
 5. **Leave positions out.** Steps given without `x`/`y` are placed clear of
    the others. Don't move steps the user arranged.
+6. **Say which step you mean when you act on one you read.** People and other
+   agents edit the workflow while you work, and a step can be removed and
+   another added under its name. `getWorkflow()` gives each step's `born`;
+   pass it with what you ask of a step you read rather than just added, and
+   the call is refused if that step is gone, instead of being applied to
+   whatever has its name now: `updateNode(id, patch, born)`,
+   `removeNode(id, born)`, `addNode(node, { from, born })`,
+   `run({ trigger, born })`, `registerSchedule(id, born)`,
+   `triggerParams(id, born)`. To connect or disconnect steps you read, put a
+   check of each in the batch (see `applyOps`).
 
 ```js
 const flow = env.MY_WORKFLOW.rpc; // use this gadget's binding name
@@ -60,6 +73,16 @@ await flow.addNode(
 
 const run = await flow.run();            // from the manual trigger, with its test input
 const detail = await flow.getRun(run.id); // detail.steps.post.status, detail.outputs.post
+
+// Later, changing steps that were read rather than just added:
+const { nodes, born } = await flow.getWorkflow();
+const post = nodes.find((node) => node.title === "Post to Slack");
+await flow.updateNode(post.id, { config: { args: '["#alerts", "{{ summary }}"]' } }, born[post.id]);
+await flow.applyOps([
+  { op: "updateNode", id: "summary", born: born.summary, patch: {} }, // only checks
+  { op: "updateNode", id: post.id, born: born[post.id], patch: {} },
+  { op: "addEdge", from: "summary", to: post.id },
+]);
 ```
 
 ## The graph
@@ -67,6 +90,13 @@ const detail = await flow.getRun(run.id); // detail.steps.post.status, detail.ou
 `{ nodes, edges, revision, born, lastModified }`. `revision` counts the edits;
 `born` gives, by step `id`, the revision that step came to be at, which tells
 a step from another that later took its name.
+
+A run goes through the steps its trigger leads to, each after every step
+that leads to it. Steps free to go in either order (on separate branches)
+run in the order `nodes` lists them, which is the order they were added,
+wherever they are drawn: moving steps about, or tidying them, never changes
+what a run does. A step that reads another's output should be connected
+after it.
 
 A node: `{ id, kind, title, x, y, config, continueOnError? }`. `id` is the
 name expressions read the step's output by: lowercase letters, digits and
@@ -159,17 +189,21 @@ nodes it added):
   trigger's hooks: register a schedule again, and make an event hook again.
 
 - `addNode({ kind, id?, title?, config?, x?, y?, continueOnError? }, { from, port? }?)`
-- `updateNode(id, { title?, config?, id?, x?, y?, continueOnError? })` —
+- `updateNode(id, { title?, config?, id?, x?, y?, continueOnError? }, born?)` —
   `config` is merged key by key.
-- `removeNode(id)`, `connectSteps(from, to, port?)`, `disconnectSteps(from, to, port?)`
+- `removeNode(id, born?)`, `connectSteps(from, to, port?)`, `disconnectSteps(from, to, port?)`
 - `applyOps(ops)` — several edits together, all or none. Ops: `addNode`,
   `updateNode`, `moveNodes`, `removeNodes`, `addEdge`, `removeEdges`, `replace`.
   An `updateNode` op given `born` (the step's entry in the workflow's `born`)
   is refused when the step was since removed, renamed or replaced, even by
   one of the same name; the editor saves what was typed this way. With an
   empty `patch` it changes nothing and only checks, for the rest of the
-  batch; `addNode`'s `{ from, born }` checks the step to connect from, and
-  `run({ trigger, born })` and `registerSchedule(nodeId, born)` the trigger.
+  batch; `addNode`'s `{ from, born }` checks the step to connect from,
+  `updateNode` and `removeNode` take `born` for the step itself, and
+  `run({ trigger, born })`, `registerSchedule(nodeId, born)` and
+  `triggerParams(nodeId, born)` for the trigger. The editor checks this way
+  every step a change is for: the one moved, both ends of a connection, and
+  each step a setting's text reads by name.
 - `setWorkflow({ nodes, edges })` — replace everything, even with a copy of
   itself: every step is then a new step. An edge is `{ from, to, port? }`.
 
@@ -177,13 +211,18 @@ Reading: `getWorkflow()`, `describe()`, `listRuns()`, `getRun(id)`.
 
 Running:
 
-- `run({ trigger?, born?, input? })` — `trigger` names the trigger to start
-  from when the workflow has several; `input` becomes `{{ trigger }}`. The
-  editor's Run button always names the trigger it showed, with its `born`,
-  so a trigger put in that one's place meanwhile is not started instead.
+- `run({ trigger?, born?, input?, sender? })` — `trigger` names the trigger
+  to start from when the workflow has several; `input` becomes
+  `{{ trigger }}`. The editor's Run button always names the trigger it
+  showed, with its `born`, so a trigger put in that one's place meanwhile is
+  not started instead. `sender` is kept on the run: an editor follows the
+  run that carries the name it gave, not one started elsewhere meanwhile.
 - `cancelRun(id)`, `retryRun(id)` (carries a failed or cancelled run on from
-  the step it stopped at), `decide(runId, nodeId, { approved, comment? })`,
-  `clearRuns()`.
+  the step it stopped at, with the steps as they were when it started),
+  `decide(runId, nodeId, { approved, comment?, attempt? })`, `clearRuns()`.
+  A waiting approval's `wait.attempt` names that asking; given back as
+  `attempt`, the answer is refused if the run was stopped and retried since,
+  which asks again.
 
 ## Triggers
 
@@ -194,10 +233,13 @@ Connections, and start nothing. A step added later under the same name is
 another trigger, and needs its own.
 
 **Schedule.** The gadget needs a Scheduled Tasks connection (the `SCHEDULER`
-binding by default). `registerSchedule(nodeId)` registers the trigger as it
-is now set; that creates a hook, listed in this gadget's Connections tab,
-which the user turns on. After changing the trigger's timetable, register
-again and ask the user to delete the earlier hook: it no longer starts runs.
+binding by default). `registerSchedule(nodeId, born?)` registers the trigger
+as it is now set; that creates a hook, listed in this gadget's Connections
+tab, which the user turns on. After changing the trigger's timetable,
+register again and ask the user to delete the earlier hook: it no longer
+starts runs. Of two registrations under way at once the one asked for last
+stands, and the answer's `current` is false when the trigger's settings
+changed while it was being registered.
 
 **Events.** An `event` trigger is called by a connection's hook. From
 `executeCode`, ask the gadget what to make the trigger's persistent stub
@@ -207,7 +249,8 @@ from, make it, and hand it to the hook:
 import { restore } from "cloudflare:workers";
 
 const flow = env.MY_WORKFLOW.rpc;
-const hook = flow[restore](await flow.triggerParams("new_email"));
+const { born } = await flow.getWorkflow(); // as read when the trigger was found
+const hook = flow[restore](await flow.triggerParams("new_email", born.new_email));
 await env.GMAIL.subscribeNewMessages(hook); // whichever hook the connection offers
 ```
 
@@ -244,6 +287,13 @@ output. What it returns is the step's output, and must be plain JSON data.
 
 - Every edit goes through `#edit`, in the mutation queue; code inside it must
   not call the public editing methods (that deadlocks).
+- `runOrder` breaks ties by a step's place in `nodes`, never by where it is
+  drawn. Keep it so: the editor's Tidy and every drag rewrite positions.
+- The editor shows the workflow or, while a run is viewed, the graph that run
+  started with, and a step of one may only share a name with a step of the
+  other. What it does to the workflow it does to the workflow's own step
+  (`selectedNow`, `App.only`), and it draws nothing of the workflow's in a
+  run's place while the run's graph is loading (`shownGraph`).
 - The `[restore]` method must keep answering to the params already handed
   out: `{ type: "trigger", node, key }` and `{ type: "agentDone", run, node, attempt }`.
   Hooks registered with a connection hold them.

@@ -222,6 +222,12 @@ async function startRuns(gadget: Gadget, count: number, trigger: string): Promis
   return runs;
 }
 
+// Which asking the approval step `gate` of `run` waits on.
+function attemptOf(run: Run): string | undefined {
+  const wait = run.steps.gate?.wait;
+  return wait?.kind === "approval" ? wait.attempt : undefined;
+}
+
 const handler = () => new ExportHandler({} as ExecutionContext, {});
 
 // An edge without its id, which a graph rebuilt from an export gets anew.
@@ -780,6 +786,32 @@ describe("running", () => {
     expect(detail.graph).toEqual({ nodes: workflow.nodes, edges: workflow.edges });
   });
 
+  // An editor tells the run it asked for from one started elsewhere by the name it gave.
+  it("keeps on a run the name its caller gave itself", async () => {
+    const { gadget } = await open();
+    const { callback, events } = subscriber();
+    await gadget.subscribe(callback);
+    expect((await gadget.run({ sender: "editor-1" })).sender).toBe("editor-1");
+    expect(events.find((event) => event.type === "run")).toMatchObject({ run: { sender: "editor-1" } });
+    expect((await gadget.run()).sender).toBeUndefined();
+  });
+
+  // Steps on separate branches run in the order they are listed, wherever they are drawn, so
+  // moving them about or tidying them never changes what one reads from another.
+  it("runs steps free to go in either order as they are listed, not as they are drawn", async () => {
+    const { gadget, env } = await open();
+    await gadget.setWorkflow({
+      nodes: [
+        { ...start(), x: 0, y: 0 },
+        { id: "greeting", kind: "set", x: 300, y: 400, config: { value: '"hello"' } },
+        { id: "post", kind: "call", x: 300, y: 0, config: { binding: "SLACK", method: "postMessage", args: '["{{greeting}}"]' } },
+      ],
+      edges: [{ from: "start", to: "greeting" }, { from: "start", to: "post" }],
+    });
+    expect((await gadget.run()).status).toBe("succeeded");
+    expect(env.SLACK.postMessage).toHaveBeenLastCalledWith("hello");
+  });
+
   it("lists runs newest first", async () => {
     const { gadget } = await open();
     const first = await gadget.run();
@@ -864,6 +896,25 @@ describe("waiting for approval", () => {
     await expect(gadget.decide(waiting.id, "ship", { approved: true })).rejects.toThrow(/not waiting for an approval at that step/);
     await gadget.decide(waiting.id, "gate", { approved: true });
     await expect(gadget.decide(waiting.id, "gate", { approved: true })).rejects.toThrow(/not waiting for an approval at that step/);
+  });
+
+  // A run stopped and retried asks its approval again, and may ask something else by then. An
+  // answer to the earlier asking, from a page that has not heard of the retry, is not an answer
+  // to the new one.
+  it("refuses an answer to an approval that has been asked again since", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(approvalFlow());
+    const run = await gadget.run();
+    const asked = attemptOf(run);
+    expect(asked).toEqual(expect.any(String));
+    await gadget.cancelRun(run.id);
+    await gadget.retryRun(run.id);
+    const askedAgain = attemptOf((await gadget.listRuns())[0]);
+    expect(askedAgain).not.toBe(asked);
+
+    await expect(gadget.decide(run.id, "gate", { approved: true, attempt: asked })).rejects.toThrow(/asked again since/);
+    expect((await gadget.listRuns())[0].status).toBe("waiting");
+    expect((await gadget.decide(run.id, "gate", { approved: true, attempt: askedAgain })).status).toBe("succeeded");
   });
 });
 
@@ -1676,6 +1727,45 @@ describe("schedule triggers", () => {
     await callback.onSchedule({ scheduleId: "sched-9", runId: "f1" });
     expect(await gadget.listRuns()).toEqual([]);
   });
+
+  // A trigger registered again while the connection is still answering the first registration:
+  // the later one, as the trigger is then set, stands, whichever answer comes last.
+  it("keeps the later of two registrations when the earlier one is answered last", async () => {
+    const { gadget, env } = await open();
+    await gadget.setWorkflow(scheduleFlow({ cadence: "interval", everyMinutes: 15 }));
+    const answers: ((id: string) => void)[] = [];
+    env.SCHEDULER.every.mockImplementationOnce(() => new Promise<string>((resolve) => answers.push(resolve)));
+
+    const earlier = gadget.registerSchedule("tick");
+    await vi.waitFor(() => expect(env.SCHEDULER.every).toHaveBeenCalledTimes(1));
+    await gadget.updateNode("tick", { config: { everyMinutes: 30 } });
+    expect(await gadget.registerSchedule("tick")).toMatchObject({ scheduleId: "sched-1", current: true });
+    answers[0]("sched-early");
+
+    await expect(earlier).rejects.toThrow(/registered again while this registration was being made/);
+    expect(env.SCHEDULER.every.mock.calls.map((call) => call[0])).toEqual([15 * 60_000, 30 * 60_000]);
+    expect((await gadget.subscribe(subscriber().callback)).schedules.tick).toMatchObject({ scheduleId: "sched-1", current: true });
+    const [early, late] = env.SCHEDULER.every.mock.calls.map((call) => call[1] as TriggerStub);
+    await early.onSchedule(nthFiring(1));
+    expect(await gadget.listRuns()).toEqual([]);
+    await late.onSchedule(nthFiring(2));
+    expect(await gadget.listRuns()).toHaveLength(1);
+  });
+
+  // A registration is of the trigger as it was set when asked for. Changed while the connection
+  // answered, the trigger is registered, and not as it is now set: the answer says so.
+  it("says a registration is not current when the trigger changed while the connection answered", async () => {
+    const { gadget, env } = await open();
+    await gadget.setWorkflow(scheduleFlow({ cadence: "interval", everyMinutes: 15 }));
+    const answers: ((id: string) => void)[] = [];
+    env.SCHEDULER.every.mockImplementationOnce(() => new Promise<string>((resolve) => answers.push(resolve)));
+
+    const registering = gadget.registerSchedule("tick");
+    await vi.waitFor(() => expect(env.SCHEDULER.every).toHaveBeenCalled());
+    await gadget.updateNode("tick", { config: { everyMinutes: 30 } });
+    answers[0]("sched-9");
+    expect(await registering).toMatchObject({ scheduleId: "sched-9", current: false });
+  });
 });
 
 describe("event triggers", () => {
@@ -1728,6 +1818,29 @@ describe("event triggers", () => {
     await expect(gadget.triggerParams("tick")).rejects.toThrow(/registered with registerSchedule/);
     await expect(gadget.triggerParams("step")).rejects.toThrow(/There is no trigger named "step"/);
     await expect(gadget.triggerParams("nope")).rejects.toThrow(/There is no trigger named "nope"/);
+  });
+
+  // An agent that read the workflow can name the step it read by the revision the step came to
+  // be at: what it then asks is refused for another step put under that name meanwhile.
+  it("refuses a hook, an update and a removal asked for a step that was replaced since it was read", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow({ nodes: [start(), { id: "step", kind: "set", title: "Read" }], edges: [] });
+    const read = await gadget.getWorkflow();
+    await gadget.applyOps([
+      { op: "removeNodes", ids: ["start", "step"] },
+      { op: "addNode", node: start() },
+      { op: "addNode", node: { id: "step", kind: "set", title: "Theirs" } },
+    ]);
+
+    await expect(gadget.triggerParams("start", read.born.start)).rejects.toThrow(/"start" is no longer the step this was asked for/);
+    await expect(gadget.updateNode("step", { title: "Mine" }, read.born.step)).rejects.toThrow(/"step" is no longer the step this change was made to/);
+    await expect(gadget.removeNode("step", read.born.step)).rejects.toThrow(/"step" is no longer the step this change was made to/);
+    const now = await gadget.getWorkflow();
+    expect(byId(now.nodes, "step").title).toBe("Theirs");
+
+    expect(await gadget.triggerParams("start", now.born.start)).toMatchObject({ node: "start" });
+    expect(byId((await gadget.updateNode("step", { title: "Mine" }, now.born.step)).workflow.nodes, "step").title).toBe("Mine");
+    expect((await gadget.removeNode("step", now.born.step)).workflow.nodes.map((node) => node.id)).toEqual(["start"]);
   });
 
   it("refuses restore parameters it did not hand out", async () => {

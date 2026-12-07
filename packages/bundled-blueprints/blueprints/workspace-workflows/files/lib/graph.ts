@@ -552,8 +552,9 @@ export function findCycle(graph: Graph): string[] | null {
 
 /**
  * The nodes a run started at `trigger` can reach, each after every node that leads to it. Among
- * nodes free to go in either order, the one higher on the canvas (then further left) goes first,
- * so a run's order is the order a reader sees.
+ * nodes free to go in either order, the one listed first in `graph.nodes` goes first: the one
+ * added to the workflow first. Where a node is drawn has no say, so that moving nodes about, or
+ * tidying them, never changes what a run does.
  */
 export function runOrder(graph: Graph, trigger: string): string[] {
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
@@ -567,10 +568,8 @@ export function runOrder(graph: Graph, trigger: string): string[] {
   for (const edge of graph.edges) {
     if (reachable.has(edge.from) && reachable.has(edge.to)) waitingOn.set(edge.to, waitingOn.get(edge.to)! + 1);
   }
-  const before = (a: string, b: string) => {
-    const na = byId.get(a)!, nb = byId.get(b)!;
-    return na.y - nb.y || na.x - nb.x || (a < b ? -1 : 1);
-  };
+  const listed = new Map(graph.nodes.map((node, index) => [node.id, index]));
+  const before = (a: string, b: string) => listed.get(a)! - listed.get(b)!;
   const ready = Array.from(reachable).filter((id) => waitingOn.get(id) === 0).sort(before);
   const order: string[] = [];
   while (ready.length) {

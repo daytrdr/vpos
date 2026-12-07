@@ -5,7 +5,7 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { GraphOp, JsonValue, Run, StepState, WorkflowNode } from "./protocol.ts";
-import { type App, duration, selectedNode, viewedRun, visibleFields } from "./app.ts";
+import { type App, bornOf as bornIn, duration, selectedNode, viewedRun, visibleFields } from "./app.ts";
 import { type FieldSpec, checkNodeId, isTrigger, kindSpec, upstreamOf } from "./graph.ts";
 import { checkExpression, checkJson, checkTemplate, referencedNames } from "./expr.ts";
 import { nodeSize } from "./geometry.ts";
@@ -33,28 +33,33 @@ const DAY_NAMES: Record<string, string> = { MO: "Monday", TU: "Tuesday", WE: "We
 /** One setting's control: its element, and how the form puts a value from the server into it. */
 interface Control {
   element: HTMLElement;
-  /** Shows `value`, unless the control has the focus (the person is typing in it). */
-  show(value: string | number | boolean): void;
+  /** Shows `value`, unless the control has the focus (the person is typing in it) and it is not to be `forced`. */
+  show(value: string | number | boolean, force?: boolean): void;
 }
 
 /**
  * A step's changes not yet saved: its title, and its settings by key. `born` says which step they
  * were made to (see `Workflow.born`): another step that has since taken its name is not theirs.
+ * `reads` says the same of the steps a setting's text reads by name: for each such setting, the
+ * steps it names and the revision each came to be at when the text first named it.
  */
 interface Draft {
   born: number | undefined;
   title?: string;
   config: Record<string, string | number | boolean>;
+  reads: Record<string, Map<string, number>>;
 }
 
 /** `newer` laid over `older`, key by key, when both were made to the same step; otherwise the newer of them. */
 function overlay(older: Draft | undefined, newer: Draft | undefined): Draft | undefined {
   if (!older || !newer || older.born !== newer.born) return newer ?? older;
   const title = newer.title ?? older.title;
-  return { born: newer.born, ...(title !== undefined && { title }), config: { ...older.config, ...newer.config } };
+  return { born: newer.born, ...(title !== undefined && { title }), config: { ...older.config, ...newer.config }, reads: { ...older.reads, ...newer.reads } };
 }
 
 const isCode = (field: FieldSpec) => field.type === "template" || field.type === "json" || field.type === "data" || field.type === "expression";
+/** Whether a setting's text reads steps' outputs by name. */
+const readsSteps = (field: FieldSpec) => field.type === "template" || field.type === "json" || field.type === "expression";
 
 /** A problem with what a templated setting says, or null. */
 function problemIn(field: FieldSpec, text: string, known: Set<string>): string | null {
@@ -95,10 +100,7 @@ export function createStepPanel(app: App): StepPanel {
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   // Which step is named `id` now, if any (see `Workflow.born`).
-  const bornOf = (id: string): number | undefined => {
-    const { born } = app.state.workflow;
-    return Object.hasOwn(born, id) ? born[id] : undefined;
-  };
+  const bornOf = (id: string): number | undefined => bornIn(app.state.workflow, id);
   // Whether `draft` was made to the step now named `id`: not to one since removed, nor to one
   // whose name another step has taken.
   const meantFor = (id: string, draft: Draft): boolean => draft.born !== undefined && draft.born === bornOf(id);
@@ -120,6 +122,16 @@ export function createStepPanel(app: App): StepPanel {
         sending.delete(id);
         continue;
       }
+      // Nor is a setting saved whose text reads a step that is no longer the one it named.
+      letGo(id, draft);
+      if (draft.title === undefined && !Object.keys(draft.config).length) {
+        sending.delete(id);
+        continue;
+      }
+      // The server checks those steps too, for what this page has not heard of yet.
+      for (const reads of Object.values(draft.reads)) {
+        for (const [name, born] of reads) ops.push({ op: "updateNode", id: name, born, patch: {} });
+      }
       const patch = { ...(draft.title !== undefined && { title: draft.title }), ...(Object.keys(draft.config).length > 0 && { config: draft.config }) };
       ops.push({ op: "updateNode", id, born: draft.born, patch });
     }
@@ -128,7 +140,25 @@ export function createStepPanel(app: App): StepPanel {
     if (!saved) for (const [id, draft] of sending) drafts.set(id, overlay(draft, drafts.get(id))!);
     sending = new Map();
     failed = !saved;
+    // What the refusal was about may be known here by now: the form then lets that change go.
+    if (!saved) render();
     return saved;
+  }
+
+  // Drops from `draft` the settings whose text reads a step that has since been removed, renamed
+  // or replaced by another of its name: saved, the text would read whatever has the name now, and
+  // would undo what a rename wrote into the setting. Says so, and answers which were dropped.
+  function letGo(id: string, draft: Draft): string[] {
+    const dropped = Object.keys(draft.reads).filter((key) => Array.from(draft.reads[key]).some(([name, born]) => bornOf(name) !== born));
+    if (!dropped.length) return dropped;
+    for (const key of dropped) {
+      delete draft.config[key];
+      delete draft.reads[key];
+    }
+    const node = app.state.workflow.nodes.find((each) => each.id === id);
+    const fields = node ? kindSpec(node.kind).fields.filter((field) => dropped.includes(field.key)).map((field) => field.label) : [];
+    app.toast(`“${node?.title ?? id}”: the change to ${fields.join(" and ") || "its settings"} was not saved, because a step it reads was renamed, removed or replaced meanwhile. Look at what it says now.`);
+    return dropped;
   }
 
   async function flush(): Promise<boolean> {
@@ -151,12 +181,22 @@ export function createStepPanel(app: App): StepPanel {
     if (!failed) void flush();
   }
 
-  function change(node: WorkflowNode, key: string | null, value: string | number | boolean, now = false): void {
+  function change(node: WorkflowNode, key: string | null, value: string | number | boolean, now = false, field?: FieldSpec): void {
     const born = bornOf(node.id);
     const earlier = drafts.get(node.id);
-    const draft: Draft = earlier && earlier.born === born ? earlier : { born, config: {} };
+    const draft: Draft = earlier && earlier.born === born ? earlier : { born, config: {}, reads: {} };
     if (key === null) draft.title = String(value);
     else draft.config[key] = value;
+    if (key !== null && field && readsSteps(field)) {
+      // A name the text read already keeps the step it meant then, through a save on its way too.
+      const before = draft.reads[key] ?? (sending.get(node.id)?.born === born ? sending.get(node.id)!.reads[key] : undefined);
+      const reads = new Map<string, number>();
+      for (const name of referencedNames(String(value), field.type === "expression", field.type === "json")) {
+        const at = before?.get(name) ?? bornOf(name);
+        if (at !== undefined) reads.set(name, at);
+      }
+      draft.reads[key] = reads;
+    }
     drafts.set(node.id, draft);
     failed = false;
     clearTimeout(timer);
@@ -242,13 +282,13 @@ export function createStepPanel(app: App): StepPanel {
       input.addEventListener("input", () => {
         if (input.value !== "" && Number.isFinite(Number(input.value))) change(node, field.key, Number(input.value));
       });
-      return { element: wrap(input), show: (value) => { if (document.activeElement !== input) input.value = String(value); } };
+      return { element: wrap(input), show: (value, force) => { if (force || document.activeElement !== input) input.value = String(value); } };
     }
 
     if (!isCode(field)) {
       const input = el("input", { class: "in", id, type: "text", placeholder: field.placeholder, autocomplete: "off", spellcheck: "false" });
       input.addEventListener("input", () => change(node, field.key, input.value));
-      return { element: wrap(input), show: (value) => { if (document.activeElement !== input) input.value = String(value); } };
+      return { element: wrap(input), show: (value, force) => { if (force || document.activeElement !== input) input.value = String(value); } };
     }
 
     // A templated setting: a text area, the problem with what it says, and the names it can read.
@@ -263,7 +303,7 @@ export function createStepPanel(app: App): StepPanel {
     };
     area.addEventListener("input", () => {
       check();
-      change(node, field.key, area.value);
+      change(node, field.key, area.value, false, field);
     });
     const bare = field.type === "expression";
     const chips = field.type === "data" || !insertable.length ? null : el("div", { class: "chips" }, [
@@ -279,15 +319,15 @@ export function createStepPanel(app: App): StepPanel {
           area.focus();
           area.setSelectionRange(start + text.length, start + text.length);
           check();
-          change(node, field.key, area.value);
+          change(node, field.key, area.value, false, field);
         });
         return chip;
       }),
     ]);
     return {
       element: wrap(area, [problem, chips]),
-      show: (value) => {
-        if (document.activeElement !== area) area.value = String(value);
+      show: (value, force) => {
+        if (force || document.activeElement !== area) area.value = String(value);
         check();
       },
     };
@@ -301,9 +341,9 @@ export function createStepPanel(app: App): StepPanel {
   const wires = el("div", { class: "field wires", role: "group", "aria-labelledby": "wires-label" });
 
   // A structural edit waits for the settings typed before it: the server takes them first. It is
-  // for the steps `ids` name now, not for any that takes one of those names while it waits.
-  async function rewire(ids: string[], ops: GraphOp[]): Promise<void> {
-    const guard = app.only(...ids);
+  // for the steps `guard` checks (see `App.only`), not for any that takes one of their names
+  // while it waits.
+  async function rewire(guard: GraphOp[], ops: GraphOp[]): Promise<void> {
     if (await flush()) await app.edit([...guard, ...ops]);
   }
 
@@ -328,11 +368,13 @@ export function createStepPanel(app: App): StepPanel {
       const out = graph.edges.filter((edge) => edge.from === node.id && edge.port === port.id);
       const rows = out.map((edge) => {
         const remove = tag(el("button", { class: "btn", type: "button", text: "Remove", "aria-label": `Remove the connection to ${nameOf(edge.to)}` }), `out-${edge.id}`, `connect-${port.id}`);
-        remove.addEventListener("click", () => void rewire([node.id], [{ op: "removeEdges", ids: [edge.id] }]));
+        remove.addEventListener("click", () => void rewire(app.only(node.id), [{ op: "removeEdges", ids: [edge.id] }]));
         return el("li", { class: "wire" }, [el("span", { class: "wire-name", text: nameOf(edge.to) }), remove]);
       });
       // Nothing connects into a trigger or into itself; the server refuses a loop, and says so.
       const open = graph.nodes.filter((each) => each.id !== node.id && !isTrigger(each.kind) && !out.some((edge) => edge.to === each.id));
+      // Each choice is the step listed here, not one that takes its name before Connect is pressed.
+      const listed = new Map(open.map((each) => [each.id, app.only(each.id)]));
       const target = tag(el("select", { class: "in", "aria-label": ports.length > 1 ? `Connect “${port.label}” to` : "Connect to", disabled: !open.length }), `connect-${port.id}`);
       target.append(
         el("option", { value: "", text: open.length ? "Connect to…" : "No other steps to connect to" }),
@@ -341,7 +383,7 @@ export function createStepPanel(app: App): StepPanel {
       const connect = tag(el("button", { class: "btn", type: "button", text: "Connect", disabled: !open.length }), `connect-button-${port.id}`, `connect-${port.id}`);
       connect.addEventListener("click", () => {
         if (!target.value) return app.toast("Choose a step to connect to first.");
-        void rewire([node.id, target.value], [{ op: "addEdge", from: node.id, port: port.id, to: target.value }]);
+        void rewire([...app.only(node.id), ...(listed.get(target.value) ?? [])], [{ op: "addEdge", from: node.id, port: port.id, to: target.value }]);
       });
       const add = tag(el("button", { class: "btn", type: "button", html: icon(UI_ICONS.plus), "aria-label": ports.length > 1 ? `Add a step if ${port.label.toLowerCase()}` : "Add a step after this one" }), `add-${port.id}`);
       add.append("Add step");
@@ -366,7 +408,7 @@ export function createStepPanel(app: App): StepPanel {
         const branch = sourcePorts.length > 1 ? sourcePorts.find((each) => each.id === edge.port)?.label : undefined;
         const text = branch ? `${nameOf(edge.from)}, if ${branch.toLowerCase()}` : nameOf(edge.from);
         const remove = tag(el("button", { class: "btn", type: "button", text: "Remove", "aria-label": `Remove the connection from ${text}` }), `in-${edge.id}`, "wires-label");
-        remove.addEventListener("click", () => void rewire([node.id], [{ op: "removeEdges", ids: [edge.id] }]));
+        remove.addEventListener("click", () => void rewire(app.only(node.id), [{ op: "removeEdges", ids: [edge.id] }]));
         return el("li", { class: "wire" }, [el("span", { class: "wire-name", text }), remove]);
       });
       parts.push(el("div", { class: "wire-group", role: "group", "aria-labelledby": "wires-in" }, [
@@ -409,8 +451,11 @@ export function createStepPanel(app: App): StepPanel {
         return;
       }
       const result = await app.edit([{ op: "updateNode", id: current.id, born, patch: { id: next } }]);
-      if (result) app.select({ type: "node", id: next });
-      else name.value = current.id;
+      // The renamed step is shown again, unless another has been put under its new name already.
+      if (result && bornOf(next) === bornIn(result.workflow, next)) {
+        app.select({ type: "node", id: next });
+        app.openPanel("step");
+      } else if (!result) name.value = current.id;
     });
     const nameHelp = isTrigger(node.kind)
       ? "Steps read this trigger's output as {{trigger}}."
@@ -486,7 +531,8 @@ export function createStepPanel(app: App): StepPanel {
         node: { kind: source.kind, title: source.title, config: source.config, continueOnError: source.continueOnError, x: source.x + 32, y: source.y + nodeSize(source).h + 24 },
       }]);
       // The copy is shown, unless the person has picked another step meanwhile.
-      if (result?.created[0] && selectedNode(app.state)?.id === node.id) app.select({ type: "node", id: result.created[0] });
+      const copy = result?.created[0];
+      if (copy && selectedNode(app.state)?.id === node.id && bornOf(copy) === bornIn(result.workflow, copy)) app.select({ type: "node", id: copy });
     });
     const remove = el("button", { class: "btn grow danger", type: "button", html: icon(UI_ICONS.trash) });
     remove.append("Delete");
@@ -497,12 +543,16 @@ export function createStepPanel(app: App): StepPanel {
 
   function refreshEditor(node: WorkflowNode): void {
     // A setting changed here and not yet saved is newer than what the server last sent.
+    // One whose text reads a step that is no longer the one it named is let go, and the control
+    // shows what is saved, even while it is being typed in.
+    const unsaved = drafts.get(node.id);
+    const dropped = unsaved && meantFor(node.id, unsaved) ? letGo(node.id, unsaved) : [];
     const draft = draftOf(node.id);
     controls.get("#title")?.show(draft?.title ?? node.title);
     controls.get("#name")?.show(node.id);
     controls.get("#continue")?.show(node.continueOnError === true);
     for (const field of visibleFields(node)) {
-      controls.get(field.key)?.show(draft && field.key in draft.config ? draft.config[field.key] : node.config[field.key]);
+      controls.get(field.key)?.show(draft && field.key in draft.config ? draft.config[field.key] : node.config[field.key], dropped.includes(field.key));
     }
   }
 
@@ -522,10 +572,12 @@ export function createStepPanel(app: App): StepPanel {
       if (step.error) parts.push(el("div", { class: "note bad", text: step.error }));
 
       if (step.status === "waiting" && step.wait?.kind === "approval") {
+        const { attempt } = step.wait;
         const comment = el("textarea", { class: "in", rows: "2", placeholder: "Add a comment (optional)", "aria-label": "Comment" });
         const decide = (approved: boolean) => async () => {
           approve.disabled = reject.disabled = true;
-          await app.attempt(() => app.gadget.decide(run.id, node.id, { approved, comment: comment.value }));
+          // The answer is to what is asked here: not to the same step asked again in a retry.
+          await app.attempt(() => app.gadget.decide(run.id, node.id, { approved, comment: comment.value, attempt }));
         };
         const approve = el("button", { class: "btn primary grow", type: "button", text: "Approve", onclick: decide(true) });
         const reject = el("button", { class: "btn grow", type: "button", text: "Reject", onclick: decide(false) });
@@ -571,7 +623,7 @@ export function createStepPanel(app: App): StepPanel {
     // Everything a rebuild would draw differently. A value typed in is not among them: that is
     // put into the control it belongs to.
     const next = run
-      ? JSON.stringify(["run", run.id, node.id, step ?? null, whole !== undefined])
+      ? JSON.stringify(["run", run.id, node.id, node.kind, node.title, step ?? null, whole !== undefined])
       : JSON.stringify([
         "edit",
         node.id,
@@ -586,7 +638,7 @@ export function createStepPanel(app: App): StepPanel {
     // The connections, and every step's name and title, which the connections list.
     const wiring = run ? "" : JSON.stringify([
       state.workflow.edges.filter((edge) => edge.from === node.id || edge.to === node.id),
-      state.workflow.nodes.map((each) => [each.id, each.title, each.kind]),
+      state.workflow.nodes.map((each) => [each.id, each.title, each.kind, bornOf(each.id)]),
     ]);
     // A rebuild takes the focus from the control that had it; it goes to that control's
     // replacement, or, when the control went with what it did (a removed connection's button),

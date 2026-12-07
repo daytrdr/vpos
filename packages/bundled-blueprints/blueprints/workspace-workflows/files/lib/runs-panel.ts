@@ -3,7 +3,7 @@
 
 import { el, icon, relativeTime } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { Run } from "./protocol.ts";
-import { type App, duration } from "./app.ts";
+import { type App, duration, inRun } from "./app.ts";
 import { UI_ICONS } from "./icons.ts";
 
 /** The runs panel, as the editor's shell holds it. */
@@ -50,7 +50,9 @@ export function createRunsPanel(app: App): RunsPanel {
       return;
     }
     list.replaceChildren(...state.runs.map((run) => {
-      const trigger = state.workflow.nodes.find((node) => node.id === run.trigger);
+      // Titled by its trigger as the workflow has it now, when that is the trigger it started
+      // from; otherwise by the name that trigger had.
+      const trigger = inRun(state, run, run.trigger) ? state.workflow.nodes.find((node) => node.id === run.trigger) : undefined;
       const item = el("button", { class: `run-item s-${run.status}${state.viewingRun === run.id ? " on" : ""}`, type: "button", "aria-pressed": String(state.viewingRun === run.id) }, [
         el("span", { class: "run-dot" }),
         el("div", { class: "run-main" }, [

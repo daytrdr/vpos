@@ -81,14 +81,36 @@ export function viewedRun(state: AppState): Run | undefined {
   return state.viewingRun === null ? undefined : state.runs.find((run) => run.id === state.viewingRun);
 }
 
+const NOTHING: Graph = { nodes: [], edges: [] };
+
 /**
  * The graph the canvas and the step panel show: while a run is viewed, the one that run executes
  * (its steps are named as they were when it started, and a waiting step is decided by that name);
- * otherwise, and until the run's graph has loaded, the workflow as it is now.
+ * otherwise the workflow as it is now. Until a viewed run's graph has loaded there is nothing to
+ * show, unless the run executes the workflow as it is now.
  */
 export function shownGraph(state: AppState): Graph {
   const { runDetail } = state;
-  return state.viewingRun !== null && runDetail?.id === state.viewingRun ? runDetail.graph : state.workflow;
+  if (state.viewingRun === null) return state.workflow;
+  if (runDetail?.id === state.viewingRun) return runDetail.graph;
+  // The run's graph is still on its way. A run of the workflow as it stands executes what is
+  // shown already; any other is not drawn from the workflow's steps, which may only share names
+  // with the run's.
+  return viewedRun(state)?.revision === state.workflow.revision ? state.workflow : NOTHING;
+}
+
+/** The revision the workflow's step named `id` came to be at (see `Workflow.born`), if it has one. */
+export function bornOf(workflow: Workflow, id: string): number | undefined {
+  return Object.hasOwn(workflow.born, id) ? workflow.born[id] : undefined;
+}
+
+/**
+ * Whether the workflow's step named `id` is the step of that name `run` executes: it is when it
+ * came to be no later than the revision the run executes, and otherwise only took the name.
+ */
+export function inRun(state: AppState, run: Run, id: string): boolean {
+  const born = bornOf(state.workflow, id);
+  return born !== undefined && born <= run.revision;
 }
 
 /** The selected node, when one is, in the shown graph (see `shownGraph`) or in `graph`. */
@@ -100,15 +122,13 @@ export function selectedNode(state: AppState, graph: Graph = shownGraph(state)):
 /**
  * The selected step of the workflow as it is now, for what is done to the workflow rather than
  * shown. While a run is viewed the selection is one of that run's steps, and the workflow's step
- * of its name is that step only if it came to be no later than the revision the run executes:
- * a later one only took the name.
+ * of its name counts only when it is that step (see `inRun`).
  */
 export function selectedNow(state: AppState): WorkflowNode | undefined {
   const node = selectedNode(state, state.workflow);
   if (!node || state.viewingRun === null) return node;
   const run = viewedRun(state);
-  const { born } = state.workflow;
-  return run && Object.hasOwn(born, node.id) && born[node.id] <= run.revision ? node : undefined;
+  return run && inRun(state, run, node.id) ? node : undefined;
 }
 
 const DAY_NAMES: Record<string, string> = { MO: "Mon", TU: "Tue", WE: "Wed", TH: "Thu", FR: "Fri", SA: "Sat", SU: "Sun" };

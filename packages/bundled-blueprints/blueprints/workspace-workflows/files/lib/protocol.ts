@@ -127,7 +127,8 @@ export type StepStatus = "pending" | "running" | "waiting" | "succeeded" | "fail
 
 /** What a waiting step waits for. */
 export type StepWait =
-  | { kind: "approval"; message: string }
+  /** `attempt` names this asking: a run cancelled and retried asks again, under another. */
+  | { kind: "approval"; message: string; attempt?: string }
   | { kind: "agent"; chatToken?: string; attempt: string };
 
 /** One node's part in a run. */
@@ -158,6 +159,8 @@ export interface Run {
   finishedAt?: number;
   /** The workflow revision it executes. */
   revision: number;
+  /** Who asked for it, when the caller said (see `RunOptions.sender`). */
+  sender?: string;
   /** Why the run failed. */
   error?: string;
   /** By node id. A node the run cannot reach has no entry. */
@@ -231,12 +234,16 @@ export interface RunOptions {
   born?: number;
   /** The trigger's output: what the steps read as `{{trigger}}`. */
   input?: unknown;
+  /** A name the caller gives itself, kept on the run: an editor tells its own run from others' by it. */
+  sender?: string;
 }
 
 /** The decision a person gives a waiting approval step. */
 export interface ApprovalDecision {
   approved: boolean;
   comment?: string;
+  /** The asking this answers (the wait's `attempt`): refused when the step has been asked again since. */
+  attempt?: string;
 }
 
 /** What `heartbeat` answers: enough for an editor to tell it has fallen behind. */
@@ -263,8 +270,8 @@ export interface GadgetStub {
   getWorkflow(): Promise<Workflow>;
   applyOps(ops: GraphOp[], senderId?: string): Promise<EditResult>;
   addNode(node: NodeInput, connectFrom?: { from: string; port?: string; born?: number }): Promise<EditResult>;
-  updateNode(id: string, patch: NodePatch): Promise<EditResult>;
-  removeNode(id: string): Promise<EditResult>;
+  updateNode(id: string, patch: NodePatch, born?: number): Promise<EditResult>;
+  removeNode(id: string, born?: number): Promise<EditResult>;
   connectSteps(from: string, to: string, port?: string): Promise<EditResult>;
   disconnectSteps(from: string, to: string, port?: string): Promise<EditResult>;
   setWorkflow(graph: { nodes: NodeInput[]; edges?: EdgeInput[] }): Promise<EditResult>;
@@ -277,7 +284,7 @@ export interface GadgetStub {
   decide(runId: string, nodeId: string, decision: ApprovalDecision): Promise<Run>;
   clearRuns(): Promise<void>;
   registerSchedule(nodeId: string, born?: number): Promise<ScheduleState>;
-  triggerParams(nodeId: string): Promise<TriggerParams>;
+  triggerParams(nodeId: string, born?: number): Promise<TriggerParams>;
 }
 
 /** What the Workshop gives a gadget's UI beside its server stub. */

@@ -63,6 +63,7 @@ function fakeGadget(initial: Graph = starterGraph()) {
         startedAt: 1_000,
         finishedAt: 1_250,
         revision: workflow.revision,
+        ...(options?.sender !== undefined && { sender: options.sender }),
         steps: { start: { status: "succeeded", startedAt: 1_000, finishedAt: 1_000, output: "{}" } },
       };
       addRun(run);
@@ -243,7 +244,7 @@ describe("running", () => {
     const ran = vi.spyOn(gadget, "run");
     $('button[title="Run the workflow"]')!.click();
     await tick();
-    expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 1 });
+    expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 1, sender: expect.any(String) });
     expect($(".banner")!.hidden).toBe(false);
     expect($(".banner .pill")!.textContent).toBe("Done");
     expect($('.node[data-id="start"]')!.classList.contains("st-succeeded")).toBe(true);
@@ -259,7 +260,7 @@ describe("running", () => {
     tap("nightly");
     $('button[title="Run the workflow"]')!.click();
     await tick();
-    expect(ran).toHaveBeenCalledWith({ trigger: "nightly", born: 2 });
+    expect(ran).toHaveBeenCalledWith({ trigger: "nightly", born: 2, sender: expect.any(String) });
   });
 
   it("lists the runs, and counts the ones waiting on the toolbar", async () => {
@@ -400,7 +401,7 @@ describe("saving settings", () => {
     await tick();
     expect(applied).toHaveBeenCalledTimes(2);
     expect(workflow().nodes[0].config.input).toBe('{"n": 2}');
-    expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 1 });
+    expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 1, sender: expect.any(String) });
   });
 
   it("sends a change made while a save is on its way after it, over what that save put back", async () => {
@@ -490,6 +491,10 @@ describe("saving settings", () => {
       { op: "addNode", node: { id: "start", kind: "manual", title: "Theirs", config: { input: '{"theirs": 1}' } } },
     ]).workflow });
     await tick();
+    // The step that was selected is no more: nothing is selected now, and its panel has closed.
+    expect(visible('.panel[aria-label="Step"]')).toHaveLength(0);
+    expect($(".node.selected")).toBeNull();
+    tap("start");
     expect($<HTMLTextAreaElement>("#f-input")!.value).toBe('{"theirs": 1}');
     expect($<HTMLInputElement>("#f-title")!.value).toBe("Theirs");
 
@@ -599,7 +604,7 @@ describe("saving settings", () => {
     ]).workflow });
     release();
     await tick(1_000);
-    expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 1 });
+    expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 1, sender: expect.any(String) });
     expect(toastText()).toMatch(/"start" is no longer the step this was asked for/);
     expect($('button[title="Runs"] .count')!.hidden).toBe(true);
     expect(workflow().nodes[0].title).toBe("Theirs");
@@ -739,7 +744,7 @@ describe("saving settings", () => {
     ]).workflow });
     release();
     await tick(1_000);
-    expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 1 });
+    expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 1, sender: expect.any(String) });
     expect(toastText()).toMatch(/"start" is no longer the step this was asked for/);
     expect($('button[title="Runs"] .count')!.hidden).toBe(true);
     expect(workflow().nodes.find((node) => node.id === "start")!.title).toBe("Theirs");
@@ -786,7 +791,7 @@ describe("saving settings", () => {
     $('button[title="Run the workflow"]')!.click();
     await tick();
     expect(ran).not.toHaveBeenCalled();
-    expect(toastText()).toMatch(/several triggers/);
+    expect(toastText()).toMatch(/The trigger selected is this run's, and the workflow no longer has it/);
 
     tap("a");
     expect($('.panel[aria-label="Step"]')!.textContent).toContain("Mine");
@@ -832,7 +837,7 @@ describe("saving settings", () => {
     $('button[title="Tidy the layout"]')!.click();
     await tick(1_000);
     expect(workflow().nodes[0].title).toBe("Theirs");
-    expect(applied.mock.calls.flatMap(([ops]) => ops).filter((op) => op.op === "updateNode")).toHaveLength(1);
+    expect(applied.mock.calls.flatMap(([ops]) => ops).filter((op) => op.op === "updateNode" && Object.keys(op.patch).length)).toHaveLength(1);
   });
 });
 
@@ -968,5 +973,376 @@ describe("connections from the keyboard", () => {
     await tick();
     expect(toastText()).toMatch(/loop/i);
     expect(fake.workflow().edges).toHaveLength(1);
+  });
+});
+
+const theirs = (id: string, kind: "set" | "call" | "manual" | "approval" = "set", more: Record<string, unknown> = {}): GraphOp[] => [
+  { op: "removeNodes", ids: [id] },
+  { op: "addNode", node: { id, kind, title: "Theirs", ...more } },
+];
+const placeOf = (workflow: Workflow, id: string) => {
+  const node = workflow.nodes.find((each) => each.id === id)!;
+  return [node.x, node.y];
+};
+const earlierRun = (workflow: Workflow, more: Partial<Run> = {}): Run => ({ id: "r1", trigger: "start", status: "succeeded", startedAt: 1, revision: workflow.revision, steps: {}, ...more });
+const viewTheRun = async () => {
+  if (!visible('.panel[aria-label="Runs"]').length) $('button[title="Runs"]')!.click();
+  $<HTMLElement>(".run-item")!.click();
+  await tick();
+};
+
+// The list a step is connected to another from, in its panel.
+const connectList = () => $<HTMLSelectElement>('select[aria-label="Connect to"]')!;
+
+// An action is for the step it was begun on, or the step a control showed. Another step put under
+// that step's name -- by another editor, or because the page shows a run's graph and not the
+// workflow -- is not it, and is neither changed nor quietly put in its place.
+describe("the step an action is for", () => {
+  it("does not move a step that took the name of the one dragged, nudged or tidied", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set", title: "Mine", x: 300, y: 100 } }]);
+    const { commit, emit, workflow } = await open(fake);
+    const stage = $(".stage")!;
+
+    // Dragged, and replaced before it is let go.
+    pointer("pointerdown", $('.node[data-id="a"]')!, 310, 110);
+    pointer("pointermove", stage, 400, 300);
+    emit({ type: "workflow", workflow: commit(theirs("a", "set", { x: 300, y: 100 })).workflow });
+    pointer("pointerup", stage, 400, 300);
+    await tick();
+    expect(placeOf(workflow(), "a")).toEqual([300, 100]);
+    expect(toastText()).toMatch(/"a" is no longer the step this change was made to/);
+
+    // Nudged with an arrow key, and tidied, before this page has heard that it was replaced again.
+    tap("a");
+    commit(theirs("a", "set", { x: 300, y: 100 }));
+    stage.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    await tick();
+    expect(placeOf(workflow(), "a")).toEqual([300, 100]);
+    $('button[title="Tidy the layout"]')!.click();
+    await tick();
+    expect(placeOf(workflow(), "a")).toEqual([300, 100]);
+  });
+
+  // A step's move is the workflow's. A drag that a run was shown during, or that began on a card
+  // of a run, moves nothing, even once the workflow is shown again.
+  it("moves nothing for a drag that a run was shown during, or that began on a run's step", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set", x: 300, y: 100 } }]);
+    const { addRun, workflow } = await open(fake);
+    addRun(earlierRun(workflow()));
+    const stage = $(".stage")!;
+
+    pointer("pointerdown", $('.node[data-id="a"]')!, 310, 110);
+    pointer("pointermove", stage, 400, 300);
+    await viewTheRun();
+    $<HTMLElement>(".run-item")!.click();
+    pointer("pointermove", stage, 500, 400);
+    pointer("pointerup", stage, 500, 400);
+    await tick();
+    expect(placeOf(workflow(), "a")).toEqual([300, 100]);
+
+    await viewTheRun();
+    pointer("pointerdown", $('.node[data-id="a"]')!, 310, 110);
+    $<HTMLElement>('.banner button[title="Back to editing"]')!.click();
+    pointer("pointermove", stage, 500, 400);
+    pointer("pointerup", stage, 500, 400);
+    await tick();
+    expect(placeOf(workflow(), "a")).toEqual([300, 100]);
+    expect(toastText()).toBeNull();
+  });
+
+  // A move is drawn where it was dropped until the server has it. That is the workflow's step:
+  // a run's step of the same name is drawn where the run has it.
+  it("draws a run's step where the run has it while a move of the workflow's is being saved", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set", x: 300, y: 100 } }]);
+    const { gadget, addRun, workflow } = await open(fake);
+    addRun(earlierRun(workflow()));
+    let release!: () => void;
+    const real = gadget.applyOps.bind(gadget);
+    vi.spyOn(gadget, "applyOps").mockImplementationOnce(async (ops, sender) => {
+      const result = await real(ops, sender);
+      await new Promise<void>((resolve) => { release = resolve; });
+      return result;
+    });
+    const stage = $(".stage")!;
+    pointer("pointerdown", $('.node[data-id="a"]')!, 310, 110);
+    pointer("pointermove", stage, 400, 300);
+    pointer("pointerup", stage, 400, 300);
+    await tick();
+    expect(placeOf(workflow(), "a")).not.toEqual([300, 100]);
+    await viewTheRun();
+    expect($('.node[data-id="a"]')!.style.left).toBe("300px");
+    release();
+    await tick();
+  });
+
+  // A choice in the Connect list is the step listed. When another takes its name, the list is made
+  // again and nothing is chosen in it; and the server refuses what this page has not heard of.
+  it("does not connect to a step that took the place of the one chosen in the list", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set" } }, { op: "addNode", node: { id: "b", kind: "set", title: "Theirs" } }]);
+    const { commit, emit, workflow } = await open(fake);
+    tap("a");
+    connectList().value = "b";
+    emit({ type: "workflow", workflow: commit(theirs("b")).workflow });
+    expect(connectList().value).toBe("");
+    connectList().parentElement!.querySelector("button")!.click();
+    await tick();
+    expect(toastText()).toBe("Choose a step to connect to first.");
+    expect(workflow().edges).toEqual([]);
+
+    connectList().value = "b";
+    commit(theirs("b"));
+    connectList().parentElement!.querySelector("button")!.click();
+    await tick();
+    expect(toastText()).toMatch(/"b" is no longer the step this change was made to/);
+    expect(workflow().edges).toEqual([]);
+  });
+
+  it("lets go of the selection, and the focus, when the selected step is replaced by another of its name", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set", title: "Mine" } }]);
+    const { commit, emit, workflow } = await open(fake);
+    tap("a");
+    $('.node[data-id="a"]')!.focus();
+    expect(document.activeElement).toBe($('.node[data-id="a"]'));
+
+    emit({ type: "workflow", workflow: commit(theirs("a")).workflow });
+    expect($(".node.selected")).toBeNull();
+    expect(visible('.panel[aria-label="Step"]')).toHaveLength(0);
+    expect(document.activeElement).not.toBe($('.node[data-id="a"]'));
+    $(".stage")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true }));
+    await tick();
+    expect(workflow().nodes.map((node) => node.title)).toEqual(["Run manually", "Theirs"]);
+
+    // A change that leaves it the step it was leaves it selected.
+    tap("a");
+    emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "a", patch: { title: "Retitled" } }]).workflow });
+    expect($(".node.selected")!.getAttribute("data-id")).toBe("a");
+    expect($<HTMLInputElement>("#f-title")!.value).toBe("Retitled");
+  });
+
+  // Leaving a run for the workflow, the step selected in the run stays selected when the workflow
+  // has that step still, and not when another has its name there.
+  it("does not carry a selection from a viewed run over to a step that took its name", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set", title: "Mine" } }]);
+    const { commit, emit, addRun, workflow } = await open(fake);
+    const earlier = workflow();
+    addRun(earlierRun(earlier), earlier);
+    emit({ type: "workflow", workflow: commit(theirs("a")).workflow });
+
+    await viewTheRun();
+    tap("a");
+    expect($(".panel-title")!.textContent).toBe("Mine");
+    buttonSaying("Edit this step").click();
+    expect($(".node.selected")).toBeNull();
+    expect(visible('.panel[aria-label="Step"]')).toHaveLength(0);
+
+    await viewTheRun();
+    tap("start");
+    buttonSaying("Edit this step").click();
+    expect($(".node.selected")!.getAttribute("data-id")).toBe("start");
+    expect($<HTMLInputElement>("#f-title")!.value).toBe("Run manually");
+
+    // Nor the other way: the step selected in the workflow is not the run's step of its name.
+    tap("a");
+    await viewTheRun();
+    expect($(".node.selected")).toBeNull();
+  });
+
+  // The answer to adding, duplicating or renaming a step names the step that made. By the time it
+  // arrives another editor may have put a different step under that name, which is not selected.
+  it("does not select a step that took the place of the one just added, duplicated or renamed", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set", title: "Mine" } }]);
+    const { gadget, commit, emit, workflow } = await open(fake);
+    const replaced = (id: string) => emit({ type: "workflow", workflow: commit(theirs(id)).workflow });
+
+    const add = gadget.addNode.bind(gadget);
+    vi.spyOn(gadget, "addNode").mockImplementationOnce(async (node, from) => {
+      const result = await add(node, from);
+      replaced(result.created[0]);
+      return result;
+    });
+    $('button[title="Add a step"]')!.click();
+    Array.from(document.querySelectorAll<HTMLElement>(".menu-item")).find((item) => item.textContent!.includes("Set data"))!.click();
+    await tick();
+    expect(workflow().nodes.at(-1)!.title).toBe("Theirs");
+    expect($(".node.selected")).toBeNull();
+
+    const apply = gadget.applyOps.bind(gadget);
+    const applied = vi.spyOn(gadget, "applyOps").mockImplementationOnce(async (ops, sender) => {
+      const result = await apply(ops, sender);
+      replaced(result.created[0]);
+      return result;
+    });
+    tap("a");
+    buttonSaying("Duplicate").click();
+    await tick();
+    expect(workflow().nodes.at(-1)!.title).toBe("Theirs");
+    expect($(".node.selected")!.getAttribute("data-id")).toBe("a");
+
+    applied.mockImplementationOnce(async (ops, sender) => {
+      const result = await apply(ops, sender);
+      replaced("renamed");
+      return result;
+    });
+    const name = $<HTMLInputElement>("#f-name")!;
+    name.value = "renamed";
+    name.dispatchEvent(new Event("change", { bubbles: true }));
+    await tick();
+    expect(workflow().nodes.find((node) => node.id === "renamed")!.title).toBe("Theirs");
+    expect($(".node.selected")).toBeNull();
+  });
+
+  it("keeps a step it renamed selected, with its panel open", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set", title: "Mine" } }]);
+    await open(fake);
+    tap("a");
+    const name = $<HTMLInputElement>("#f-name")!;
+    name.value = "renamed";
+    name.dispatchEvent(new Event("change", { bubbles: true }));
+    await tick();
+    expect($(".node.selected")!.getAttribute("data-id")).toBe("renamed");
+    expect(visible('.panel[aria-label="Step"]')).toHaveLength(1);
+    expect($<HTMLInputElement>("#f-title")!.value).toBe("Mine");
+  });
+
+  // The trigger selected in a viewed run, which the workflow no longer has, is not started in the
+  // person of the workflow's only trigger: that one has its name, and is another.
+  it("starts no run from the only trigger when it took the place of the one selected in a viewed run", async () => {
+    const { gadget, commit, emit, addRun, workflow } = await open();
+    const earlier = workflow();
+    addRun(earlierRun(earlier), earlier);
+    emit({ type: "workflow", workflow: commit(theirs("start", "manual")).workflow });
+    const ran = vi.spyOn(gadget, "run");
+    await viewTheRun();
+    tap("start");
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    expect(ran).not.toHaveBeenCalled();
+    expect(toastText()).toMatch(/The trigger selected is this run's, and the workflow no longer has it/);
+
+    // With nothing of the run's selected, Run starts the workflow as it is.
+    $(".stage")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 2, sender: expect.any(String) });
+  });
+
+  // Text that reads a step by name means the step of that name when it was typed. Saved after
+  // that step was renamed and another put under the name, it would read the other step, and undo
+  // what the rename wrote into the setting.
+  it("does not save text that reads a step renamed or replaced while it was being typed", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "recipient", kind: "set" } },
+      { op: "addNode", node: { id: "post", kind: "call", config: { args: '["{{recipient.name}}"]' } } },
+      { op: "addEdge", from: "start", to: "recipient" },
+      { op: "addEdge", from: "recipient", to: "post" },
+    ]);
+    const { commit, emit, workflow } = await open(fake);
+    const saved = () => workflow().nodes.find((node) => node.id === "post")!.config.args;
+    tap("post");
+    $<HTMLTextAreaElement>("#f-args")!.focus();
+    typeInto("#f-args", '["{{recipient.name}}", 1]');
+    emit({ type: "workflow", workflow: commit([
+      { op: "updateNode", id: "recipient", patch: { id: "person" } },
+      { op: "addNode", node: { id: "recipient", kind: "set", title: "Theirs" } },
+    ]).workflow });
+    await tick(1_000);
+    expect(saved()).toBe('["{{person.name}}"]');
+    expect(toastText()).toMatch(/“Call a connection”: the change to Arguments was not saved, because a step it reads was renamed, removed or replaced meanwhile/);
+    expect($<HTMLTextAreaElement>("#f-args")!.value).toBe('["{{person.name}}"]');
+
+    // Before this page has heard of the rename, the server refuses the text; once it has, the
+    // page lets the text go.
+    typeInto("#f-args", '["{{person.name}}", 2]');
+    const renamed = commit([{ op: "updateNode", id: "person", patch: { id: "human" } }]).workflow;
+    await tick(1_000);
+    expect(saved()).toBe('["{{human.name}}"]');
+    emit({ type: "workflow", workflow: renamed });
+    expect($<HTMLTextAreaElement>("#f-args")!.value).toBe('["{{human.name}}"]');
+
+    // Text typed as the steps now stand is saved.
+    typeInto("#f-args", '["{{human.name}}", 3]');
+    await tick(1_000);
+    expect(saved()).toBe('["{{human.name}}", 3]');
+  });
+
+  // Until a run's graph has arrived, the canvas has none of the run's steps to show. It does not
+  // show the workflow's in their place: one of those may be another step under a run's step's name.
+  it("shows a run's own steps, and none of the workflow's under their names, while its graph is on its way", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "gate", kind: "approval", title: "Mine" } }, { op: "addEdge", from: "start", to: "gate" }]);
+    const { gadget, commit, emit, addRun, workflow } = await open(fake);
+    const earlier = workflow();
+    addRun(earlierRun(earlier, { status: "waiting", steps: { start: { status: "succeeded" }, gate: { status: "waiting", wait: { kind: "approval", message: "Ship it?", attempt: "a1" } } } }), earlier);
+    emit({ type: "workflow", workflow: commit([...theirs("gate", "approval"), ...theirs("start", "manual")]).workflow });
+    let release!: () => void;
+    const real = gadget.getRun.bind(gadget);
+    vi.spyOn(gadget, "getRun").mockImplementationOnce(async (id) => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return real(id);
+    });
+
+    $('button[title="Runs"]')!.click();
+    // The run is listed under the name its trigger had: the workflow's trigger of that name is another.
+    expect($(".run-title")!.textContent).toBe("start");
+    $<HTMLElement>(".run-item")!.click();
+    await tick();
+    expect(nodeIds()).toEqual([]);
+    release();
+    await tick();
+    expect(nodeIds()).toEqual(["start", "gate"]);
+    expect($('.node[data-id="gate"] .node-title')!.textContent).toBe("Mine");
+    tap("gate");
+    expect($(".panel-title")!.textContent).toBe("Mine");
+
+    // The answer names the asking it was given to.
+    const decided = vi.spyOn(gadget, "decide").mockResolvedValue(earlierRun(earlier));
+    buttonSaying("Approve").click();
+    await tick();
+    expect(decided).toHaveBeenCalledWith("r1", "gate", { approved: true, comment: "", attempt: "a1" });
+  });
+
+  it("follows the run it asked for, not one started elsewhere meanwhile", async () => {
+    const { gadget, addRun } = await open();
+    const real = gadget.run.bind(gadget);
+    vi.spyOn(gadget, "run").mockImplementationOnce(async (options) => {
+      addRun({ id: "elsewhere", trigger: "start", status: "waiting", startedAt: 1, revision: 1, steps: {} });
+      return real(options);
+    });
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    expect($(".banner")!.hidden).toBe(false);
+    expect($(".banner .pill")!.textContent).toBe("Done");
+  });
+
+  it("does not offer Run before the workflow has arrived", async () => {
+    const fake = fakeGadget();
+    let release!: () => void;
+    const real = fake.gadget.subscribe.bind(fake.gadget);
+    vi.spyOn(fake.gadget, "subscribe").mockImplementationOnce(async (callback, who) => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return real(callback, who);
+    });
+    const ran = vi.spyOn(fake.gadget, "run");
+    await open(fake);
+    const run = $<HTMLButtonElement>('button[title="Run the workflow"]')!;
+    expect(run.disabled).toBe(true);
+    run.click();
+    await tick();
+    expect(toastText()).toBeNull();
+    release();
+    await tick();
+    expect(run.disabled).toBe(false);
+    run.click();
+    await tick();
+    expect(ran).toHaveBeenCalledTimes(1);
   });
 });

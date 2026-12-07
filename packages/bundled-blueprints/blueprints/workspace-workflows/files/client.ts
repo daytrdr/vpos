@@ -9,7 +9,7 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { EditResult, GadgetHost, GadgetStub, GraphOp, NodeKind, Run, Snapshot, Workflow, WorkflowEvent } from "./lib/protocol.ts";
-import { type App, type AppState, type ConnectFrom, type Selection, selectedNow, shownGraph, viewedRun } from "./lib/app.ts";
+import { type App, type AppState, type ConnectFrom, type Selection, bornOf, inRun, selectedNode, selectedNow, shownGraph, viewedRun } from "./lib/app.ts";
 import { createCanvas } from "./lib/canvas.ts";
 import { KINDS, isTrigger, kindSpec, pickTrigger } from "./lib/graph.ts";
 import { type Point, autoLayout, nodeBox, placeNear, toScreen } from "./lib/geometry.ts";
@@ -145,6 +145,8 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
       );
     }
 
+    // Nothing is known of the workflow until its first snapshot.
+    runButton.disabled = state.workflow.revision === 0;
     const onlyTriggers = state.workflow.nodes.every((node) => isTrigger(node.kind));
     hint.hidden = !!run || !onlyTriggers || state.workflow.revision === 0;
     hint.textContent = state.workflow.nodes.length
@@ -190,24 +192,34 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
 
   function takeWorkflow(workflow: Workflow, always = false): void {
     if (!always && workflow.revision < state.workflow.revision) return;
+    const before = state.workflow;
     state.workflow = workflow;
-    // While a run is viewed, what is selected is a step of the run's graph, which an edit leaves be.
     const { selection } = state;
+    if (!selection) return;
+    // While a run is viewed, what is selected is a step of the run's graph, which an edit leaves be.
+    // Otherwise it is a step of the workflow, and stays selected while it is that step: not when
+    // another has been put under its name, which would be handed whatever is done next.
+    // (A run whose graph is still on its way shows nothing yet to look for the selection in.)
+    if (state.viewingRun !== null && state.runDetail?.id !== state.viewingRun) return;
     const shown = shownGraph(state);
-    const stillThere = selection?.type === "node"
-      ? shown.nodes.some((node) => node.id === selection.id)
-      : selection?.type === "edge" && shown.edges.some((edge) => edge.id === selection.id);
-    if (selection && !stillThere) {
-      state.selection = null;
-      if (state.panel === "step") state.panel = "none";
-    }
+    const stillThere = selection.type === "edge"
+      ? shown.edges.some((edge) => edge.id === selection.id)
+      : shown.nodes.some((node) => node.id === selection.id) &&
+        (state.viewingRun !== null || bornOf(before, selection.id) === bornOf(workflow, selection.id));
+    if (!stillThere) deselect();
+  }
+
+  function deselect(): void {
+    state.selection = null;
+    if (state.panel === "step") state.panel = "none";
   }
 
   function takeRun(run: Run): void {
     const at = state.runs.findIndex((each) => each.id === run.id);
     if (at >= 0) state.runs[at] = run;
     else state.runs.unshift(run);
-    if (at < 0 && followNextRun) {
+    // The run this page asked for, which says so: not one another editor or a schedule started meanwhile.
+    if (at < 0 && followNextRun && run.sender === clientId) {
       followNextRun = false;
       viewRun(run.id);
     } else if (state.viewingRun === run.id) {
@@ -232,7 +244,11 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
         refresh();
       }
     } catch {
-      // The previews the run already carries stay on show.
+      // The previews the run already carries stay on show, when there are steps to show them on.
+      if (state.viewingRun === id && !state.runDetail && !shownGraph(state).nodes.length) {
+        toast("This run could not be loaded. Try again in a moment.");
+        viewRun(null);
+      }
     } finally {
       detailLoading = false;
       if (detailStale) {
@@ -267,10 +283,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     else if (event.type === "surroundings") state.surroundings = event.surroundings;
     else if (event.type === "runsRemoved") {
       state.runs = state.runs.filter((run) => !event.ids.includes(run.id));
-      if (state.viewingRun !== null && event.ids.includes(state.viewingRun)) {
-        state.viewingRun = null;
-        state.runDetail = null;
-      }
+      if (state.viewingRun !== null && event.ids.includes(state.viewingRun)) leaveLostRun();
     }
     return true;
   }
@@ -318,10 +331,23 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   }
 
   function viewRun(id: string | null): void {
+    // What is selected is a step of the graph shown. It stays selected in the graph shown next only
+    // when it is the same step there, which holds when the workflow's step of its name is the one
+    // each run involved executes; a connection is let go.
+    const { selection } = state;
+    const runs = [state.viewingRun, id].filter((each) => each !== null).map((each) => state.runs.find((run) => run.id === each));
+    if (selection && id !== state.viewingRun && !(selection.type === "node" && bornOf(state.workflow, selection.id) !== undefined && runs.every((run) => run && inRun(state, run, selection.id)))) deselect();
     state.viewingRun = id;
     state.runDetail = null;
     refresh();
     if (id !== null) void loadRunDetail(id);
+  }
+
+  // The viewed run is gone, and with it what told its steps from the workflow's.
+  function leaveLostRun(): void {
+    state.viewingRun = null;
+    state.runDetail = null;
+    deselect();
   }
 
   async function addStep(kind: NodeKind, from?: ConnectFrom): Promise<void> {
@@ -336,6 +362,8 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     const id = result?.created[0];
     if (!result || !id) return;
     takeWorkflow(result.workflow);
+    // Another editor may have replaced the new step already: the one under its name is not it.
+    if (bornOf(state.workflow, id) !== bornOf(result.workflow, id)) return refresh();
     state.viewingRun = null;
     state.selection = { type: "node", id };
     state.panel = "step";
@@ -354,7 +382,15 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     // The trigger is chosen now, from the workflow as it is shown, and named with the revision it
     // came to be at: one that takes its name, or its place as the only trigger, while the settings
     // are saved is not the one meant, and the server starts no run from it.
+    if (state.workflow.revision === 0) return;
     const picked = selectedNow(state);
+    const shown = selectedNode(state);
+    // A trigger selected in a viewed run that the workflow no longer has is not started in the
+    // person of whichever trigger the workflow has now.
+    if (trigger === undefined && state.viewingRun !== null && shown && isTrigger(shown.kind) && !picked) {
+      toast("The trigger selected is this run's, and the workflow no longer has it. Go back to editing and pick the trigger to start from.");
+      return;
+    }
     let from: string;
     try {
       from = pickTrigger(state.workflow, trigger ?? (picked && isTrigger(picked.kind) ? picked.id : undefined)).id;
@@ -366,7 +402,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     followNextRun = true;
     // A run reads the settings as saved: one that could not be saved stops it, and its toast says why.
     void stepPanel.flush()
-      .then((saved) => saved ? attempt(() => gadget.run({ trigger: from, born })) : null)
+      .then((saved) => saved ? attempt(() => gadget.run({ trigger: from, born, sender: clientId })) : null)
       .then((run) => {
         followNextRun = false;
         // A run that failed to start was never announced; one that ran was, step by step.
@@ -440,7 +476,9 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   });
   tidyButton.addEventListener("click", async () => {
     if (!(await stepPanel.flush())) return;
-    if (await edit([{ op: "moveNodes", positions: autoLayout(state.workflow) }])) canvas.fit();
+    // Laid out as shown, and for the steps shown: none that has taken one's name meanwhile.
+    const { workflow } = state;
+    if (await edit([...only(...workflow.nodes.map((node) => node.id)), { op: "moveNodes", positions: autoLayout(workflow) }])) canvas.fit();
   });
   zoomOut.addEventListener("click", () => canvas.zoom(-1));
   zoomIn.addEventListener("click", () => canvas.zoom(1));
@@ -462,10 +500,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     takeWorkflow(snapshot.workflow, true);
     state.runs = snapshot.runs;
     state.surroundings = { bindings: snapshot.bindings, customSteps: snapshot.customSteps, schedules: snapshot.schedules };
-    if (state.viewingRun !== null && !viewedRun(state)) {
-      state.viewingRun = null;
-      state.runDetail = null;
-    }
+    if (state.viewingRun !== null && !viewedRun(state)) leaveLostRun();
     // A new snapshot may come from a restarted object, whose count starts again.
     seq = snapshot.seq;
     for (const event of later) takeEvent(event);

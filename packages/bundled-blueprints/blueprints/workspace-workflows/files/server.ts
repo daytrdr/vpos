@@ -236,6 +236,10 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   #answering = new Map<string, Promise<Run>>();
   // The schedule registrations waiting on their connection's answer, as key to node id.
   #registering = new Map<string, string>();
+  // Registrations are numbered as they start, and a trigger's kept one is noted here: one that
+  // started earlier and is answered later does not take its place.
+  #registrations = 0;
+  #registered = new Map<string, number>();
   // The editors' subscriptions by client id, and how many events they have been sent.
   #editors = new Map<string, Subscriber>();
   #seq = 0;
@@ -384,16 +388,20 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     });
   }
 
-  /** Change a step: its title, its settings (merged key by key), its name, its place. */
-  updateNode(id: string, patch: NodePatch): Promise<EditResult> {
-    return this.#edit(() => [{ op: "updateNode", id, patch }]);
+  /**
+   * Change a step: its title, its settings (merged key by key), its name, its place. With `born`
+   * (the step's entry in the workflow's `born`, as read), refused when that step has since been
+   * removed, renamed or replaced by another of its name.
+   */
+  updateNode(id: string, patch: NodePatch, born?: number): Promise<EditResult> {
+    return this.#edit(() => [{ op: "updateNode", id, patch, ...(typeof born === "number" && { born }) }]);
   }
 
-  /** Remove a step and its connections. */
-  removeNode(id: string): Promise<EditResult> {
+  /** Remove a step and its connections. With `born`, only the step read, as for `updateNode`. */
+  removeNode(id: string, born?: number): Promise<EditResult> {
     return this.#edit((current) => {
       if (!current.nodes.some((node) => node.id === id)) throw new Error(`There is no step named ${JSON.stringify(id)}.`);
-      return [{ op: "removeNodes", ids: [id] }];
+      return [...(typeof born === "number" ? [{ op: "updateNode", id, born, patch: {} } satisfies GraphOp] : []), { op: "removeNodes", ids: [id] }];
     });
   }
 
@@ -649,11 +657,12 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   // is awaited, so a refusal (no room, too large an input) leaves nothing behind. `firing` names
   // the schedule firing the run answers: it is marked as delivered in the write that first keeps
   // the run (see #saveRun), so a firing is marked exactly when its run exists.
-  async #launch(workflow: Workflow, trigger: WorkflowNode, input: unknown, firing?: string): Promise<Run> {
+  async #launch(workflow: Workflow, trigger: WorkflowNode, input: unknown, firing?: string, sender?: string): Promise<Run> {
     this.#requireRoom();
     const graph: Graph = structuredClone({ nodes: workflow.nodes, edges: workflow.edges });
     const state = startRun(graph, trigger.id, input, workflow.revision, newId("r"), Date.now());
     const { run } = state;
+    if (sender) run.sender = sender;
     this.#runIds.unshift(run.id);
     this.#runs.set(run.id, run);
     this.#unkept.set(run.id, { graph, firing });
@@ -687,7 +696,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         throw new Error(`${trigger.title}: the test input is not valid JSON (${errorMessage(error)}).`);
       }
     }
-    const finished = this.#launch(workflow, trigger, input);
+    const sender = typeof options?.sender === "string" ? options.sender.slice(0, 64) : undefined;
+    const finished = this.#launch(workflow, trigger, input, undefined, sender);
     // The run outlives a caller that stops listening for the answer.
     this.ctx.waitUntil(finished.catch(() => {}));
     return finished;
@@ -726,6 +736,11 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const step = run.steps[String(nodeId)];
     if (run.status !== "waiting" || step?.status !== "waiting" || step.wait?.kind !== "approval") {
       throw new Error("That run is not waiting for an approval at that step.");
+    }
+    // A run stopped and retried asks again, and the message may say something else by then: an
+    // answer to the earlier asking is not an answer to this one.
+    if (decision?.attempt !== undefined && decision.attempt !== step.wait.attempt) {
+      throw new Error("That approval has been asked again since: the run was stopped and retried. Look at what it asks now before answering.");
     }
     const approved = decision?.approved === true;
     const comment = String(decision?.comment ?? "").slice(0, 2_000);
@@ -875,7 +890,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       case "set":
         return { output: renderJson(String(config.value), scope) };
       case "approval":
-        return { wait: { kind: "approval", message: renderTemplate(String(config.message), scope).slice(0, 4_000) } };
+        return { wait: { kind: "approval", message: renderTemplate(String(config.message), scope).slice(0, 4_000), attempt: newId("a") } };
       case "code": {
         const name = String(config.step);
         const step = Object.hasOwn(CUSTOM_STEPS, name) ? CUSTOM_STEPS[name] : undefined;
@@ -914,6 +929,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
 
     // A new key each time: the hook of an earlier registration stops starting runs.
     const key = newId("k");
+    const order = ++this.#registrations;
     this.#registering.set(key, node.id);
     try {
       const callback = await this.ctx.restore({ type: "trigger", node: node.id, key } satisfies TriggerParams);
@@ -932,16 +948,24 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       }
 
       const schedule = { scheduleId: String(scheduleId), signature: scheduleSignature(node), registeredAt: Date.now() };
-      await this.mutations.run(async () => {
+      return await this.mutations.run(async () => {
         // The connection may have taken a while to answer, and an edit that removed, renamed or
         // replaced the trigger meanwhile called this off: the hook is not that step's to keep.
         if (!this.#registering.has(key)) {
           throw new Error(`"${node.id}" was removed or renamed while it was being registered, so the hook made for it starts nothing. Delete that hook under Connections, and register the trigger as it now is.`);
         }
+        // Nor is it to replace a registration asked for after it, which the connection answered first.
+        if ((this.#registered.get(node.id) ?? 0) > order) {
+          throw new Error(`"${node.id}" was registered again while this registration was being made, and the later one stands: the hook this one made starts nothing. Delete that hook under Connections.`);
+        }
         await this.ctx.storage.put(HOOKS_KEY, { ...(await this.#hooks()), [node.id]: { key, schedule } satisfies StoredHook });
-        await this.#announceSurroundings(await this.#loadWorkflow());
+        this.#registered.set(node.id, order);
+        const now = await this.#loadWorkflow();
+        await this.#announceSurroundings(now);
+        // The trigger's settings may have changed while the connection answered.
+        const trigger = now.nodes.find((each) => each.id === node.id);
+        return { scheduleId: schedule.scheduleId, current: !!trigger && scheduleSignature(trigger) === schedule.signature, registeredAt: schedule.registeredAt };
       });
-      return { scheduleId: schedule.scheduleId, current: true, registeredAt: schedule.registeredAt };
     } finally {
       this.#registering.delete(key);
     }
@@ -951,12 +975,15 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
    * What to restore a manual or event trigger's persistent stub from, to hand a connection's hook
    * (see the README, Triggers): `env.MY_WORKFLOW.rpc[restore](await rpc.triggerParams(nodeId))`.
    * The stub starts runs from that trigger for as long as the step stays: removing or renaming
-   * the step ends it. A schedule trigger is registered with `registerSchedule` instead.
+   * the step ends it. A schedule trigger is registered with `registerSchedule` instead. With
+   * `born`, refused unless the trigger is still the step that came to be at that revision.
    */
-  triggerParams(nodeId: string): Promise<TriggerParams> {
+  triggerParams(nodeId: string, born?: number): Promise<TriggerParams> {
     return this.mutations.run(async () => {
-      const node = (await this.#loadWorkflow()).nodes.find((each) => each.id === nodeId);
+      const workflow = await this.#loadWorkflow();
+      const node = workflow.nodes.find((each) => each.id === nodeId);
       if (!node || !isTrigger(node.kind)) throw new Error(`There is no trigger named ${JSON.stringify(nodeId)}.`);
+      this.#requireStep(workflow, node.id, born);
       if (node.kind === "schedule") throw new Error("A schedule trigger is registered with registerSchedule(nodeId), which makes its hook.");
       const hooks = await this.#hooks();
       const key = Object.hasOwn(hooks, node.id) ? hooks[node.id].key : newId("k");

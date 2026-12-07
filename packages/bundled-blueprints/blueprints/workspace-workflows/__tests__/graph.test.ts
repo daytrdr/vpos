@@ -18,6 +18,7 @@ import {
   starterGraph,
   upstreamOf,
 } from "../files/lib/graph.ts";
+import { autoLayout } from "../files/lib/geometry.ts";
 import type { EdgeInput, Graph, GraphOp, NodeInput, NodeKind, WorkflowEdge, WorkflowNode } from "../files/lib/protocol.ts";
 
 // The workflow graph's rules: the kinds of node, how settings are cleaned, how an edit is applied
@@ -626,8 +627,9 @@ describe("runOrder", () => {
     expect(runOrder(graph, "nope")).toEqual([]);
   });
 
-  // A run's order is the order a reader sees: top to bottom, then left to right.
-  it("breaks ties by height, then by distance from the left, then by name", () => {
+  // Where a step is drawn has no say in when it runs: among steps free to go in either order,
+  // the one listed first, which was added first, goes first.
+  it("breaks ties by the order the steps are listed in, wherever they are drawn", () => {
     const graph = graphOf(
       [
         { kind: "manual" },
@@ -639,15 +641,38 @@ describe("runOrder", () => {
       ],
       [["start", "low"], ["start", "right"], ["start", "left"], ["start", "twin_b"], ["start", "twin_a"]],
     );
-    expect(runOrder(graph, "start")).toEqual(["start", "left", "right", "low", "twin_a", "twin_b"]);
+    expect(runOrder(graph, "start")).toEqual(["start", "low", "right", "left", "twin_b", "twin_a"]);
   });
 
-  it("puts a node freed later ahead of lower ones already waiting", () => {
+  it("puts a node freed later ahead of ones listed after it that were already waiting", () => {
     const graph = graphOf(
-      [{ kind: "manual" }, { kind: "set", id: "low", y: 300 }, { kind: "set", id: "mid", y: 100 }, { kind: "set", id: "top", y: 0 }],
+      [{ kind: "manual" }, { kind: "set", id: "top", y: 300 }, { kind: "set", id: "mid", y: 100 }, { kind: "set", id: "low", y: 0 }],
       [["start", "low"], ["start", "mid"], ["mid", "top"]],
     );
     expect(runOrder(graph, "start")).toEqual(["start", "mid", "top", "low"]);
+  });
+
+  // A step may read one it does not come after, on another branch, which works for as long as
+  // that one runs first. Tidying moves steps to wherever the layout puts them, and a drag moves
+  // one anywhere: neither changes what a run does.
+  it("runs the steps in the same order after they are tidied or moved about", () => {
+    const graph = graphOf(
+      [
+        { kind: "manual", x: 0, y: 0 },
+        { kind: "set", id: "via", x: 300, y: 0 },
+        { kind: "set", id: "source", x: 300, y: 200 },
+        { kind: "call", id: "reader", x: 600, y: 400 },
+      ],
+      [["start", "via"], ["start", "source"], ["via", "reader"]],
+    );
+    const order = runOrder(graph, "start");
+    expect(order).toEqual(["start", "via", "source", "reader"]);
+    const tidy = autoLayout(graph);
+    const tidied = { ...graph, nodes: graph.nodes.map((node) => ({ ...node, ...tidy[node.id] })) };
+    expect(tidied.nodes.find((node) => node.id === "reader")!.y).toBeLessThan(tidied.nodes.find((node) => node.id === "source")!.y);
+    expect(runOrder(tidied, "start")).toEqual(order);
+    const moved = { ...graph, nodes: graph.nodes.map((node) => (node.id === "source" ? { ...node, y: 900 } : node)) };
+    expect(runOrder(moved, "start")).toEqual(order);
   });
 
   it("waits for both edges when a condition's two outputs lead to one node", () => {

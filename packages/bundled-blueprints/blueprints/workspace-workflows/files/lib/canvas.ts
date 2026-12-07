@@ -5,7 +5,7 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { GraphOp, WorkflowEdge, WorkflowNode } from "./protocol.ts";
-import { type App, describeStep, shownGraph, summarize, viewedRun } from "./app.ts";
+import { type App, bornOf, describeStep, shownGraph, summarize, viewedRun } from "./app.ts";
 import { isTrigger, kindSpec } from "./graph.ts";
 import {
   GRID,
@@ -59,7 +59,8 @@ function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string,
 
 /** One node's card and the parts of it that change. */
 interface NodeView {
-  kind: string;
+  /** Which step the card was built for: its kind, and the step or the run's step it is (see `drawNodes`). */
+  made: string;
   root: HTMLElement;
   title: HTMLElement;
   sub: HTMLElement;
@@ -75,7 +76,9 @@ interface EdgeView {
 
 type Gesture =
   | { type: "pan"; start: Point; origin: Point; moved: boolean }
-  | { type: "drag"; id: string; start: Point; origin: Point; moved: boolean }
+  // `only` checks that the step moved is still the one that was pressed. Null when it is not the
+  // workflow's to move: pressed on a viewed run's card, or a run came to be shown meanwhile.
+  | { type: "drag"; id: string; born: number | undefined; start: Point; origin: Point; moved: boolean; only: GraphOp[] | null }
   // `only` checks that each end is still the step it was when the gesture picked it: `from` when
   // it was pressed, `target` when the pointer came over it (see `App.only`).
   | { type: "connect"; from: string; port: string; born: number | undefined; start: Point; moved: boolean; target: string | null; only: { from: GraphOp[]; target: GraphOp[] } }
@@ -125,19 +128,24 @@ export function createCanvas(app: App): Canvas {
 
   const nodeViews = new Map<string, NodeView>();
   const edgeViews = new Map<string, EdgeView>();
-  // Where a node being dragged is, until the server has the move.
-  const dragged = new Map<string, Point>();
+  // Where a node being dragged is, until the server has the move: of the step that came to be at
+  // `born`, not of another that takes its name meanwhile.
+  const dragged = new Map<string, Point & { born: number | undefined }>();
   const pointers = new Map<number, Point>();
   let gesture: Gesture | null = null;
 
   const viewport = (): Size => ({ w: stage.clientWidth, h: stage.clientHeight });
+  // A move not yet saved is of the workflow's step: a viewed run's step of that name stays put,
+  // and so does a step put in the moved one's place.
   const placed = (node: WorkflowNode): WorkflowNode => {
-    const at = dragged.get(node.id);
-    return at ? { ...node, ...at } : node;
+    const at = viewing() ? undefined : dragged.get(node.id);
+    return at && at.born === bornOf(app.state.workflow, node.id) ? { ...node, x: at.x, y: at.y } : node;
   };
   const nodeById = (id: string) => shownGraph(app.state).nodes.find((node) => node.id === id);
   // A viewed run is drawn as it ran, not as the workflow is now: nothing on it can be edited.
-  const viewing = () => app.state.viewingRun !== null;
+  function viewing(): boolean {
+    return app.state.viewingRun !== null;
+  }
 
   /* ── Drawing ──────────────────────────────────────────────────────────── */
 
@@ -168,7 +176,7 @@ export function createCanvas(app: App): Canvas {
         });
       }),
     ].flat());
-    return { kind: node.kind, root, title, sub, state };
+    return { made: "", root, title, sub, state };
   }
 
   function drawNodes(): void {
@@ -177,10 +185,13 @@ export function createCanvas(app: App): Canvas {
     const seen = new Set<string>();
     for (const node of shownGraph(state).nodes) {
       seen.add(node.id);
+      // A card is for one step. Another under the same name -- the step that replaced it, or a
+      // viewed run's -- gets its own, so that the focus does not pass from one to the other.
+      const made = `${node.kind} ${state.viewingRun === null ? `step ${bornOf(state.workflow, node.id)}` : `run ${state.viewingRun}`}`;
       let view = nodeViews.get(node.id);
-      if (!view || view.kind !== node.kind) {
+      if (view?.made !== made) {
         view?.root.remove();
-        view = buildNode(node);
+        view = { ...buildNode(node), made };
         nodeViews.set(node.id, view);
         nodeLayer.append(view.root);
       }
@@ -262,7 +273,10 @@ export function createCanvas(app: App): Canvas {
     // What was being drawn or dragged is the workflow's. A run's steps, shown in its place, are not
     // those: the gesture ends there, having changed nothing.
     if (gesture?.type === "connect" && viewing()) endGesture();
-    else if (gesture?.type === "drag" && viewing()) dragged.delete(gesture.id);
+    else if (gesture?.type === "drag" && viewing()) {
+      dragged.delete(gesture.id);
+      gesture.only = null;
+    }
     stage.classList.toggle("viewing", viewedRun(app.state) !== undefined);
     drawNodes();
     drawEdges();
@@ -359,8 +373,9 @@ export function createCanvas(app: App): Canvas {
         event.preventDefault();
         return;
       }
+      const only = viewing() ? null : app.only(id);
       app.select({ type: "node", id });
-      gesture = { type: "drag", id, start: at, origin: { x: node.x, y: node.y }, moved: false };
+      gesture = { type: "drag", id, born: bornOf(app.state.workflow, id), start: at, origin: { x: node.x, y: node.y }, moved: false, only };
       return;
     }
     if (curve) app.select({ type: "edge", id: curve.getAttribute("data-id")! });
@@ -389,9 +404,9 @@ export function createCanvas(app: App): Canvas {
       app.setView({ ...app.state.view, x: gesture.origin.x + dx, y: gesture.origin.y + dy });
     } else if (gesture.type === "drag") {
       // Moving a step of a viewed run would move the workflow's step that has its name now.
-      if (viewing()) return;
+      if (!gesture.only || viewing()) return;
       const { scale } = app.state.view;
-      dragged.set(gesture.id, { x: snap(gesture.origin.x + dx / scale), y: snap(gesture.origin.y + dy / scale) });
+      dragged.set(gesture.id, { x: snap(gesture.origin.x + dx / scale), y: snap(gesture.origin.y + dy / scale), born: gesture.born });
       nodeViews.get(gesture.id)?.root.classList.add("dragging");
       render();
     } else {
@@ -425,14 +440,14 @@ export function createCanvas(app: App): Canvas {
       if (!done.moved && !cancelled) app.select(null);
     } else if (done.type === "drag") {
       const at = dragged.get(done.id);
-      if (cancelled || !done.moved || !at) {
+      if (cancelled || !done.moved || !at || !done.only) {
         dragged.delete(done.id);
         if (!cancelled && !done.moved) onClick = () => app.openPanel("step");
         render();
         return;
       }
       // The node stays where it was dropped while the move is sent.
-      void app.edit([{ op: "moveNodes", positions: { [done.id]: at } }]).then(() => {
+      void app.edit([...done.only, { op: "moveNodes", positions: { [done.id]: { x: at.x, y: at.y } } }]).then(() => {
         dragged.delete(done.id);
         render();
       });
@@ -491,7 +506,7 @@ export function createCanvas(app: App): Canvas {
       const dx = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
       const dy = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
       const node = selection?.type === "node" && !viewing() ? nodeById(selection.id) : undefined;
-      if (node) void app.edit([{ op: "moveNodes", positions: { [node.id]: { x: node.x + dx * step, y: node.y + dy * step } } }]);
+      if (node) void app.edit([...app.only(node.id), { op: "moveNodes", positions: { [node.id]: { x: node.x + dx * step, y: node.y + dy * step } } }]);
       else app.setView({ ...view, x: view.x - dx * step * 4, y: view.y - dy * step * 4 });
     } else return;
     event.preventDefault();
