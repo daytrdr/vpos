@@ -400,6 +400,24 @@ describe("saving settings", () => {
     expect(workflow().nodes[0].config.input).toBe(fits);
   });
 
+  // The one-line settings say so too, beside the field and not in a passing message alone.
+  it("says a one-line setting is too long to save", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "post", kind: "call", config: { method: "send" } } }]);
+    const { workflow } = await open(fake);
+    tap("post");
+    typeInto("#f-method", "m".repeat(20_003));
+    const problem = $(".panel .problem:not([hidden])")!;
+    expect(problem.textContent).toBe("This is 3 characters too long to save: a setting may hold 20,000.");
+    expect(problem.parentElement!.contains($("#f-method"))).toBe(true);
+    await tick(1_000);
+    expect(workflow().nodes.find((node) => node.id === "post")!.config.method).toBe("send");
+    typeInto("#f-method", "search");
+    expect($(".panel .problem:not([hidden])")).toBeNull();
+    await tick(1_000);
+    expect(workflow().nodes.find((node) => node.id === "post")!.config.method).toBe("search");
+  });
+
   it("keeps a change the gadget did not take, starts no run on the settings before it, and saves it on the next try", async () => {
     const { gadget, workflow } = await open();
     const applied = vi.spyOn(gadget, "applyOps").mockRejectedValueOnce(new Error("The gadget cannot be reached."));

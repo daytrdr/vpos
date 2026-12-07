@@ -135,6 +135,11 @@ describe("checkNodeId: inherited names", () => {
   });
 });
 
+// Text of exactly the length a setting may have, `text` giving it around its padding.
+function filled(text: (padding: string) => string): string {
+  return text("x".repeat(20_000 - text("").length));
+}
+
 describe("cleanConfig", () => {
   it("fills every declared setting with its default", () => {
     expect(cleanConfig("ai")).toEqual({ binding: "", prompt: "", system: "", json: false });
@@ -205,6 +210,45 @@ describe("cleanConfig", () => {
     expect(() => cleanConfig("set", { value: Array.from({ length: 5_000 }, (_, n) => n) })).toThrow(/Value is too long: a setting may hold 20,000 characters/);
     // What is already saved is not measured again when another setting changes.
     expect(cleanConfig("ai", { system: "Be brief." }, { prompt: "x".repeat(20_000) }).prompt).toHaveLength(20_000);
+  });
+
+  // A rename writes the new name into every setting that reads the step, and one that fit may
+  // then not. Saved so, the step could not be edited, copied or loaded back again: the rename is
+  // refused instead, with the workflow as it was.
+  it("refuses a rename that would make a setting that reads the step too long", () => {
+    const cases: Array<[NodeKind, string, string, string]> = [
+      ["ai", "prompt", "Prompt", filled((padding) => `${padding}{{a}}`)],
+      ["call", "args", "Arguments", filled((padding) => `["${padding}{{ a.name }}"]`)],
+      ["condition", "expression", "Is true when", filled((padding) => `a == "${padding}"`)],
+    ];
+    for (const [kind, key, label, text] of cases) {
+      expect(text).toHaveLength(20_000);
+      const before = applyOps(starterGraph(), [
+        { op: "addNode", node: { id: "a", kind: "set" } },
+        { op: "addNode", node: { id: "reader", kind, config: { [key]: text } } },
+      ]).graph;
+      expect(() => applyOps(before, [{ op: "updateNode", id: "a", patch: { id: "longer", title: "Renamed" } }]))
+        .toThrow(`Renaming "a" to "longer" would make ${label} of "reader" too long: a setting may hold 20,000 characters, and it would be 20,005. Nothing was changed.`);
+      expect(before.nodes.map((node) => node.id)).toEqual(["start", "a", "reader"]);
+      expect(nodeIn(before, "reader")?.config[key]).toBe(text);
+
+      // A name no longer than the one it replaces fits, and the step can be edited and copied
+      // afterwards, and the workflow loaded back.
+      const after = applyOps(before, [{ op: "updateNode", id: "a", patch: { id: "b" } }]).graph;
+      expect(nodeIn(after, "reader")?.config[key]).toHaveLength(20_000);
+      const edited = applyOps(after, [
+        { op: "updateNode", id: "reader", patch: { title: "Edited", config: {} } },
+        { op: "addNode", node: { id: "copy", kind, config: nodeIn(after, "reader")!.config } },
+      ]).graph;
+      expect(edited.nodes.map((node) => node.id)).toEqual(["start", "b", "reader", "copy"]);
+      expect(applyOps(starterGraph(), [{ op: "replace", nodes: after.nodes, edges: after.edges }]).graph.nodes).toEqual(after.nodes);
+
+      // Room made, the longer name goes in.
+      const shorter = applyOps(before, [{ op: "updateNode", id: "reader", patch: { config: { [key]: text.replace("xxxxx", "") } } }]).graph;
+      const done = applyOps(shorter, [{ op: "updateNode", id: "a", patch: { id: "longer" } }]).graph;
+      expect(String(nodeIn(done, "reader")?.config[key])).toHaveLength(20_000);
+      expect(String(nodeIn(done, "reader")?.config[key])).toContain("longer");
+    }
   });
 
   it("leaves a step as it was when an edit gives it a setting that is too long", () => {

@@ -385,15 +385,27 @@ function buildEdge(nodes: Map<string, WorkflowNode>, edges: WorkflowEdge[], inpu
   edges.push({ id: newEdgeId(new Set(edges.map((edge) => edge.id))), from: from.id, port, to: to.id });
 }
 
-/** Renames `from` to `to` in every template and expression of `node`'s settings. */
+/**
+ * Renames `from` to `to` in every template and expression of `node`'s settings. Throws when a
+ * setting that fit would be longer for it than one may be: saved so, the step could not be
+ * edited, copied or loaded back again.
+ */
 function renameInConfig(node: WorkflowNode, from: string, to: string): WorkflowNode {
   const config: NodeConfig = { ...node.config };
   for (const field of kindSpec(node.kind).fields) {
     const value = config[field.key];
     if (typeof value !== "string") continue;
-    if (field.type === "template") config[field.key] = renameInTemplate(value, from, to, false);
-    else if (field.type === "json") config[field.key] = renameInJson(value, from, to);
-    else if (field.type === "expression") config[field.key] = renameInTemplate(value, from, to, true);
+    const renamed = field.type === "template"
+      ? renameInTemplate(value, from, to, false)
+      : field.type === "json"
+        ? renameInJson(value, from, to)
+        : field.type === "expression" ? renameInTemplate(value, from, to, true) : value;
+    if (renamed.length > MAX_SETTING_CHARS && renamed.length > value.length) {
+      // (The renamed node is given here under its new name.)
+      const owner = node.id === to ? from : node.id;
+      throw new Error(`Renaming "${from}" to "${to}" would make ${field.label} of "${owner}" too long: a setting may hold ${MAX_SETTING_CHARS.toLocaleString("en-US")} characters, and it would be ${renamed.length.toLocaleString("en-US")}. Nothing was changed.`);
+    }
+    config[field.key] = renamed;
   }
   return { ...node, config };
 }

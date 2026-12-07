@@ -268,6 +268,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   #answering = new Map<string, Promise<Run>>();
   // The schedule registrations waiting on their connection's answer, as key to node id.
   #registering = new Map<string, string>();
+  /** The labels of the registrations being made, which no other takes meanwhile. */
+  #labelling = new Set<string>();
   // Registrations are numbered as they start, and a trigger's kept one is noted here: one that
   // started earlier and is answered later does not take its place.
   #registrations = 0;
@@ -993,8 +995,12 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     // Every registration of a trigger makes a hook, and the user is to turn on the latest and
     // delete the others, which look alike and may look like another trigger's: each is marked
     // where the Connections tab shows it, first in its title, and says whose it is. No two
-    // registrations this gadget knows of share a mark.
-    const label = newLabel(Object.values(await this.#hooks()).flatMap((hook) => labelsOf(hook.schedule)));
+    // registrations this gadget knows of share a mark, those being made at once included.
+    if (cadence !== "interval" && !timeZone) throw new Error("Set the trigger's time zone first, such as America/Chicago.");
+    if (cadence === "weekly" && !byDay.length) throw new Error("Pick at least one day for the trigger.");
+    const stored = Object.values(await this.#hooks()).flatMap((hook) => labelsOf(hook.schedule));
+    const label = newLabel([...stored, ...this.#labelling]);
+    this.#labelling.add(label);
     const at = `${String(node.config.hour).padStart(2, "0")}:${String(node.config.minute).padStart(2, "0")} ${timeZone}`;
     const timetable = cadence === "interval"
       ? `every ${node.config.everyMinutes} minutes`
@@ -1005,8 +1011,6 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       title: `${label} · ${node.title.slice(0, 80)}`,
       description: `Registration ${label} of the trigger "${node.id}", ${timetable}. Starts a run of this workflow.`,
     };
-    if (cadence !== "interval" && !timeZone) throw new Error("Set the trigger's time zone first, such as America/Chicago.");
-    if (cadence === "weekly" && !byDay.length) throw new Error("Pick at least one day for the trigger.");
 
     // A new key each time: the hook of an earlier registration stops starting runs.
     const key = newId("k");
@@ -1059,6 +1063,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         return { scheduleId: schedule.scheduleId, label, superseded, current: true, registeredAt: schedule.registeredAt };
       });
     } finally {
+      this.#labelling.delete(label);
       this.#registering.delete(key);
     }
   }

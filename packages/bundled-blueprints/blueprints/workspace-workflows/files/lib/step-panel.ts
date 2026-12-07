@@ -75,12 +75,17 @@ function earlierHooks(registered: ScheduleState): string {
   return ` Delete ${labels.length === 1 ? "the hook" : "the hooks"} marked ${named}: ${labels.length === 1 ? "it was this trigger's earlier registration and starts" : "they were this trigger's earlier registrations and start"} nothing now.`;
 }
 
+/** That `text` is longer than a setting may be, and so is refused whole when saved; or null. */
+function tooLong(text: string): string | null {
+  return text.length > MAX_SETTING_CHARS
+    ? `This is ${(text.length - MAX_SETTING_CHARS).toLocaleString("en-US")} characters too long to save: a setting may hold ${MAX_SETTING_CHARS.toLocaleString("en-US")}.`
+    : null;
+}
+
 /** A problem with what a templated setting says, or null. */
 function problemIn(field: FieldSpec, text: string, known: Set<string>): string | null {
-  // Longer than a setting may be, it is refused whole when saved.
-  if (text.length > MAX_SETTING_CHARS) {
-    return `This is ${(text.length - MAX_SETTING_CHARS).toLocaleString("en-US")} characters too long to save: a setting may hold ${MAX_SETTING_CHARS.toLocaleString("en-US")}.`;
-  }
+  const long = tooLong(text);
+  if (long) return long;
   if (field.type === "data") return checkJson(text, false);
   if (field.type === "expression" && !text.trim()) return null;
   const syntax = syntaxProblem(field, text);
@@ -349,8 +354,24 @@ export function createStepPanel(app: App): StepPanel {
 
     if (!isCode(field)) {
       const input = el("input", { class: "in", id, type: "text", placeholder: field.placeholder, autocomplete: "off", spellcheck: "false" });
-      input.addEventListener("input", () => change(node, field.key, input.value));
-      return { element: wrap(input), show: (value, force) => { if (force || document.activeElement !== input) input.value = String(value); } };
+      const problem = el("div", { class: "problem", role: "status", hidden: true });
+      const check = () => {
+        const found = tooLong(input.value);
+        problem.textContent = found ?? "";
+        problem.hidden = !found;
+        input.classList.toggle("bad", !!found);
+      };
+      input.addEventListener("input", () => {
+        check();
+        change(node, field.key, input.value);
+      });
+      return {
+        element: wrap(input, [problem]),
+        show: (value, force) => {
+          if (force || document.activeElement !== input) input.value = String(value);
+          check();
+        },
+      };
     }
 
     // A templated setting: a text area, the problem with what it says, and the names it can read.

@@ -143,7 +143,8 @@ name expressions read the step's output by: lowercase letters, digits and
 `false`, `null`, `constructor`. `config` holds the kind's settings; every
 value is stored as text, a number or a boolean, and a setting left out takes
 its default. A setting's text may be 20,000 characters: an edit that gives a
-longer one is refused whole, and what was saved stays as it was.
+longer one is refused whole, and what was saved stays as it was. So is a
+rename that would push a setting reading the renamed step past that.
 
 An edge: `{ id, from, port, to }`, from one node's output port to another
 node. Most kinds have one port, `out`. A `condition` has `true` and `false`,
@@ -319,7 +320,8 @@ const { nodes, born } = await flow.getWorkflow();
 const events = nodes.filter((node) => node.kind === "event");
 if (events.length !== 1) throw new Error(`Which trigger? ${events.map((node) => `${node.id} (${node.title})`).join(", ") || "There is none yet."}`);
 const [trigger] = events;
-const hook = flow[restore](await flow.triggerParams(trigger.id, born[trigger.id]));
+// Awaited: a connection takes the stub itself, not a promise for it.
+const hook = await flow[restore](await flow.triggerParams(trigger.id, born[trigger.id]));
 await env.GMAIL.subscribeNewMessages(hook); // whichever hook the connection offers
 ```
 

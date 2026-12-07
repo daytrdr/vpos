@@ -1452,6 +1452,20 @@ describe("schedule triggers", () => {
 
   // An edit that gives a setting more text than one may hold is refused whole: nothing of it is
   // saved, cut short or otherwise.
+  // So is a rename that would write a longer name into a setting with no room for it.
+  it("refuses a rename that would make a setting too long, and renames nothing", async () => {
+    const { gadget } = await open();
+    const prompt = `${"x".repeat(19_990)}{{ pick }}`;
+    await gadget.setWorkflow(chain(start(), { id: "pick", kind: "set", title: "Pick" }, { id: "ask", kind: "ai", title: "Ask", config: { prompt } }));
+    await expect(gadget.updateNode("pick", { id: "picked_out" })).rejects.toThrow(/Renaming "pick" to "picked_out" would make Prompt of "ask" too long: a setting may hold 20,000 characters, and it would be 20,006\. Nothing was changed\./);
+    const { nodes, edges } = await gadget.getWorkflow();
+    expect(nodes.map((node) => node.id)).toEqual(["start", "pick", "ask"]);
+    expect(nodes[2].config.prompt).toBe(prompt);
+    expect(edges.map((edge) => `${edge.from}>${edge.to}`)).toEqual(["start>pick", "pick>ask"]);
+    // And the step can still be edited.
+    await gadget.updateNode("ask", { config: { system: "Be brief." } });
+  });
+
   it("refuses a setting that is too long, and keeps what was saved", async () => {
     const { gadget } = await open();
     await gadget.setWorkflow(chain(start(), { id: "post", kind: "call", title: "Post", config: { binding: "SLACK", method: "postMessage", args: '["short"]' } }));
@@ -1860,6 +1874,36 @@ describe("schedule triggers", () => {
     expect(await gadget.listRuns()).toHaveLength(0);
     await earlier.onSchedule({ scheduleId: "sched-1", runId: "f1" });
     expect(await gadget.listRuns()).toHaveLength(1);
+  });
+
+  // A mark names one hook: two registrations being made at once do not take the same one, which
+  // would have the hook to turn on and a hook to delete called alike.
+  it("gives registrations made at the same time different marks", async () => {
+    const { gadget, env } = await open();
+    await gadget.setWorkflow(scheduleFlow({ cadence: "interval", everyMinutes: 15 }));
+    const answers: ((id: string) => void)[] = [];
+    env.SCHEDULER.every.mockImplementation(() => new Promise<string>((resolve) => answers.push(resolve)));
+    // The same mark drawn twice over, then others.
+    let draws = 0;
+    const drawn = vi.spyOn(crypto, "getRandomValues").mockImplementation((array) => {
+      (array as Uint8Array).fill(draws++ < 2 ? 0 : draws);
+      return array;
+    });
+    try {
+      const first = gadget.registerSchedule("tick");
+      const second = gadget.registerSchedule("tick");
+      await vi.waitFor(() => expect(answers).toHaveLength(2));
+      answers[0]("sched-1");
+      const kept = await first;
+      answers[1]("sched-2");
+      const latest = await second;
+      expect(kept.label).toBe("AAAA");
+      expect(latest.label).not.toBe("AAAA");
+      expect(latest.superseded).toEqual(["AAAA"]);
+      expect(env.SCHEDULER.every.mock.calls.map(([, , options]) => (options as { title: string }).title)).toEqual(["AAAA · Tick", `${latest.label} · Tick`]);
+    } finally {
+      drawn.mockRestore();
+    }
   });
 });
 
