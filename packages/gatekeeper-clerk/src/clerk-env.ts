@@ -24,7 +24,7 @@ export type Env = Cloudflare.Env & PreviewOAuthEnv & {
    * The page where users manage their Clerk account, when it is not the instance's Account Portal:
    * an `https` URL, or any other value, such as `none`, for no page. See `accountUrl`.
    */
-  CLERK_ACCOUNT_URL?: string;
+  CLERK_ACCOUNT_URL?: unknown;
 };
 
 /**
@@ -70,13 +70,15 @@ function frontendApiOrigin(raw: string): string | null {
  * instance's at `<slug>.clerk.accounts.dev` and `<slug>.accounts.dev`. A Frontend API under any
  * other name, or on a port of its own, has no default.
  *
- * `CLERK_ACCOUNT_URL` replaces the default when set, for an instance whose portal is turned off:
- * with an `https` URL, or with no page at all when it is anything else.
+ * `CLERK_ACCOUNT_URL` replaces the default whenever it is set, for an instance whose portal is
+ * turned off: with an `https` URL, or with no page at all when it is anything else. A variable may
+ * be bound as JSON, so a value that is not text is one of those; a mistake here must cost the link
+ * and never the sign-in.
  */
 function accountUrl(env: Env, origin: string): string | undefined {
-  const override = env.CLERK_ACCOUNT_URL?.trim();
-  if (override) {
-    const url = URL.parse(override);
+  const override = env.CLERK_ACCOUNT_URL;
+  if (override !== undefined) {
+    const url = typeof override === "string" ? URL.parse(override.trim()) : null;
     return url?.protocol === "https:" ? url.href : undefined;
   }
   const { hostname, port } = new URL(origin);

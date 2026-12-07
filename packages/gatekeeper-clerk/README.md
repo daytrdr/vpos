@@ -80,9 +80,9 @@ application's Redirect URIs.
 
 ## Managing the account
 
-A signed-in user's menu in the Workshop has a **Manage account** link, which opens the user profile
-page of the instance's [Account Portal](https://clerk.com/docs/guides/account-portal/overview) in a
-new tab. That page is Clerk's own: the user's email addresses, connected accounts (Google, GitHub
+A signed-in user's menu in the Workshop has a **Manage account** link (**Manage Clerk account**
+where Clerk is not the only way to sign in), which opens the user profile page of the instance's
+[Account Portal](https://clerk.com/docs/guides/account-portal/overview) in a new tab. That page is Clerk's own: the user's email addresses, connected accounts (Google, GitHub
 and the like), passkeys, and the devices they are signed in on. Which ways of signing in Clerk
 offers there, and on its sign-in page, is the instance's configuration in the Clerk dashboard; the
 gatekeeper reads only the verified email of whoever Clerk signed in.
@@ -94,7 +94,10 @@ other name, or on a port of its own, gets no link.
 
 An instance with its [Account Portal turned off](https://clerk.com/docs/guides/account-portal/disable-account-portal)
 has no page there. Set `CLERK_ACCOUNT_URL` to the `https` URL of the page that replaces it, or to
-`none` to show no link.
+`none` to show no link; once set, any value that is not an `https` URL shows no link. Set it where
+the deployment keeps this Worker's variables, since a deploy replaces whatever the Cloudflare
+dashboard holds: for a deployment made with the starter, under `gatekeepers.clerk.vars` in
+`deployment.jsonc`, beside `CLERK_FRONTEND_API_URL`.
 
 ## What it keeps
 

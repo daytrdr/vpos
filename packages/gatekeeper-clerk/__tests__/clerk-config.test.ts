@@ -150,9 +150,14 @@ describe("clerkConfig", () => {
     ["an https URL, which replaces the portal's", " https://example.test/account ", "https://example.test/account"],
     ["`none`, for no page", "none", undefined],
     ["a URL that is not https, for no page", "http://example.test/account", undefined],
-    ["an empty value, which leaves the default", " ", "https://accounts.example.test/user"],
+    ["an empty value, for no page", " ", undefined],
+    ["a JSON value that is not text, for no page", false, undefined],
+    ["a JSON null, for no page", null, undefined],
   ])("takes CLERK_ACCOUNT_URL as %s", (_name, override, accountUrl) => {
-    expect(clerkConfig(env({ ...CONFIGURED, CLERK_ACCOUNT_URL: override }))?.accountUrl).toBe(accountUrl);
+    const config = clerkConfig(env({ ...CONFIGURED, CLERK_ACCOUNT_URL: override }));
+    // Whatever the value, the sign-in itself stays configured.
+    expect(config?.tokenUrl).toBe("https://clerk.example.test/oauth/token");
+    expect(config?.accountUrl).toBe(accountUrl);
   });
 
   it("accepts a trailing slash and surrounding space", () => {
