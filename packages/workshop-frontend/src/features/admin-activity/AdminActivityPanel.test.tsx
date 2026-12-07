@@ -5,19 +5,10 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RpcStub } from 'capnweb'
-import { ADMIN_ACTIVITY_KINDS } from '@gadgets/workshop-shared/api'
+import { ADMIN_ACTIVITY_KINDS, ADMIN_LIST_MAX_LIMIT } from '@gadgets/workshop-shared/api'
 import type {
   AdminActivityCounts, AdminActivityPerson, AdminActivityReport, AdminApi, AdminFormat,
 } from '@gadgets/workshop-shared/api'
-
-const { addToast } = vi.hoisted(() => ({
-  addToast: vi.fn<(toast: { title: string; description?: string; variant: string }) => void>(),
-}))
-
-vi.mock('@cloudflare/kumo', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@cloudflare/kumo')>()),
-  useKumoToastManager: () => ({ add: addToast }),
-}))
 
 import { AdminActivityPanel } from './AdminActivityPanel'
 
@@ -46,17 +37,16 @@ const counts = (patch: Partial<AdminActivityCounts> = {}): AdminActivityCounts =
 
 const ACCOUNT = 'a'.repeat(64)
 const UNKNOWN = 'f'.repeat(64)
-const LAST_ACTIVE = new Date('2026-12-07T10:00:00Z')
 
 const ADA: AdminActivityPerson = {
   account: ACCOUNT,
   user: { id: 'ada@example.test', name: 'Ada Lovelace' },
   total: 9,
   counts: counts({ signIn: 1, workspaceCreated: 2, chatStarted: 1, messageSent: 3, gadgetCreated: 2 }),
-  lastActive: LAST_ACTIVE,
+  lastActiveDay: '2026-12-07',
 }
 const STRANGER: AdminActivityPerson = {
-  account: UNKNOWN, total: 1, counts: counts({ accountCreated: 1 }), lastActive: LAST_ACTIVE,
+  account: UNKNOWN, total: 1, counts: counts({ accountCreated: 1 }), lastActiveDay: '2026-12-06',
 }
 
 const testReport = (patch: Partial<AdminActivityReport> = {}): AdminActivityReport => ({
@@ -156,7 +146,6 @@ describe('AdminActivityPanel', () => {
   }
 
   beforeEach(() => {
-    addToast.mockReset()
     container = document.createElement('div')
     document.body.append(container)
     root = createRoot(container)
@@ -170,7 +159,8 @@ describe('AdminActivityPanel', () => {
 
   it('loads the last 30 days and shows the summary figures without hovering', async () => {
     const admin = await render()
-    expect(admin.getActivityReport).toHaveBeenCalledWith({ days: 30 })
+    // Once, for as many people as the report lists: it has no next page.
+    expect(admin.getActivityReport).toHaveBeenCalledExactlyOnceWith({ days: 30, limit: ADMIN_LIST_MAX_LIMIT })
     expect(figures()).toEqual({
       'Active people': '2',
       'New accounts': '1',
@@ -190,9 +180,20 @@ describe('AdminActivityPanel', () => {
     expect(trend.querySelector('figure > [aria-hidden="true"]')).not.toBeNull()
     await click(button('Daily figures'))
     expect(rows(trend)).toEqual([
-      ['Dec 7', '2', '0', '0', '0', '2', '4'],
+      ['Dec 7', '2', '1', '0', '0', '2', '4'],
       ['Dec 6', '1', '0', '0', '0', '1', '0'],
     ])
+  })
+
+  it('gives the daily figures a column for each series the chart offers, in its order', async () => {
+    await render()
+    const trend = section('Daily trend')
+    await click(button('Daily figures'))
+    const columns = [...trend.querySelectorAll('thead th')].map((head) => head.textContent?.trim())
+    await click(select('Show'))
+    const offered = [...document.querySelectorAll('[role="option"]')].map((option) => option.textContent)
+    expect(offered.length).toBeGreaterThan(1)
+    expect(columns).toEqual(['Day (UTC)', ...offered])
   })
 
   it('draws the series chosen', async () => {
@@ -228,30 +229,31 @@ describe('AdminActivityPanel', () => {
   it('lists people most active first, naming one the directory does not know by account', async () => {
     await render()
     const [ada, stranger] = rows(section('People'))
-    expect(ada!.slice(0, 7)).toEqual(['Ada Lovelaceada@example.test', '1', '2', '1', '3', '2', '9'])
+    expect(ada).toEqual(['Ada Lovelaceada@example.test', '1', '2', '1', '3', '2', '9', 'Dec 7'])
     expect(stranger![0]).toBe(`Not yet in the directory${UNKNOWN}`)
-    expect(section('People').textContent).toContain('2 people active in the last 30 days')
+    // The last day active, as the report keeps it: a UTC day and no time of day.
+    expect([...section('People').querySelectorAll('tbody time')].map((time) => time.getAttribute('dateTime')))
+      .toEqual(['2026-12-07', '2026-12-06'])
+    expect(section('People').textContent).toContain('2 people active in the last 30 days, most active first.')
+    expect(section('People').textContent).not.toContain('Showing')
   })
 
-  it('loads the next page of people, then drops Load more', async () => {
-    const admin = fakeAdmin()
-    admin.getActivityReport
-      .mockResolvedValueOnce(testReport({ people: [ADA], nextCursor: `9:${ACCOUNT}` }))
-      .mockResolvedValueOnce(testReport({ people: [STRANGER] }))
-    await render(admin)
-    expect(rows(section('People'))).toHaveLength(1)
-    await click(button('Load more people'))
-    expect(admin.getActivityReport).toHaveBeenLastCalledWith({ days: 30, cursor: `9:${ACCOUNT}` })
+  it('says how many people it leaves out when more were active than it lists, and offers no more', async () => {
+    await render(Object.assign(fakeAdmin(), {
+      getActivityReport: vi.fn<AdminApi['getActivityReport']>(async () => testReport({ activeUsers: 431 })),
+    }))
     expect(rows(section('People'))).toHaveLength(2)
-    expect([...container.querySelectorAll('button')].some((b) => b.textContent?.trim() === 'Load more people'))
-      .toBe(false)
+    expect(section('People').textContent)
+      .toContain('Showing the 2 most active of 431 people active in the last 30 days.')
+    expect([...container.querySelectorAll('button')].map((b) => b.textContent?.trim()))
+      .not.toContain('Load more people')
   })
 
   it('asks for the range chosen', async () => {
     const admin = await render()
     admin.getActivityReport.mockResolvedValueOnce(testReport({ days: 7 }))
     await choose(select('Range'), 'Last 7 days')
-    expect(admin.getActivityReport).toHaveBeenLastCalledWith({ days: 7 })
+    expect(admin.getActivityReport).toHaveBeenLastCalledWith({ days: 7, limit: ADMIN_LIST_MAX_LIMIT })
     expect(section('People').textContent).toContain('in the last 7 days')
   })
 
@@ -270,9 +272,23 @@ describe('AdminActivityPanel', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {})
     await render(admin)
     expect(container.querySelector('[role="alert"]')?.textContent).toBe('Couldn’t load the activity report.')
+    expect(container.textContent).not.toContain('doesn’t have the activity report')
     await click(button('Retry'))
     expect(admin.getActivityReport).toHaveBeenCalledTimes(2)
     expect(figures()['Active people']).toBe('2')
+  })
+
+  it('says a server without the report does not have it yet, and offers no Retry', async () => {
+    const admin = fakeAdmin()
+    // capnweb's refusal of a method the server's API lacks (see isUnknownMethodError()).
+    admin.getActivityReport.mockRejectedValue(new TypeError("'getActivityReport' is not a function."))
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    await render(admin)
+    expect(container.textContent).toContain('This server doesn’t have the activity report yet')
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect([...container.querySelectorAll('button')].map((b) => b.textContent?.trim())).not.toContain('Retry')
+    expect(button('Refresh').disabled).toBe(true)
+    expect(error).not.toHaveBeenCalled()
   })
 
   it('keeps the report shown, marked busy, until a refresh answers', async () => {

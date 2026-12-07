@@ -28,7 +28,7 @@ export const ACTIVITY_KIND_LABELS: Record<AdminActivityKind, string> = {
 /** A figure the tab can show over the window and draw per day: active people, or one kind. */
 export type ActivitySeries = 'activeUsers' | AdminActivityKind
 
-/** The series the summary shows and the trend chart offers, in order. */
+/** The series the summary shows, the trend chart offers and the daily figures list, in order. */
 export const MAIN_SERIES: readonly ActivitySeries[] = [
   'activeUsers', 'accountCreated', 'workspaceCreated', 'chatStarted', 'messageSent', 'gadgetCreated',
 ]
@@ -41,9 +41,13 @@ export const seriesLabel = (series: ActivitySeries): string =>
 export const seriesTotal = (report: AdminActivityReport, series: ActivitySeries): number =>
   series === 'activeUsers' ? report.activeUsers : report.totals[series]
 
+/** A series' figure on one day of the window. */
+export const seriesOnDay = (day: AdminActivityReport['byDay'][number], series: ActivitySeries): number =>
+  series === 'activeUsers' ? day.activeUsers : day.counts[series]
+
 /** A series' figure for each day of the window, oldest first. */
 export const seriesByDay = (report: AdminActivityReport, series: ActivitySeries): number[] =>
-  report.byDay.map((day) => series === 'activeUsers' ? day.activeUsers : day.counts[series])
+  report.byDay.map((day) => seriesOnDay(day, series))
 
 /** Whether anyone did anything counted in the report's window. */
 export const isEmptyReport = (report: AdminActivityReport): boolean => report.activeUsers === 0

@@ -1,15 +1,14 @@
-import { useEffect, useId, useRef, useState } from 'react'
-import { Button, Collapsible, Empty, Loader, Select, Table, useKumoToastManager } from '@cloudflare/kumo'
+import { useEffect, useId, useState } from 'react'
+import { Button, Collapsible, Empty, Loader, Select, Table } from '@cloudflare/kumo'
 import { ArrowsClockwise, ChartBar } from '@phosphor-icons/react'
 import type { RpcStub } from 'capnweb'
-import { ADMIN_ACTIVITY_KINDS } from '@gadgets/workshop-shared/api'
+import { ADMIN_ACTIVITY_KINDS, ADMIN_LIST_MAX_LIMIT } from '@gadgets/workshop-shared/api'
 import type { AdminActivityPerson, AdminActivityReport, AdminApi, AdminFormat } from '@gadgets/workshop-shared/api'
-import { formatFullTimestamp } from '../../utils/formatTimestamp'
-import { logRpcFailure, rpcFailureDescription } from '../../rpcErrors'
+import { isUnknownMethodError, logRpcFailure } from '../../rpcErrors'
 import { ActivityTrendChart, dayName } from './ActivityTrendChart'
 import {
   ACTIVITY_KIND_LABELS, ACTIVITY_RANGES, MAIN_SERIES, isEmptyReport, outputLabel, seriesByDay,
-  seriesLabel, seriesTotal, type ActivityRange, type ActivitySeries,
+  seriesLabel, seriesOnDay, seriesTotal, type ActivityRange, type ActivitySeries,
 } from './activityReport'
 
 const CARD = 'bg-kumo-elevated border border-kumo-line rounded-xl p-6'
@@ -17,12 +16,13 @@ const TILE = 'bg-kumo-elevated border border-kumo-line rounded-xl p-4'
 const NUMBER = new Intl.NumberFormat('en')
 const PERCENT = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
-// The kinds the people table and the daily table give a column each, beside active people.
+// The kinds the people table gives a column each.
 const TABLE_KINDS = ['signIn', 'workspaceCreated', 'chatStarted', 'messageSent', 'gadgetCreated'] as const
 
-// The answer to one load of the report, for the request it answered (see `request` below), with
-// the pages of people loaded after it appended.
-type Answer = { request: string } & ({ report: AdminActivityReport } | { failed: true })
+// The answer to one load of the report, for the request it answered (see `request` below).
+// `unsupported` is a server that predates the report, which a retry cannot cure.
+type Answer = { request: string } & (
+  { report: AdminActivityReport } | { failed: 'error' | 'unsupported' })
 
 type AdminActivityPanelProps = {
   admin: RpcStub<AdminApi>
@@ -83,19 +83,17 @@ const TrendCard = ({ report }: { report: AdminActivityReport }) => {
               <Table.Header>
                 <Table.Row>
                   <Table.Head>Day (UTC)</Table.Head>
-                  <Table.Head className="text-right">Active people</Table.Head>
-                  {TABLE_KINDS.map((kind) => (
-                    <Table.Head key={kind} className="text-right">{ACTIVITY_KIND_LABELS[kind]}</Table.Head>
+                  {MAIN_SERIES.map((option) => (
+                    <Table.Head key={option} className="text-right">{seriesLabel(option)}</Table.Head>
                   ))}
                 </Table.Row>
               </Table.Header>
               <Table.Body>
-                {report.byDay.toReversed().map(({ day, activeUsers, counts }) => (
-                  <Table.Row key={day}>
-                    <Table.Cell className="whitespace-nowrap"><time dateTime={day}>{dayName(day)}</time></Table.Cell>
-                    <Table.Cell className="text-right tabular-nums">{NUMBER.format(activeUsers)}</Table.Cell>
-                    {TABLE_KINDS.map((kind) => (
-                      <Table.Cell key={kind} className="text-right tabular-nums">{NUMBER.format(counts[kind])}</Table.Cell>
+                {report.byDay.toReversed().map((entry) => (
+                  <Table.Row key={entry.day}>
+                    <Table.Cell className="whitespace-nowrap"><time dateTime={entry.day}>{dayName(entry.day)}</time></Table.Cell>
+                    {MAIN_SERIES.map((option) => (
+                      <Table.Cell key={option} className="text-right tabular-nums">{NUMBER.format(seriesOnDay(entry, option))}</Table.Cell>
                     ))}
                   </Table.Row>
                 ))}
@@ -206,9 +204,7 @@ const PersonRow = ({ person }: { person: AdminActivityPerson }) => (
     ))}
     <Table.Cell className="text-right font-semibold tabular-nums">{NUMBER.format(person.total)}</Table.Cell>
     <Table.Cell className="whitespace-nowrap text-sm text-kumo-subtle">
-      <time dateTime={person.lastActive.toISOString()} title={person.lastActive.toISOString()}>
-        {formatFullTimestamp(person.lastActive)}
-      </time>
+      <time dateTime={person.lastActiveDay}>{dayName(person.lastActiveDay)}</time>
     </Table.Cell>
   </Table.Row>
 )
@@ -216,28 +212,27 @@ const PersonRow = ({ person }: { person: AdminActivityPerson }) => (
 /**
  * The admin Activity tab: what people did on the deployment over the last 7, 30 or 90 UTC days, as
  * counted since the deployment began keeping the activity report: summary figures, a daily trend,
- * what was created by output format, every kind of activity, and the people active, most active
- * first and a page at a time.
+ * what was created by output format, every kind of activity, and the most active people.
  */
 export const AdminActivityPanel = ({ admin, formats }: AdminActivityPanelProps) => {
-  const toasts = useKumoToastManager()
   const heading = useId()
   const peopleHeading = useId()
   const [range, setRange] = useState<{ days: ActivityRange; loads: number }>({ days: 30, loads: 0 })
   // Everything a load depends on, so that an answer to an earlier one is told apart.
   const request = JSON.stringify([range.days, range.loads])
   const [answer, setAnswer] = useState<Answer | null>(null)
-  const [loadingMoreFor, setLoadingMoreFor] = useState<string | null>(null)
 
   const { days } = range
   useEffect(() => {
     let current = true
-    admin.getActivityReport({ days }).then(
+    // The most people the report lists, in one request: it has no next page.
+    admin.getActivityReport({ days, limit: ADMIN_LIST_MAX_LIMIT }).then(
       (report) => { if (current) setAnswer({ request, report }) },
       (err: unknown) => {
         if (!current) return
-        logRpcFailure('Failed to load the activity report:', err)
-        setAnswer({ request, failed: true })
+        const unsupported = isUnknownMethodError(err, 'getActivityReport')
+        if (!unsupported) logRpcFailure('Failed to load the activity report:', err)
+        setAnswer({ request, failed: unsupported ? 'unsupported' : 'error' })
       },
     )
     return () => { current = false }
@@ -246,43 +241,8 @@ export const AdminActivityPanel = ({ admin, formats }: AdminActivityPanelProps) 
   // A report shown stays, dimmed, until the load that replaces it answers.
   const report = answer !== null && 'report' in answer ? answer.report : null
   const busy = answer?.request !== request
-  const failed = answer !== null && 'failed' in answer && !busy
-  const loadingMore = loadingMoreFor === request
+  const failed = answer !== null && 'failed' in answer && !busy ? answer.failed : null
   const reload = () => setRange((shown) => ({ ...shown, loads: shown.loads + 1 }))
-
-  // Load more is gone once the last page is in, and a browser drops the focus of a removed
-  // control, so focus then goes to the people table, unless it has gone elsewhere since.
-  const peopleTable = useRef<HTMLDivElement>(null)
-  const moreButton = useRef<HTMLButtonElement>(null)
-  const refocus = useRef(false)
-  useEffect(() => {
-    if (loadingMore || !refocus.current) return
-    refocus.current = false
-    const focused = document.activeElement
-    if (focused !== document.body && !(focused instanceof HTMLButtonElement && focused.disabled)) return
-    const more = moreButton.current
-    ;(more && !more.disabled ? more : peopleTable.current)?.focus()
-  }, [loadingMore])
-
-  const loadMore = async () => {
-    if (report?.nextCursor === undefined || busy || loadingMore) return
-    const cursor = report.nextCursor
-    refocus.current = true
-    setLoadingMoreFor(request)
-    try {
-      const page = await admin.getActivityReport({ days, cursor })
-      // Appended only to the report it follows: a change of range or a reload has replaced that.
-      setAnswer((shown) => shown !== null && 'report' in shown && shown.request === request
-        && shown.report.nextCursor === cursor
-        ? { request, report: { ...shown.report, people: [...shown.report.people, ...page.people], nextCursor: page.nextCursor } }
-        : shown)
-    } catch (err) {
-      logRpcFailure('Failed to load more people:', err)
-      toasts.add({ title: 'Couldn’t load more people', description: rpcFailureDescription(err), variant: 'error' })
-    } finally {
-      setLoadingMoreFor((loading) => loading === request ? null : loading)
-    }
-  }
 
   return (
     <section className="space-y-6" aria-labelledby={heading}>
@@ -313,7 +273,7 @@ export const AdminActivityPanel = ({ admin, formats }: AdminActivityPanelProps) 
             size="sm"
             icon={ArrowsClockwise}
             loading={busy && report !== null}
-            disabled={busy}
+            disabled={busy || failed === 'unsupported'}
             onClick={reload}
           >
             Refresh
@@ -326,13 +286,22 @@ export const AdminActivityPanel = ({ admin, formats }: AdminActivityPanelProps) 
           <Loader size="lg" />
         </div>
       )}
-      {failed && (
+      {failed === 'error' && (
         <div className={`${CARD} text-center`}>
           <p role="alert" className="text-sm text-kumo-danger">Couldn’t load the activity report.</p>
           <Button variant="secondary" size="sm" className="mt-3" onClick={reload}>Retry</Button>
         </div>
       )}
-      {report !== null && !failed && (
+      {failed === 'unsupported' && (
+        <div className={CARD}>
+          <Empty
+            icon={<ChartBar size={32} />}
+            title="This server doesn’t have the activity report yet"
+            description="The server is running an earlier version than this page. The report appears here once the server is updated."
+          />
+        </div>
+      )}
+      {report !== null && failed === null && (
         <div className={`space-y-6${busy ? ' opacity-60' : ''}`} aria-busy={busy}>
           {isEmptyReport(report)
             ? (
@@ -355,10 +324,11 @@ export const AdminActivityPanel = ({ admin, formats }: AdminActivityPanelProps) 
                 <section className={CARD} aria-labelledby={peopleHeading}>
                   <h3 id={peopleHeading} className="text-lg font-semibold text-kumo-strong">People</h3>
                   <p className="mb-4 text-sm text-kumo-subtle">
-                    {NUMBER.format(report.activeUsers)} {report.activeUsers === 1 ? 'person' : 'people'} active
-                    in the last {report.days} days, most active first.
+                    {report.people.length < report.activeUsers
+                      ? `Showing the ${NUMBER.format(report.people.length)} most active of ${NUMBER.format(report.activeUsers)} people active in the last ${report.days} days.`
+                      : `${NUMBER.format(report.activeUsers)} ${report.activeUsers === 1 ? 'person' : 'people'} active in the last ${report.days} days, most active first.`}
                   </p>
-                  <div ref={peopleTable} tabIndex={-1} className="overflow-x-auto outline-none">
+                  <div className="overflow-x-auto">
                     <Table>
                       <Table.Header>
                         <Table.Row>
@@ -367,7 +337,7 @@ export const AdminActivityPanel = ({ admin, formats }: AdminActivityPanelProps) 
                             <Table.Head key={kind} className="text-right">{ACTIVITY_KIND_LABELS[kind]}</Table.Head>
                           ))}
                           <Table.Head className="text-right">All activity</Table.Head>
-                          <Table.Head className="whitespace-nowrap">Last active</Table.Head>
+                          <Table.Head className="whitespace-nowrap">Last active (UTC)</Table.Head>
                         </Table.Row>
                       </Table.Header>
                       <Table.Body>
@@ -375,13 +345,6 @@ export const AdminActivityPanel = ({ admin, formats }: AdminActivityPanelProps) 
                       </Table.Body>
                     </Table>
                   </div>
-                  {report.nextCursor !== undefined && (
-                    <div className="mt-4 flex justify-center">
-                      <Button ref={moreButton} variant="secondary" size="sm" loading={loadingMore} disabled={busy || loadingMore} onClick={() => void loadMore()}>
-                        Load more people
-                      </Button>
-                    </div>
-                  )}
                 </section>
               </>
             )}
