@@ -362,9 +362,10 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
 
   /**
    * Add a step. Without `x`/`y` it is placed clear of the others: beside the step it is connected
-   * from, when `connectFrom` names one.
+   * from, when `connectFrom` names one. With `connectFrom.born`, refused unless that step is still
+   * the one that came to be at that revision (see `Workflow.born`).
    */
-  addNode(node: NodeInput, connectFrom?: { from: string; port?: string }): Promise<EditResult> {
+  addNode(node: NodeInput, connectFrom?: { from: string; port?: string; born?: number }): Promise<EditResult> {
     return this.#edit((current) => {
       const spec = kindSpec(node?.kind);
       const id = node.id || freshNodeId(spec.kind, current.nodes.map((each) => each.id));
@@ -377,6 +378,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
           : placeNear(current, { x: 200, y: 152 }, spec.kind);
       const ops: GraphOp[] = [{ op: "addNode", node: { ...node, id, ...placed } }];
       if (connectFrom) ops.push({ op: "addEdge", from: connectFrom.from, to: id, port: port || undefined });
+      // An update that changes nothing, there for what it checks.
+      if (connectFrom?.born !== undefined) ops.unshift({ op: "updateNode", id: connectFrom.from, born: connectFrom.born, patch: {} });
       return ops;
     });
   }

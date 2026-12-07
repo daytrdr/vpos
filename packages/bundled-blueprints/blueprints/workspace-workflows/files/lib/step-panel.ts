@@ -300,9 +300,15 @@ export function createStepPanel(app: App): StepPanel {
   // rebuilt on its own when only the connections change.
   const wires = el("div", { class: "field wires", role: "group", "aria-labelledby": "wires-label" });
 
+  // An edit that changes nothing of the step named `id` and is refused unless that step is still
+  // the one of that name now (see `Workflow.born`). Put first in a batch made for one step, it
+  // keeps the batch from another step that took the name while the batch was on its way.
+  const onlyFor = (id: string): GraphOp => ({ op: "updateNode", id, born: bornOf(id), patch: {} });
+
   // A structural edit waits for the settings typed before it: the server takes them first.
-  async function rewire(ops: GraphOp[]): Promise<void> {
-    if (await flush()) await app.edit(ops);
+  async function rewire(id: string, ops: GraphOp[]): Promise<void> {
+    const guard = onlyFor(id);
+    if (await flush()) await app.edit([guard, ...ops]);
   }
 
   function buildConnections(node: WorkflowNode): void {
@@ -326,7 +332,7 @@ export function createStepPanel(app: App): StepPanel {
       const out = graph.edges.filter((edge) => edge.from === node.id && edge.port === port.id);
       const rows = out.map((edge) => {
         const remove = tag(el("button", { class: "btn", type: "button", text: "Remove", "aria-label": `Remove the connection to ${nameOf(edge.to)}` }), `out-${edge.id}`, `connect-${port.id}`);
-        remove.addEventListener("click", () => void rewire([{ op: "removeEdges", ids: [edge.id] }]));
+        remove.addEventListener("click", () => void rewire(node.id, [{ op: "removeEdges", ids: [edge.id] }]));
         return el("li", { class: "wire" }, [el("span", { class: "wire-name", text: nameOf(edge.to) }), remove]);
       });
       // Nothing connects into a trigger or into itself; the server refuses a loop, and says so.
@@ -339,7 +345,7 @@ export function createStepPanel(app: App): StepPanel {
       const connect = tag(el("button", { class: "btn", type: "button", text: "Connect", disabled: !open.length }), `connect-button-${port.id}`, `connect-${port.id}`);
       connect.addEventListener("click", () => {
         if (!target.value) return app.toast("Choose a step to connect to first.");
-        void rewire([{ op: "addEdge", from: node.id, port: port.id, to: target.value }]);
+        void rewire(node.id, [{ op: "addEdge", from: node.id, port: port.id, to: target.value }]);
       });
       const add = tag(el("button", { class: "btn", type: "button", html: icon(UI_ICONS.plus), "aria-label": ports.length > 1 ? `Add a step if ${port.label.toLowerCase()}` : "Add a step after this one" }), `add-${port.id}`);
       add.append("Add step");
@@ -364,7 +370,7 @@ export function createStepPanel(app: App): StepPanel {
         const branch = sourcePorts.length > 1 ? sourcePorts.find((each) => each.id === edge.port)?.label : undefined;
         const text = branch ? `${nameOf(edge.from)}, if ${branch.toLowerCase()}` : nameOf(edge.from);
         const remove = tag(el("button", { class: "btn", type: "button", text: "Remove", "aria-label": `Remove the connection from ${text}` }), `in-${edge.id}`, "wires-label");
-        remove.addEventListener("click", () => void rewire([{ op: "removeEdges", ids: [edge.id] }]));
+        remove.addEventListener("click", () => void rewire(node.id, [{ op: "removeEdges", ids: [edge.id] }]));
         return el("li", { class: "wire" }, [el("span", { class: "wire-name", text }), remove]);
       });
       parts.push(el("div", { class: "wire-group", role: "group", "aria-labelledby": "wires-in" }, [
@@ -399,12 +405,14 @@ export function createStepPanel(app: App): StepPanel {
       nameProblem.textContent = problem ?? "";
       nameProblem.hidden = !problem;
       if (problem) return;
-      // Renamed with a change still unsaved, that change would be left under the old name.
+      // Renamed with a change still unsaved, that change would be left under the old name. The
+      // save takes a moment: the rename is for this step, not one that takes its name meanwhile.
+      const born = bornOf(current.id);
       if (!(await flush())) {
         name.value = current.id;
         return;
       }
-      const result = await app.edit([{ op: "updateNode", id: current.id, patch: { id: next } }]);
+      const result = await app.edit([{ op: "updateNode", id: current.id, born, patch: { id: next } }]);
       if (result) app.select({ type: "node", id: next });
       else name.value = current.id;
     });
@@ -471,10 +479,11 @@ export function createStepPanel(app: App): StepPanel {
     const duplicate = el("button", { class: "btn grow", type: "button", html: icon(UI_ICONS.copy) });
     duplicate.append("Duplicate");
     duplicate.addEventListener("click", async () => {
+      const guard = onlyFor(node.id);
       if (!(await flush())) return;
       const source = selectedNode(app.state);
-      if (!source) return;
-      const result = await app.edit([{
+      if (!source || source.id !== node.id) return;
+      const result = await app.edit([guard, {
         op: "addNode",
         node: { kind: source.kind, title: source.title, config: source.config, continueOnError: source.continueOnError, x: source.x + 32, y: source.y + nodeSize(source).h + 24 },
       }]);

@@ -166,7 +166,9 @@ nodes it added):
   `updateNode`, `moveNodes`, `removeNodes`, `addEdge`, `removeEdges`, `replace`.
   An `updateNode` op given `born` (the step's entry in the workflow's `born`)
   is refused when the step was since removed, renamed or replaced, even by
-  one of the same name; the editor saves what was typed this way.
+  one of the same name; the editor saves what was typed this way. With an
+  empty `patch` it changes nothing and only checks, for the rest of the
+  batch; `addNode`'s `{ from, born }` checks the step to connect from.
 - `setWorkflow({ nodes, edges })` — replace everything, even with a copy of
   itself: every step is then a new step. An edge is `{ from, to, port? }`.
 

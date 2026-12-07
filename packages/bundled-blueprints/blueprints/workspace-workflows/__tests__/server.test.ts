@@ -351,8 +351,18 @@ describe("editing", () => {
     expect(byId(workflow.nodes, "start").title).not.toBe("Go");
     expect(workflow.born).toEqual({ start: 1, b: 5 });
 
+    // A step added after another, and an edit that only checks which step a name is.
+    await expect(gadget.addNode({ kind: "set" }, { from: "b", born: 4 })).rejects.toThrow(/"b" is no longer the step/);
+    await expect(gadget.applyOps([{ op: "updateNode", id: "b", born: 4, patch: {} }, { op: "addEdge", from: "start", to: "b" }])).rejects.toThrow(/no longer the step/);
+    expect((await gadget.getWorkflow()).revision).toBe(6);
+    ({ workflow } = await gadget.addNode({ id: "c", kind: "set" }, { from: "b", born: 5 }));
+    expect(workflow.born).toEqual({ start: 1, b: 5, c: 7 });
+    expect(workflow.edges).toEqual([expect.objectContaining({ from: "b", to: "c" })]);
+    // The check alone changes nothing.
+    expect((await gadget.applyOps([{ op: "updateNode", id: "b", born: 5, patch: {} }])).workflow.revision).toBe(7);
+
     ({ workflow } = await gadget.setWorkflow(chain(start(), { id: "b", kind: "set" })));
-    expect(workflow.born).toEqual({ start: 7, b: 7 });
+    expect(workflow.born).toEqual({ start: 8, b: 8 });
   });
 
   // A workflow stored before `born` was kept: its steps count as the steps they have been.

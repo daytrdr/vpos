@@ -38,10 +38,11 @@ export interface AppState {
   panel: "none" | "step" | "runs";
 }
 
-/** Where a new step is connected from. */
+/** Where a new step is connected from: `born` says which step `from` named when that was chosen (see `Workflow.born`). */
 export interface ConnectFrom {
   from: string;
   port: string;
+  born?: number;
 }
 
 /** The state and the actions, as each part of the editor sees them. */

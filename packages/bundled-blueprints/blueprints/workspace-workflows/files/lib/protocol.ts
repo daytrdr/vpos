@@ -260,7 +260,7 @@ export interface GadgetStub {
   heartbeat(clientId: string): Promise<Pulse>;
   getWorkflow(): Promise<Workflow>;
   applyOps(ops: GraphOp[], senderId?: string): Promise<EditResult>;
-  addNode(node: NodeInput, connectFrom?: { from: string; port?: string }): Promise<EditResult>;
+  addNode(node: NodeInput, connectFrom?: { from: string; port?: string; born?: number }): Promise<EditResult>;
   updateNode(id: string, patch: NodePatch): Promise<EditResult>;
   removeNode(id: string): Promise<EditResult>;
   connectSteps(from: string, to: string, port?: string): Promise<EditResult>;

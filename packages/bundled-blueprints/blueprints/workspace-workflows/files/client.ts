@@ -319,6 +319,8 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   }
 
   async function addStep(kind: NodeKind, from?: ConnectFrom): Promise<void> {
+    // The step to follow is the one of that name now, whatever takes the name while this waits.
+    if (from && from.born === undefined && Object.hasOwn(state.workflow.born, from.from)) from = { ...from, born: state.workflow.born[from.from] };
     if (!(await stepPanel.flush())) return;
     // A schedule starts in the time zone of whoever adds it.
     const config = kind === "schedule" ? { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? "" } : undefined;
@@ -369,6 +371,8 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   function offerSteps(at: Point, from?: ConnectFrom): void {
     closeMenu();
     const source = from ? state.workflow.nodes.find((node) => node.id === from.from) : undefined;
+    // The step the menu says the new one comes after, not another that takes its name meanwhile.
+    const follows = source && from ? { ...from, born: state.workflow.born[source.id] } : undefined;
     const items: HTMLElement[] = [];
     const opened = el("div", { class: "menu", role: "menu", "aria-label": "Add a step" });
     if (source) opened.append(el("div", { class: "menu-group", text: `After “${source.title}”` }));
@@ -383,7 +387,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
         ]);
         item.addEventListener("click", () => {
           closeMenu();
-          void addStep(spec.kind, source ? from : undefined);
+          void addStep(spec.kind, follows);
         });
         items.push(item);
         opened.append(item);

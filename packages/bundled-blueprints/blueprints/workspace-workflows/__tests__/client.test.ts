@@ -48,6 +48,7 @@ function fakeGadget(initial: Graph = starterGraph()) {
       const id = freshNodeId(node.kind, workflow.nodes.map((each) => each.id));
       const ops: GraphOp[] = [{ op: "addNode", node: { x: 400, y: 120, ...node, id } }];
       if (connectFrom) ops.push({ op: "addEdge", from: connectFrom.from, to: id, port: connectFrom.port });
+      if (connectFrom?.born !== undefined) ops.unshift({ op: "updateNode", id: connectFrom.from, born: connectFrom.born, patch: {} });
       return commit(ops);
     },
     run: async (options) => {
@@ -216,7 +217,7 @@ describe("editing", () => {
     expect(labels).not.toContain("Schedule");
     Array.from(document.querySelectorAll<HTMLElement>(".menu .menu-item")).find((item) => item.textContent!.includes("Set data"))!.click();
     await tick();
-    expect(added).toHaveBeenCalledWith(expect.objectContaining({ kind: "set" }), { from: "start", port: "out" });
+    expect(added).toHaveBeenCalledWith(expect.objectContaining({ kind: "set" }), { from: "start", port: "out", born: 1 });
     expect(document.querySelectorAll(".edge")).toHaveLength(1);
   });
 
@@ -316,6 +317,13 @@ function typeInto(selector: string, value: string): void {
   const input = $<HTMLInputElement | HTMLTextAreaElement>(selector)!;
   input.value = value;
   input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+// Types a new title into step `a`, and waits until the save of it has been sent.
+async function typeTitle(): Promise<void> {
+  tap("a");
+  typeInto("#f-title", "Mine, retitled");
+  await tick(1_000);
 }
 
 const waitingRun = (id: string): Run => ({ id, trigger: "start", status: "waiting", startedAt: Date.now(), revision: 1, steps: {} });
@@ -490,6 +498,69 @@ describe("saving settings", () => {
     expect(workflow().nodes[0]).toMatchObject({ title: "Theirs", config: { input: '{"theirs": 1} ' } });
   });
 
+  // What the panel does to a step after saving what was typed (rename it, duplicate it, connect
+  // it, add a step after it) is for that step: the save takes a moment, in which another step may
+  // have taken its name.
+  it("does not rename, connect, duplicate or follow a step that took the step's name while a save was on its way", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set", title: "Mine" } }, { op: "addNode", node: { id: "b", kind: "set" } }]);
+    const { gadget, commit, emit, workflow } = await open(fake);
+    const theirs: GraphOp[] = [{ op: "removeNodes", ids: ["a"] }, { op: "addNode", node: { id: "a", kind: "set", title: "Theirs" } }];
+    // Takes the save of what was typed, and holds its answer back until the test lets it
+    // through, as a slow connection would.
+    const held = () => {
+      let release!: () => void;
+      const real = gadget.applyOps.bind(gadget);
+      const applied = vi.spyOn(gadget, "applyOps").mockImplementationOnce(async (ops, sender) => {
+        const result = await real(ops, sender);
+        await new Promise<void>((resolve) => { release = resolve; });
+        return result;
+      });
+      return async () => {
+        // Elsewhere, meanwhile: the step is replaced by another of its name.
+        emit({ type: "workflow", workflow: commit(theirs).workflow });
+        release();
+        await tick(1_000);
+        applied.mockRestore();
+      };
+    };
+    // A rename asked for while the title was being saved.
+    let letThrough = held();
+    await typeTitle();
+    const name = $<HTMLInputElement>("#f-name")!;
+    name.value = "renamed";
+    name.dispatchEvent(new Event("change", { bubbles: true }));
+    await letThrough();
+    expect(workflow().nodes.map((node) => [node.id, node.title])).toEqual([["start", "Run manually"], ["b", "Set data"], ["a", "Theirs"]]);
+    expect(toastText()).toMatch(/no longer the step this change was made to/);
+
+    // A connection asked for the same way.
+    letThrough = held();
+    await typeTitle();
+    const target = $<HTMLSelectElement>('select[aria-label="Connect to"]')!;
+    target.value = "b";
+    target.parentElement!.querySelector("button")!.click();
+    await letThrough();
+    expect(workflow().edges).toEqual([]);
+
+    // A duplicate.
+    letThrough = held();
+    await typeTitle();
+    Array.from(document.querySelectorAll<HTMLButtonElement>(".panel-foot button")).find((button) => button.textContent === "Duplicate")!.click();
+    await letThrough();
+    expect(workflow().nodes.map((node) => node.id)).toEqual(["start", "b", "a"]);
+
+    // A step added after it, from the menu that named the earlier step.
+    letThrough = held();
+    await typeTitle();
+    document.querySelector<HTMLButtonElement>('[aria-label="Add a step after this one"]')!.click();
+    Array.from(document.querySelectorAll<HTMLElement>(".menu .menu-item")).find((item) => item.textContent!.includes("Set data"))!.click();
+    await letThrough();
+    expect(workflow().nodes.map((node) => node.id)).toEqual(["start", "b", "a"]);
+    expect(workflow().edges).toEqual([]);
+    expect(workflow().nodes.at(-1)!.title).toBe("Theirs");
+  });
+
   // The other editor's change may land before this page hears of it: the server refuses the
   // change, and once the page has heard, it lets the change go.
   it("has the server refuse a change to a step replaced before this page heard of it", async () => {
@@ -624,7 +695,7 @@ describe("connections from the keyboard", () => {
     expect($(".menu .menu-group")!.textContent).toBe("After “Condition”");
     Array.from(document.querySelectorAll<HTMLElement>(".menu .menu-item")).find((item) => item.textContent!.includes("Set data"))!.click();
     await tick();
-    expect(added).toHaveBeenCalledWith(expect.objectContaining({ kind: "set" }), { from: "check", port: "false" });
+    expect(added).toHaveBeenCalledWith(expect.objectContaining({ kind: "set" }), { from: "check", port: "false", born: 2 });
     expect(workflow().edges).toContainEqual(expect.objectContaining({ from: "check", port: "false", to: "set" }));
   });
 
