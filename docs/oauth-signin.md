@@ -182,11 +182,11 @@ limits are in [its README](../packages/gatekeeper-clerk/README.md).
 
 A sign-in gatekeeper may name, as `VendorDescription.accountUrl`, the provider's own page where a
 user manages the account they sign in with. The backend passes an `https` URL on in
-`AuthVendorInfo.accountUrl`, and the user menu (`components/UserMenu`) links to it in a new tab
-under the vendor's name, as in **Manage Clerk account**. The link names the vendor because it is
-offered to every signed-in user, and a session may have been made another way: with a password, or
-before the deployment changed how users sign in. The Clerk gatekeeper names its instance's Account
-Portal; see [its README](../packages/gatekeeper-clerk/README.md#managing-the-account).
+`AuthVendorInfo.accountUrl`, and the user menu (`components/UserMenu`) links to it in a new tab:
+**Manage account** when one vendor has such a page, and under each vendor's name, as in **Manage
+Clerk account**, when several do. The link is offered to every signed-in user, whichever way their
+session was made. The Clerk gatekeeper names its instance's Account Portal; see
+[its README](../packages/gatekeeper-clerk/README.md#managing-the-account).
 
 ## How long a sign-in lasts
 

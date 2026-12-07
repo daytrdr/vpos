@@ -8,15 +8,16 @@ import { MENU_CONTENT, MENU_ITEM, MENU_ITEM_DANGER, MENU_POSITIONER_STYLE } from
 
 /**
  * The account pages of the deployment's sign-in vendors: where a user manages the account they sign
- * in with. Each link names its vendor, because it is offered to everyone: a session made another
- * way, or before the deployment changed how users sign in, has no account there.
+ * in with. A lone link reads "Manage account"; several are told apart by their vendors' names.
  */
 function useAccountLinks() {
-  return useAuthVendors().flatMap((vendor) => vendor.accountUrl === undefined ? [] : [{
+  const vendors = useAuthVendors().flatMap((vendor) =>
+    vendor.accountUrl === undefined ? [] : [{ ...vendor, accountUrl: vendor.accountUrl }])
+  return vendors.map((vendor) => ({
     vendorId: vendor.vendorId,
-    label: `Manage ${vendor.displayName} account`,
+    label: vendors.length === 1 ? 'Manage account' : `Manage ${vendor.displayName} account`,
     url: vendor.accountUrl,
-  }])
+  }))
 }
 
 export default function UserMenu() {
