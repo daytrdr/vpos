@@ -9,6 +9,8 @@ import {
   prepareRetry,
   preview,
   PREVIEW_CHARS,
+  previewChars,
+  SUMMARY_CHARS,
   resume,
   scopeFor,
   startRun,
@@ -197,6 +199,39 @@ describe("preview", () => {
   it("cuts what is longer than PREVIEW_CHARS, marking the cut", () => {
     expect(preview("x".repeat(PREVIEW_CHARS))).toBe("x".repeat(PREVIEW_CHARS));
     expect(preview("x".repeat(PREVIEW_CHARS + 1))).toBe("x".repeat(PREVIEW_CHARS) + "…");
+  });
+});
+
+// The history lists every kept run in one reply, so what a run carries of its steps is bounded
+// for the run as a whole: a run of many steps carries less of each.
+/** A graph of `steps` nodes, the trigger among them. */
+const graphOfSize = (steps: number) => graphOf([{ kind: "manual" }, ...Array.from({ length: steps - 1 }, (_, n): NodeInput => ({ kind: "set", id: `s${n}` }))]);
+
+describe("previewChars", () => {
+
+  it("gives a small graph's steps whole previews, and a large graph's a share", () => {
+    expect(previewChars(graphOfSize(4))).toBe(PREVIEW_CHARS);
+    expect(previewChars(graphOfSize(50))).toBe(500);
+    expect(previewChars(graphOfSize(200))).toBe(125);
+    expect(2 * 200 * previewChars(graphOfSize(200))).toBeLessThanOrEqual(SUMMARY_CHARS);
+  });
+
+  it("cuts what a run of many steps carries of each step: input, output and error", async () => {
+    const nodes: NodeInput[] = [{ kind: "manual" }, ...Array.from({ length: 99 }, (_, n): NodeInput => ({ kind: "set", id: `s${n}`, continueOnError: n === 1 }))];
+    const graph = graphOf(nodes, [["start", "s0"], ["s0", "s1"], ["s1", "s2"]]);
+    const state = startRun(graph, "start", "i".repeat(5_000), 1, "run1", 1_000);
+    const long = "x".repeat(5_000);
+    const host = new FakeHost({ s0: () => ({ output: long, input: long }), s1: fails(long) });
+    await advance(state, host);
+
+    const limit = previewChars(graph);
+    expect(limit).toBe(250);
+    expect(state.run.steps.start.output).toHaveLength(limit + 1);
+    expect(state.run.steps.s0).toMatchObject({ input: "x".repeat(limit) + "…", output: "x".repeat(limit) + "…", size: 5_002 });
+    expect(state.run.steps.s1.error).toHaveLength(limit);
+    // The whole output is kept all the same.
+    expect(host.outputs.s0).toBe(long);
+    expect(JSON.stringify(state.run).length).toBeLessThan(3_000);
   });
 });
 

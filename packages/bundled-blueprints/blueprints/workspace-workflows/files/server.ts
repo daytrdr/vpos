@@ -553,7 +553,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
 
   /**
    * One run with the graph it executes and every finished step's whole output. A run's steps keep
-   * a bounded amount between them (the engine's MAX_RUN_OUTPUT_CHARS), so this fits one reply.
+   * a bounded amount between them (the engine's MAX_RUN_OUTPUT_CHARS), so this fits one reply; so
+   * does the history, of which each run carries a bounded summary (SUMMARY_CHARS).
    */
   async getRun(id: string): Promise<RunDetail> {
     const state = await this.#loadState(this.#requireRun(id));

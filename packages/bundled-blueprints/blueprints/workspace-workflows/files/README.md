@@ -141,7 +141,7 @@ changes a run in progress, and `getRun(id).graph` is that graph: a waiting
 step is answered by the name it has there. The last 50 finished runs are
 kept, and at most 20 may be open (in progress or waiting) at once: starting
 or retrying one more is refused until one finishes or is cancelled. A step's
-output may be at most 256 KB, all of a run's outputs 6 MB between them, what
+output may be at most 256 KB, all of a run's outputs 4 MB between them, what
 a setting's expressions fill in 1 MB, and one call may take 10 minutes.
 
 ## API

@@ -15,9 +15,14 @@ import type { Scope } from "./expr.ts";
 /** The longest output a step may hand on, as JSON text. */
 export const MAX_OUTPUT_CHARS = 256_000;
 /** How much output all of a run's steps may keep between them, as JSON text: `getRun` answers with it in one reply. */
-export const MAX_RUN_OUTPUT_CHARS = 6_000_000;
-/** How much of a step's input and output a run's summary carries. */
+export const MAX_RUN_OUTPUT_CHARS = 4_000_000;
+/** How much of a step's input and output a run's summary carries, at most. */
 export const PREVIEW_CHARS = 2_000;
+/**
+ * How much of their inputs and outputs all of a run's steps carry in its summary between them. The
+ * history lists every kept run's summary in one reply, so a run of many steps carries less of each.
+ */
+export const SUMMARY_CHARS = 50_000;
 
 /** What running a step came to: its output (and the port it chose), or what it now waits for. */
 export type StepOutcome =
@@ -129,16 +134,21 @@ function handOn(value: unknown): { output: JsonValue; size: number } | null {
   }
 }
 
-/** `value` as the JSON text a run's summary shows, cut to a preview's length. */
-export function preview(value: JsonValue): string {
+/** `value` as the JSON text a run's summary shows, cut to `limit` characters. */
+export function preview(value: JsonValue, limit = PREVIEW_CHARS): string {
   const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
-  return text.length > PREVIEW_CHARS ? text.slice(0, PREVIEW_CHARS) + "…" : text;
+  return text.length > limit ? text.slice(0, limit) + "…" : text;
 }
 
-/** What a thrown value says went wrong. */
-export function errorMessage(error: unknown): string {
+/** How long one preview may be in a run of `graph`: a share of SUMMARY_CHARS, between 100 characters and PREVIEW_CHARS. */
+export function previewChars(graph: Graph): number {
+  return Math.max(100, Math.min(PREVIEW_CHARS, Math.floor(SUMMARY_CHARS / (2 * Math.max(1, graph.nodes.length)))));
+}
+
+/** What a thrown value says went wrong, cut to `limit` characters. */
+export function errorMessage(error: unknown, limit = 2_000): string {
   const message = error instanceof Error ? error.message : String(error);
-  return message.slice(0, 2_000) || "The step failed.";
+  return message.slice(0, limit) || "The step failed.";
 }
 
 /* ── Starting and reading a run ─────────────────────────────────────────── */
@@ -158,7 +168,7 @@ export function startRun(graph: Graph, trigger: string, input: unknown, revision
       status: "running",
       startedAt: now,
       revision,
-      steps: { [trigger]: { status: "succeeded", startedAt: now, finishedAt: now, output: preview(output), size } },
+      steps: { [trigger]: { status: "succeeded", startedAt: now, finishedAt: now, output: preview(output, previewChars(graph)), size } },
     },
     graph,
     outputs: { [trigger]: output },
@@ -210,7 +220,7 @@ function keep(state: RunState, node: WorkflowNode, output: JsonValue, size: numb
   const step = state.run.steps[node.id];
   state.outputs[node.id] = output;
   state.unsaved.add(node.id);
-  step.output = preview(output);
+  step.output = preview(output, previewChars(state.graph));
   step.size = size;
 }
 
@@ -237,7 +247,8 @@ function succeed(state: RunState, host: EngineHost, node: WorkflowNode, value: u
 /** Records that `node`'s step failed. Returns whether the run carries on past it. */
 function fail(state: RunState, host: EngineHost, node: WorkflowNode, error: unknown): boolean {
   const step = state.run.steps[node.id];
-  const message = errorMessage(error);
+  // Many steps may each fail and carry on, so a step's error is cut with the previews.
+  const message = errorMessage(error, Math.max(200, previewChars(state.graph)));
   step.status = "failed";
   step.finishedAt = host.now();
   step.error = message;
@@ -290,7 +301,7 @@ export async function advance(state: RunState, host: EngineHost): Promise<void> 
     } catch (error) {
       failure = error ?? new Error("The step failed.");
     }
-    if (outcome?.input !== undefined) step.input = preview(toJson(outcome.input));
+    if (outcome?.input !== undefined) step.input = preview(toJson(outcome.input), previewChars(graph));
     if (outcome && "wait" in outcome) {
       // Asked to stop meanwhile: the run will not be there for the answer.
       if (host.cancelled(run.id)) {
