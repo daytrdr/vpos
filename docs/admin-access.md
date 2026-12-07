@@ -126,7 +126,7 @@ never empty while rows remain), and cursors and owner filters take any length.
 
 ## The activity report
 
-`AdminApi.getActivityReport({ days, cursor, limit })` answers what people do on the deployment: how
+`AdminApi.getActivityReport({ days, limit })` answers what people do on the deployment: how
 many were active, what they did, what they built and who did it, over the last `days` UTC days,
 today included. The Activity tab shows it.
 
@@ -139,12 +139,12 @@ by `toActivityCount()` in `analytics.ts`:
 | --- | --- | --- |
 | `accountCreated` | `account_created` | Each account created, by any means. |
 | `signIn` | `user_authenticated` from a password or a sign-in provider | Each sign-in. |
-| `session` | `user_authenticated` from a stored session or Cloudflare Access | Each connection that authenticates, so a visit rather than a person: a page load, a reconnect, each `cf-os api` batch. Access signs a person in on every connection, so its sign-ins land here. |
-| `workspaceCreated` | `gadget_created` | Blank, from a blueprint (a format in the New menu among them), or by an external message. |
+| `session` | `user_authenticated` from a stored session or Cloudflare Access | Each authentication, which a client normally makes once per connection (a page load, a reconnect, each `cf-os api` batch), so a visit rather than a person. Access signs a person in on every connection, so its sign-ins land here. |
+| `workspaceCreated` | `gadget_created` | Blank, from a blueprint (a format in the New menu among them), or by an external message. One from a blueprint is counted once it is the person's, so a setup step that then fails (a binding that cannot be assigned, say) still counts it: the workspace stays. |
 | `workspaceOpened` | `gadget_opened` | Each open of a workspace, owned or shared. |
 | `workspaceDeleted` | `gadget_deleted` | |
-| `chatStarted` | `gadget_interaction` `chat_started` | A new chat, its first message included. |
-| `messageSent` | `gadget_interaction` `chat_message_sent` | Each later message, a steer included. |
+| `chatStarted` | `gadget_interaction` `chat_started` | A new chat. |
+| `messageSent` | `gadget_interaction` `chat_message_sent` | Each message a person sends, a steer and the one a chat starts with included: a new chat records `chat_started` and then `chat_message_sent`. A chat opened with no message of the person's (a blueprint update proposal) counts none. |
 | `changesMerged` | `gadget_interaction` `code_merged` | Each accept of a chat's changes. |
 | `gadgetUiOpened` | `gadget_interaction` `gadget_ui_connected` | |
 | `gadgetCreated` | `workpiece_created` | A gadget made permanent: created directly, instantiated from a blueprint, or accepted from a chat. Broken down by output format. |
@@ -156,12 +156,23 @@ by `toActivityCount()` in `analytics.ts`:
 The report holds, for the window: the people active each day and over the window (each person once,
 however many days), each kind's total and daily series (every day listed, empty ones included),
 `gadgetCreated` by output format (`gadgetsByOutput`, most first, at most
-`MAX_ADMIN_ACTIVITY_OUTPUTS`), and one page of the people active, most active first.
+`MAX_ADMIN_ACTIVITY_OUTPUTS`), and the most active people, each with their counts and the last UTC
+day they were active (`lastActiveDay`; the counts are kept by day, so no time of day).
 
 A gadget's output format is the `BlueprintOutput.id` it inherited from its blueprint, carried on
 `workpiece_created` as `output_id`; a gadget with none is a plain app (`output: null`). Blueprint
 instantiation records the event once it has set the gadget's output, which it used to record
 before.
+
+A format whose blueprint declares no output of its own, promoted by an admin who then names it, has
+an id made from the blueprint's: `defaultOutputFormatId()` uses the blueprint's id itself, as it is
+40 characters or fewer. A blueprint's id is a link to its code (anyone holding it can fetch the
+blueprint), so it must not reach the counts, the report or the analytics stream. `recordAnalytics()`
+drops any `output_id` with the shape every minted blueprint id has (`isRandomBlueprintId()`, 32
+lowercase hex characters, beside `randomBlueprintId()` in `blueprint-archive.ts`) before either
+sink, and the gadget is counted as `output: null`, shown with the plain apps. Bundled blueprints'
+ids are public names, which pass. The cost is that such a format is not broken out by name; naming
+it would need a separate, non-secret id, which formats do not have.
 
 ### Where the counts come from and are kept
 
@@ -171,7 +182,7 @@ back. It now also sends each event's count to the directory (`countActivity()`),
 adds no call site.
 
 The counts live in the directory, in a table of their own (`activity`): one row per UTC day,
-account, kind and output format, holding a count and the latest time. The argument for keeping
+account, kind and output format, holding a count and nothing finer than the day. The argument for keeping
 them there is the directory's own (see [One directory, for search and for
 admins](#one-directory-for-search-and-for-admins)): it is already the deployment-wide singleton,
 migrated and bound in tests, and the people the report names are the users it lists. A Durable
@@ -222,13 +233,13 @@ Counting is invisible to the person counted:
   older rows are deleted at the first call each day and on every call after until none remain. The
   table therefore grows with what people do and no faster: days × active accounts × kinds, and
   formats only for gadgets created.
-- **The response**: a page of people holds at most `limit` (1 to `ADMIN_LIST_MAX_LIMIT`, 50 by
-  default) and stops early once their ids and names would pass a million characters, as the
-  directory's listings do. Names are clamped to `MAX_DIRECTORY_TEXT_LENGTH`; ids are kept whole.
+- **The response**: the people listed are the most active, at most `limit` (1 to
+  `ADMIN_LIST_MAX_LIMIT`, 50 by default), fewer if their ids and names would pass a million
+  characters, as the directory's listings stop. There is no next page: `activeUsers` says how many
+  were active in all, and the people past the limit are left out. A cursor over a ranking read afresh
+  for each page would skip or repeat a person whose activity moved them between pages. Names are clamped to `MAX_DIRECTORY_TEXT_LENGTH`; ids are kept whole.
   `gadgetsByOutput` lists at most 50 formats of at most 40 characters, and the rest of
   `totals.gadgetCreated` is spread over formats it does not list.
-- **Paging**: the cursor is the last person's total and account. The ranking is read afresh for
-  each page, so activity between pages can move a person across a page boundary.
 
 ### Access and auditing
 
@@ -247,6 +258,8 @@ it would record the admin reading counts.
 - Which workspace, chat or gadget anything happened in, and anything said or written there.
 - A person's activity on a day past the retention.
 - A count lost to a failed write: there is no retry.
+- Beyond the `ADMIN_LIST_MAX_LIMIT` most active, who the other active people were: only how many.
+- The name of a format its blueprint does not declare (see above).
 - Activity that records no product analytics event: an agent's own work, a scheduled task, a
   gatekeeper call.
 
@@ -257,9 +270,15 @@ workspaces created, chats started, messages sent and gadgets created as figures;
 any of them as bars with a value axis and named days, described in words for screen readers, with
 every day's figures in a table under it; what was created by format, named as the deployment names
 its promoted formats (their plural, with the deployment's overrides), "Apps" for a gadget with none
-and the id itself for a format the deployment does not offer; every kind's total; and the people
-active, most active first, a page at a time. A backend older than the admin audit log offers neither
-this tab nor the Audit tab.
+and the id itself for a format the deployment does not offer; every kind's total; and the most
+active people, as many as the report lists (`ADMIN_LIST_MAX_LIMIT`, asked for once), saying "Showing
+the 200 most active of 431" when more were active. The daily table's columns are the series the
+chart offers. A backend older than the admin audit log offers neither this tab nor the Audit tab. A
+backend older than the report refuses `getActivityReport` as capnweb refuses any method its target
+lacks (a `TypeError` "'getActivityReport' is not a function."), which `isUnknownMethodError()` in
+`rpcErrors.ts` recognises; the tab then says the server does not have the report yet, with no Retry,
+since retrying cannot help until the server is updated. Its test pins the refusal through a real
+capnweb session, so a capnweb release that words it differently fails there.
 
 ## Inspection
 
@@ -967,19 +986,24 @@ Unit suites, in `packages/workshop-backend/__tests__/`:
   dated after today, the retention (an event dropped on arrival, stored rows pruned in batches and
   never counted), output formats (kept only for a gadget created, trimmed, bounded and listed at most
   `MAX_ADMIN_ACTIVITY_OUTPUTS`), refused kinds and accounts writing nothing, the identity join with
-  an account not yet reported, paging and its malformed cursors, and a page bounded by its text.
+  an account not yet reported, each person's last day active and no finer time kept, the most active
+  people up to the limit with no next page, and a list bounded by its text.
 - `analytics.test.ts`: what every event counts toward the report, sign-ins told from sessions, every
-  interaction, a gadget's format carried, and the count sent unawaited and dropped, never thrown,
+  interaction, a gadget's format carried, a format named by a blueprint's id reaching neither sink
+  (and `isRandomBlueprintId()` accepting every id `randomBlueprintId()` mints), and the count sent unawaited and dropped, never thrown,
   when the directory fails or cannot be reached.
 - `admin-api-impl.test.ts` also covers `getActivityReport()`: only the query's fields forwarded, the
-  defaults, nothing recorded, and a window or page size out of range refused before the directory.
+  defaults, nothing recorded, and a window or limit out of range refused before the directory.
 
 Integration suites, in `packages/integration-tests/__tests__/`:
 
 - `workshop-admin-activity.test.ts`: `getActivityReport()` on no capability a non-admin holds; and
   real actions (an account, a password sign-in, a workspace, a chat and a message, a gadget, and a
   workspace from the bundled Workflow format) counted under the person's name, each kind exactly,
-  with the gadgets by format.
+  with the gadgets by format; a chat started with a message counting the message, and a blueprint
+  update proposal's chat counting neither; a format its blueprint does not declare counted without a
+  name, its blueprint's id nowhere in the report; and a workspace from a blueprint whose setup then
+  fails (a binding that cannot be assigned) still counted.
 - `workshop-admin-inspection.test.ts`: every admin method this surface adds refused to a non-admin;
   the directory; an inspection recorded apart from the workspace and absent from the owner's
   `listActions()` and `subscribeToActions()`; what the view withholds of what the owner reads, and
