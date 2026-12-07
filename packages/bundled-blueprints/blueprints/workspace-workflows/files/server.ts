@@ -1070,7 +1070,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
 
   /**
    * What to restore a manual or event trigger's persistent stub from, to hand a connection's hook
-   * (see the README, Triggers): `env.MY_WORKFLOW.rpc[restore](await rpc.triggerParams(nodeId))`.
+   * (see the README, Triggers): `await rpc[restore](await rpc.triggerParams(nodeId))`, `rpc` being
+   * `env.MY_WORKFLOW.rpc`; the connection takes that stub itself, not a promise for it.
    * The stub starts runs from that trigger for as long as the step stays: removing or renaming
    * the step ends it. A schedule trigger is registered with `registerSchedule` instead. With
    * `born`, refused unless the trigger is still the step that came to be at that revision.

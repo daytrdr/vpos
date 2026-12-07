@@ -70,6 +70,9 @@ passing each step's output to the steps after it.
    `triggerParams(id, born)`. To connect or disconnect steps you read, put a
    check of each in the batch (see `applyOps`).
 
+What follows is the body of an `executeCode` function, which goes inside
+`export default async function (self, env, ctx) { … }`:
+
 ```js
 const flow = env.MY_WORKFLOW.rpc; // use this gadget's binding name
 
@@ -212,7 +215,7 @@ that waits (`approval`, or `agent` with `wait`) parks the run as `waiting`
 until it is answered; the run survives restarts in that state.
 
 Each run keeps the graph it started with, so editing the workflow never
-changes a run in progress, and `getRun(id).graph` is that graph: a waiting
+changes a run in progress, and `(await getRun(id)).graph` is that graph: a waiting
 step is answered by the name it has there. The last 50 finished runs are
 kept, and at most 20 may be open (in progress or waiting) at once: starting
 or retrying one more is refused until one finishes or is cancelled. A step's
@@ -313,16 +316,18 @@ stub from, make it, and hand it to the connection:
 ```js
 import { restore } from "cloudflare:workers";
 
-const flow = env.MY_WORKFLOW.rpc;
-// The trigger the user means, by its id, read from the workflow rather than
-// assumed. With several event triggers, ask which, giving ids and titles.
-const { nodes, born } = await flow.getWorkflow();
-const events = nodes.filter((node) => node.kind === "event");
-if (events.length !== 1) throw new Error(`Which trigger? ${events.map((node) => `${node.id} (${node.title})`).join(", ") || "There is none yet."}`);
-const [trigger] = events;
-// Awaited: a connection takes the stub itself, not a promise for it.
-const hook = await flow[restore](await flow.triggerParams(trigger.id, born[trigger.id]));
-await env.GMAIL.subscribeNewMessages(hook); // whichever hook the connection offers
+export default async function (self, env, ctx) {
+  const flow = env.MY_WORKFLOW.rpc;
+  // The trigger the user means, by its id, read from the workflow rather than
+  // assumed. With several event triggers, ask which, giving ids and titles.
+  const { nodes, born } = await flow.getWorkflow();
+  const events = nodes.filter((node) => node.kind === "event");
+  if (events.length !== 1) throw new Error(`Which trigger? ${events.map((node) => `${node.id} (${node.title})`).join(", ") || "There is none yet."}`);
+  const [trigger] = events;
+  // Awaited: a connection takes the stub itself, not a promise for it.
+  const hook = await flow[restore](await flow.triggerParams(trigger.id, born[trigger.id]));
+  await env.GMAIL.subscribeNewMessages(hook); // whichever hook the connection offers
+}
 ```
 
 Read the connection's API for what it can watch. Gmail delivers new mail for
