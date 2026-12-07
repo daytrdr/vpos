@@ -94,7 +94,8 @@ other name, or on a port of its own, gets no link.
 
 An instance with its [Account Portal turned off](https://clerk.com/docs/guides/account-portal/disable-account-portal)
 has no page there. Set `CLERK_ACCOUNT_URL` to the `https` URL of the page that replaces it, or to
-`none` to show no link; once set, any value that is not an `https` URL shows no link. Set it where
+`none` to show no link; once set, any value that is not an `https` URL shows no link, and so does
+a URL that holds a user name or password, which the Workshop will not hand to browsers. Set it where
 the deployment keeps this Worker's variables, since a deploy replaces whatever the Cloudflare
 dashboard holds: for a deployment made with the starter, under `gatekeepers.clerk.vars` in
 `deployment.jsonc`, beside `CLERK_FRONTEND_API_URL`.
