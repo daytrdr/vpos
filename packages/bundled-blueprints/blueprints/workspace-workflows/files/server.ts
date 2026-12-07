@@ -824,7 +824,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         const binding = this.#binding(config.binding, "a connection");
         const path = String(config.method).trim().split(".");
         if (!path.every((part) => /^[A-Za-z_$][\w$]*$/.test(part))) {
-          throw new Error("Give the method's name, like postMessage, or issues.create to reach into the connection.");
+          throw new Error("Give the method's name, like search, or two names joined by a dot to reach into the connection.");
         }
         const inherited = path.find(isInherited);
         if (inherited !== undefined) throw new Error(`"${inherited}" is not part of a connection's API, so a step cannot call it.`);
@@ -915,8 +915,9 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   /**
    * Register a schedule trigger with its Scheduled Tasks connection, as the trigger is now set.
    * The registration is a hook the user then enables under Connections. Registering again after a
-   * change makes a new hook; the earlier one stops starting runs and can be deleted there. With
-   * `born`, refused unless the trigger is still the step that came to be at that revision.
+   * change makes a new hook; the earlier one stops starting runs and can be deleted there. A
+   * registration refused (the trigger changed while it was made) leaves the earlier one as it
+   * was. With `born`, refused unless the trigger is still the step that came to be at that revision.
    */
   async registerSchedule(nodeId: string, born?: number): Promise<ScheduleState> {
     const workflow = await this.#loadWorkflow();
@@ -962,13 +963,18 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         if ((this.#registered.get(node.id) ?? 0) > order) {
           throw new Error(`"${node.id}" was registered again while this registration was being made, and the later one stands: the hook this one made starts nothing. Delete that hook under Connections.`);
         }
+        // Nor is it kept when the trigger's settings changed while the connection answered: the
+        // hook is for a timetable the trigger no longer has, and keeping it would end the
+        // registration before it, whose hook may be the one that is turned on.
+        const now = await this.#loadWorkflow();
+        const trigger = now.nodes.find((each) => each.id === node.id);
+        if (!trigger || scheduleSignature(trigger) !== schedule.signature) {
+          throw new Error(`"${node.id}" was changed while it was being registered, so the hook just made starts nothing, and what was registered before stands. Delete the new hook under Connections, and register the trigger as it now is.`);
+        }
         await this.ctx.storage.put(HOOKS_KEY, { ...(await this.#hooks()), [node.id]: { key, schedule } satisfies StoredHook });
         this.#registered.set(node.id, order);
-        const now = await this.#loadWorkflow();
         await this.#announceSurroundings(now);
-        // The trigger's settings may have changed while the connection answered.
-        const trigger = now.nodes.find((each) => each.id === node.id);
-        return { scheduleId: schedule.scheduleId, current: !!trigger && scheduleSignature(trigger) === schedule.signature, registeredAt: schedule.registeredAt };
+        return { scheduleId: schedule.scheduleId, current: true, registeredAt: schedule.registeredAt };
       });
     } finally {
       this.#registering.delete(key);
@@ -1014,8 +1020,9 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       await this.#launch(workflow, node, payload);
       return;
     }
-    // A delivery retried by the scheduler names the same firing: run it once. One that comes
-    // while the first is still being answered shares its outcome, a run that was not kept included.
+    // A delivery made again (by the scheduler, or by a connection that delivers a message or an
+    // event more than once) names the same firing: run it once. One that comes while the first
+    // is still being answered shares its outcome, a run that was not kept included.
     if (this.#firings.includes(firing)) return;
     let answer = this.#answering.get(firing);
     if (!answer) {
@@ -1052,7 +1059,9 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   async [restore](params: unknown): Promise<RpcTarget> {
     if (isRecord(params) && params.type === "trigger" && typeof params.node === "string") {
       const { node, key } = params;
-      return new TriggerCallback((payload, firing) => this.#fire(node, key, payload, firing));
+      // What a connection names a delivery by is its own: the same message may rightly start a
+      // run from each trigger it is delivered to, so the name is kept under the trigger's key.
+      return new TriggerCallback((payload, firing) => this.#fire(node, key, payload, firing), `${String(key)}:`);
     }
     if (isRecord(params) && params.type === "agentDone" && typeof params.run === "string" && typeof params.node === "string") {
       const { run, node, attempt } = params;
@@ -1067,13 +1076,24 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
  * connection's hook method, so one trigger works with any of them: Scheduled Tasks
  * (`onSchedule`), Email (`receiveEmail`), Gmail, Outlook and Google Chat (`receiveMessage`),
  * GitHub and PagerDuty (`receiveEvent`). The event becomes the run's `{{trigger}}`.
+ *
+ * Those connections may deliver a message or an event more than once, and each names it by an id
+ * for the receiver to know it again by. A delivery so named starts one run, however often it is
+ * made (see `#fire`); one with no id (an inbound email, or `fire` given none) starts a run each time.
  */
 class TriggerCallback extends RpcTarget {
   #fire: (payload: unknown, firing?: string) => Promise<void>;
+  #scope: string;
 
-  constructor(fire: (payload: unknown, firing?: string) => Promise<void>) {
+  constructor(fire: (payload: unknown, firing?: string) => Promise<void>, scope: string) {
     super();
     this.#fire = fire;
+    this.#scope = scope;
+  }
+
+  // The firing a delivery of `kind` named `id` is, for this trigger; none when it has no usable id.
+  #delivery(kind: string, id: unknown): string | undefined {
+    return (typeof id === "string" && id !== "") || typeof id === "number" ? `${this.#scope}${kind}:${id}` : undefined;
   }
 
   onSchedule(firing: unknown): Promise<void> {
@@ -1087,17 +1107,24 @@ class TriggerCallback extends RpcTarget {
     return this.#fire(email);
   }
 
-  receiveMessage(message: unknown): Promise<void> {
-    return this.#fire(message);
+  // Gmail and Google Chat name a message `info.id`, Outlook `message.id`. (Looked for in that
+  // order: beside `info`, `message` is a capability, not data.)
+  receiveMessage(entry: unknown): Promise<void> {
+    const named = isRecord(entry) ? (isRecord(entry.info) ? entry.info : isRecord(entry.message) ? entry.message : undefined) : undefined;
+    return this.#fire(entry, this.#delivery("message", named?.id));
   }
 
+  // GitHub and PagerDuty name an event `id`.
   receiveEvent(event: unknown): Promise<void> {
-    return this.#fire(event);
+    return this.#fire(event, this.#delivery("event", isRecord(event) ? event.id : undefined));
   }
 
-  /** For a connection whose hook has another name: wrap this in a function with that name. */
-  fire(payload: unknown): Promise<void> {
-    return this.#fire(payload);
+  /**
+   * For a connection whose hook has another name: wrap this in a function with that name. With
+   * `id`, what the connection names the delivery by, a delivery made again starts no second run.
+   */
+  fire(payload: unknown, id?: string): Promise<void> {
+    return this.#fire(payload, this.#delivery("fire", id));
   }
 }
 

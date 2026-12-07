@@ -21,6 +21,8 @@ import { APP_CSS } from "./lib/styles.ts";
 /** How often the editor asks the server whether it is still subscribed and up to date. */
 const HEARTBEAT_MS = 20_000;
 const TOAST_MS = 5_000;
+/** How long after Retry asks its question an answer to go ahead is not yet taken. */
+const RETRY_CONFIRM_MS = 700;
 const GROUPS: [KindGroup, string][] = [["trigger", "Triggers"], ["action", "Actions"], ["logic", "Logic"]];
 type KindGroup = "trigger" | "action" | "logic";
 
@@ -54,8 +56,9 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   // shown or has failed to start: a name of its own, so that this run and no other is the one shown.
   let awaited: string | null = null;
   let asked = 0;
-  // The failed run a first press of Retry was for, when retrying may repeat what a step did.
-  let retryAsked: string | null = null;
+  // The retry that is being asked about in the banner, when retrying may repeat what a step did:
+  // the failure it would carry on from (see `retryKey`), the step it warns of, and when it was asked.
+  let retryAsked: { key: string; step: string; at: number } | null = null;
   let menu: HTMLElement | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -137,34 +140,35 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     if (run) {
       const stale = run.revision !== state.workflow.revision;
       const retriable = run.status === "failed" || run.status === "cancelled";
-      if (!retriable && retryAsked === run.id) retryAsked = null;
-      const retry = retriable && button("tb labeled", "Carry on from the step it stopped at", UI_ICONS.retry, retryAsked === run.id ? "Retry anyway" : "Retry");
-      if (retry) {
-        retry.addEventListener("click", () => {
-          // A retry runs again the step the run stopped at. A step that acts on a connection may
-          // have acted before that (its answer too large, or too late, or the run interrupted or
-          // stopped under it), and would then act twice: that takes a second press, made knowing it.
-          const again = repeatedByRetry(run);
-          if (again !== null && retryAsked !== run.id) {
-            retryAsked = run.id;
-            toast(`${again ? `“${again}”` : "The step this run stopped at"} may have done what it does before the run stopped, and a retry runs it again. Press Retry anyway to go ahead.`);
+      // What is asked is asked of one failure: the run failing again, there or elsewhere, is another.
+      if (retryAsked && (!retriable || retryAsked.key !== retryKey(run))) retryAsked = null;
+      if (retryAsked) askRetry(run, retryAsked);
+      else {
+        const retry = retriable && button("tb labeled", "Carry on from the step it stopped at", UI_ICONS.retry, "Retry");
+        if (retry) {
+          retry.addEventListener("click", () => {
+            // A retry runs again the step the run stopped at. A step that acts on a connection
+            // may have acted before that (its answer too large, or too late, or the run
+            // interrupted or stopped under it), and would then act twice: the banner asks first.
+            const again = repeatedByRetry(run);
+            if (again === null) void attempt(() => gadget.retryRun(run.id));
+            else retryAsked = { key: retryKey(run), step: again, at: Date.now() };
             refresh();
-            return;
-          }
-          retryAsked = null;
-          void attempt(() => gadget.retryRun(run.id));
-        });
+          });
+        }
+        const cancel = (run.status === "running" || run.status === "waiting") && button("tb labeled", "Stop this run", UI_ICONS.stop, "Stop");
+        if (cancel) cancel.addEventListener("click", () => void attempt(() => gadget.cancelRun(run.id)));
+        const close = button("tb", "Back to editing", UI_ICONS.close);
+        close.addEventListener("click", () => viewRun(null));
+        delete banner.dataset.asking;
+        banner.replaceChildren(
+          el("span", { class: `pill s-${run.status}`, text: describeRun(run).split(" · ")[0] }),
+          el("span", { class: "what", text: describeRun(run).split(" · ").slice(1).join(" · ") + (stale ? " · the workflow has changed since" : "") }),
+          ...[retry, cancel, close].filter((each) => each !== false),
+        );
       }
-      const cancel = (run.status === "running" || run.status === "waiting") && button("tb labeled", "Stop this run", UI_ICONS.stop, "Stop");
-      if (cancel) cancel.addEventListener("click", () => void attempt(() => gadget.cancelRun(run.id)));
-      const close = button("tb", "Back to editing", UI_ICONS.close);
-      close.addEventListener("click", () => viewRun(null));
-      banner.replaceChildren(
-        el("span", { class: `pill s-${run.status}`, text: describeRun(run).split(" · ")[0] }),
-        el("span", { class: "what", text: describeRun(run).split(" · ").slice(1).join(" · ") + (stale ? " · the workflow has changed since" : "") }),
-        ...[retry, cancel, close].filter((each) => each !== false),
-      );
     }
+    banner.classList.toggle("asking", !!run && !!retryAsked);
 
     // Nothing is known of the workflow until its first snapshot.
     runButton.disabled = state.workflow.revision === 0;
@@ -174,6 +178,32 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     hint.textContent = state.workflow.nodes.length
       ? "Click the dot on the trigger's right edge to add the first step. Or ask the agent: “When this runs, summarize my unread email and post it to Slack.”"
       : "Add a trigger to start: press Add step.";
+  }
+
+  // What a retry of `run` would carry on from: the run as it stopped this time.
+  const retryKey = (run: Run): string => JSON.stringify([run.id, run.finishedAt, rerunOnRetry(run)]);
+
+  // Puts the question in the banner, in place of the run's controls: the warning stays in view
+  // until it is answered, and the answers are named for what they do. Drawn once for a question,
+  // so that it is read out once and its buttons stay put under the pointer.
+  function askRetry(run: Run, asked: { key: string; step: string; at: number }): void {
+    if (banner.dataset.asking === asked.key) return;
+    banner.dataset.asking = asked.key;
+    const keep = button("tb labeled", "Leave the run as it is", UI_ICONS.close, "Don't retry");
+    keep.addEventListener("click", () => {
+      retryAsked = null;
+      refresh();
+    });
+    const go = button("tb labeled", "Retry, running the step again", UI_ICONS.retry, "Run it again");
+    go.addEventListener("click", () => {
+      // Not by the second click of a double click on Retry, which lands before this can be read.
+      if (Date.now() - asked.at < RETRY_CONFIRM_MS || retryAsked !== asked) return;
+      retryAsked = null;
+      void attempt(() => gadget.retryRun(run.id));
+      refresh();
+    });
+    const step = asked.step ? `“${asked.step}”` : "The step this run stopped at";
+    banner.replaceChildren(el("span", { class: "what", role: "alert", text: `${step} may already have done what it does. A retry runs it again.` }), keep, go);
   }
 
   // The title of a step that a retry of the viewed `run` would run again, and that may already

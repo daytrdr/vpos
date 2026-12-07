@@ -31,17 +31,29 @@ passing each step's output to the steps after it.
 3. **A step can only call a connection the gadget has.** `call`, `ai`,
    `agent` and `schedule` steps name a connection (a binding of this gadget).
    If the one a step needs is missing, wire it in with `setGadgetBinding`
-   first, then name it in the step's `binding`.
+   first, then name it in the step's `binding`. Read the connection's own
+   API for its methods; the names below are examples. A `call` step passes
+   JSON arguments and keeps a JSON answer, so it suits a method that takes
+   and returns plain data (Web Search's `search(query)`, Gmail's
+   `send(to, subject, body)`). Many methods answer with a cursor or another
+   object with methods of its own (most `list…`, `search…` and `get…`
+   methods of Gmail, Slack and GitHub do): a `call` step keeps only
+   `"[remote object]"` of those, so reach them from a custom step, which
+   returns the plain data the next steps need (see Custom steps).
 4. **Test it.** `run()` starts a run and answers when the run finishes or has
    to wait; read the result with `getRun(run.id)`: each step's status, error,
    and whole output. A run executes the workflow as it was when the run
    started, so after fixing a step's settings start a new run with `run()`.
    `retryRun(id)` carries the same run on with the steps as they were, which
    is for a failure that was not the workflow's (a connection that was down).
-   It runs the failed step again: when that step's error says it may have
-   done its work all the same (it timed out, its answer was too large, or
-   the run was interrupted), find out whether it did before retrying, or the
-   email is sent or the record made a second time.
+   It runs again the step the run stopped at. When that is a `call`, `agent`
+   or `code` step, find out first whether it did its work all the same, or
+   the email is sent or the record made a second time: a step can fail
+   after acting (it timed out, its answer was too large, the run was
+   interrupted or cancelled under it, the connection reported an error for
+   work it had begun, or custom code or an agent failed part of the way
+   through), whether or not its error says so. The same goes for a later
+   step added to send what an earlier one already sent.
 5. **Leave positions out.** Steps given without `x`/`y` are placed clear of
    the others. Don't move steps the user arranged.
 6. **Say which step you mean when you act on one you read.** People and other
@@ -61,39 +73,42 @@ const flow = env.MY_WORKFLOW.rpc; // use this gadget's binding name
 // "start" was there already, so it is named with its `born`: when it is wired
 // to, and again when a run is started from it.
 const { born: { start } } = await flow.getWorkflow();
+// SEARCH is a Web Search connection, MODEL an AI model, GMAIL a whole-mailbox
+// Gmail connection: use the names `describe()` lists for this gadget.
 await flow.addNode(
-  { id: "unread", kind: "call", title: "Fetch unread email",
-    config: { binding: "GMAIL", method: "listUnread", args: "[]" } },
+  { id: "results", kind: "call", title: "Search the web",
+    config: { binding: "SEARCH", method: "search", args: '["Cloudflare Workers changelog 2026"]' } },
   { from: "start", born: start });
 await flow.addNode(
   { id: "summary", kind: "ai", title: "Summarize",
-    config: { binding: "MODEL", prompt: "Summarize in two sentences:\n{{ json(unread) }}" } },
-  { from: "unread" });
+    config: { binding: "MODEL", prompt: "Summarize in two sentences:\n{{ json(results) }}" } },
+  { from: "results" });
 await flow.addNode(
   { id: "any", kind: "condition", title: "Anything to report?",
-    config: { expression: "length(unread) > 0" } },
+    config: { expression: "length(results) > 0" } },
   { from: "summary" });
 await flow.addNode(
-  { id: "post", kind: "call", title: "Post to Slack",
-    config: { binding: "SLACK", method: "postMessage", args: '["#team", "{{ summary }}"]' } },
+  { id: "send", kind: "call", title: "Email the summary",
+    config: { binding: "GMAIL", method: "send",
+      args: '[["team@example.com"], "This week in Workers", "{{ summary }}"]' } },
   { from: "any", port: "true" });
 
 const run = await flow.run({ trigger: "start", born: start }); // with the trigger's test input
-const detail = await flow.getRun(run.id); // detail.steps.post.status, detail.outputs.post
+const detail = await flow.getRun(run.id); // detail.steps.send.status, detail.outputs.send
 
 // Later, changing steps that were read rather than just added. The new text
 // reads `summary`, so the batch checks that step too: an update with an empty
 // patch changes nothing, and refuses the whole batch if the step is another.
 const { nodes, born } = await flow.getWorkflow();
-const post = nodes.find((node) => node.title === "Post to Slack");
+const send = nodes.find((node) => node.title === "Email the summary");
 await flow.applyOps([
   { op: "updateNode", id: "summary", born: born.summary, patch: {} },
-  { op: "updateNode", id: post.id, born: born[post.id],
-    patch: { config: { args: '["#alerts", "{{ summary }}"]' } } },
+  { op: "updateNode", id: send.id, born: born[send.id],
+    patch: { config: { args: '[["oncall@example.com"], "This week in Workers", "{{ summary }}"]' } } },
 ]);
 ```
 
-A step runs when any one connection into it is live. `post` hangs off the
+A step runs when any one connection into it is live. `send` hangs off the
 condition's `true` port alone, which is what keeps it from running when there
 is nothing to report: a second connection into it, from `summary` say, would
 run it every time.
@@ -131,7 +146,7 @@ nodes and 600 edges.
 | `manual` (trigger) | Starts a run from the Run button or `run()` | `input` (JSON used when a run gives no input) | the run's input |
 | `schedule` (trigger) | Starts a run on a timetable | `binding` (a Scheduled Tasks connection, default `SCHEDULER`), `cadence` (`interval`, `hourly`, `daily`, `weekly`), `everyMinutes`, `days` (`"MO,WE,FR"`), `hour`, `minute`, `timeZone` (IANA name) | the firing |
 | `event` (trigger) | Starts a run when a connection delivers an event | `description` (a note for people) | the event |
-| `call` | Calls one method of a connection | `binding`, `method` (`postMessage`, or `issues.create` to reach into the connection's API), `args` (a JSON array, one item per argument) | what the method returned |
+| `call` | Calls one method of a connection | `binding`, `method` (`search`; a dot reaches into an object the connection has), `args` (a JSON array, one item per argument) | what the method returned, as plain data |
 | `ai` | Sends a prompt to an AI model connection | `binding`, `prompt`, `system`, `json` (parse the answer as JSON) | the answer |
 | `agent` | Starts an AI agent on a task | `binding` (an agent spawner connection), `title`, `prompt`, `wait` (pause the run until the agent reports its result; default on) | the agent's result, or `{ started: true }` |
 | `condition` | Branches on an expression | `expression` | `{ result }`; takes port `true` or `false` |
@@ -251,9 +266,11 @@ binding by default). `registerSchedule(nodeId, born?)` registers the trigger
 as it is now set; that creates a hook, listed in this gadget's Connections
 tab, which the user turns on. After changing the trigger's timetable,
 register again and ask the user to delete the earlier hook: it no longer
-starts runs. Of two registrations under way at once the one asked for last
-stands, and the answer's `current` is false when the trigger's settings
-changed while it was being registered.
+starts runs. Ask the user to turn a hook on only once `registerSchedule` has
+answered for it. A registration is refused when another was asked for after
+it, or when the trigger's settings changed while it was being made: the hook
+it made starts nothing and is to be deleted, and whatever was registered
+before stands as it was.
 
 **Events.** An `event` trigger is called by a connection's hook. From
 `executeCode`, ask the gadget what to make the trigger's persistent stub
@@ -269,9 +286,15 @@ await env.GMAIL.subscribeNewMessages(hook); // whichever hook the connection off
 ```
 
 The stub answers to `onSchedule`, `receiveEmail`, `receiveMessage` and
-`receiveEvent`, and to `fire(payload)` for anything else. Each delivery starts
-a run whose `{{ trigger }}` is what was delivered. A delivery the workflow has
-no room to run (20 runs are open) is refused, for the connection to deliver
+`receiveEvent`, and to `fire(payload, id?)` for anything else. Each delivery
+starts a run whose `{{ trigger }}` is what was delivered, as plain data: the
+objects a connection sends along to act on the message are not kept. A
+connection may deliver the same thing more than once. Gmail, Google Chat and
+Outlook name each message, and GitHub and PagerDuty each event, by an id, and
+a delivery made again under the same id starts no second run of that
+trigger; so with `fire` when it is given an `id`. An inbound email has no
+id, and each delivery of one starts a run. A delivery the workflow has no
+room to run (20 runs are open) is refused, for the connection to deliver
 again. `triggerParams` works for a manual trigger too.
 
 ## Custom steps
@@ -282,12 +305,36 @@ data), add a function to `CUSTOM_STEPS` in `server.js` and pick it in a
 
 ```js
 export const CUSTOM_STEPS = {
+  // GMAIL is a Gmail connection. `searchMessages` answers with a cursor of
+  // entries, each the message's `info` and a `message` object to act on it.
+  unread_mail: {
+    description: "The newest unread messages, as plain data.",
+    async run(_input, { env }) {
+      const cursor = await env.GMAIL.searchMessages("is:unread");
+      try {
+        const page = (await cursor.next()) ?? [];
+        return page.map(({ info, message }) => {
+          message[Symbol.dispose]();
+          return info;
+        });
+      } finally {
+        cursor[Symbol.dispose]();
+      }
+    },
+  },
+  // GITHUB is a connection to one repository.
   label_each: {
-    description: "Adds a label to every issue in the input list.",
-    async run(issues, { env }) {
-      const done = [];
-      for (const issue of issues) done.push(await env.GITHUB.addLabel(issue.number, "triage"));
-      return done;
+    description: "Adds the triage label to each issue whose number is in the input list.",
+    async run(numbers, { env }) {
+      for (const number of numbers) {
+        const issue = await env.GITHUB.getIssue(String(number));
+        try {
+          await issue.addLabels(["triage"]);
+        } finally {
+          issue[Symbol.dispose]();
+        }
+      }
+      return { labeled: numbers.length };
     },
   },
 };
@@ -328,5 +375,6 @@ output. What it returns is the step's output, and must be plain JSON data.
   them would write a new history over the kept one.
 - Storage: `workflow`, `runs` (ids, newest first), `run:<id>`,
   `rungraph:<id>`, `out:<runId>:<nodeId>`, `hooks` (by trigger id: the key
-  its stubs carry, and a schedule's registration), `firings`, `purge` (runs
+  its stubs carry, and a schedule's registration), `firings` (the schedule
+  firings and the named deliveries already run, newest first), `purge` (runs
   dropped from the history whose records are still being deleted).

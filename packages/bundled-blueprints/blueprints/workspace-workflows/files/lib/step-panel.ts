@@ -62,11 +62,16 @@ const isCode = (field: FieldSpec) => field.type === "template" || field.type ===
 /** Whether a setting's text reads steps' outputs by name. */
 const readsSteps = (field: FieldSpec) => field.type === "template" || field.type === "json" || field.type === "expression";
 
+/** Why the text of a setting that reads steps cannot be read as it stands, or null. */
+function syntaxProblem(field: FieldSpec, text: string): string | null {
+  return field.type === "template" ? checkTemplate(text) : field.type === "json" ? checkJson(text) : checkExpression(text);
+}
+
 /** A problem with what a templated setting says, or null. */
 function problemIn(field: FieldSpec, text: string, known: Set<string>): string | null {
   if (field.type === "data") return checkJson(text, false);
   if (field.type === "expression" && !text.trim()) return null;
-  const syntax = field.type === "template" ? checkTemplate(text) : field.type === "json" ? checkJson(text) : checkExpression(text);
+  const syntax = syntaxProblem(field, text);
   if (syntax) return syntax;
   const unknown = referencedNames(text, field.type === "expression", field.type === "json").filter((name) => !known.has(name));
   return unknown.length ? `There is no step named ${unknown.map((name) => `"${name}"`).join(" or ")}.` : null;
@@ -209,12 +214,13 @@ export function createStepPanel(app: App): StepPanel {
   }
 
   // Adds to `reads` the steps `text` names that it did not hold yet, as they are now: those it
-  // reads, and any other it spells out where an expression goes. (A reference half typed, such as
-  // a pasted `person["`, reads nothing yet; the step it means is the one named so now, not one
-  // that has the name by the time it is finished.)
+  // reads and, while it cannot be read as it stands, any it spells out where an expression goes.
+  // (A reference half typed, such as a pasted `person["`, reads nothing yet; the step it means is
+  // the one named so now, not one that has the name by the time it is finished.)
   function noteReads(reads: Map<string, number>, text: string, field: FieldSpec): void {
     const bare = field.type === "expression";
-    for (const name of new Set([...referencedNames(text, bare, field.type === "json"), ...wordsIn(text, bare)])) {
+    const spelled = syntaxProblem(field, text) === null ? [] : wordsIn(text, bare);
+    for (const name of new Set([...referencedNames(text, bare, field.type === "json"), ...spelled])) {
       const born = reads.has(name) ? undefined : bornOf(name);
       if (born !== undefined) reads.set(name, born);
     }
@@ -530,13 +536,8 @@ export function createStepPanel(app: App): StepPanel {
         const born = bornOf(node.id);
         const done = await flush() && await app.attempt(() => app.gadget.registerSchedule(node.id, born));
         button.disabled = false;
-        // The schedule may have been changed while the connection answered: the hook made is
-        // then for the schedule as it was, and is not one to turn on.
-        if (done) {
-          app.toast(done.current
-            ? "Registered. Turn the hook on in the Connections tab, under Hooks."
-            : "The schedule was changed while it was being registered, so the hook just made is for the schedule as it was. Do not turn that hook on: register again, then delete it in the Connections tab.");
-        }
+        // (A registration the schedule was changed during is refused, and says what to do.)
+        if (done) app.toast("Registered. Turn the hook on in the Connections tab, under Hooks.");
       });
       parts.push(el("div", { class: `note${registered?.current ? "" : " warn"}`, text }), el("div", { class: "row" }, [button]));
     }

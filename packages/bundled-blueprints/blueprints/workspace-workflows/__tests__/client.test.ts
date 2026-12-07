@@ -1545,7 +1545,8 @@ describe("the step an action is for", () => {
   });
 
   // A retry runs the failed step again. One that acts on a connection may have acted before it
-  // failed, so the first press says so and the second goes ahead.
+  // failed, so the banner asks first, and stays asking until it is answered. A double click on
+  // Retry is no answer: its second click comes before the question can be read.
   it("asks before retrying a run whose failed step may already have acted", async () => {
     const fake = fakeGadget();
     fake.commit([
@@ -1558,12 +1559,33 @@ describe("the step an action is for", () => {
     addRun(failedAt("r1", "post"));
     await viewTheRun();
     buttonSaying("Retry").click();
+    expect($(".banner [role=alert]")!.textContent).toBe("“Post it” may already have done what it does. A retry runs it again.");
+    const go = buttonSaying("Run it again");
+    expect(go.getAttribute("aria-label")).toBe("Retry, running the step again");
+    go.click();
     await tick();
     expect(retried).not.toHaveBeenCalled();
-    expect(toastText()).toMatch(/“Post it” may have done what it does before the run stopped, and a retry runs it again/);
-    buttonSaying("Retry anyway").click();
+    // The question is still there after other news of the run, and is the same one.
+    addRun({ ...failedAt("r1", "post") });
+    expect(buttonSaying("Run it again")).toBe(go);
+    await tick(1_000);
+    buttonSaying("Don't retry").click();
+    expect(retried).not.toHaveBeenCalled();
+    expect(buttonSaying("Retry")).toBeTruthy();
+
+    buttonSaying("Retry").click();
+    await tick(1_000);
+    buttonSaying("Run it again").click();
     await tick();
     expect(retried).toHaveBeenCalledWith("r1");
+
+    // A question asked of one failure is not an answer about the next: the run, retried
+    // elsewhere, failed again at another time.
+    buttonSaying("Retry").click();
+    await tick(1_000);
+    addRun({ ...failedAt("r1", "post"), finishedAt: 99 });
+    expect(buttonSaying("Retry")).toBeTruthy();
+    expect($(".banner [role=alert]")).toBeNull();
 
     // A step that only works out a value is retried at once.
     addRun(failedAt("r2", "note"));
@@ -1578,19 +1600,20 @@ describe("the step an action is for", () => {
     buttonSaying("Retry").click();
     await tick();
     expect(retried).toHaveBeenCalledTimes(2);
-    expect(buttonSaying("Retry anyway")).toBeTruthy();
+    expect(buttonSaying("Run it again")).toBeTruthy();
   });
 
-  // A hook made for the schedule as it was is not one to turn on.
-  it("does not say to turn on a hook made for a schedule that was changed meanwhile", async () => {
+  // A hook made for the schedule as it was is not one to turn on: the gadget refuses that
+  // registration, and the editor says what it said, not that the hook is ready.
+  it("does not say to turn on a hook when the registration was refused", async () => {
     const fake = fakeGadget();
     fake.commit([{ op: "addNode", node: { id: "nightly", kind: "schedule" } }]);
     const { gadget } = await open(fake);
-    const registered = vi.spyOn(gadget, "registerSchedule").mockResolvedValueOnce({ scheduleId: "s1", current: false, registeredAt: 1 });
+    const registered = vi.spyOn(gadget, "registerSchedule").mockRejectedValueOnce(new Error("“nightly” was changed while it was being registered."));
     tap("nightly");
     buttonSaying("Register schedule").click();
     await tick();
-    expect(toastText()).toMatch(/Do not turn that hook on: register again/);
+    expect(toastText()).toMatch(/was changed while it was being registered/);
     registered.mockResolvedValueOnce({ scheduleId: "s2", current: true, registeredAt: 2 });
     buttonSaying("Register schedule").click();
     await tick();

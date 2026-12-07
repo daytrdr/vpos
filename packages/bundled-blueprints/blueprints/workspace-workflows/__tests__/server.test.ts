@@ -13,7 +13,7 @@ interface TriggerStub {
   receiveEmail(email: unknown): Promise<void>;
   receiveMessage(message: unknown): Promise<void>;
   receiveEvent(event: unknown): Promise<void>;
-  fire(payload: unknown): Promise<void>;
+  fire(payload: unknown, id?: string): Promise<void>;
 }
 
 /** The stub an agent step hands its agent, as a test calls it. */
@@ -1755,22 +1755,79 @@ describe("schedule triggers", () => {
   });
 
   // A registration is of the trigger as it was set when asked for. Changed while the connection
-  // answered, the trigger is registered, and not as it is now set: the answer says so.
-  it("says a registration is not current when the trigger changed while the connection answered", async () => {
+  // answered, the trigger is not registered so: the hook just made is for a timetable it no
+  // longer has, and the earlier registration, whose hook may be the one turned on, goes on.
+  it("keeps the earlier registration when the trigger changed while another was being made", async () => {
     const { gadget, env } = await open();
     await gadget.setWorkflow(scheduleFlow({ cadence: "interval", everyMinutes: 15 }));
+    await gadget.registerSchedule("tick");
     const answers: ((id: string) => void)[] = [];
     env.SCHEDULER.every.mockImplementationOnce(() => new Promise<string>((resolve) => answers.push(resolve)));
 
     const registering = gadget.registerSchedule("tick");
-    await vi.waitFor(() => expect(env.SCHEDULER.every).toHaveBeenCalled());
+    await vi.waitFor(() => expect(env.SCHEDULER.every).toHaveBeenCalledTimes(2));
     await gadget.updateNode("tick", { config: { everyMinutes: 30 } });
     answers[0]("sched-9");
-    expect(await registering).toMatchObject({ scheduleId: "sched-9", current: false });
+    await expect(registering).rejects.toThrow(/"tick" was changed while it was being registered, so the hook just made starts nothing/);
+
+    const [earlier, refused] = env.SCHEDULER.every.mock.calls.map(([, callback]) => callback as TriggerStub);
+    await refused.onSchedule({ scheduleId: "sched-9", runId: "f1" });
+    expect(await gadget.listRuns()).toHaveLength(0);
+    await earlier.onSchedule({ scheduleId: "sched-1", runId: "f1" });
+    expect(await gadget.listRuns()).toHaveLength(1);
   });
 });
 
 describe("event triggers", () => {
+  // A connection may deliver a message or an event more than once, and names it by an id for
+  // that. A second run of the same would send the same email, or make the same record, again.
+  it("starts one run for a message or an event delivered again under the same id", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow({ nodes: [{ id: "hook", kind: "event", x: 0, y: 0 }, { id: "other", kind: "event", x: 0, y: 200 }] });
+    const hook = await stubFrom<TriggerStub>(gadget, await gadget.triggerParams("hook"));
+    const other = await stubFrom<TriggerStub>(gadget, await gadget.triggerParams("other"));
+    const runs = async () => (await gadget.listRuns()).length;
+    const twice = async (deliver: () => Promise<void>) => {
+      await deliver();
+      await deliver();
+      return runs();
+    };
+
+    // Gmail and Google Chat name a message `info.id`, Outlook `message.id`, GitHub and PagerDuty an event `id`.
+    expect(await twice(() => hook.receiveMessage({ info: { id: "m1" }, message: () => {} }))).toBe(1);
+    expect(await twice(() => hook.receiveMessage({ message: { id: "o1" } }))).toBe(2);
+    expect(await twice(() => hook.receiveEvent({ id: "e1" }))).toBe(3);
+    expect(await twice(() => hook.fire({ n: 1 }, "f1"))).toBe(4);
+
+    // Another message is another run, and so is the same id from another kind of hook, or
+    // delivered to another trigger.
+    await hook.receiveMessage({ info: { id: "m2" } });
+    await hook.receiveEvent({ id: "m1" });
+    await other.receiveMessage({ info: { id: "m1" } });
+    expect(await runs()).toBe(7);
+
+    // What comes with no id starts a run each time it is delivered.
+    expect(await twice(() => hook.receiveEmail({ subject: "Hello" }))).toBe(9);
+    expect(await twice(() => hook.receiveEvent({ n: 1 }))).toBe(11);
+    expect(await twice(() => hook.fire({ n: 1 }))).toBe(13);
+  });
+
+  // A delivery there was no room to run is not marked as made: delivered again, it runs.
+  it("runs a message delivered again after one there was no room to run", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow({
+      nodes: [{ id: "mail", kind: "event", x: 0, y: 0 }, { id: "hook", kind: "event", x: 0, y: 200 }, { id: "gate", kind: "approval", x: 336, y: 200 }],
+      edges: [{ from: "hook", to: "gate" }],
+    });
+    const mail = await stubFrom<TriggerStub>(gadget, await gadget.triggerParams("mail"));
+    const [waiting] = await startRuns(gadget, 20, "hook");
+    await expect(mail.receiveMessage({ info: { id: "m1" } })).rejects.toThrow(/20 runs are in progress or waiting/);
+    await gadget.cancelRun(waiting.id);
+    await mail.receiveMessage({ info: { id: "m1" } });
+    await mail.receiveMessage({ info: { id: "m1" } });
+    expect((await gadget.listRuns()).filter((run) => run.trigger === "mail")).toHaveLength(1);
+  });
+
   // One trigger answers to every connection's hook method, so it works with whichever is wired.
   it("starts a run for each hook method, with the event as {{trigger}}", async () => {
     const { gadget } = await open();

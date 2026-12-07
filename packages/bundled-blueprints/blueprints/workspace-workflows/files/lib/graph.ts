@@ -132,7 +132,7 @@ export const KINDS: KindSpec[] = [
     ports: OUT,
     fields: [
       { key: "binding", label: "Connection", type: "binding", default: "" },
-      { key: "method", label: "Method", type: "text", default: "", placeholder: "postMessage", help: "A method of the connection. Dots reach into it: issues.create." },
+      { key: "method", label: "Method", type: "text", default: "", placeholder: "search", help: "A method of the connection that takes and answers with plain data. A dot reaches into an object the connection has." },
       { key: "args", label: "Arguments", type: "json", default: "[]", help: "A JSON array, one item per argument." },
     ],
   },
