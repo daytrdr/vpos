@@ -53,6 +53,12 @@ export interface App {
   readonly clientId: string;
   /** Sends edits and takes the workflow they leave. A refusal is shown and answers null. */
   edit(ops: GraphOp[]): Promise<EditResult | null>;
+  /**
+   * Edits that change nothing, and are refused unless each of `ids` still names the step it names
+   * now (see `Workflow.born`). Made when the person acts and put first in the batch that does
+   * what they asked, they keep it from a step that takes one of those names before it lands.
+   */
+  only(...ids: string[]): GraphOp[];
   /** Makes a server call. A failure is shown and answers null. */
   attempt<T>(call: () => Promise<T>): Promise<T | null>;
   select(selection: Selection | null): void;

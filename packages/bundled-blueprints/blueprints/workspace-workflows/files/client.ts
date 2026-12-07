@@ -94,6 +94,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     host,
     clientId,
     edit,
+    only,
     attempt,
     select,
     openPanel,
@@ -285,6 +286,11 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     }
   }
 
+  function only(...ids: string[]): GraphOp[] {
+    const { born } = state.workflow;
+    return ids.filter((id) => Object.hasOwn(born, id)).map((id) => ({ op: "updateNode", id, born: born[id], patch: {} }));
+  }
+
   async function edit(ops: GraphOp[]): Promise<EditResult | null> {
     const result = await attempt(() => gadget.applyOps(ops, clientId));
     if (result) {
@@ -341,7 +347,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     const { selection } = state;
     // A viewed run's steps are named as they were then: the workflow's may differ.
     if (!selection || state.viewingRun !== null) return;
-    void edit([selection.type === "node" ? { op: "removeNodes", ids: [selection.id] } : { op: "removeEdges", ids: [selection.id] }]);
+    void edit(selection.type === "node" ? [...only(selection.id), { op: "removeNodes", ids: [selection.id] }] : [{ op: "removeEdges", ids: [selection.id] }]);
   }
 
   function startRun(trigger?: string): void {

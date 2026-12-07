@@ -428,7 +428,7 @@ export function createCanvas(app: App): Canvas {
       });
     } else if (!cancelled) {
       if (!done.moved) onClick = () => app.offerSteps({ x: event.clientX, y: event.clientY }, { from: done.from, port: done.port });
-      else if (done.target) void app.edit([{ op: "addEdge", from: done.from, port: done.port, to: done.target }]);
+      else if (done.target) void app.edit([...app.only(done.from, done.target), { op: "addEdge", from: done.from, port: done.port, to: done.target }]);
     }
   }
   stage.addEventListener("pointerup", (event) => release(event, false));

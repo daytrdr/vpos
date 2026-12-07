@@ -508,7 +508,7 @@ describe("saving settings", () => {
     const theirs: GraphOp[] = [{ op: "removeNodes", ids: ["a"] }, { op: "addNode", node: { id: "a", kind: "set", title: "Theirs" } }];
     // Takes the save of what was typed, and holds its answer back until the test lets it
     // through, as a slow connection would.
-    const held = () => {
+    const held = (elsewhere = theirs) => {
       let release!: () => void;
       const real = gadget.applyOps.bind(gadget);
       const applied = vi.spyOn(gadget, "applyOps").mockImplementationOnce(async (ops, sender) => {
@@ -517,8 +517,8 @@ describe("saving settings", () => {
         return result;
       });
       return async () => {
-        // Elsewhere, meanwhile: the step is replaced by another of its name.
-        emit({ type: "workflow", workflow: commit(theirs).workflow });
+        // Elsewhere, meanwhile: a step is replaced by another of its name.
+        emit({ type: "workflow", workflow: commit(elsewhere).workflow });
         release();
         await tick(1_000);
         applied.mockRestore();
@@ -543,12 +543,24 @@ describe("saving settings", () => {
     await letThrough();
     expect(workflow().edges).toEqual([]);
 
+    // A connection to a step that is replaced meanwhile: its other end is not the step picked.
+    letThrough = held([{ op: "removeNodes", ids: ["b"] }, { op: "addNode", node: { id: "b", kind: "set", title: "Their B" } }]);
+    await typeTitle();
+    const other = $<HTMLSelectElement>('select[aria-label="Connect to"]')!;
+    other.value = "b";
+    other.parentElement!.querySelector("button")!.click();
+    await letThrough();
+    expect(workflow().edges).toEqual([]);
+    expect(toastText()).toMatch(/"b" is no longer the step this change was made to/);
+    expect(workflow().nodes.map((node) => node.id)).toEqual(["start", "a", "b"]);
+
     // A duplicate.
     letThrough = held();
     await typeTitle();
     Array.from(document.querySelectorAll<HTMLButtonElement>(".panel-foot button")).find((button) => button.textContent === "Duplicate")!.click();
     await letThrough();
     expect(workflow().nodes.map((node) => node.id)).toEqual(["start", "b", "a"]);
+    expect(toastText()).toMatch(/"a" is no longer the step/);
 
     // A step added after it, from the menu that named the earlier step.
     letThrough = held();
@@ -559,6 +571,42 @@ describe("saving settings", () => {
     expect(workflow().nodes.map((node) => node.id)).toEqual(["start", "b", "a"]);
     expect(workflow().edges).toEqual([]);
     expect(workflow().nodes.at(-1)!.title).toBe("Theirs");
+  });
+
+  // Duplicate is for the step whose button was pressed. Picking another step while what was typed
+  // is still being saved neither drops the copy nor takes the selection back.
+  it("duplicates the step the button was pressed for, though another is selected before its save lands", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set", title: "Mine" } }, { op: "addNode", node: { id: "b", kind: "set" } }]);
+    const { gadget, workflow } = await open(fake);
+    let release!: () => void;
+    const real = gadget.applyOps.bind(gadget);
+    vi.spyOn(gadget, "applyOps").mockImplementationOnce(async (ops, sender) => {
+      const result = await real(ops, sender);
+      await new Promise<void>((resolve) => { release = resolve; });
+      return result;
+    });
+    await typeTitle();
+    Array.from(document.querySelectorAll<HTMLButtonElement>(".panel-foot button")).find((button) => button.textContent === "Duplicate")!.click();
+    tap("b");
+    release();
+    await tick(1_000);
+    expect(workflow().nodes.map((node) => [node.id, node.title])).toEqual([["start", "Run manually"], ["a", "Mine, retitled"], ["b", "Set data"], ["set", "Mine, retitled"]]);
+    expect($<HTMLInputElement>("#f-name")!.value).toBe("b");
+  });
+
+  // Deleting, and drawing a connection, are sent at once: the step meant is the one this page
+  // shows, which another editor may have replaced without this page having heard yet.
+  it("has the server refuse deleting a step replaced before this page heard of it", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set", title: "Mine" } }]);
+    const { commit, workflow } = await open(fake);
+    tap("a");
+    commit([{ op: "removeNodes", ids: ["a"] }, { op: "addNode", node: { id: "a", kind: "set", title: "Theirs" } }]);
+    Array.from(document.querySelectorAll<HTMLButtonElement>(".panel-foot button")).find((button) => button.textContent === "Delete")!.click();
+    await tick();
+    expect(workflow().nodes.map((node) => [node.id, node.title])).toEqual([["start", "Run manually"], ["a", "Theirs"]]);
+    expect(toastText()).toMatch(/"a" is no longer the step this change was made to/);
   });
 
   // The other editor's change may land before this page hears of it: the server refuses the
