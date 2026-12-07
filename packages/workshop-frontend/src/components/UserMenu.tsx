@@ -2,22 +2,19 @@ import { useNavigate } from '@tanstack/react-router'
 import { DropdownMenu } from '@cloudflare/kumo'
 import { ArrowSquareOut } from '@phosphor-icons/react'
 import { useAuthenticatedApi } from '../AuthContext'
-import { useServerConfig } from '../ServerConfigContext'
+import { useAuthVendors } from '../ServerConfigContext'
 import { useAvatar } from '../useAvatar'
 import { MENU_CONTENT, MENU_ITEM, MENU_ITEM_DANGER, MENU_POSITIONER_STYLE } from './menuStyles'
 
 /**
  * The account pages of the deployment's sign-in vendors: where a user manages the account they sign
- * in with. A vendor that is the only way to sign in needs no name, as on the sign-in page; beside
- * another way in, the link says whose page it is, since it is offered to everyone.
+ * in with. Each link names its vendor, because it is offered to everyone: a session made another
+ * way, or before the deployment changed how users sign in, has no account there.
  */
 function useAccountLinks() {
-  const config = useServerConfig()
-  const vendors = config?.authVendors ?? []
-  const sole = vendors.length === 1 && !config?.passwordAuthEnabled
-  return vendors.flatMap((vendor) => vendor.accountUrl === undefined ? [] : [{
+  return useAuthVendors().flatMap((vendor) => vendor.accountUrl === undefined ? [] : [{
     vendorId: vendor.vendorId,
-    label: sole ? 'Manage account' : `Manage ${vendor.displayName} account`,
+    label: `Manage ${vendor.displayName} account`,
     url: vendor.accountUrl,
   }])
 }

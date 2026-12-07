@@ -38,7 +38,7 @@ it('offers the sign-in account page as a menu item that says it opens a new tab'
   expect(link.target).toBe('_blank')
   expect(link.rel).toBe('noopener noreferrer')
   // The name a screen reader announces carries the notice; the eye gets the icon instead.
-  expect(link.textContent).toBe('Manage account (opens in a new tab)')
+  expect(link.textContent).toBe('Manage Clerk account (opens in a new tab)')
   const notice = link.querySelector('.sr-only')!.getBoundingClientRect()
   expect(notice.width).toBeLessThanOrEqual(1)
   const icon = link.querySelector('svg')!.getBoundingClientRect()
