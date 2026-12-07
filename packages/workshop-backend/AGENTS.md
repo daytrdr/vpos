@@ -128,6 +128,11 @@ them:
   deployment-wide audit log) and the `UserDirectoryDurableObject` (`src/user-directory.ts`), which
   lists users and workspaces for admins as well as serving user search, fed lazily by user DOs and
   Overseers. See [docs/admin-access.md](../../docs/admin-access.md).
+- The directory also keeps the admin activity report's counts, which `recordAnalytics()`
+  (`src/analytics.ts`) sends it for every product analytics event. To count a new event, map it in
+  `toActivityCount()` (its test fails to type-check until you do); a new kind of activity is added
+  to `ADMIN_ACTIVITY_KINDS` in the shared API, which is the closed list the directory checks when it
+  writes. Never add a separate call site for the report, and never await the count.
 - `user.ts:#assertResourceEnabled()` is the single core chokepoint where disabled
   gatekeepers/resources are enforced before a capability is minted. Both mints call it:
   `getGatekeeperClassFor()` (gadget/agent code can't reach it directly) and
