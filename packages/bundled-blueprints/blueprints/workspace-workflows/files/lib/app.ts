@@ -97,6 +97,20 @@ export function selectedNode(state: AppState, graph: Graph = shownGraph(state)):
   return selection?.type === "node" ? graph.nodes.find((node) => node.id === selection.id) : undefined;
 }
 
+/**
+ * The selected step of the workflow as it is now, for what is done to the workflow rather than
+ * shown. While a run is viewed the selection is one of that run's steps, and the workflow's step
+ * of its name is that step only if it came to be no later than the revision the run executes:
+ * a later one only took the name.
+ */
+export function selectedNow(state: AppState): WorkflowNode | undefined {
+  const node = selectedNode(state, state.workflow);
+  if (!node || state.viewingRun === null) return node;
+  const run = viewedRun(state);
+  const { born } = state.workflow;
+  return run && Object.hasOwn(born, node.id) && born[node.id] <= run.revision ? node : undefined;
+}
+
 const DAY_NAMES: Record<string, string> = { MO: "Mon", TU: "Tue", WE: "Wed", TH: "Thu", FR: "Fri", SA: "Sat", SU: "Sun" };
 const WEEKDAYS = "MO,TU,WE,TH,FR";
 

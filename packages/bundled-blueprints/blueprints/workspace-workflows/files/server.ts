@@ -28,7 +28,7 @@ import type {
   WorkflowEvent,
   WorkflowNode,
 } from "./lib/protocol.ts";
-import { KINDS, applyOps, bornAfter, fieldApplies, freshNodeId, isTrigger, kindSpec, starterGraph } from "./lib/graph.ts";
+import { KINDS, applyOps, bornAfter, fieldApplies, freshNodeId, isTrigger, kindSpec, pickTrigger, starterGraph } from "./lib/graph.ts";
 import { FUNCTIONS, evaluate, renderJson, renderTemplate, type Scope } from "./lib/expr.ts";
 import {
   MAX_OUTPUT_CHARS,
@@ -631,21 +631,6 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     return run;
   }
 
-  // The trigger a run starts from: the one named, or the workflow's only candidate.
-  #pickTrigger(workflow: Workflow, named: unknown): WorkflowNode {
-    const triggers = workflow.nodes.filter((node) => isTrigger(node.kind));
-    if (named !== undefined && named !== null && named !== "") {
-      const node = triggers.find((each) => each.id === named);
-      if (!node) throw new Error(`There is no trigger named ${JSON.stringify(named)}. The triggers: ${triggers.map((each) => each.id).join(", ") || "none"}.`);
-      return node;
-    }
-    const manual = triggers.filter((node) => node.kind === "manual");
-    const candidates = manual.length ? manual : triggers;
-    if (candidates.length === 1) return candidates[0];
-    if (!candidates.length) throw new Error("The workflow has no trigger to start from. Add one first.");
-    throw new Error(`The workflow has several triggers. Say which to start from: ${candidates.map((node) => node.id).join(", ")}.`);
-  }
-
   // Refuses what was asked for one step when `id` has come to name another (see Workflow.born):
   // `born` is the revision the step it was asked for came to be at, when the caller said.
   #requireStep(workflow: Workflow, id: string, born: number | undefined): void {
@@ -691,7 +676,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
    */
   async run(options: RunOptions = {}): Promise<Run> {
     const workflow = await this.#loadWorkflow();
-    const trigger = this.#pickTrigger(workflow, options?.trigger);
+    const trigger = pickTrigger(workflow, options?.trigger);
     this.#requireStep(workflow, trigger.id, options?.born);
     let input = options?.input;
     if (input === undefined && trigger.kind === "manual") {

@@ -259,6 +259,10 @@ export function createCanvas(app: App): Canvas {
   }
 
   function render(): void {
+    // What was being drawn or dragged is the workflow's. A run's steps, shown in its place, are not
+    // those: the gesture ends there, having changed nothing.
+    if (gesture?.type === "connect" && viewing()) endGesture();
+    else if (gesture?.type === "drag" && viewing()) dragged.delete(gesture.id);
     stage.classList.toggle("viewing", viewedRun(app.state) !== undefined);
     drawNodes();
     drawEdges();
@@ -391,7 +395,7 @@ export function createCanvas(app: App): Canvas {
       nodeViews.get(gesture.id)?.root.classList.add("dragging");
       render();
     } else {
-      const source = nodeById(gesture.from);
+      const source = viewing() ? undefined : nodeById(gesture.from);
       if (!source) return;
       stage.classList.add("connecting");
       const aimed = connectTarget(event, gesture.from);
@@ -432,7 +436,7 @@ export function createCanvas(app: App): Canvas {
         dragged.delete(done.id);
         render();
       });
-    } else if (!cancelled) {
+    } else if (!cancelled && !viewing()) {
       if (!done.moved) onClick = () => app.offerSteps({ x: event.clientX, y: event.clientY }, { from: done.from, port: done.port, born: done.born });
       else if (done.target) void app.edit([...done.only.from, ...done.only.target, { op: "addEdge", from: done.from, port: done.port, to: done.target }]);
     }

@@ -243,7 +243,7 @@ describe("running", () => {
     const ran = vi.spyOn(gadget, "run");
     $('button[title="Run the workflow"]')!.click();
     await tick();
-    expect(ran).toHaveBeenCalledWith({});
+    expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 1 });
     expect($(".banner")!.hidden).toBe(false);
     expect($(".banner .pill")!.textContent).toBe("Done");
     expect($('.node[data-id="start"]')!.classList.contains("st-succeeded")).toBe(true);
@@ -674,6 +674,145 @@ describe("saving settings", () => {
     } finally {
       Reflect.deleteProperty(document, "elementFromPoint");
     }
+  });
+
+  // A connection is drawn between the workflow's steps. When a run comes to be shown in their
+  // place while the pointer is held, the steps under the pointer are that run's: dropping on one
+  // connects nothing, least of all the workflow's step that has its name now.
+  it("connects nothing when a run comes to be shown while a connection is being drawn", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set", x: 300, y: 100 } }, { op: "addNode", node: { id: "b", kind: "set", x: 600, y: 100 } }]);
+    const { commit, emit, addRun, workflow } = await open(fake);
+    const earlier = workflow();
+    addRun({ id: "r1", trigger: "start", status: "succeeded", startedAt: 1, revision: earlier.revision, steps: {} }, earlier);
+    emit({ type: "workflow", workflow: commit([
+      { op: "removeNodes", ids: ["b"] },
+      { op: "addNode", node: { id: "b", kind: "call", title: "Theirs", x: 600, y: 100 } },
+    ]).workflow });
+    $('button[title="Runs"]')!.click();
+    const stage = $(".stage")!;
+    Object.assign(document, { elementFromPoint: (): Element | null => $('.node[data-id="b"]') });
+    try {
+      pointer("pointerdown", $('.node[data-id="a"] .port.out')!, 320, 120);
+      pointer("pointermove", stage, 500, 120);
+      $<HTMLElement>(".run-item")!.click();
+      await tick();
+      expect($('.node[data-id="b"] .node-title')!.textContent).toBe("Set data");
+      pointer("pointermove", stage, 600, 120);
+      pointer("pointerup", stage, 600, 120);
+      await tick();
+      expect(workflow().edges).toEqual([]);
+      expect(toastText()).toBeNull();
+      expect(stage.classList.contains("connecting")).toBe(false);
+
+      // Back among the workflow's steps, a connection drawn to the one there now is made.
+      $<HTMLElement>('.banner button[title="Back to editing"]')!.click();
+      pointer("pointerdown", $('.node[data-id="a"] .port.out')!, 320, 120);
+      pointer("pointermove", stage, 600, 120);
+      pointer("pointerup", stage, 600, 120);
+      await tick();
+      expect(workflow().edges).toEqual([expect.objectContaining({ from: "a", to: "b" })]);
+    } finally {
+      Reflect.deleteProperty(document, "elementFromPoint");
+    }
+  });
+
+  // Run with no trigger selected starts from the workflow's only one: the one there when Run was
+  // pressed, not another put in its place while what was typed was being saved.
+  it("starts no run from a trigger that took the only trigger's place while a save was on its way", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set" } }]);
+    const { gadget, commit, emit, workflow } = await open(fake);
+    let release!: () => void;
+    const real = gadget.applyOps.bind(gadget);
+    vi.spyOn(gadget, "applyOps").mockImplementationOnce(async (ops, sender) => {
+      const result = await real(ops, sender);
+      await new Promise<void>((resolve) => { release = resolve; });
+      return result;
+    });
+    const ran = vi.spyOn(gadget, "run");
+    await typeTitle();
+    $('button[title="Run the workflow"]')!.click();
+    emit({ type: "workflow", workflow: commit([
+      { op: "removeNodes", ids: ["start"] },
+      { op: "addNode", node: { id: "start", kind: "manual", title: "Theirs", config: { input: '{"theirs": 1}' } } },
+    ]).workflow });
+    release();
+    await tick(1_000);
+    expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 1 });
+    expect(toastText()).toMatch(/"start" is no longer the step this was asked for/);
+    expect($('button[title="Runs"] .count')!.hidden).toBe(true);
+    expect(workflow().nodes.find((node) => node.id === "start")!.title).toBe("Theirs");
+  });
+
+  // Which trigger Run means is settled on this page, where it can be seen: with none to start
+  // from, or several and none selected, it says so and asks nothing of the gadget.
+  it("says why when Run has no one trigger to start from", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "other", kind: "manual" } }]);
+    const { gadget, commit, emit } = await open(fake);
+    const ran = vi.spyOn(gadget, "run");
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    expect(toastText()).toMatch(/several triggers. Say which to start from: start, other/);
+    emit({ type: "workflow", workflow: commit([{ op: "removeNodes", ids: ["start", "other"] }]).workflow });
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    expect(toastText()).toMatch(/no trigger to start from/);
+    expect(ran).not.toHaveBeenCalled();
+  });
+
+  // While a run is viewed, the step selected is that run's. The toolbar acts on the workflow: on
+  // its step of that name when it is the same step, and not on one that has taken the name since.
+  it("does not start from, or add after, a step that took the name of the one selected in a viewed run", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set", title: "Mine" } }]);
+    const { gadget, commit, emit, addRun, workflow } = await open(fake);
+    const earlier = workflow();
+    addRun({ id: "r1", trigger: "start", status: "succeeded", startedAt: 1, revision: earlier.revision, steps: {} }, earlier);
+    emit({ type: "workflow", workflow: commit([
+      { op: "removeNodes", ids: ["start", "a"] },
+      { op: "addNode", node: { id: "start", kind: "manual", title: "Their trigger" } },
+      { op: "addNode", node: { id: "other", kind: "manual" } },
+      { op: "addNode", node: { id: "a", kind: "call", title: "Theirs" } },
+    ]).workflow });
+    const ran = vi.spyOn(gadget, "run");
+    const added = vi.spyOn(gadget, "addNode");
+    $('button[title="Runs"]')!.click();
+    $<HTMLElement>(".run-item")!.click();
+    await tick();
+
+    tap("start");
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    expect(ran).not.toHaveBeenCalled();
+    expect(toastText()).toMatch(/several triggers/);
+
+    tap("a");
+    expect($('.panel[aria-label="Step"]')!.textContent).toContain("Mine");
+    $('button[title="Add a step"]')!.click();
+    expect($(".menu")!.textContent).not.toContain("After");
+    Array.from(document.querySelectorAll<HTMLElement>(".menu-item")).find((item) => item.textContent!.includes("Set data"))!.click();
+    await tick();
+    expect(added).toHaveBeenCalledWith(expect.objectContaining({ kind: "set" }));
+    expect(workflow().edges).toEqual([]);
+  });
+
+  // A step the run executed that is in the workflow still is the same step, and is acted on.
+  it("adds after the step selected in a viewed run when the workflow still has that step", async () => {
+    const { gadget, addRun, workflow } = await open();
+    addRun({ id: "r1", trigger: "start", status: "succeeded", startedAt: 1, revision: 1, steps: {} });
+    const added = vi.spyOn(gadget, "addNode");
+    $('button[title="Runs"]')!.click();
+    $<HTMLElement>(".run-item")!.click();
+    await tick();
+    tap("start");
+    $('button[title="Add a step"]')!.click();
+    expect($(".menu")!.textContent).toContain("After “Run manually”");
+    Array.from(document.querySelectorAll<HTMLElement>(".menu-item")).find((item) => item.textContent!.includes("Set data"))!.click();
+    await tick();
+    expect(added).toHaveBeenCalledWith(expect.objectContaining({ kind: "set" }), { from: "start", port: "out", born: 1 });
+    expect(workflow().edges).toEqual([expect.objectContaining({ from: "start" })]);
   });
 
   // The other editor's change may land before this page hears of it: the server refuses the

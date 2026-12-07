@@ -9,9 +9,9 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { EditResult, GadgetHost, GadgetStub, GraphOp, NodeKind, Run, Snapshot, Workflow, WorkflowEvent } from "./lib/protocol.ts";
-import { type App, type AppState, type ConnectFrom, type Selection, selectedNode, shownGraph, viewedRun } from "./lib/app.ts";
+import { type App, type AppState, type ConnectFrom, type Selection, selectedNow, shownGraph, viewedRun } from "./lib/app.ts";
 import { createCanvas } from "./lib/canvas.ts";
-import { KINDS, isTrigger, kindSpec } from "./lib/graph.ts";
+import { KINDS, isTrigger, kindSpec, pickTrigger } from "./lib/graph.ts";
 import { type Point, autoLayout, nodeBox, placeNear, toScreen } from "./lib/geometry.ts";
 import { KIND_ICONS, UI_ICONS } from "./lib/icons.ts";
 import { createRunsPanel, describeRun } from "./lib/runs-panel.ts";
@@ -351,14 +351,22 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   }
 
   function startRun(trigger?: string): void {
-    const picked = selectedNode(state, state.workflow);
-    const from = trigger ?? (picked && isTrigger(picked.kind) ? picked.id : undefined);
-    // The trigger meant is the one of that name now, not one that takes the name during the save.
-    const born = from !== undefined && Object.hasOwn(state.workflow.born, from) ? state.workflow.born[from] : undefined;
+    // The trigger is chosen now, from the workflow as it is shown, and named with the revision it
+    // came to be at: one that takes its name, or its place as the only trigger, while the settings
+    // are saved is not the one meant, and the server starts no run from it.
+    const picked = selectedNow(state);
+    let from: string;
+    try {
+      from = pickTrigger(state.workflow, trigger ?? (picked && isTrigger(picked.kind) ? picked.id : undefined)).id;
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error));
+      return;
+    }
+    const born = Object.hasOwn(state.workflow.born, from) ? state.workflow.born[from] : undefined;
     followNextRun = true;
     // A run reads the settings as saved: one that could not be saved stops it, and its toast says why.
     void stepPanel.flush()
-      .then((saved) => saved ? attempt(() => gadget.run(from === undefined ? {} : { trigger: from, born })) : null)
+      .then((saved) => saved ? attempt(() => gadget.run({ trigger: from, born })) : null)
       .then((run) => {
         followNextRun = false;
         // A run that failed to start was never announced; one that ran was, step by step.
@@ -427,7 +435,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   addButton.addEventListener("click", () => {
     if (menu) return closeMenu();
     const box = addButton.getBoundingClientRect();
-    const picked = selectedNode(state, state.workflow);
+    const picked = selectedNow(state);
     offerSteps({ x: box.left, y: box.bottom + 6 }, picked ? { from: picked.id, port: kindSpec(picked.kind).ports[0].id } : undefined);
   });
   tidyButton.addEventListener("click", async () => {

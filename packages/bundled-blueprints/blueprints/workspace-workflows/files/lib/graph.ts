@@ -223,6 +223,24 @@ export function isTrigger(kind: NodeKind): boolean {
   return kindSpec(kind).group === "trigger";
 }
 
+/**
+ * The trigger a run starts from: the one named, or else the workflow's only manual trigger, or its
+ * only trigger. Throws when none is named and that leaves no one trigger, and on a name no trigger has.
+ */
+export function pickTrigger(graph: Graph, named?: unknown): WorkflowNode {
+  const triggers = graph.nodes.filter((node) => isTrigger(node.kind));
+  if (named !== undefined && named !== null && named !== "") {
+    const node = triggers.find((each) => each.id === named);
+    if (!node) throw new Error(`There is no trigger named ${JSON.stringify(named)}. The triggers: ${triggers.map((each) => each.id).join(", ") || "none"}.`);
+    return node;
+  }
+  const manual = triggers.filter((node) => node.kind === "manual");
+  const candidates = manual.length ? manual : triggers;
+  if (candidates.length === 1) return candidates[0];
+  if (!candidates.length) throw new Error("The workflow has no trigger to start from. Add one first.");
+  throw new Error(`The workflow has several triggers. Say which to start from: ${candidates.map((node) => node.id).join(", ")}.`);
+}
+
 /** Whether a setting is shown for (and read from) `config`, by its `when`. */
 export function fieldApplies(field: FieldSpec, config: NodeConfig): boolean {
   return !field.when || field.when.in.includes(String(config[field.when.key]));

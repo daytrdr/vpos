@@ -177,8 +177,10 @@ Reading: `getWorkflow()`, `describe()`, `listRuns()`, `getRun(id)`.
 
 Running:
 
-- `run({ trigger?, input? })` — `trigger` names the trigger to start from
-  when the workflow has several; `input` becomes `{{ trigger }}`.
+- `run({ trigger?, born?, input? })` — `trigger` names the trigger to start
+  from when the workflow has several; `input` becomes `{{ trigger }}`. The
+  editor's Run button always names the trigger it showed, with its `born`,
+  so a trigger put in that one's place meanwhile is not started instead.
 - `cancelRun(id)`, `retryRun(id)` (carries a failed or cancelled run on from
   the step it stopped at), `decide(runId, nodeId, { approved, comment? })`,
   `clearRuns()`.
