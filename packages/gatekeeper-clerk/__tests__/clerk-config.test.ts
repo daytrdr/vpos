@@ -140,8 +140,19 @@ describe("clerkConfig", () => {
     ["a development instance", "https://verb-noun-00.clerk.accounts.dev", "https://verb-noun-00.accounts.dev/user"],
     ["a Frontend API under another name", "https://auth.example.test", undefined],
     ["a host that only resembles a development instance", "https://a.b.clerk.accounts.dev", undefined],
-  ])("names the account page of %s", (_name, frontendApi, accountUrl) => {
+    ["a host with no domain after `clerk.`", "https://clerk.test", undefined],
+    ["a Frontend API on a port of its own", "https://clerk.example.test:8443", undefined],
+  ])("names the Account Portal's user page for %s", (_name, frontendApi, accountUrl) => {
     expect(clerkConfig(env({ ...CONFIGURED, CLERK_FRONTEND_API_URL: frontendApi }))?.accountUrl).toBe(accountUrl);
+  });
+
+  it.each([
+    ["an https URL, which replaces the portal's", " https://example.test/account ", "https://example.test/account"],
+    ["`none`, for no page", "none", undefined],
+    ["a URL that is not https, for no page", "http://example.test/account", undefined],
+    ["an empty value, which leaves the default", " ", "https://accounts.example.test/user"],
+  ])("takes CLERK_ACCOUNT_URL as %s", (_name, override, accountUrl) => {
+    expect(clerkConfig(env({ ...CONFIGURED, CLERK_ACCOUNT_URL: override }))?.accountUrl).toBe(accountUrl);
   });
 
   it("accepts a trailing slash and surrounding space", () => {

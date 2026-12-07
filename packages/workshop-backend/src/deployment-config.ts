@@ -12,9 +12,14 @@ import { siteLogoImage } from "./site-logo.js";
 
 const logger = createWorkshopLogger("workshop.deployment.config");
 
-/** `raw` when it is an `https` URL, the only kind the client is given to link to. */
-function httpsUrl(raw: string | undefined): string | undefined {
-  return raw !== undefined && URL.parse(raw)?.protocol === "https:" ? raw : undefined;
+/**
+ * `raw` as the client may link to it: the URL it parses to, when that is `https` and holds no
+ * credentials. The parsed form is what is handed on, because a browser resolves the same text
+ * against the page it is on, where `https:host/path` is a path on the Workshop's own origin.
+ */
+function publicHttpsUrl(raw: string | undefined): string | undefined {
+  const url = raw === undefined ? null : URL.parse(raw);
+  return url?.protocol === "https:" && !url.username && !url.password ? url.href : undefined;
 }
 
 /**
@@ -35,7 +40,7 @@ export async function getAuthVendors(env: Cloudflare.Env): Promise<AuthVendorInf
       if (!desc.providesAuth) return null;
       return {
         vendorId, displayName: desc.displayName, logo: desc.logo, color: desc.color,
-        accountUrl: httpsUrl(desc.accountUrl),
+        accountUrl: publicHttpsUrl(desc.accountUrl),
       };
     } catch (err) {
       logger.error("failed to describe auth gatekeeper", {

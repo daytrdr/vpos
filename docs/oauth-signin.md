@@ -182,7 +182,7 @@ limits are in [its README](../packages/gatekeeper-clerk/README.md).
 
 A sign-in gatekeeper may name, as `VendorDescription.accountUrl`, the provider's own page where a
 user manages the account they sign in with. The backend passes an `https` URL on in
-`AuthVendorInfo.accountUrl`, and the user menu links to it in a new tab: **Manage account** when one
+`AuthVendorInfo.accountUrl`, and the user menu (`components/UserMenu`) links to it in a new tab: **Manage account** when one
 vendor has such a page, and the vendor's name when several do. The Clerk gatekeeper names its
 instance's Account Portal; see [its README](../packages/gatekeeper-clerk/README.md#managing-the-account).
 
@@ -240,8 +240,7 @@ auth/
 └── login-flow.ts      # PendingLogin DO + LoginConnectCallbackImpl
 ```
 
-Client-side: `ServerConfigContext` exposes `authVendors` (and their account pages, as
-`useAccountLinks`) and `passwordAuthEnabled`;
+Client-side: `ServerConfigContext` exposes `authVendors` and `passwordAuthEnabled`;
 `components/auth/OAuthButtons` renders the sign-in options and takes the tab to the flow, leaving the
 nonce in its sessionStorage; `ConnectHandoffPage` is the page the flow lands the tab on
 (`redeemLogin(ticket, nonce)`).

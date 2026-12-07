@@ -20,6 +20,11 @@ export type Env = Cloudflare.Env & PreviewOAuthEnv & {
    * `https://verb-noun-00.clerk.accounts.dev`. It serves the instance's OAuth endpoints.
    */
   CLERK_FRONTEND_API_URL?: string;
+  /**
+   * The page where users manage their Clerk account, when it is not the instance's Account Portal:
+   * an `https` URL, or any other value, such as `none`, for no page. See `accountUrl`.
+   */
+  CLERK_ACCOUNT_URL?: string;
 };
 
 /**
@@ -59,16 +64,27 @@ function frontendApiOrigin(raw: string): string | null {
 }
 
 /**
- * The user profile page of the instance's Account Portal, where a user manages their account.
- * Clerk serves a production instance's Frontend API at `clerk.<domain>` and its portal at
- * `accounts.<domain>`, and a development instance's at `<slug>.clerk.accounts.dev` and
- * `<slug>.accounts.dev`. Undefined for a Frontend API served under any other name.
+ * The page where a user manages their Clerk account, for the Workshop to link to. By default it is
+ * the user profile page of the instance's Account Portal: Clerk serves a production instance's
+ * Frontend API at `clerk.<domain>` and its portal at `accounts.<domain>`, and a development
+ * instance's at `<slug>.clerk.accounts.dev` and `<slug>.accounts.dev`. A Frontend API under any
+ * other name, or on a port of its own, has no default.
+ *
+ * `CLERK_ACCOUNT_URL` replaces the default when set, for an instance whose portal is turned off:
+ * with an `https` URL, or with no page at all when it is anything else.
  */
-function accountPortalUrl(origin: string): string | undefined {
-  const host = new URL(origin).host;
-  const development = /^([a-z0-9-]+)\.clerk\.accounts\.dev$/.exec(host);
+function accountUrl(env: Env, origin: string): string | undefined {
+  const override = env.CLERK_ACCOUNT_URL?.trim();
+  if (override) {
+    const url = URL.parse(override);
+    return url?.protocol === "https:" ? url.href : undefined;
+  }
+  const { hostname, port } = new URL(origin);
+  if (port !== "") return undefined;
+  const development = /^([a-z0-9-]+)\.clerk\.accounts\.dev$/.exec(hostname);
   if (development) return `https://${development[1]}.accounts.dev/user`;
-  return host.startsWith("clerk.") ? `https://accounts.${host.slice("clerk.".length)}/user` : undefined;
+  const production = /^clerk\.((?:[a-z0-9-]+\.)+[a-z0-9-]+)$/.exec(hostname);
+  return production ? `https://accounts.${production[1]}/user` : undefined;
 }
 
 /** The configured OAuth application, or null while a setting is missing or malformed. */
@@ -82,7 +98,7 @@ export function clerkConfig(env: Env): ClerkConfig | null {
     authorizeUrl: `${origin}/oauth/authorize`,
     tokenUrl: `${origin}/oauth/token`,
     userInfoUrl: `${origin}/oauth/userinfo`,
-    accountUrl: accountPortalUrl(origin),
+    accountUrl: accountUrl(env, origin),
   };
 }
 

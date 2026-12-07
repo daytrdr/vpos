@@ -51,8 +51,9 @@ development instance is for trying the sign-in out.
 | `CLIENT_ID` | Secret | The OAuth application's Client ID. |
 | `CLIENT_SECRET` | Secret | The OAuth application's Client Secret. |
 | `CLERK_FRONTEND_API_URL` | Variable | The instance's Frontend API URL: an `https` origin with no path, such as `https://clerk.example.com` for a production instance or `https://verb-noun-00.clerk.accounts.dev` for a development one. |
+| `CLERK_ACCOUNT_URL` | Variable, optional | The page users manage their Clerk account on; see [Managing the account](#managing-the-account). Unset, the instance's Account Portal. |
 
-`BASE_URL` is set by the deployment, as for every gatekeeper. The deploy wizard asks for the other
+`BASE_URL` is set by the deployment, as for every gatekeeper. The deploy wizard asks for the first
 three. Until all three are set, and the URL is an `https` origin, the sign-in link shows a "Clerk
 sign-in is not configured" page.
 
@@ -86,9 +87,14 @@ and the like), passkeys, and the devices they are signed in on. Which ways of si
 offers there, and on its sign-in page, is the instance's configuration in the Clerk dashboard; the
 gatekeeper reads only the verified email of whoever Clerk signed in.
 
-The link is derived from `CLERK_FRONTEND_API_URL`: `https://accounts.example.com/user` for a
-production instance at `https://clerk.example.com`, and `https://verb-noun-00.accounts.dev/user`
-for a development one. A Frontend API served under any other name gets no link.
+By default the link is derived from `CLERK_FRONTEND_API_URL`: `https://accounts.example.com/user`
+for a production instance at `https://clerk.example.com`, and
+`https://verb-noun-00.accounts.dev/user` for a development one. A Frontend API served under any
+other name, or on a port of its own, gets no link.
+
+An instance with its [Account Portal turned off](https://clerk.com/docs/guides/account-portal/disable-account-portal)
+has no page there. Set `CLERK_ACCOUNT_URL` to the `https` URL of the page that replaces it, or to
+`none` to show no link.
 
 ## What it keeps
 
