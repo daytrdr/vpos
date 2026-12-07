@@ -44,21 +44,21 @@ describe('UserMenu', () => {
     container?.remove()
   })
 
-  /** The menu's links out of the Workshop, under a deployment with these sign-in vendors. */
-  function accountLinks(authVendors: AuthVendorInfo[]) {
+  /** The menu's links out of the Workshop, under a deployment with this sign-in configuration. */
+  function accountLinks(config: Partial<ServerConfig>) {
     container = document.createElement('div')
     document.body.appendChild(container)
     root = createRoot(container)
     act(() => root!.render(
-      <ServerConfigContext.Provider value={{ authVendors } as ServerConfig}>
+      <ServerConfigContext.Provider value={{ passwordAuthEnabled: false, ...config } as ServerConfig}>
         <UserMenu />
       </ServerConfigContext.Provider>,
     ))
     return [...container.querySelectorAll('a')]
   }
 
-  it('links to the account page of the vendor that signs users in, in a new tab', () => {
-    const [link, ...others] = accountLinks([CLERK, GITHUB])
+  it('links to the account page of the vendor that is the only way in, in a new tab', () => {
+    const [link, ...others] = accountLinks({ authVendors: [CLERK] })
     expect(others).toEqual([])
     expect(link.textContent).toBe('Manage account (opens in a new tab)')
     expect(link.href).toBe('https://accounts.example.test/user')
@@ -66,16 +66,24 @@ describe('UserMenu', () => {
     expect(link.rel).toBe('noopener noreferrer')
   })
 
-  it('names each vendor when several have an account page', () => {
+  it.each([
+    ['another vendor', { authVendors: [CLERK, GITHUB] }],
+    ['a password', { authVendors: [CLERK], passwordAuthEnabled: true }],
+  ])('names the vendor when users may also sign in with %s', (_name, config) => {
+    expect(accountLinks(config).map((link) => link.textContent))
+      .toEqual(['Manage Clerk account (opens in a new tab)'])
+  })
+
+  it('links to each vendor that has an account page', () => {
     const gitlab = { vendorId: 'gitlab', displayName: 'GitLab', accountUrl: 'https://gitlab.example.test/-/profile' }
-    expect(accountLinks([CLERK, gitlab]).map((link) => link.textContent))
-      .toEqual(['Clerk account (opens in a new tab)', 'GitLab account (opens in a new tab)'])
+    expect(accountLinks({ authVendors: [CLERK, gitlab] }).map((link) => link.textContent))
+      .toEqual(['Manage Clerk account (opens in a new tab)', 'Manage GitLab account (opens in a new tab)'])
   })
 
   it.each([
     ['no sign-in vendor has an account page', [GITHUB]],
     ['no vendor signs users in', []],
-  ])('offers no link when %s', (_name, vendors) => {
-    expect(accountLinks(vendors)).toEqual([])
+  ])('offers no link when %s', (_name, authVendors) => {
+    expect(accountLinks({ authVendors })).toEqual([])
   })
 })

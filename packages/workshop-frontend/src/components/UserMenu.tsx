@@ -2,22 +2,24 @@ import { useNavigate } from '@tanstack/react-router'
 import { DropdownMenu } from '@cloudflare/kumo'
 import { ArrowSquareOut } from '@phosphor-icons/react'
 import { useAuthenticatedApi } from '../AuthContext'
-import { useAuthVendors } from '../ServerConfigContext'
+import { useServerConfig } from '../ServerConfigContext'
 import { useAvatar } from '../useAvatar'
 import { MENU_CONTENT, MENU_ITEM, MENU_ITEM_DANGER, MENU_POSITIONER_STYLE } from './menuStyles'
 
 /**
  * The account pages of the deployment's sign-in vendors: where a user manages the account they sign
- * in with. A lone link needs no vendor's name; several are told apart by it.
+ * in with. A vendor that is the only way to sign in needs no name, as on the sign-in page; beside
+ * another way in, the link says whose page it is, since it is offered to everyone.
  */
 function useAccountLinks() {
-  const vendors = useAuthVendors().flatMap((vendor) =>
-    vendor.accountUrl === undefined ? [] : [{ ...vendor, accountUrl: vendor.accountUrl }])
-  return vendors.map((vendor) => ({
+  const config = useServerConfig()
+  const vendors = config?.authVendors ?? []
+  const sole = vendors.length === 1 && !config?.passwordAuthEnabled
+  return vendors.flatMap((vendor) => vendor.accountUrl === undefined ? [] : [{
     vendorId: vendor.vendorId,
-    label: vendors.length === 1 ? 'Manage account' : `${vendor.displayName} account`,
+    label: sole ? 'Manage account' : `Manage ${vendor.displayName} account`,
     url: vendor.accountUrl,
-  }))
+  }])
 }
 
 export default function UserMenu() {
