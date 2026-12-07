@@ -2,9 +2,23 @@ import { useNavigate } from '@tanstack/react-router'
 import { DropdownMenu } from '@cloudflare/kumo'
 import { ArrowSquareOut } from '@phosphor-icons/react'
 import { useAuthenticatedApi } from '../AuthContext'
-import { useAccountLinks } from '../ServerConfigContext'
+import { useAuthVendors } from '../ServerConfigContext'
 import { useAvatar } from '../useAvatar'
 import { MENU_CONTENT, MENU_ITEM, MENU_ITEM_DANGER, MENU_POSITIONER_STYLE } from './menuStyles'
+
+/**
+ * The account pages of the deployment's sign-in vendors: where a user manages the account they sign
+ * in with. A lone link needs no vendor's name; several are told apart by it.
+ */
+function useAccountLinks() {
+  const vendors = useAuthVendors().flatMap((vendor) =>
+    vendor.accountUrl === undefined ? [] : [{ ...vendor, accountUrl: vendor.accountUrl }])
+  return vendors.map((vendor) => ({
+    vendorId: vendor.vendorId,
+    label: vendors.length === 1 ? 'Manage account' : `${vendor.displayName} account`,
+    url: vendor.accountUrl,
+  }))
+}
 
 export default function UserMenu() {
   const { authenticatedApi, logout, currentUser, isAdmin } = useAuthenticatedApi()
@@ -64,6 +78,7 @@ export default function UserMenu() {
             className={MENU_ITEM}
           >
             {link.label}
+            <span className="sr-only"> (opens in a new tab)</span>
             <ArrowSquareOut aria-hidden className="ml-auto size-3.5 text-kumo-subtle" />
           </DropdownMenu.LinkItem>
         ))}

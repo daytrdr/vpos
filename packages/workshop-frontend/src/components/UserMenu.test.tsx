@@ -60,7 +60,7 @@ describe('UserMenu', () => {
   it('links to the account page of the vendor that signs users in, in a new tab', () => {
     const [link, ...others] = accountLinks([CLERK, GITHUB])
     expect(others).toEqual([])
-    expect(link.textContent).toBe('Manage account')
+    expect(link.textContent).toBe('Manage account (opens in a new tab)')
     expect(link.href).toBe('https://accounts.example.test/user')
     expect(link.target).toBe('_blank')
     expect(link.rel).toBe('noopener noreferrer')
@@ -69,7 +69,7 @@ describe('UserMenu', () => {
   it('names each vendor when several have an account page', () => {
     const gitlab = { vendorId: 'gitlab', displayName: 'GitLab', accountUrl: 'https://gitlab.example.test/-/profile' }
     expect(accountLinks([CLERK, gitlab]).map((link) => link.textContent))
-      .toEqual(['Clerk account', 'GitLab account'])
+      .toEqual(['Clerk account (opens in a new tab)', 'GitLab account (opens in a new tab)'])
   })
 
   it.each([
