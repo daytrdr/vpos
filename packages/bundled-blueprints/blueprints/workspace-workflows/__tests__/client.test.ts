@@ -791,7 +791,7 @@ describe("saving settings", () => {
     $('button[title="Run the workflow"]')!.click();
     await tick();
     expect(ran).not.toHaveBeenCalled();
-    expect(toastText()).toMatch(/The trigger selected is this run's, and the workflow no longer has it/);
+    expect(toastText()).toMatch(/The workflow no longer has this run's trigger “start”/);
 
     tap("a");
     expect($('.panel[aria-label="Step"]')!.textContent).toContain("Mine");
@@ -1225,13 +1225,33 @@ describe("the step an action is for", () => {
     $('button[title="Run the workflow"]')!.click();
     await tick();
     expect(ran).not.toHaveBeenCalled();
-    expect(toastText()).toMatch(/The trigger selected is this run's, and the workflow no longer has it/);
+    expect(toastText()).toMatch(/The workflow no longer has this run's trigger “start”/);
 
-    // With nothing of the run's selected, Run starts the workflow as it is.
+    // Nor with nothing selected: Run, beside a run, is that run's trigger again.
     $(".stage")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     $('button[title="Run the workflow"]')!.click();
     await tick();
+    expect(ran).not.toHaveBeenCalled();
+
+    // Back at the workflow, Run starts the trigger it has.
+    $<HTMLElement>('.banner button[title="Back to editing"]')!.click();
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
     expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 2, sender: expect.any(String) });
+  });
+
+  // Beside a run, Run starts the trigger that run started from, though the workflow has several.
+  it("starts a viewed run's trigger again when the workflow still has it", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "nightly", kind: "event" } }, { op: "addNode", node: { id: "a", kind: "set" } }]);
+    const { gadget, addRun, workflow } = await open(fake);
+    addRun(earlierRun(workflow(), { trigger: "nightly" }));
+    const ran = vi.spyOn(gadget, "run");
+    await viewTheRun();
+    tap("a");
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    expect(ran).toHaveBeenCalledWith({ trigger: "nightly", born: 2, sender: expect.any(String) });
   });
 
   // Text that reads a step by name means the step of that name when it was typed. Saved after
@@ -1272,6 +1292,18 @@ describe("the step an action is for", () => {
     typeInto("#f-args", '["{{human.name}}", 3]');
     await tick(1_000);
     expect(saved()).toBe('["{{human.name}}", 3]');
+
+    // Half way through, the text may not name the step at all, and still it is a change to text
+    // that read the step: it is let go when the step is renamed, not kept to read another of
+    // the name once that is typed back in.
+    typeInto("#f-args", "[4");
+    emit({ type: "workflow", workflow: commit([
+      { op: "updateNode", id: "human", patch: { id: "being" } },
+      { op: "addNode", node: { id: "human", kind: "set", title: "Theirs" } },
+    ]).workflow });
+    expect($<HTMLTextAreaElement>("#f-args")!.value).toBe('["{{being.name}}", 3]');
+    await tick(1_000);
+    expect(saved()).toBe('["{{being.name}}", 3]');
   });
 
   // Until a run's graph has arrived, the canvas has none of the run's steps to show. It does not

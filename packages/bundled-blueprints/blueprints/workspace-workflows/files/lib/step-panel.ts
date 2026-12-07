@@ -41,7 +41,8 @@ interface Control {
  * A step's changes not yet saved: its title, and its settings by key. `born` says which step they
  * were made to (see `Workflow.born`): another step that has since taken its name is not theirs.
  * `reads` says the same of the steps a setting's text reads by name: for each such setting, the
- * steps it names and the revision each came to be at when the text first named it.
+ * steps its text has named since the change to it began, and the revision each came to be at when
+ * the text first named it.
  */
 interface Draft {
   born: number | undefined;
@@ -181,6 +182,14 @@ export function createStepPanel(app: App): StepPanel {
     if (!failed) void flush();
   }
 
+  // Adds to `reads` the steps `text` names that it did not hold yet, as they are now.
+  function noteReads(reads: Map<string, number>, text: string, field: FieldSpec): void {
+    for (const name of referencedNames(text, field.type === "expression", field.type === "json")) {
+      const born = reads.has(name) ? undefined : bornOf(name);
+      if (born !== undefined) reads.set(name, born);
+    }
+  }
+
   function change(node: WorkflowNode, key: string | null, value: string | number | boolean, now = false, field?: FieldSpec): void {
     const born = bornOf(node.id);
     const earlier = drafts.get(node.id);
@@ -188,14 +197,19 @@ export function createStepPanel(app: App): StepPanel {
     if (key === null) draft.title = String(value);
     else draft.config[key] = value;
     if (key !== null && field && readsSteps(field)) {
-      // A name the text read already keeps the step it meant then, through a save on its way too.
-      const before = draft.reads[key] ?? (sending.get(node.id)?.born === born ? sending.get(node.id)!.reads[key] : undefined);
-      const reads = new Map<string, number>();
-      for (const name of referencedNames(String(value), field.type === "expression", field.type === "json")) {
-        const at = before?.get(name) ?? bornOf(name);
-        if (at !== undefined) reads.set(name, at);
+      // Every step the text has named since the change began: in what was saved then, and in
+      // each thing typed since, whether or not the text names it still (half typed, a setting
+      // often says nothing that can be read). Each keeps the step it meant when first named,
+      // through a save on its way too.
+      let reads = draft.reads[key];
+      if (!reads) {
+        const onItsWay = sending.get(node.id);
+        reads = new Map(onItsWay && onItsWay.born === born ? onItsWay.reads[key] : undefined);
+        const saved = app.state.workflow.nodes.find((each) => each.id === node.id)?.config[key];
+        noteReads(reads, String(saved ?? ""), field);
+        draft.reads[key] = reads;
       }
-      draft.reads[key] = reads;
+      noteReads(reads, String(value), field);
     }
     drafts.set(node.id, draft);
     failed = false;

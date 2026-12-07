@@ -383,17 +383,27 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     // came to be at: one that takes its name, or its place as the only trigger, while the settings
     // are saved is not the one meant, and the server starts no run from it.
     if (state.workflow.revision === 0) return;
-    const picked = selectedNow(state);
-    const shown = selectedNode(state);
-    // A trigger selected in a viewed run that the workflow no longer has is not started in the
-    // person of whichever trigger the workflow has now.
-    if (trigger === undefined && state.viewingRun !== null && shown && isTrigger(shown.kind) && !picked) {
-      toast("The trigger selected is this run's, and the workflow no longer has it. Go back to editing and pick the trigger to start from.");
-      return;
+    let named = trigger;
+    const run = viewedRun(state);
+    if (named === undefined && run) {
+      // While a run is viewed, Run is asked of what is shown: the trigger selected in the run, or
+      // else the one the run started from. That trigger is started when the workflow still has
+      // it, and none is when it does not: the workflow's trigger of its name, or its only
+      // trigger, is another.
+      const shown = selectedNode(state);
+      const meant = shown && isTrigger(shown.kind) ? shown.id : run.trigger;
+      if (!inRun(state, run, meant)) {
+        toast(`The workflow no longer has this run's trigger “${meant}”. Go back to editing to start a run of the workflow as it is now.`);
+        return;
+      }
+      named = meant;
+    } else if (named === undefined) {
+      const picked = selectedNow(state);
+      if (picked && isTrigger(picked.kind)) named = picked.id;
     }
     let from: string;
     try {
-      from = pickTrigger(state.workflow, trigger ?? (picked && isTrigger(picked.kind) ? picked.id : undefined)).id;
+      from = pickTrigger(state.workflow, named).id;
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error));
       return;

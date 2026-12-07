@@ -293,7 +293,9 @@ output. What it returns is the step's output, and must be plain JSON data.
   started with, and a step of one may only share a name with a step of the
   other. What it does to the workflow it does to the workflow's own step
   (`selectedNow`, `App.only`), and it draws nothing of the workflow's in a
-  run's place while the run's graph is loading (`shownGraph`).
+  run's place while the run's graph is loading (`shownGraph`). Run, pressed
+  beside a viewed run, starts that run's trigger again if the workflow still
+  has it, and nothing if it does not.
 - The `[restore]` method must keep answering to the params already handed
   out: `{ type: "trigger", node, key }` and `{ type: "agentDone", run, node, attempt }`.
   Hooks registered with a connection hold them.
