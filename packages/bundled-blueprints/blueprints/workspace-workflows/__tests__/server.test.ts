@@ -358,11 +358,19 @@ describe("editing", () => {
     ({ workflow } = await gadget.addNode({ id: "c", kind: "set" }, { from: "b", born: 5 }));
     expect(workflow.born).toEqual({ start: 1, b: 5, c: 7 });
     expect(workflow.edges).toEqual([expect.objectContaining({ from: "b", to: "c" })]);
+    // A run, and a schedule's registration, asked for one step are refused for another of its name.
+    await expect(gadget.run({ trigger: "start", born: 3 })).rejects.toThrow(/"start" is no longer the step this was asked for/);
+    expect(await gadget.listRuns()).toEqual([]);
+    expect((await gadget.run({ trigger: "start", born: 1 })).status).toBe("succeeded");
+    await gadget.addNode({ id: "tick", kind: "schedule", config: { cadence: "interval" } });
+    await expect(gadget.registerSchedule("tick", 7)).rejects.toThrow(/"tick" is no longer the step this was asked for/);
+    expect((await gadget.registerSchedule("tick", 8)).current).toBe(true);
+    await gadget.removeNode("tick");
     // The check alone changes nothing.
-    expect((await gadget.applyOps([{ op: "updateNode", id: "b", born: 5, patch: {} }])).workflow.revision).toBe(7);
+    expect((await gadget.applyOps([{ op: "updateNode", id: "b", born: 5, patch: {} }])).workflow.revision).toBe(9);
 
     ({ workflow } = await gadget.setWorkflow(chain(start(), { id: "b", kind: "set" })));
-    expect(workflow.born).toEqual({ start: 8, b: 8 });
+    expect(workflow.born).toEqual({ start: 10, b: 10 });
   });
 
   // A workflow stored before `born` was kept: its steps count as the steps they have been.

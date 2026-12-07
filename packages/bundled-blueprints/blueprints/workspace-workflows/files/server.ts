@@ -646,6 +646,13 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     throw new Error(`The workflow has several triggers. Say which to start from: ${candidates.map((node) => node.id).join(", ")}.`);
   }
 
+  // Refuses what was asked for one step when `id` has come to name another (see Workflow.born):
+  // `born` is the revision the step it was asked for came to be at, when the caller said.
+  #requireStep(workflow: Workflow, id: string, born: number | undefined): void {
+    if (born === undefined || (Object.hasOwn(workflow.born, id) && workflow.born[id] === born)) return;
+    throw new Error(`"${id}" is no longer the step this was asked for: that one was removed, renamed or replaced.`);
+  }
+
   // Refuses when as many runs as may be open are: in progress, waiting, or claimed by a call
   // that is about to carry one on.
   #requireRoom(): void {
@@ -685,6 +692,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   async run(options: RunOptions = {}): Promise<Run> {
     const workflow = await this.#loadWorkflow();
     const trigger = this.#pickTrigger(workflow, options?.trigger);
+    this.#requireStep(workflow, trigger.id, options?.born);
     let input = options?.input;
     if (input === undefined && trigger.kind === "manual") {
       const text = String(trigger.config.input ?? "").trim();
@@ -903,12 +911,14 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   /**
    * Register a schedule trigger with its Scheduled Tasks connection, as the trigger is now set.
    * The registration is a hook the user then enables under Connections. Registering again after a
-   * change makes a new hook; the earlier one stops starting runs and can be deleted there.
+   * change makes a new hook; the earlier one stops starting runs and can be deleted there. With
+   * `born`, refused unless the trigger is still the step that came to be at that revision.
    */
-  async registerSchedule(nodeId: string): Promise<ScheduleState> {
+  async registerSchedule(nodeId: string, born?: number): Promise<ScheduleState> {
     const workflow = await this.#loadWorkflow();
     const node = workflow.nodes.find((each) => each.id === nodeId);
     if (node?.kind !== "schedule") throw new Error(`There is no schedule trigger named ${JSON.stringify(nodeId)}.`);
+    this.#requireStep(workflow, node.id, born);
     const scheduler = this.#binding(node.config.binding, "a Scheduled Tasks connection");
     const { cadence } = node.config;
     const options = { title: node.title, description: `Starts a run of this workflow from its "${node.title}" trigger.` };

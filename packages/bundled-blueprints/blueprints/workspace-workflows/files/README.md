@@ -168,7 +168,8 @@ nodes it added):
   is refused when the step was since removed, renamed or replaced, even by
   one of the same name; the editor saves what was typed this way. With an
   empty `patch` it changes nothing and only checks, for the rest of the
-  batch; `addNode`'s `{ from, born }` checks the step to connect from.
+  batch; `addNode`'s `{ from, born }` checks the step to connect from, and
+  `run({ trigger, born })` and `registerSchedule(nodeId, born)` the trigger.
 - `setWorkflow({ nodes, edges })` — replace everything, even with a copy of
   itself: every step is then a new step. An edge is `{ from, to, port? }`.
 

@@ -437,8 +437,9 @@ export function createStepPanel(app: App): StepPanel {
       const button = el("button", { class: "btn", type: "button", text: registered ? "Register again" : "Register schedule" });
       button.addEventListener("click", async () => {
         button.disabled = true;
-        // What is registered is the schedule as saved.
-        const done = await flush() && await app.attempt(() => app.gadget.registerSchedule(node.id));
+        // What is registered is the schedule as saved, of this trigger and no other of its name.
+        const born = bornOf(node.id);
+        const done = await flush() && await app.attempt(() => app.gadget.registerSchedule(node.id, born));
         button.disabled = false;
         if (done) app.toast("Registered. Turn the hook on in the Connections tab, under Hooks.");
       });

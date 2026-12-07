@@ -353,10 +353,12 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   function startRun(trigger?: string): void {
     const picked = selectedNode(state, state.workflow);
     const from = trigger ?? (picked && isTrigger(picked.kind) ? picked.id : undefined);
+    // The trigger meant is the one of that name now, not one that takes the name during the save.
+    const born = from !== undefined && Object.hasOwn(state.workflow.born, from) ? state.workflow.born[from] : undefined;
     followNextRun = true;
     // A run reads the settings as saved: one that could not be saved stops it, and its toast says why.
     void stepPanel.flush()
-      .then((saved) => saved ? attempt(() => gadget.run(from === undefined ? {} : { trigger: from })) : null)
+      .then((saved) => saved ? attempt(() => gadget.run(from === undefined ? {} : { trigger: from, born })) : null)
       .then((run) => {
         followNextRun = false;
         // A run that failed to start was never announced; one that ran was, step by step.
@@ -378,7 +380,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     closeMenu();
     const source = from ? state.workflow.nodes.find((node) => node.id === from.from) : undefined;
     // The step the menu says the new one comes after, not another that takes its name meanwhile.
-    const follows = source && from ? { ...from, born: state.workflow.born[source.id] } : undefined;
+    const follows = source && from ? { ...from, born: from.born ?? state.workflow.born[source.id] } : undefined;
     const items: HTMLElement[] = [];
     const opened = el("div", { class: "menu", role: "menu", "aria-label": "Add a step" });
     if (source) opened.append(el("div", { class: "menu-group", text: `After “${source.title}”` }));

@@ -227,6 +227,8 @@ export type Subscriber = (event: WorkflowEvent) => void;
 export interface RunOptions {
   /** The trigger node to start from; the workflow's only trigger when omitted. */
   trigger?: string;
+  /** With `trigger`: refused unless it is still the step that came to be at this revision (see `Workflow.born`). */
+  born?: number;
   /** The trigger's output: what the steps read as `{{trigger}}`. */
   input?: unknown;
 }
@@ -274,7 +276,7 @@ export interface GadgetStub {
   retryRun(id: string): Promise<Run>;
   decide(runId: string, nodeId: string, decision: ApprovalDecision): Promise<Run>;
   clearRuns(): Promise<void>;
-  registerSchedule(nodeId: string): Promise<ScheduleState>;
+  registerSchedule(nodeId: string, born?: number): Promise<ScheduleState>;
   triggerParams(nodeId: string): Promise<TriggerParams>;
 }
 

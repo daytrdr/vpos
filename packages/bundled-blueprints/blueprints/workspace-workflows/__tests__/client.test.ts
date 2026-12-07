@@ -52,6 +52,10 @@ function fakeGadget(initial: Graph = starterGraph()) {
       return commit(ops);
     },
     run: async (options) => {
+      // As the server: a run asked of one trigger is refused for another that has its name.
+      if (options?.trigger !== undefined && options.born !== undefined && workflow.born[options.trigger] !== options.born) {
+        throw new Error(`"${options.trigger}" is no longer the step this was asked for: that one was removed, renamed or replaced.`);
+      }
       const run: Run = {
         id: `r${runs.length + 1}`,
         trigger: options?.trigger ?? "start",
@@ -255,7 +259,7 @@ describe("running", () => {
     tap("nightly");
     $('button[title="Run the workflow"]')!.click();
     await tick();
-    expect(ran).toHaveBeenCalledWith({ trigger: "nightly" });
+    expect(ran).toHaveBeenCalledWith({ trigger: "nightly", born: 2 });
   });
 
   it("lists the runs, and counts the ones waiting on the toolbar", async () => {
@@ -396,7 +400,7 @@ describe("saving settings", () => {
     await tick();
     expect(applied).toHaveBeenCalledTimes(2);
     expect(workflow().nodes[0].config.input).toBe('{"n": 2}');
-    expect(ran).toHaveBeenCalledWith({ trigger: "start" });
+    expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 1 });
   });
 
   it("sends a change made while a save is on its way after it, over what that save put back", async () => {
@@ -573,6 +577,34 @@ describe("saving settings", () => {
     expect(workflow().nodes.at(-1)!.title).toBe("Theirs");
   });
 
+  // Run saves what was typed first, and then starts from the trigger that was selected: not from
+  // another trigger put under its name while the save was on its way.
+  it("starts no run from a trigger that took the selected trigger's name while a save was on its way", async () => {
+    const { gadget, commit, emit, workflow } = await open();
+    let release!: () => void;
+    const real = gadget.applyOps.bind(gadget);
+    vi.spyOn(gadget, "applyOps").mockImplementationOnce(async (ops, sender) => {
+      const result = await real(ops, sender);
+      await new Promise<void>((resolve) => { release = resolve; });
+      return result;
+    });
+    const ran = vi.spyOn(gadget, "run");
+    tap("start");
+    typeInto("#f-input", '{"mine": true}');
+    await tick(1_000);
+    $('button[title="Run the workflow"]')!.click();
+    emit({ type: "workflow", workflow: commit([
+      { op: "removeNodes", ids: ["start"] },
+      { op: "addNode", node: { id: "start", kind: "manual", title: "Theirs", config: { input: '{"theirs": 1}' } } },
+    ]).workflow });
+    release();
+    await tick(1_000);
+    expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 1 });
+    expect(toastText()).toMatch(/"start" is no longer the step this was asked for/);
+    expect($('button[title="Runs"] .count')!.hidden).toBe(true);
+    expect(workflow().nodes[0].title).toBe("Theirs");
+  });
+
   // Duplicate is for the step whose button was pressed. Picking another step while what was typed
   // is still being saved neither drops the copy nor takes the selection back.
   it("duplicates the step the button was pressed for, though another is selected before its save lands", async () => {
@@ -607,6 +639,41 @@ describe("saving settings", () => {
     await tick();
     expect(workflow().nodes.map((node) => [node.id, node.title])).toEqual([["start", "Run manually"], ["a", "Theirs"]]);
     expect(toastText()).toMatch(/"a" is no longer the step this change was made to/);
+  });
+
+  // A connection is drawn to the step the pointer came over. Held there while another editor
+  // puts a different step under that name, it is still for the first one.
+  it("does not connect to a step that took the target's name while the connection was being drawn", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set", x: 300, y: 100 } }, { op: "addNode", node: { id: "b", kind: "set", x: 600, y: 100 } }]);
+    const { commit, emit, workflow } = await open(fake);
+    const stage = $(".stage")!;
+    // jsdom lays nothing out: the step under the pointer is the one the test says.
+    const under = vi.fn((): Element | null => $('.node[data-id="b"]'));
+    Object.assign(document, { elementFromPoint: under });
+    const draw = (meanwhile: () => void = () => {}) => {
+      pointer("pointerdown", $('.node[data-id="a"] .port.out')!, 320, 120);
+      pointer("pointermove", stage, 600, 120);
+      meanwhile();
+      pointer("pointerup", stage, 600, 120);
+    };
+    try {
+      draw(() => emit({ type: "workflow", workflow: commit([
+        { op: "removeNodes", ids: ["b"] },
+        { op: "addNode", node: { id: "b", kind: "call", title: "Theirs", x: 600, y: 100 } },
+      ]).workflow }));
+      await tick();
+      expect(under).toHaveBeenCalled();
+      expect(workflow().edges).toEqual([]);
+      expect(toastText()).toMatch(/"b" is no longer the step this change was made to/);
+
+      // Drawn again, to the step that is there now, it connects.
+      draw();
+      await tick();
+      expect(workflow().edges).toEqual([expect.objectContaining({ from: "a", to: "b" })]);
+    } finally {
+      Reflect.deleteProperty(document, "elementFromPoint");
+    }
   });
 
   // The other editor's change may land before this page hears of it: the server refuses the

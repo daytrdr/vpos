@@ -4,7 +4,7 @@
 // lib/geometry.ts.
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
-import type { WorkflowEdge, WorkflowNode } from "./protocol.ts";
+import type { GraphOp, WorkflowEdge, WorkflowNode } from "./protocol.ts";
 import { type App, describeStep, shownGraph, summarize, viewedRun } from "./app.ts";
 import { isTrigger, kindSpec } from "./graph.ts";
 import {
@@ -76,7 +76,9 @@ interface EdgeView {
 type Gesture =
   | { type: "pan"; start: Point; origin: Point; moved: boolean }
   | { type: "drag"; id: string; start: Point; origin: Point; moved: boolean }
-  | { type: "connect"; from: string; port: string; start: Point; moved: boolean; target: string | null }
+  // `only` checks that each end is still the step it was when the gesture picked it: `from` when
+  // it was pressed, `target` when the pointer came over it (see `App.only`).
+  | { type: "connect"; from: string; port: string; born: number | undefined; start: Point; moved: boolean; target: string | null; only: { from: GraphOp[]; target: GraphOp[] } }
   | { type: "pinch"; distance: number; middle: Point; view: App["state"]["view"] };
 
 const STATE_ICONS: Record<string, string> = {
@@ -347,7 +349,8 @@ export function createCanvas(app: App): Canvas {
       const node = nodeById(id);
       if (!node) return;
       if (port && !viewing()) {
-        gesture = { type: "connect", from: id, port: port.getAttribute("data-port")!, start: at, moved: false, target: null };
+        const { born } = app.state.workflow;
+        gesture = { type: "connect", from: id, port: port.getAttribute("data-port")!, born: Object.hasOwn(born, id) ? born[id] : undefined, start: at, moved: false, target: null, only: { from: app.only(id), target: [] } };
         // The press must not move focus into the port, which is not a tab stop.
         event.preventDefault();
         return;
@@ -391,7 +394,10 @@ export function createCanvas(app: App): Canvas {
       const source = nodeById(gesture.from);
       if (!source) return;
       stage.classList.add("connecting");
-      gesture.target = connectTarget(event, gesture.from);
+      const aimed = connectTarget(event, gesture.from);
+      // The step the pointer came over is the one meant, however long it is held there.
+      if (aimed !== gesture.target) gesture.only.target = aimed ? app.only(aimed) : [];
+      gesture.target = aimed;
       markTarget(gesture.target);
       const target = gesture.target ? nodeById(gesture.target) : undefined;
       const end = target ? inputAnchor(target) : toCanvas(app.state.view, at);
@@ -427,8 +433,8 @@ export function createCanvas(app: App): Canvas {
         render();
       });
     } else if (!cancelled) {
-      if (!done.moved) onClick = () => app.offerSteps({ x: event.clientX, y: event.clientY }, { from: done.from, port: done.port });
-      else if (done.target) void app.edit([...app.only(done.from, done.target), { op: "addEdge", from: done.from, port: done.port, to: done.target }]);
+      if (!done.moved) onClick = () => app.offerSteps({ x: event.clientX, y: event.clientY }, { from: done.from, port: done.port, born: done.born });
+      else if (done.target) void app.edit([...done.only.from, ...done.only.target, { op: "addEdge", from: done.from, port: done.port, to: done.target }]);
     }
   }
   stage.addEventListener("pointerup", (event) => release(event, false));
