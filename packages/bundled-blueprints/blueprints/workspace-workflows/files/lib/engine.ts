@@ -14,7 +14,11 @@ import type { Scope } from "./expr.ts";
 
 /** The longest output a step may hand on, as JSON text. */
 export const MAX_OUTPUT_CHARS = 256_000;
-/** How much output all of a run's steps may keep between them, as JSON text: `getRun` answers with it in one reply. */
+/**
+ * How much output all of a run's steps may keep between them, as JSON text: `getRun` answers with
+ * it in one reply. A step starts only while there is room left for the most it may hand on, so
+ * that no step does its work and then finds its output cannot be kept.
+ */
 export const MAX_RUN_OUTPUT_CHARS = 4_000_000;
 /** How much of a step's input and output a run's summary carries, at most. */
 export const PREVIEW_CHARS = 2_000;
@@ -224,15 +228,20 @@ function keep(state: RunState, node: WorkflowNode, output: JsonValue, size: numb
   step.size = size;
 }
 
+/**
+ * Whether the run has room for one more step's output, however large that turns out to be. Asked
+ * before a step starts: a step refused here did nothing, so a retry cannot do its work twice.
+ */
+function hasRoom(state: RunState): boolean {
+  const kept = Object.values(state.run.steps).reduce((sum, each) => sum + (each.size ?? 0), 0);
+  return kept + MAX_OUTPUT_CHARS <= MAX_RUN_OUTPUT_CHARS;
+}
+
 /** Records that `node`'s step finished with `value`. Throws when the output is too large to keep. */
 function succeed(state: RunState, host: EngineHost, node: WorkflowNode, value: unknown, port: string | undefined): void {
   const kept = handOn(value);
   if (!kept) {
     throw new Error(`Its output is too large to pass on: a step may hand on ${MAX_OUTPUT_CHARS / 1000} KB. Narrow it down in the step itself, or in a custom step.`);
-  }
-  const others = Object.entries(state.run.steps).reduce((sum, [id, each]) => sum + (id === node.id ? 0 : each.size ?? 0), 0);
-  if (others + kept.size > MAX_RUN_OUTPUT_CHARS) {
-    throw new Error(`The run's steps have handed on more than a run may keep: ${MAX_RUN_OUTPUT_CHARS / 1_000_000} MB between them. Have the earlier steps hand on less.`);
   }
   keep(state, node, kept.output, kept.size);
   const step = state.run.steps[node.id];
@@ -290,16 +299,21 @@ export async function advance(state: RunState, host: EngineHost): Promise<void> 
       continue;
     }
 
+    const room = hasRoom(state);
     const step: StepState = { status: "running", startedAt: host.now() };
     run.steps[nextId] = step;
-    await host.save(state);
 
     let outcome: StepOutcome | undefined;
     let failure: unknown;
-    try {
-      outcome = await host.execute(node, scopeFor(state), run);
-    } catch (error) {
-      failure = error ?? new Error("The step failed.");
+    if (room) {
+      await host.save(state);
+      try {
+        outcome = await host.execute(node, scopeFor(state), run);
+      } catch (error) {
+        failure = error ?? new Error("The step failed.");
+      }
+    } else {
+      failure = new Error(`The steps before this one have handed on nearly all a run may keep (${MAX_RUN_OUTPUT_CHARS / 1_000_000} MB between them), so it was not started. Have the earlier steps hand on less.`);
     }
     if (outcome?.input !== undefined) step.input = preview(toJson(outcome.input), previewChars(graph));
     if (outcome && "wait" in outcome) {

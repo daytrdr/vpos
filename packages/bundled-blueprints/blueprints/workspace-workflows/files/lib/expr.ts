@@ -891,23 +891,32 @@ function mapStrings(value: JsonValue, path: string, depth: number, render: (text
 }
 
 /**
- * Takes `value`'s length as JSON text (or a little under it) from `budget`, and throws once
- * nothing is left: before the rest of the value is even looked at, so a value far over the
- * budget costs no more to refuse than one just over it.
+ * Takes `value`'s length as JSON text from `budget`, and throws once nothing is left: before the
+ * rest of the value is even looked at, so a value far over the budget costs no more to refuse
+ * than one just over it.
  */
 function spend(value: JsonValue, budget: { left: number }): void {
-  if (typeof value === "string") budget.left -= value.length + 2;
-  else if (Array.isArray(value)) {
-    for (const item of value) {
-      budget.left -= 1;
-      spend(item, budget);
+  if (Array.isArray(value)) {
+    // The brackets, and a comma before every item but the first.
+    budget.left -= 2;
+    for (const [index, item] of value.entries()) {
+      if (index) budget.left -= 1;
+      spend(item ?? null, budget);
     }
   } else if (isObject(value)) {
+    let first = true;
+    budget.left -= 2;
     for (const key of Object.keys(value)) {
-      budget.left -= key.length + 3;
+      budget.left -= JSON.stringify(key).length + (first ? 1 : 2);
+      first = false;
       spend(value[key] ?? null, budget);
     }
-  } else budget.left -= 1;
+  } else if (typeof value !== "string" || value.length + 2 <= budget.left) {
+    // As JSON writes it: a number digit by digit, a string with its quotes and escapes.
+    budget.left -= JSON.stringify(value ?? null).length;
+  } else {
+    budget.left = -1;
+  }
   if (budget.left < 0) throw new ExprError("The value would be longer than 1,000,000 characters once its expressions are filled in");
 }
 

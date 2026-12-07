@@ -19,7 +19,8 @@ export interface StepPanel {
   /**
    * Sends every change not yet saved, and answers whether all of them are saved now. When one is
    * not, a toast has said why and the changes are kept, in the controls too: they are sent again
-   * with the next change, the next flush, or when the editor reconnects.
+   * with the next change, the next flush, or when the editor reconnects. A change made to a step
+   * since removed, or replaced by another of its name, is dropped: it is not that step's.
    */
   flush(): Promise<boolean>;
 }
@@ -36,16 +37,21 @@ interface Control {
   show(value: string | number | boolean): void;
 }
 
-/** A step's changes not yet saved: its title, and its settings by key. */
+/**
+ * A step's changes not yet saved: its title, and its settings by key. `born` says which step they
+ * were made to (see `Workflow.born`): another step that has since taken its name is not theirs.
+ */
 interface Draft {
+  born: number | undefined;
   title?: string;
   config: Record<string, string | number | boolean>;
 }
 
-/** `newer` laid over `older`, key by key. */
-function overlay(older: Draft | undefined, newer: Draft | undefined): Draft {
-  const title = newer?.title ?? older?.title;
-  return { ...(title !== undefined && { title }), config: { ...older?.config, ...newer?.config } };
+/** `newer` laid over `older`, key by key, when both were made to the same step; otherwise the newer of them. */
+function overlay(older: Draft | undefined, newer: Draft | undefined): Draft | undefined {
+  if (!older || !newer || older.born !== newer.born) return newer ?? older;
+  const title = newer.title ?? older.title;
+  return { born: newer.born, ...(title !== undefined && { title }), config: { ...older.config, ...newer.config } };
 }
 
 const isCode = (field: FieldSpec) => field.type === "template" || field.type === "json" || field.type === "data" || field.type === "expression";
@@ -88,22 +94,38 @@ export function createStepPanel(app: App): StepPanel {
   let failed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  const draftOf = (id: string): Draft | undefined =>
-    drafts.has(id) || sending.has(id) ? overlay(sending.get(id), drafts.get(id)) : undefined;
+  // Which step is named `id` now, if any (see `Workflow.born`).
+  const bornOf = (id: string): number | undefined => {
+    const { born } = app.state.workflow;
+    return Object.hasOwn(born, id) ? born[id] : undefined;
+  };
+  // Whether `draft` was made to the step now named `id`: not to one since removed, nor to one
+  // whose name another step has taken.
+  const meantFor = (id: string, draft: Draft): boolean => draft.born !== undefined && draft.born === bornOf(id);
+
+  const draftOf = (id: string): Draft | undefined => {
+    const draft = overlay(sending.get(id), drafts.get(id));
+    return draft && meantFor(id, draft) ? draft : undefined;
+  };
 
   async function send(): Promise<boolean> {
     sending = drafts;
     drafts = new Map();
     const ops: GraphOp[] = [];
     for (const [id, draft] of sending) {
-      // The step may have been removed meanwhile; then there is nothing to save.
-      if (!app.state.workflow.nodes.some((node) => node.id === id)) continue;
+      // The step may have been removed meanwhile, or replaced by another of its name; then there
+      // is nothing to save the change to. The server checks the same, for what this page has not
+      // heard of yet.
+      if (!meantFor(id, draft)) {
+        sending.delete(id);
+        continue;
+      }
       const patch = { ...(draft.title !== undefined && { title: draft.title }), ...(Object.keys(draft.config).length > 0 && { config: draft.config }) };
-      ops.push({ op: "updateNode", id, patch });
+      ops.push({ op: "updateNode", id, born: draft.born, patch });
     }
     // One batch: the server takes every step's changes or none of them.
     const saved = !ops.length || (await app.edit(ops)) !== null;
-    if (!saved) for (const [id, draft] of sending) drafts.set(id, overlay(draft, drafts.get(id)));
+    if (!saved) for (const [id, draft] of sending) drafts.set(id, overlay(draft, drafts.get(id))!);
     sending = new Map();
     failed = !saved;
     return saved;
@@ -130,7 +152,9 @@ export function createStepPanel(app: App): StepPanel {
   }
 
   function change(node: WorkflowNode, key: string | null, value: string | number | boolean, now = false): void {
-    const draft = drafts.get(node.id) ?? { config: {} };
+    const born = bornOf(node.id);
+    const earlier = drafts.get(node.id);
+    const draft: Draft = earlier && earlier.born === born ? earlier : { born, config: {} };
     if (key === null) draft.title = String(value);
     else draft.config[key] = value;
     drafts.set(node.id, draft);

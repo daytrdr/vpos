@@ -371,10 +371,12 @@ function renameInConfig(node: WorkflowNode, from: string, to: string): WorkflowN
  * added, and the ids they took from the nodes of `graph` that had them (by removing, renaming or
  * replacing those nodes): a node the result holds under such an id is another node. Nothing is
  * applied when any op is refused or the result breaks a rule (see `checkGraph`): the error says
- * which.
+ * which. `graph.born` (see `Workflow.born`) is what an `updateNode` meant for one node only is
+ * checked against.
  */
-export function applyOps(graph: Graph, ops: GraphOp[]): { graph: Graph; created: string[]; removed: string[] } {
+export function applyOps(graph: Graph & { born?: Record<string, number> }, ops: GraphOp[]): { graph: Graph; created: string[]; removed: string[] } {
   if (!Array.isArray(ops)) throw new Error("Pass a list of edits.");
+  const born = graph.born ?? {};
   let nodes = new Map(graph.nodes.map((node) => [node.id, node]));
   let edges = graph.edges.slice();
   const created: string[] = [];
@@ -390,6 +392,10 @@ export function applyOps(graph: Graph, ops: GraphOp[]): { graph: Graph; created:
       }
       case "updateNode": {
         const node = requireNode(nodes, op.id);
+        // A change made to one node is not applied to another that has since taken its name.
+        if (op.born !== undefined && (taken.has(node.id) || !Object.hasOwn(born, node.id) || born[node.id] !== op.born)) {
+          throw new Error(`"${node.id}" is no longer the step this change was made to: that one was removed, renamed or replaced. The change was not applied.`);
+        }
         const patch: NodePatch = op.patch ?? {};
         let next: WorkflowNode = {
           ...node,
@@ -471,6 +477,16 @@ export function applyOps(graph: Graph, ops: GraphOp[]): { graph: Graph; created:
   checkGraph(next);
   const before = new Set(graph.nodes.map((node) => node.id));
   return { graph: next, created: created.filter((id) => nodes.has(id)), removed: [...taken].filter((id) => before.has(id)) };
+}
+
+/**
+ * `Workflow.born` for `graph` as an edit left it at `revision`: what `born` said for a node that
+ * was there before and kept its id, and `revision` for one the edit added, renamed, or put in the
+ * place of one it took away (`removed`, as `applyOps` reports it).
+ */
+export function bornAfter(born: Record<string, number>, graph: Graph, removed: string[], revision: number): Record<string, number> {
+  const taken = new Set(removed);
+  return Object.fromEntries(graph.nodes.map((node) => [node.id, !taken.has(node.id) && Object.hasOwn(born, node.id) ? born[node.id] : revision]));
 }
 
 /** Throws when `graph` breaks a rule an edit must keep: its size, and that no path loops. */

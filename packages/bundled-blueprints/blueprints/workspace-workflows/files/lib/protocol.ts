@@ -64,6 +64,11 @@ export interface Graph {
 /** The stored workflow. `revision` counts accepted edits. */
 export interface Workflow extends Graph {
   revision: number;
+  /**
+   * The revision each node came to be at, by its id. It tells a node from another that later took
+   * its id: one removed and added again, renamed, or put there by a replacement of the workflow.
+   */
+  born: Record<string, number>;
   lastModified: number;
 }
 
@@ -94,7 +99,8 @@ export interface NodePatch {
 /** One change to the graph. A batch of them applies together or not at all. */
 export type GraphOp =
   | { op: "addNode"; node: NodeInput }
-  | { op: "updateNode"; id: string; patch: NodePatch }
+  /** With `born`, refused unless the node is still the one that came to be at that revision (see `Workflow.born`). */
+  | { op: "updateNode"; id: string; patch: NodePatch; born?: number }
   | { op: "moveNodes"; positions: Record<string, { x: number; y: number }> }
   | { op: "removeNodes"; ids: string[] }
   | { op: "addEdge"; from: string; to: string; port?: string }

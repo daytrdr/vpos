@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import client, { type Editor } from "../files/client.ts";
-import { applyOps, freshNodeId, starterGraph } from "../files/lib/graph.ts";
+import { applyOps, bornAfter, freshNodeId, starterGraph } from "../files/lib/graph.ts";
 import type { EditResult, GadgetStub, Graph, GraphOp, Pulse, Run, Snapshot, Subscriber, Workflow, WorkflowEvent } from "../files/lib/protocol.ts";
 
 /** An event as a test describes it; the fake gadget numbers it. */
@@ -13,7 +13,7 @@ const unused = async (): Promise<never> => { throw new Error("The test does not 
 // lays nothing out, so these pin the wiring -- what a gesture asks of the gadget, and what an
 // answer or an event puts on screen -- and leave geometry to geometry.test.ts.
 function fakeGadget(initial: Graph = starterGraph()) {
-  let workflow: Workflow = { ...initial, revision: 1, lastModified: 0 };
+  let workflow: Workflow = { ...initial, revision: 1, born: bornAfter({}, initial, [], 1), lastModified: 0 };
   const runs: Run[] = [];
   // The graph each run executes, as the server keeps it beside the run.
   const runGraphs = new Map<string, Graph>();
@@ -32,7 +32,8 @@ function fakeGadget(initial: Graph = starterGraph()) {
   };
   const commit = (ops: GraphOp[]): EditResult => {
     const applied = applyOps(workflow, ops);
-    workflow = { ...applied.graph, revision: workflow.revision + 1, lastModified: 0 };
+    const revision = workflow.revision + 1;
+    workflow = { ...applied.graph, revision, born: bornAfter(workflow.born, applied.graph, applied.removed, revision), lastModified: 0 };
     return { workflow, created: applied.created };
   };
   const gadget: GadgetStub = {
@@ -183,7 +184,7 @@ describe("editing", () => {
     expect(applied).not.toHaveBeenCalled();
     await tick(1_000);
     expect(applied).toHaveBeenCalledTimes(1);
-    expect(applied.mock.calls[0][0]).toEqual([{ op: "updateNode", id: "start", patch: { title: "Kick off" } }]);
+    expect(applied.mock.calls[0][0]).toEqual([{ op: "updateNode", id: "start", born: 1, patch: { title: "Kick off" } }]);
     expect(applied.mock.calls[0][1]).toEqual(expect.any(String));
     expect($('.node[data-id="start"] .node-title')!.textContent).toBe("Kick off");
   });
@@ -409,7 +410,7 @@ describe("saving settings", () => {
 
     $('button[title="Tidy the layout"]')!.click();
     await tick();
-    expect(applied.mock.calls[1][0]).toEqual([{ op: "updateNode", id: "start", patch: { title: "Two", config: { input: '{"a": 1}' } } }]);
+    expect(applied.mock.calls[1][0]).toEqual([{ op: "updateNode", id: "start", born: 1, patch: { title: "Two", config: { input: '{"a": 1}' } } }]);
     expect(workflow().nodes[0].title).toBe("Two");
   });
 
@@ -423,6 +424,60 @@ describe("saving settings", () => {
     state.pulse = { subscribed: false };
     await tick(20_000);
     expect(workflow().nodes[0].title).toBe("Kick off");
+  });
+
+  // A change that could not be saved waits for the step it was made to. A step another editor
+  // put in that one's place, under its name, is not it: the change is dropped, not saved to it.
+  it("does not save a change left unsaved to another step that has taken the step's name", async () => {
+    const { gadget, commit, emit, workflow } = await open();
+    const applied = vi.spyOn(gadget, "applyOps").mockRejectedValueOnce(new Error("offline"));
+    const ran = vi.spyOn(gadget, "run");
+    tap("start");
+    typeInto("#f-input", '{"mine": true}');
+    await tick(1_000);
+    expect(applied).toHaveBeenCalledTimes(1);
+    expect($<HTMLTextAreaElement>("#f-input")!.value).toBe('{"mine": true}');
+
+    // Elsewhere: the trigger is deleted, and another made under its name.
+    emit({ type: "workflow", workflow: commit([{ op: "removeNodes", ids: ["start"] }]).workflow });
+    emit({ type: "workflow", workflow: commit([{ op: "addNode", node: { id: "start", kind: "manual", title: "Theirs", config: { input: '{"theirs": 1}' } } }]).workflow });
+    await tick();
+    tap("start");
+    expect($<HTMLTextAreaElement>("#f-input")!.value).toBe('{"theirs": 1}');
+
+    $('button[title="Run the workflow"]')!.click();
+    await tick(1_000);
+    expect(ran).toHaveBeenCalledTimes(1);
+    expect(applied).toHaveBeenCalledTimes(1);
+    expect(workflow().nodes[0]).toMatchObject({ id: "start", title: "Theirs", config: { input: '{"theirs": 1}' } });
+    $('button[title="Back to editing"]')!.click();
+    tap("start");
+
+    // A change typed into the new step is that step's, and is saved to it.
+    typeInto("#f-title", "Ours now");
+    await tick(1_000);
+    expect(applied.mock.calls[1][0]).toEqual([{ op: "updateNode", id: "start", born: 3, patch: { title: "Ours now" } }]);
+    expect(workflow().nodes[0]).toMatchObject({ title: "Ours now", config: { input: '{"theirs": 1}' } });
+  });
+
+  // The other editor's change may land before this page hears of it: the server refuses the
+  // change, and once the page has heard, it lets the change go.
+  it("has the server refuse a change to a step replaced before this page heard of it", async () => {
+    const { gadget, commit, emit, workflow } = await open();
+    const applied = vi.spyOn(gadget, "applyOps");
+    tap("start");
+    typeInto("#f-title", "Mine");
+    const replaced = commit([{ op: "removeNodes", ids: ["start"] }, { op: "addNode", node: { id: "start", kind: "manual", title: "Theirs" } }]).workflow;
+    await tick(1_000);
+    expect(applied).toHaveBeenCalledTimes(1);
+    expect(toastText()).toMatch(/no longer the step this change was made to/);
+    expect(workflow().nodes[0].title).toBe("Theirs");
+
+    emit({ type: "workflow", workflow: replaced });
+    $('button[title="Tidy the layout"]')!.click();
+    await tick(1_000);
+    expect(workflow().nodes[0].title).toBe("Theirs");
+    expect(applied.mock.calls.flatMap(([ops]) => ops).filter((op) => op.op === "updateNode")).toHaveLength(1);
   });
 });
 
@@ -446,6 +501,33 @@ describe("events and snapshots", () => {
     expect($('button[title="Runs"] .count')!.textContent).toBe("1");
     state.subscriber!({ type: "run", run: waitingRun("next"), seq: 7 });
     expect($('button[title="Runs"] .count')!.textContent).toBe("2");
+  });
+
+  // The events that follow a snapshot must follow it one by one. With one of them lost and the
+  // next taken, the page would count as far as the server and never ask again, while showing the
+  // run as the lost event found it: here, without the approval it waits for.
+  it("subscribes again when an event went missing between a snapshot and the events after it", async () => {
+    const fake = fakeGadget();
+    const running: Run = { id: "r1", trigger: "start", status: "running", startedAt: 1, revision: 1, steps: {} };
+    const waiting: Run = { ...running, status: "waiting" };
+    const subscribed = vi.spyOn(fake.gadget, "subscribe").mockImplementationOnce(async (callback): Promise<Snapshot> => {
+      fake.state.subscriber = callback;
+      fake.state.seq = 3;
+      // The run began to wait (2), which never arrived; then something else happened (3).
+      callback({ type: "surroundings", surroundings: { bindings: [], customSteps: [], schedules: {} }, seq: 3 });
+      return { workflow: fake.workflow(), runs: [running], bindings: [], customSteps: [], schedules: {}, seq: 1 };
+    }).mockImplementationOnce(async (callback): Promise<Snapshot> => {
+      fake.state.subscriber = callback;
+      return { workflow: fake.workflow(), runs: [waiting], bindings: [], customSteps: [], schedules: {}, seq: 3 };
+    });
+    await open(fake);
+    await tick(1_000);
+    expect(subscribed).toHaveBeenCalledTimes(2);
+    $('button[title="Runs"]')!.click();
+    expect($(".run-item")!.textContent).toMatch(/waiting/i);
+    // Level with the server now: the heartbeat finds nothing to ask for.
+    await tick(20_000);
+    expect(subscribed).toHaveBeenCalledTimes(2);
   });
 
   // An event that arrives numbered past the next one expected says another went missing: the

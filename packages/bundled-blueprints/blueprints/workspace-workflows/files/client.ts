@@ -40,7 +40,7 @@ export interface Editor {
 function start(gadget: GadgetStub, host: GadgetHost): Editor {
   const clientId = "c" + Math.random().toString(36).slice(2, 12);
   const state: AppState = {
-    workflow: { nodes: [], edges: [], revision: 0, lastModified: 0 },
+    workflow: { nodes: [], edges: [], revision: 0, born: {}, lastModified: 0 },
     runs: [],
     surroundings: { bindings: [], customSteps: [], schedules: {} },
     selection: null,
@@ -433,7 +433,12 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
 
   let shownOnce = false;
   // Takes a snapshot, then the events that arrived while it was on its way and happened after it.
-  function takeSnapshot(snapshot: Snapshot, later: WorkflowEvent[]): void {
+  // Takes nothing, and answers false, when one of those is missing: the events past the gap would
+  // leave this page counting as far as the server does, while showing what the lost one changed
+  // as it was before.
+  function takeSnapshot(snapshot: Snapshot, arrived: WorkflowEvent[]): boolean {
+    const later = arrived.filter((event) => event.seq > snapshot.seq).sort((a, b) => a.seq - b.seq);
+    if (later.some((event, index) => event.seq !== snapshot.seq + 1 + index)) return false;
     takeWorkflow(snapshot.workflow, true);
     state.runs = snapshot.runs;
     state.surroundings = { bindings: snapshot.bindings, customSteps: snapshot.customSteps, schedules: snapshot.schedules };
@@ -443,13 +448,14 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     }
     // A new snapshot may come from a restarted object, whose count starts again.
     seq = snapshot.seq;
-    for (const event of later.toSorted((a, b) => a.seq - b.seq)) takeEvent(event);
+    for (const event of later) takeEvent(event);
     sync.hidden = true;
     refresh();
     if (!shownOnce) {
       shownOnce = true;
       canvas.fit(true);
     }
+    return true;
   }
 
   let connecting: Promise<void> | null = null;
@@ -459,18 +465,19 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
         early = [];
         try {
           const snapshot = await gadget.subscribe(onEvent, { clientId });
-          const later = early;
-          early = null;
           if (stopped) return;
-          takeSnapshot(snapshot, later);
-          // Changes a failed save left unsaved go now that the gadget answers again.
-          void stepPanel.flush();
-          return;
+          if (takeSnapshot(snapshot, early)) {
+            early = null;
+            // Changes a failed save left unsaved go now that the gadget answers again.
+            void stepPanel.flush();
+            return;
+          }
+          // An event after the snapshot went missing: only another snapshot holds what it said.
         } catch (error) {
           console.error("Workflow: could not reach the gadget", error);
           sync.hidden = false;
-          await sleep(Math.min(10_000, 500 * 2 ** tries));
         }
+        await sleep(Math.min(10_000, 500 * 2 ** tries));
       }
     })().finally(() => {
       connecting = null;

@@ -28,7 +28,7 @@ import type {
   WorkflowEvent,
   WorkflowNode,
 } from "./lib/protocol.ts";
-import { KINDS, applyOps, fieldApplies, freshNodeId, isTrigger, kindSpec, starterGraph } from "./lib/graph.ts";
+import { KINDS, applyOps, bornAfter, fieldApplies, freshNodeId, isTrigger, kindSpec, starterGraph } from "./lib/graph.ts";
 import { FUNCTIONS, evaluate, renderJson, renderTemplate, type Scope } from "./lib/expr.ts";
 import {
   MAX_OUTPUT_CHARS,
@@ -255,28 +255,28 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     ctx.blockConcurrencyWhile(() => this.#recover());
   }
 
-  // Loads the kept runs. A run still marked running has lost the call that was driving it (the
-  // object restarted), so it is failed where it stood, for a retry to carry on from.
+  // Loads the kept runs and the firings that started them. A run still marked running has lost
+  // the call that was driving it (the object restarted), so it is failed where it stood, for a
+  // retry to carry on from. A start that cannot read them fails, and the next call starts the
+  // object again: serving without them, the next run would write a history of one over the kept
+  // one, and a firing already answered would start a second run.
   async #recover(): Promise<void> {
-    try {
-      const dropped = (await this.ctx.storage.get<string[]>(PURGE_KEY)) ?? [];
-      for (const id of dropped) this.#purging.add(id);
-      await this.#purge(dropped);
-      this.#firings = (await this.ctx.storage.get<string[]>(FIRINGS_KEY)) ?? [];
-      const ids = (await this.ctx.storage.get<string[]>(RUN_IDS_KEY)) ?? [];
-      const stored = await this.#getMany<Run>(ids.map(runKey));
-      for (const id of ids) {
-        const run = stored.get(runKey(id));
-        if (!run) continue;
-        this.#runIds.push(id);
-        this.#runs.set(id, run);
-        if (run.status !== "running") continue;
-        halt({ run, graph: { nodes: [], edges: [] }, outputs: {}, unsaved: new Set() }, "failed", Date.now(), INTERRUPTED);
-        await this.ctx.storage.put(runKey(id), run);
-      }
-    } catch (error) {
-      console.error("Workflow: could not load the run history", error);
+    const firings = (await this.ctx.storage.get<string[]>(FIRINGS_KEY)) ?? [];
+    const ids = (await this.ctx.storage.get<string[]>(RUN_IDS_KEY)) ?? [];
+    const dropped = (await this.ctx.storage.get<string[]>(PURGE_KEY)) ?? [];
+    const stored = await this.#getMany<Run>(ids.map(runKey));
+    const runs = ids.flatMap((id) => stored.get(runKey(id)) ?? []);
+    for (const run of runs) {
+      if (run.status !== "running") continue;
+      halt({ run, graph: { nodes: [], edges: [] }, outputs: {}, unsaved: new Set() }, "failed", Date.now(), INTERRUPTED);
+      await this.ctx.storage.put(runKey(run.id), run);
     }
+    this.#firings = firings;
+    this.#runIds = runs.map((run) => run.id);
+    this.#runs = new Map(runs.map((run) => [run.id, run]));
+    // What an earlier purge left to delete can wait: it stays noted, and the next purge takes it up.
+    for (const id of dropped) this.#purging.add(id);
+    await this.#purge().catch((error) => console.error("Workflow: could not finish deleting cleared runs", error));
   }
 
   async #getMany<T>(keys: string[]): Promise<Map<string, T>> {
@@ -303,7 +303,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   async #loadWorkflow(): Promise<Workflow> {
     const stored = await this.ctx.storage.get<Workflow>(WORKFLOW_KEY);
     if (stored) return stored;
-    const workflow: Workflow = { ...starterGraph(), revision: 1, lastModified: Date.now() };
+    const graph = starterGraph();
+    const workflow: Workflow = { ...graph, revision: 1, born: bornAfter({}, graph, [], 1), lastModified: Date.now() };
     await this.ctx.storage.put(WORKFLOW_KEY, workflow);
     return workflow;
   }
@@ -319,11 +320,14 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       const current = await this.#loadWorkflow();
       const applied = applyOps(current, plan(current));
       const graph = tidy ? tidy(applied.graph) : applied.graph;
-      if (JSON.stringify(graph) === JSON.stringify({ nodes: current.nodes, edges: current.edges })) {
+      // An edit that took a step away and put its like back left the same graph, and yet another
+      // step: one the hooks and the unsaved changes made for the first are not meant for.
+      if (!applied.removed.length && JSON.stringify(graph) === JSON.stringify({ nodes: current.nodes, edges: current.edges })) {
         return { workflow: current, created: applied.created };
       }
       if (JSON.stringify(graph).length > MAX_WORKFLOW_CHARS) throw new Error("The workflow is too large to save. Shorten its steps' settings.");
-      const workflow: Workflow = { ...graph, revision: current.revision + 1, lastModified: Date.now() };
+      const revision = current.revision + 1;
+      const workflow: Workflow = { ...graph, revision, born: bornAfter(current.born, graph, applied.removed, revision), lastModified: Date.now() };
       await this.ctx.storage.put({ [WORKFLOW_KEY]: workflow, ...(await this.#withoutHooks(applied.removed)) });
       this.#broadcast({ type: "workflow", workflow, senderId: typeof senderId === "string" ? senderId : undefined });
       await this.#announceSurroundings(workflow);
@@ -595,16 +599,20 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       state ??= await this.#loadState(run);
       await work(state);
     } catch (error) {
-      // Not a step's failure (the engine records those): the run itself could not be kept.
+      // Not a step's failure (the engine records those): the run itself could not be kept. A run
+      // storage never took at all is not kept as a failure either: #launch takes it back, having
+      // run none of its steps, so that whoever started it hears and can start it again.
       console.error("Workflow: a run stopped unexpectedly", error);
-      state ??= { run, graph: { nodes: [], edges: [] }, outputs: {}, unsaved: new Set() };
-      halt(state, "failed", Date.now(), errorMessage(error));
-      await this.#saveRun(state).catch(() => {});
+      if (!this.#unkept.has(id)) {
+        state ??= { run, graph: { nodes: [], edges: [] }, outputs: {}, unsaved: new Set() };
+        halt(state, "failed", Date.now(), errorMessage(error));
+        await this.#saveRun(state).catch(() => {});
+      }
     } finally {
       this.#driving.delete(id);
       this.#cancelling.delete(id);
     }
-    await this.#prune();
+    if (!this.#unkept.has(id)) await this.#prune();
     return run;
   }
 
@@ -739,15 +747,15 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     // The history without them and the note of what is left to delete go in one write.
     await this.ctx.storage.put({ [RUN_IDS_KEY]: this.#runIds, [PURGE_KEY]: [...this.#purging] });
     this.#broadcast({ type: "runsRemoved", ids: gone });
-    await this.#purge(gone);
+    await this.#purge();
   }
 
   // Deletes what is kept of runs the history no longer lists. Their ids stay noted in storage
   // until it is done, and a run's record, which names the steps whose outputs are kept, is the
   // last of its keys to go: a restart part-way through finds what is left and finishes.
-  async #purge(ids: string[]): Promise<void> {
-    if (!ids.length) return;
-    for (const id of ids) {
+  async #purge(): Promise<void> {
+    if (!this.#purging.size) return;
+    for (const id of [...this.#purging]) {
       const run = await this.ctx.storage.get<Run>(runKey(id));
       if (run) await this.#deleteMany([...Object.keys(run.steps).map((nodeId) => outputKey(id, nodeId)), graphKey(id), runKey(id)]);
       this.#purging.delete(id);

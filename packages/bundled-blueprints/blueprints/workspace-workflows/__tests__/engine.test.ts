@@ -432,15 +432,34 @@ describe("advance", () => {
       expect(state.outputs).not.toHaveProperty("b");
     });
 
-    it("fails a step that would take the run past what all its steps may keep", async () => {
+    // The room is asked about before a step starts, never after: a step that did its work (sent
+    // the message, made the record) and then failed for want of room would do it again on a retry.
+    it("does not start a step once the run has no room for the most a step may hand on", async () => {
       const state = begin(linear());
-      // As if the steps before had handed on all but 100 characters of it.
-      state.run.steps.start.size = MAX_RUN_OUTPUT_CHARS - 100;
-      const host = new FakeHost({ a: () => ({ output: "x".repeat(98) }), b: () => ({ output: "y" }) });
+      // As if the trigger had handed on all but a step's allowance and 100 characters more.
+      state.run.steps.start.size = MAX_RUN_OUTPUT_CHARS - MAX_OUTPUT_CHARS - 100;
+      const host = new FakeHost({ a: () => ({ output: "x".repeat(99) }), b: () => ({ output: "y" }) });
       await advance(state, host);
-      expect(state.run.steps.a).toMatchObject({ status: "succeeded", size: 100 });
-      expect(state.run.steps.b).toMatchObject({ status: "failed", error: expect.stringMatching(/more than a run may keep/) });
+      expect(state.run.steps.a).toMatchObject({ status: "succeeded", size: 101 });
+      expect(state.run.steps.b).toMatchObject({ status: "failed", error: expect.stringMatching(/nearly all a run may keep.*was not started/) });
       expect(state.run.status).toBe("failed");
+      expect(host.executed).toEqual(["a"]);
+
+      // A retry asks again and, with no more room than before, starts nothing either.
+      prepareRetry(state);
+      await advance(state, host);
+      expect(state.run.steps.b.status).toBe("failed");
+      expect(host.executed).toEqual(["a"]);
+    });
+
+    it("keeps the output of a step that started with room, however much it hands on", async () => {
+      const state = begin(linear());
+      state.run.steps.start.size = MAX_RUN_OUTPUT_CHARS - MAX_OUTPUT_CHARS;
+      const host = new FakeHost({ a: () => ({ output: "x".repeat(MAX_OUTPUT_CHARS - 2) }) });
+      await advance(state, host);
+      expect(state.run.steps.a).toMatchObject({ status: "succeeded", size: MAX_OUTPUT_CHARS });
+      expect(host.outputs.a).toHaveLength(MAX_OUTPUT_CHARS - 2);
+      expect(host.executed).toEqual(["a"]);
     });
 
     // "constructor" is what every object inherits: read without care, the run would take the

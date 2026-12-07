@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
+  bornAfter,
   applyOps,
   checkGraph,
   checkNodeId,
@@ -447,6 +448,49 @@ describe("applyOps: the ids an edit took", () => {
   it("reports every node of a replaced graph, and none the batch itself added", () => {
     expect(takenBy({ op: "replace", nodes: [{ kind: "manual" }, { kind: "set", id: "a" }], edges: [] })).toEqual(["a", "b", "start"]);
     expect(takenBy({ op: "addNode", node: { kind: "set", id: "c" } }, { op: "removeNodes", ids: ["c"] })).toEqual([]);
+  });
+});
+
+// `born` is what tells a node from a later one of the same id (see Workflow.born).
+/** start → a, b, each come to be at a revision of its own. */
+const dated = () => ({
+  ...graphOf([{ kind: "manual" }, { kind: "set", id: "a" }, { kind: "set", id: "b" }], [["start", "a"]]),
+  born: { start: 1, a: 2, b: 3 },
+});
+
+/** What `born` says once `ops` have made revision `revision` of that graph. */
+function bornAt(revision: number, ...ops: GraphOp[]): Record<string, number> {
+  const before = dated();
+  const applied = applyOps(before, ops);
+  return bornAfter(before.born, applied.graph, applied.removed, revision);
+}
+
+/** A change to `a`, meant for the node that came to be at `born`. */
+const retitle = (born: number): GraphOp => ({ op: "updateNode", id: "a", born, patch: { title: "Mine" } });
+
+describe("applyOps and bornAfter: which node an id names", () => {
+
+  it("keeps a node's revision through edits that leave it the same node", () => {
+    expect(bornAt(9, { op: "updateNode", id: "a", patch: { title: "A", x: 5 } }, { op: "moveNodes", positions: { b: { x: 1, y: 1 } } }, { op: "addEdge", from: "a", to: "b" }))
+      .toEqual({ start: 1, a: 2, b: 3 });
+  });
+
+  it("gives the edit's revision to a node added, renamed, re-added or put there by a replacement", () => {
+    expect(bornAt(9, { op: "addNode", node: { kind: "set", id: "c" } })).toEqual({ start: 1, a: 2, b: 3, c: 9 });
+    expect(bornAt(9, { op: "updateNode", id: "a", patch: { id: "c" } })).toEqual({ start: 1, c: 9, b: 3 });
+    expect(bornAt(9, { op: "removeNodes", ids: ["a"] }, { op: "addNode", node: { kind: "set", id: "a" } })).toEqual({ start: 1, b: 3, a: 9 });
+    expect(bornAt(9, { op: "replace", nodes: [{ kind: "manual" }, { kind: "set", id: "a" }], edges: [] })).toEqual({ start: 9, a: 9 });
+  });
+
+  it("applies an update meant for one node only while the id still names that node", () => {
+    expect(applyOps(dated(), [retitle(2)]).graph.nodes[1].title).toBe("Mine");
+    expect(() => applyOps(dated(), [retitle(1)])).toThrow(/"a" is no longer the step this change was made to/);
+    // Taken away earlier in the same batch, and another put in its place.
+    expect(() => applyOps(dated(), [{ op: "removeNodes", ids: ["a"] }, { op: "addNode", node: { kind: "set", id: "a" } }, retitle(2)])).toThrow(/no longer the step/);
+    expect(() => applyOps(dated(), [{ op: "updateNode", id: "b", patch: { id: "c" } }, { op: "updateNode", id: "c", born: 3, patch: { title: "Mine" } }])).toThrow(/no longer the step/);
+    // A graph that does not say when its nodes came to be vouches for none of them.
+    expect(() => applyOps(graphOf([{ kind: "manual" }]), [{ op: "updateNode", id: "start", born: 1, patch: { title: "Mine" } }])).toThrow(/no longer the step/);
+    expect(() => applyOps(dated(), [{ op: "updateNode", id: "nope", born: 1, patch: {} }])).toThrow(/no step named/i);
   });
 });
 

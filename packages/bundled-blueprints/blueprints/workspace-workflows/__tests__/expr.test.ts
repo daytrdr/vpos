@@ -691,6 +691,23 @@ describe("limits", () => {
     expect(() => renderJson("{{ split(text, '') }}", { text: "x".repeat(400_000) })).toThrow(/longer than 1,000,000/);
   });
 
+  // Counted as JSON writes it: a number takes its digits, a text its escapes, a key its quotes.
+  it("counts what is filled in at its length as JSON text, whatever it is made of", () => {
+    const numbers = { list: Array.from({ length: 19_999 }, () => 123_456_789) };
+    const once = JSON.stringify(numbers.list).length;
+    expect(JSON.stringify(renderJson(reading("list", 5), numbers)).length).toBe(5 * once + 6);
+    expect(() => renderJson(reading("list", 6), numbers)).toThrow(/In \[5\]: The value would be longer than 1,000,000 characters/);
+    const quotes = { text: '"'.repeat(300_000) };
+    expect(renderJson(reading("text", 1), quotes)).toHaveLength(1);
+    expect(() => renderJson(reading("text", 2), quotes)).toThrow(/longer than 1,000,000/);
+    const keyed = { rows: Array.from({ length: 30_000 }, () => ({ a_long_key_name: true })) };
+    expect(renderJson("{{ rows }}", keyed)).toHaveLength(30_000);
+    expect(() => renderJson(reading("rows", 2), keyed)).toThrow(/longer than 1,000,000/);
+    // Exactly at the limit is within it.
+    expect(renderJson("{{ text }}", { text: "x".repeat(999_998) })).toHaveLength(999_998);
+    expect(() => renderJson("{{ text }}", { text: "x".repeat(999_999) })).toThrow(/longer than 1,000,000/);
+  });
+
   it("refuses an expression over 2,000 characters", () => {
     const long = `"${"x".repeat(2_000)}"`;
     expect(checkExpression(long)).toBe("The expression is 2002 characters long; the limit is 2,000");

@@ -64,7 +64,9 @@ const detail = await flow.getRun(run.id); // detail.steps.post.status, detail.ou
 
 ## The graph
 
-`{ nodes, edges, revision, lastModified }`.
+`{ nodes, edges, revision, born, lastModified }`. `revision` counts the edits;
+`born` gives, by step `id`, the revision that step came to be at, which tells
+a step from another that later took its name.
 
 A node: `{ id, kind, title, x, y, config, continueOnError? }`. `id` is the
 name expressions read the step's output by: lowercase letters, digits and
@@ -141,8 +143,10 @@ changes a run in progress, and `getRun(id).graph` is that graph: a waiting
 step is answered by the name it has there. The last 50 finished runs are
 kept, and at most 20 may be open (in progress or waiting) at once: starting
 or retrying one more is refused until one finishes or is cancelled. A step's
-output may be at most 256 KB, all of a run's outputs 4 MB between them, what
-a setting's expressions fill in 1 MB, and one call may take 10 minutes.
+output may be at most 256 KB, and all of a run's outputs 4 MB between them: a
+step is not started once less than 256 KB of that is left, so no step does
+its work and then fails for want of room. What a setting's expressions fill
+in may be 1 MB as JSON, and one call may take 10 minutes.
 
 ## API
 
@@ -158,8 +162,11 @@ nodes it added):
 - `removeNode(id)`, `connectSteps(from, to, port?)`, `disconnectSteps(from, to, port?)`
 - `applyOps(ops)` — several edits together, all or none. Ops: `addNode`,
   `updateNode`, `moveNodes`, `removeNodes`, `addEdge`, `removeEdges`, `replace`.
-- `setWorkflow({ nodes, edges })` — replace everything. An edge is
-  `{ from, to, port? }`.
+  An `updateNode` op given `born` (the step's entry in the workflow's `born`)
+  is refused when the step was since removed, renamed or replaced, even by
+  one of the same name; the editor saves what was typed this way.
+- `setWorkflow({ nodes, edges })` — replace everything, even with a copy of
+  itself: every step is then a new step. An edge is `{ from, to, port? }`.
 
 Reading: `getWorkflow()`, `describe()`, `listRuns()`, `getRun(id)`.
 
@@ -237,6 +244,13 @@ output. What it returns is the step's output, and must be plain JSON data.
   storage in one `put` (`#saveRun`). Keep it one: a restart between two
   writes must never find a step's output without the state that says the
   step finished, or the other way round.
+- A run's first write is what starts it. A run that write did not keep is
+  taken back whole (`#launch`), never kept as a failure by a later write: a
+  schedule's firing is marked as answered in that same write, and one marked
+  without its steps having run would never run.
+- The run history and the firings are read when the object starts, before
+  anything else and with no fallback (`#recover`): an object serving without
+  them would write a new history over the kept one.
 - Storage: `workflow`, `runs` (ids, newest first), `run:<id>`,
   `rungraph:<id>`, `out:<runId>:<nodeId>`, `hooks` (by trigger id: the key
   its stubs carry, and a schedule's registration), `firings`, `purge` (runs
