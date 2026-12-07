@@ -161,6 +161,8 @@ export interface Run {
   revision: number;
   /** Who asked for it, when the caller said (see `RunOptions.sender`). */
   sender?: string;
+  /** How many times it has been retried; absent for none. `retryRun` takes it back, to retry the run as it stopped this time. */
+  retries?: number;
   /** Why the run failed. */
   error?: string;
   /** By node id. A node the run cannot reach has no entry. */
@@ -280,7 +282,7 @@ export interface GadgetStub {
   listRuns(): Promise<Run[]>;
   getRun(id: string): Promise<RunDetail>;
   cancelRun(id: string): Promise<Run>;
-  retryRun(id: string): Promise<Run>;
+  retryRun(id: string, retries: number): Promise<Run>;
   decide(runId: string, nodeId: string, decision: ApprovalDecision): Promise<Run>;
   clearRuns(): Promise<void>;
   registerSchedule(nodeId: string, born?: number): Promise<ScheduleState>;

@@ -90,7 +90,10 @@ export const CUSTOM_STEPS: Record<string, CustomStep> = {
 const WORKFLOW_KEY = "workflow";
 const RUN_IDS_KEY = "runs";
 const HOOKS_KEY = "hooks";
-const FIRINGS_KEY = "firings";
+/** Before a scope (see `Firing`): the key its deliveries already run are kept under. */
+const FIRINGS_PREFIX = "firings:";
+/** The kinds of hook a delivery comes by. */
+const FIRING_KINDS = ["schedule", "message", "event", "fire"] as const;
 const PURGE_KEY = "purge";
 const runKey = (id: string) => `run:${id}`;
 const graphKey = (id: string) => `rungraph:${id}`;
@@ -100,8 +103,14 @@ const outputKey = (id: string, nodeId: string) => `out:${id}:${nodeId}`;
 const MAX_RUNS = 50;
 /** How many runs may be in progress or waiting at once. */
 const MAX_OPEN_RUNS = 20;
-/** How many schedule firings are remembered, to run each once. */
-const MAX_FIRINGS = 200;
+/**
+ * How many named deliveries of one kind are remembered for one trigger, to run each once, and how
+ * much text their names may take between them. A trigger's deliveries push out only its own.
+ */
+const MAX_FIRINGS = 1_000;
+const MAX_FIRINGS_CHARS = 64_000;
+/** The longest name a delivery is known again by: one with a longer name runs each time it is delivered. */
+const MAX_FIRING_ID_CHARS = 256;
 /** How long one call to a connection, a model or a custom step may take. */
 const STEP_TIMEOUT_MS = 10 * 60_000;
 /** The largest workflow kept, as JSON text. */
@@ -227,12 +236,10 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   #driving = new Set<string>();
   #cancelling = new Set<string>();
   // The runs started but not yet kept, with what the write that first keeps one holds beside it.
-  #unkept = new Map<string, { graph: Graph; firing?: string }>();
+  #unkept = new Map<string, { graph: Graph; firing?: Firing }>();
   // The runs dropped from the history whose records are still being deleted.
   #purging = new Set<string>();
-  // The schedule firings that started a kept run, newest first, to start each once: what storage holds.
-  #firings: string[] = [];
-  // The firings being answered now, each with the run its delivery started.
+  // The firings being answered now (as scope, a line break, id), each with the run its delivery started.
   #answering = new Map<string, Promise<Run>>();
   // The schedule registrations waiting on their connection's answer, as key to node id.
   #registering = new Map<string, string>();
@@ -261,13 +268,11 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     ctx.blockConcurrencyWhile(() => this.#recover());
   }
 
-  // Loads the kept runs and the firings that started them. A run still marked running has lost
-  // the call that was driving it (the object restarted), so it is failed where it stood, for a
-  // retry to carry on from. A start that cannot read them fails, and the next call starts the
-  // object again: serving without them, the next run would write a history of one over the kept
-  // one, and a firing already answered would start a second run.
+  // Loads the kept runs. A run still marked running has lost the call that was driving it (the
+  // object restarted), so it is failed where it stood, for a retry to carry on from. A start that
+  // cannot read them fails, and the next call starts the object again: serving without them, the
+  // next run would write a history of one over the kept one.
   async #recover(): Promise<void> {
-    const firings = (await this.ctx.storage.get<string[]>(FIRINGS_KEY)) ?? [];
     const ids = (await this.ctx.storage.get<string[]>(RUN_IDS_KEY)) ?? [];
     const dropped = (await this.ctx.storage.get<string[]>(PURGE_KEY)) ?? [];
     const stored = await this.#getMany<Run>(ids.map(runKey));
@@ -277,7 +282,6 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       halt({ run, graph: { nodes: [], edges: [] }, outputs: {}, unsaved: new Set() }, "failed", Date.now(), INTERRUPTED);
       await this.ctx.storage.put(runKey(run.id), run);
     }
-    this.#firings = firings;
     this.#runIds = runs.map((run) => run.id);
     this.#runs = new Map(runs.map((run) => [run.id, run]));
     // What an earlier purge left to delete can wait: it stays noted, and the next purge takes it up.
@@ -335,24 +339,36 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       if (JSON.stringify(graph).length > MAX_WORKFLOW_CHARS) throw new Error("The workflow is too large to save. Shorten its steps' settings.");
       const revision = current.revision + 1;
       const workflow: Workflow = { ...graph, revision, born: bornAfter(current.born, graph, applied.removed, revision), lastModified: Date.now() };
-      await this.ctx.storage.put({ [WORKFLOW_KEY]: workflow, ...(await this.#withoutHooks(applied.removed)) });
+      const hooks = await this.#withoutHooks(applied.removed);
+      await this.ctx.storage.put({ [WORKFLOW_KEY]: workflow, ...hooks.write });
+      await this.#forgetFirings(hooks.ended);
       this.#broadcast({ type: "workflow", workflow, senderId: typeof senderId === "string" ? senderId : undefined });
       await this.#announceSurroundings(workflow);
       return { workflow, created: applied.created };
     });
   }
 
-  // The stored hooks without those of the triggers an edit took away, to be written with the
-  // edit; nothing when it took none that had one. A registration still waiting on its connection
-  // is called off with them.
-  async #withoutHooks(removed: string[]): Promise<{ [HOOKS_KEY]?: Record<string, StoredHook> }> {
-    if (!removed.length) return {};
+  // The stored hooks without those of the triggers an edit took away, to `write` with the edit
+  // (nothing when it took none that had one), and the keys of the hooks so `ended`. A
+  // registration still waiting on its connection is called off with them.
+  async #withoutHooks(removed: string[]): Promise<{ write: { [HOOKS_KEY]?: Record<string, StoredHook> }; ended: string[] }> {
+    if (!removed.length) return { write: {}, ended: [] };
     for (const [key, nodeId] of this.#registering) {
       if (removed.includes(nodeId)) this.#registering.delete(key);
     }
     const hooks = await this.#hooks();
-    if (!removed.some((id) => Object.hasOwn(hooks, id))) return {};
-    return { [HOOKS_KEY]: Object.fromEntries(Object.entries(hooks).filter(([id]) => !removed.includes(id))) };
+    if (!removed.some((id) => Object.hasOwn(hooks, id))) return { write: {}, ended: [] };
+    return {
+      write: { [HOOKS_KEY]: Object.fromEntries(Object.entries(hooks).filter(([id]) => !removed.includes(id))) },
+      ended: removed.filter((id) => Object.hasOwn(hooks, id)).map((id) => hooks[id].key),
+    };
+  }
+
+  // Drops the deliveries remembered for hooks that have ended (by the keys their stubs carry):
+  // nothing delivered by those starts a run any more. What a failed delete leaves is never read again.
+  async #forgetFirings(keys: string[]): Promise<void> {
+    if (!keys.length) return;
+    await this.#deleteMany(keys.flatMap((key) => FIRING_KINDS.map((kind) => `${FIRINGS_PREFIX}${key}:${kind}`))).catch(() => {});
   }
 
   async #hooks(): Promise<Record<string, StoredHook>> {
@@ -587,15 +603,14 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const { run } = state;
     const first = this.#unkept.get(run.id);
     this.#runs.set(run.id, run);
-    const write = async (firings?: string[]) => {
+    const write = async (firings?: Record<string, string[]>) => {
       const outputs = [...state.unsaved];
       await this.ctx.storage.put({
         ...(first && { [RUN_IDS_KEY]: this.#runIds, [graphKey(run.id)]: first.graph }),
-        ...(firings && { [FIRINGS_KEY]: firings }),
+        ...firings,
         [runKey(run.id)]: run,
         ...Object.fromEntries(outputs.map((nodeId) => [outputKey(run.id, nodeId), state.outputs[nodeId]])),
       });
-      if (firings) this.#firings = firings;
       this.#unkept.delete(run.id);
       for (const nodeId of outputs) state.unsaved.delete(nodeId);
       // A copy: the engine goes on changing the run it was given.
@@ -603,10 +618,18 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     };
     const firing = first?.firing;
     if (firing === undefined) return write();
-    // The firings are one list. The writes that add to it take turns (in the edits' queue), each
-    // adding to what the one before left in storage, so that the list never holds a firing whose
-    // run was not kept, nor loses one whose run was.
-    return this.mutations.run(() => write([firing, ...this.#firings].slice(0, MAX_FIRINGS)));
+    // A scope's firings are one list. The writes that add to it take turns (in the edits' queue),
+    // each adding to what the one before left in storage, so that the list never holds a firing
+    // whose run was not kept, nor loses one whose run was.
+    return this.mutations.run(async () => {
+      const key = FIRINGS_PREFIX + firing.scope;
+      return write({ [key]: remembered([firing.id, ...(await this.#firings(firing.scope))]) });
+    });
+  }
+
+  // The deliveries of `scope` that started a kept run, newest first.
+  async #firings(scope: string): Promise<string[]> {
+    return (await this.ctx.storage.get<string[]>(FIRINGS_PREFIX + scope)) ?? [];
   }
 
   // Runs `work` as the one driver of `run`, then drops the runs past the kept number. The run is
@@ -655,9 +678,9 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
 
   // Starts a run and drives it. Everything up to the run being claimed happens before anything
   // is awaited, so a refusal (no room, too large an input) leaves nothing behind. `firing` names
-  // the schedule firing the run answers: it is marked as delivered in the write that first keeps
-  // the run (see #saveRun), so a firing is marked exactly when its run exists.
-  async #launch(workflow: Workflow, trigger: WorkflowNode, input: unknown, firing?: string, sender?: string): Promise<Run> {
+  // the delivery the run answers: it is marked as made in the write that first keeps the run
+  // (see #saveRun), so a firing is marked exactly when its run exists.
+  async #launch(workflow: Workflow, trigger: WorkflowNode, input: unknown, firing?: Firing, sender?: string): Promise<Run> {
     this.#requireRoom();
     const graph: Graph = structuredClone({ nodes: workflow.nodes, edges: workflow.edges });
     const state = startRun(graph, trigger.id, input, workflow.revision, newId("r"), Date.now());
@@ -717,10 +740,18 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     });
   }
 
-  /** Carry a failed or cancelled run on from the step it stopped at, with the graph it started with. */
-  async retryRun(id: string): Promise<Run> {
+  /**
+   * Carry a failed or cancelled run on from the step it stopped at, with the graph it started
+   * with. `retries` is the run's own count as the caller read it (0 for a run never retried):
+   * the retry is of the run as it stopped then, and is refused once the run has been retried
+   * since, when it may have stopped at another step.
+   */
+  async retryRun(id: string, retries: number): Promise<Run> {
     const run = this.#requireRun(id);
     if (run.status !== "failed" && run.status !== "cancelled") throw new Error("Only a failed or cancelled run can be retried.");
+    if (retries !== (run.retries ?? 0)) {
+      throw new Error("That run has been retried since, and may have stopped somewhere else. Look at where it stands now before retrying it.");
+    }
     this.#requireRoom();
     const finished = this.#drive(run, (state) => {
       prepareRetry(state);
@@ -971,7 +1002,9 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         if (!trigger || scheduleSignature(trigger) !== schedule.signature) {
           throw new Error(`"${node.id}" was changed while it was being registered, so the hook just made starts nothing, and what was registered before stands. Delete the new hook under Connections, and register the trigger as it now is.`);
         }
-        await this.ctx.storage.put(HOOKS_KEY, { ...(await this.#hooks()), [node.id]: { key, schedule } satisfies StoredHook });
+        const hooks = await this.#hooks();
+        await this.ctx.storage.put(HOOKS_KEY, { ...hooks, [node.id]: { key, schedule } satisfies StoredHook });
+        if (Object.hasOwn(hooks, node.id)) await this.#forgetFirings([hooks[node.id].key]);
         this.#registered.set(node.id, order);
         await this.#announceSurroundings(now);
         return { scheduleId: schedule.scheduleId, current: true, registeredAt: schedule.registeredAt };
@@ -1006,7 +1039,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   // delivered the event keeps this object running. A run that fails is in the history, and the
   // delivery itself succeeded. A run that could not be started at all (as many are open as may
   // be) rejects the delivery instead, with nothing marked, for the sender to deliver again.
-  async #fire(nodeId: string, key: unknown, payload: unknown, firing?: string): Promise<void> {
+  async #fire(nodeId: string, key: unknown, payload: unknown, delivery?: Delivery): Promise<void> {
     const workflow = await this.#loadWorkflow();
     const node = workflow.nodes.find((each) => each.id === nodeId);
     if (!node || !isTrigger(node.kind)) return;
@@ -1016,18 +1049,23 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     // firing at the old times until its hook is deleted.)
     const hooks = await this.#hooks();
     if (typeof key !== "string" || !Object.hasOwn(hooks, node.id) || hooks[node.id].key !== key) return;
-    if (firing === undefined) {
+    if (delivery === undefined) {
       await this.#launch(workflow, node, payload);
       return;
     }
     // A delivery made again (by the scheduler, or by a connection that delivers a message or an
     // event more than once) names the same firing: run it once. One that comes while the first
-    // is still being answered shares its outcome, a run that was not kept included.
-    if (this.#firings.includes(firing)) return;
-    let answer = this.#answering.get(firing);
+    // is still being answered shares its outcome, a run that was not kept included. What a
+    // connection names a delivery by is its own, and the same message may rightly start a run
+    // from each trigger it is delivered to: a firing is known again within its trigger's hook
+    // and kind of hook, and only that trigger's deliveries of that kind push it out of memory.
+    const firing: Firing = { scope: `${key}:${delivery.kind}`, id: delivery.id };
+    if ((await this.#firings(firing.scope)).includes(firing.id)) return;
+    const answering = `${firing.scope}\n${firing.id}`;
+    let answer = this.#answering.get(answering);
     if (!answer) {
-      answer = this.#launch(workflow, node, payload, firing).finally(() => this.#answering.delete(firing));
-      this.#answering.set(firing, answer);
+      answer = this.#launch(workflow, node, payload, firing).finally(() => this.#answering.delete(answering));
+      this.#answering.set(answering, answer);
     }
     await answer;
   }
@@ -1059,9 +1097,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   async [restore](params: unknown): Promise<RpcTarget> {
     if (isRecord(params) && params.type === "trigger" && typeof params.node === "string") {
       const { node, key } = params;
-      // What a connection names a delivery by is its own: the same message may rightly start a
-      // run from each trigger it is delivered to, so the name is kept under the trigger's key.
-      return new TriggerCallback((payload, firing) => this.#fire(node, key, payload, firing), `${String(key)}:`);
+      return new TriggerCallback((payload, delivery) => this.#fire(node, key, payload, delivery));
     }
     if (isRecord(params) && params.type === "agentDone" && typeof params.run === "string" && typeof params.node === "string") {
       const { run, node, attempt } = params;
@@ -1069,6 +1105,35 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     }
     throw new TypeError("Unknown restore parameters.");
   }
+}
+
+/** A delivery its sender names, by the kind of hook it came by and the sender's `id` for it. */
+interface Delivery {
+  kind: (typeof FIRING_KINDS)[number];
+  id: string;
+}
+
+/**
+ * A delivery as a trigger knows it again: `id` within `scope`, which is the key the trigger's
+ * stubs carry and the kind of hook, joined by a colon.
+ */
+interface Firing {
+  scope: string;
+  id: string;
+}
+
+// The delivery of `kind` its sender names `id`; none when the id is not one to know it again by.
+function named(kind: Delivery["kind"], id: unknown): Delivery | undefined {
+  const text = typeof id === "string" || typeof id === "number" ? String(id) : "";
+  return text !== "" && text.length <= MAX_FIRING_ID_CHARS ? { kind, id: text } : undefined;
+}
+
+// The newest of `firings` (newest first) that are remembered: so many, and no more text than may be kept.
+function remembered(firings: string[]): string[] {
+  let chars = 0;
+  const kept = firings.slice(0, MAX_FIRINGS);
+  const fits = kept.findIndex((id) => (chars += id.length) > MAX_FIRINGS_CHARS);
+  return fits < 0 ? kept : kept.slice(0, fits);
 }
 
 /**
@@ -1082,25 +1147,18 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
  * made (see `#fire`); one with no id (an inbound email, or `fire` given none) starts a run each time.
  */
 class TriggerCallback extends RpcTarget {
-  #fire: (payload: unknown, firing?: string) => Promise<void>;
-  #scope: string;
+  #fire: (payload: unknown, delivery?: Delivery) => Promise<void>;
 
-  constructor(fire: (payload: unknown, firing?: string) => Promise<void>, scope: string) {
+  constructor(fire: (payload: unknown, delivery?: Delivery) => Promise<void>) {
     super();
     this.#fire = fire;
-    this.#scope = scope;
-  }
-
-  // The firing a delivery of `kind` named `id` is, for this trigger; none when it has no usable id.
-  #delivery(kind: string, id: unknown): string | undefined {
-    return (typeof id === "string" && id !== "") || typeof id === "number" ? `${this.#scope}${kind}:${id}` : undefined;
   }
 
   onSchedule(firing: unknown): Promise<void> {
     const id = isRecord(firing) && firing.scheduleId !== undefined && firing.runId !== undefined
       ? `${firing.scheduleId}:${firing.runId}`
       : undefined;
-    return this.#fire(firing, id);
+    return this.#fire(firing, named("schedule", id));
   }
 
   receiveEmail(email: unknown): Promise<void> {
@@ -1110,13 +1168,13 @@ class TriggerCallback extends RpcTarget {
   // Gmail and Google Chat name a message `info.id`, Outlook `message.id`. (Looked for in that
   // order: beside `info`, `message` is a capability, not data.)
   receiveMessage(entry: unknown): Promise<void> {
-    const named = isRecord(entry) ? (isRecord(entry.info) ? entry.info : isRecord(entry.message) ? entry.message : undefined) : undefined;
-    return this.#fire(entry, this.#delivery("message", named?.id));
+    const from = isRecord(entry) ? (isRecord(entry.info) ? entry.info : isRecord(entry.message) ? entry.message : undefined) : undefined;
+    return this.#fire(entry, named("message", from?.id));
   }
 
   // GitHub and PagerDuty name an event `id`.
   receiveEvent(event: unknown): Promise<void> {
-    return this.#fire(event, this.#delivery("event", isRecord(event) ? event.id : undefined));
+    return this.#fire(event, named("event", isRecord(event) ? event.id : undefined));
   }
 
   /**
@@ -1124,7 +1182,7 @@ class TriggerCallback extends RpcTarget {
    * `id`, what the connection names the delivery by, a delivery made again starts no second run.
    */
   fire(payload: unknown, id?: string): Promise<void> {
-    return this.#fire(payload, this.#delivery("fire", id));
+    return this.#fire(payload, named("fire", id));
   }
 }
 

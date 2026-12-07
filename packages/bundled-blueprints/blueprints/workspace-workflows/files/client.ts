@@ -151,7 +151,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
             // may have acted before that (its answer too large, or too late, or the run
             // interrupted or stopped under it), and would then act twice: the banner asks first.
             const again = repeatedByRetry(run);
-            if (again === null) void attempt(() => gadget.retryRun(run.id));
+            if (again === null) void attempt(() => gadget.retryRun(run.id, run.retries ?? 0));
             else retryAsked = { key: retryKey(run), step: again, at: Date.now() };
             refresh();
           });
@@ -181,7 +181,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   }
 
   // What a retry of `run` would carry on from: the run as it stopped this time.
-  const retryKey = (run: Run): string => JSON.stringify([run.id, run.finishedAt, rerunOnRetry(run)]);
+  const retryKey = (run: Run): string => JSON.stringify([run.id, run.retries ?? 0, run.finishedAt, rerunOnRetry(run)]);
 
   // Puts the question in the banner, in place of the run's controls: the warning stays in view
   // until it is answered, and the answers are named for what they do. Drawn once for a question,
@@ -193,17 +193,23 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     keep.addEventListener("click", () => {
       retryAsked = null;
       refresh();
+      // The focus goes back to where the question came from.
+      banner.querySelector<HTMLElement>("button")?.focus();
     });
     const go = button("tb labeled", "Retry, running the step again", UI_ICONS.retry, "Run it again");
     go.addEventListener("click", () => {
       // Not by the second click of a double click on Retry, which lands before this can be read.
       if (Date.now() - asked.at < RETRY_CONFIRM_MS || retryAsked !== asked) return;
       retryAsked = null;
-      void attempt(() => gadget.retryRun(run.id));
+      // The retry is of the run as it stood when the question was put: the gadget refuses it
+      // if the run has been retried elsewhere since, and may have stopped at another step.
+      void attempt(() => gadget.retryRun(run.id, run.retries ?? 0));
       refresh();
     });
     const step = asked.step ? `“${asked.step}”` : "The step this run stopped at";
     banner.replaceChildren(el("span", { class: "what", role: "alert", text: `${step} may already have done what it does. A retry runs it again.` }), keep, go);
+    // The button pressed is gone: the focus goes to the answer that changes nothing.
+    keep.focus();
   }
 
   // The title of a step that a retry of the viewed `run` would run again, and that may already

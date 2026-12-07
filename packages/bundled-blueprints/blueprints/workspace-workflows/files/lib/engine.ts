@@ -379,6 +379,7 @@ export function prepareRetry(state: RunState): void {
   const { run } = state;
   if (run.status !== "failed" && run.status !== "cancelled") throw new Error("Only a failed or cancelled run can be retried.");
   for (const id of rerunOnRetry(run)) delete run.steps[id];
+  run.retries = (run.retries ?? 0) + 1;
   run.status = "running";
   delete run.finishedAt;
   delete run.error;

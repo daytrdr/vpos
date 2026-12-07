@@ -1554,7 +1554,7 @@ describe("the step an action is for", () => {
       { op: "addNode", node: { id: "note", kind: "set", title: "Note it" } },
     ]);
     const { gadget, addRun, workflow } = await open(fake);
-    const failedAt = (id: string, step: string) => earlierRun(workflow(), { id, status: "failed", steps: { start: { status: "succeeded" }, [step]: { status: "failed", error: "It failed." } } });
+    const failedAt = (id: string, step: string, more: Partial<Run> = {}) => earlierRun(workflow(), { id, status: "failed", steps: { start: { status: "succeeded" }, [step]: { status: "failed", error: "It failed." } }, ...more });
     const retried = vi.spyOn(gadget, "retryRun").mockImplementation(async (id) => failedAt(id, "post"));
     addRun(failedAt("r1", "post"));
     await viewTheRun();
@@ -1562,6 +1562,7 @@ describe("the step an action is for", () => {
     expect($(".banner [role=alert]")!.textContent).toBe("“Post it” may already have done what it does. A retry runs it again.");
     const go = buttonSaying("Run it again");
     expect(go.getAttribute("aria-label")).toBe("Retry, running the step again");
+    expect(document.activeElement).toBe(buttonSaying("Don't retry"));
     go.click();
     await tick();
     expect(retried).not.toHaveBeenCalled();
@@ -1571,13 +1572,13 @@ describe("the step an action is for", () => {
     await tick(1_000);
     buttonSaying("Don't retry").click();
     expect(retried).not.toHaveBeenCalled();
-    expect(buttonSaying("Retry")).toBeTruthy();
+    expect(document.activeElement).toBe(buttonSaying("Retry"));
 
     buttonSaying("Retry").click();
     await tick(1_000);
     buttonSaying("Run it again").click();
     await tick();
-    expect(retried).toHaveBeenCalledWith("r1");
+    expect(retried).toHaveBeenCalledWith("r1", 0);
 
     // A question asked of one failure is not an answer about the next: the run, retried
     // elsewhere, failed again at another time.
@@ -1587,12 +1588,13 @@ describe("the step an action is for", () => {
     expect(buttonSaying("Retry")).toBeTruthy();
     expect($(".banner [role=alert]")).toBeNull();
 
-    // A step that only works out a value is retried at once.
-    addRun(failedAt("r2", "note"));
+    // A step that only works out a value is retried at once. Either way the retry names the
+    // run as it stopped this time, by how often it has been retried.
+    addRun(failedAt("r2", "note", { retries: 2 }));
     await viewTheRun();
     buttonSaying("Retry").click();
     await tick();
-    expect(retried).toHaveBeenLastCalledWith("r2");
+    expect(retried).toHaveBeenLastCalledWith("r2", 2);
 
     // A run stopped while such a step was under way is asked about as well.
     addRun(earlierRun(workflow(), { id: "r3", status: "cancelled", steps: { start: { status: "succeeded" }, post: { status: "skipped", finishedAt: 5 } } }));

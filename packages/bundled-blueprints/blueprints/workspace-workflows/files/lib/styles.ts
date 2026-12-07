@@ -239,7 +239,7 @@ svg { display: block; }
 }
 .banner .what { overflow: hidden; text-overflow: ellipsis; color: var(--text-2); }
 .banner.asking { width: max-content; max-width: min(560px, calc(100% - 24px)); border-radius: 14px; padding: 8px 8px 8px 14px; white-space: normal; }
-.banner.asking .what { flex: 1; min-width: 0; color: var(--text); }
+.banner.asking .what { flex: 1; min-width: 0; color: var(--text); overflow-wrap: anywhere; }
 .banner.asking .tb { flex: none; }
 .hint {
   position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%);

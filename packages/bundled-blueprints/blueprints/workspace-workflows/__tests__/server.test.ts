@@ -222,6 +222,10 @@ async function startRuns(gadget: Gadget, count: number, trigger: string): Promis
   return runs;
 }
 
+// The deliveries storage remembers as already run, each trigger's and kind's newest first.
+const isFirings = (key: string) => key.startsWith("firings:");
+const firingsIn = (stored: Map<string, unknown>) => Array.from(stored).flatMap(([key, value]) => (isFirings(key) ? (value as string[]) : []));
+
 // Which asking the approval step `gate` of `run` waits on.
 function attemptOf(run: Run): string {
   const wait = run.steps.gate?.wait;
@@ -908,7 +912,7 @@ describe("waiting for approval", () => {
     const asked = attemptOf(run);
     expect(asked).toEqual(expect.any(String));
     await gadget.cancelRun(run.id);
-    await gadget.retryRun(run.id);
+    await gadget.retryRun(run.id, 0);
     const askedAgain = attemptOf((await gadget.listRuns())[0]);
     expect(askedAgain).not.toBe(asked);
 
@@ -971,7 +975,7 @@ describe("waiting for an agent", () => {
     await gadget.setWorkflow(agentFlow());
     const waiting = await gadget.run();
     await gadget.cancelRun(waiting.id);
-    await gadget.retryRun(waiting.id);
+    await gadget.retryRun(waiting.id, 0);
     expect(completions).toHaveLength(2);
 
     await expect(completions[0].complete({ summary: "stale" })).rejects.toThrow(/no longer waiting for this step/);
@@ -1068,12 +1072,38 @@ describe("cancelling and retrying", () => {
     const failed = await gadget.run();
     expect(failed).toMatchObject({ status: "failed", error: "Post: Slack is down" });
 
-    const run = await gadget.retryRun(failed.id);
+    const run = await gadget.retryRun(failed.id, 0);
     expect(run).toMatchObject({ id: failed.id, status: "succeeded", steps: { post: { status: "succeeded" } } });
     expect(run.error).toBeUndefined();
     expect(env.SLACK.chat.post).toHaveBeenCalledTimes(1);
     expect(env.SLACK.postMessage.mock.calls).toEqual([["first"], ["first"]]);
     expect((await gadget.getRun(run.id)).outputs).toMatchObject({ note: { posted: ["first"] }, post: { ok: true } });
+  });
+
+  // A retry is of the run as its caller saw it stopped. Retried by another meanwhile, the run may
+  // have stopped at a later step, which the caller never looked at and may not mean to run again.
+  it("refuses a retry of a run that has been retried since it was read", async () => {
+    const { gadget, env } = await open();
+    env.SLACK.postMessage.mockRejectedValueOnce(new Error("Slack is down"));
+    env.SLACK.chat.post.mockRejectedValueOnce(new Error("The record was made, and then the answer was lost"));
+    await gadget.setWorkflow(chain(
+      start(),
+      { id: "post", kind: "call", title: "Post", config: { binding: "SLACK", method: "postMessage", args: '["first"]' } },
+      { id: "record", kind: "call", title: "Record", config: { binding: "SLACK", method: "chat.post", args: '["second"]' } },
+    ));
+    const seen = await gadget.run();
+    expect(seen).toMatchObject({ status: "failed", error: "Post: Slack is down" });
+    expect(seen.retries).toBeUndefined();
+
+    // Another editor retries it: it gets past the first step and stops at the second.
+    const again = await gadget.retryRun(seen.id, 0);
+    expect(again).toMatchObject({ status: "failed", retries: 1, steps: { post: { status: "succeeded" }, record: { status: "failed" } } });
+
+    // The first editor confirms a retry of what it saw.
+    await expect(gadget.retryRun(seen.id, 0)).rejects.toThrow(/has been retried since, and may have stopped somewhere else/);
+    expect(env.SLACK.chat.post).toHaveBeenCalledTimes(1);
+    expect(await gadget.retryRun(seen.id, 1)).toMatchObject({ status: "succeeded", retries: 2 });
+    expect(env.SLACK.chat.post).toHaveBeenCalledTimes(2);
   });
 
   // A retry claims its run before it reads anything, so a clear that lands meanwhile leaves the
@@ -1084,7 +1114,7 @@ describe("cancelling and retrying", () => {
     await gadget.setWorkflow(chain(start(), { id: "post", kind: "call", config: { binding: "SLACK", method: "postMessage", args: "[]" } }));
     const failed = await gadget.run();
 
-    const retry = gadget.retryRun(failed.id);
+    const retry = gadget.retryRun(failed.id, 0);
     await gadget.clearRuns();
     expect((await retry).status).toBe("succeeded");
     expect((await gadget.listRuns()).map((run) => run.id)).toEqual([failed.id]);
@@ -1118,12 +1148,12 @@ describe("cancelling and retrying", () => {
     await gadget.cancelRun(first.id);
     await startRuns(gadget, 1, "hook");
 
-    await expect(gadget.retryRun(first.id)).rejects.toThrow(/20 runs are in progress or waiting/);
+    await expect(gadget.retryRun(first.id, 0)).rejects.toThrow(/20 runs are in progress or waiting/);
     expect((await gadget.listRuns()).find((run) => run.id === first.id)).toMatchObject({ status: "cancelled" });
 
     const [other] = (await gadget.listRuns()).filter((run) => run.status === "waiting");
     await gadget.cancelRun(other.id);
-    expect(await gadget.retryRun(first.id)).toMatchObject({ status: "waiting" });
+    expect(await gadget.retryRun(first.id, 0)).toMatchObject({ status: "waiting" });
   });
 
   // A step is refused for want of room before it starts, not after: one that had made its record
@@ -1144,7 +1174,7 @@ describe("cancelling and retrying", () => {
     expect(run.error).toMatch(/^Make a record: The steps before this one have handed on nearly all a run may keep \(4 MB between them\)/);
     expect(env.SLACK.postMessage).not.toHaveBeenCalled();
 
-    const retried = await gadget.retryRun(run.id);
+    const retried = await gadget.retryRun(run.id, 0);
     expect(retried.steps.record.status).toBe("failed");
     expect(env.SLACK.postMessage).not.toHaveBeenCalled();
     // What the run kept still fits one reply's worth.
@@ -1156,7 +1186,7 @@ describe("cancelling and retrying", () => {
     const { gadget } = await open();
     const run = await gadget.run();
 
-    await expect(gadget.retryRun(run.id)).rejects.toThrow(/Only a failed or cancelled run can be retried/);
+    await expect(gadget.retryRun(run.id, 0)).rejects.toThrow(/Only a failed or cancelled run can be retried/);
   });
 });
 
@@ -1488,15 +1518,15 @@ describe("schedule triggers", () => {
     const firing = { scheduleId: "sched-1", runId: "f1" };
     await expect(callback.onSchedule(firing)).rejects.toThrow(/20 runs are in progress or waiting/);
     expect(await gadget.listRuns()).toHaveLength(20);
-    expect(stored.has("firings")).toBe(false);
+    expect(firingsIn(stored)).toEqual([]);
 
     await gadget.cancelRun(waiting.id);
     await callback.onSchedule(firing);
     const [run] = await gadget.listRuns();
     expect(run).toMatchObject({ trigger: "tick", status: "succeeded" });
-    expect(stored.get("firings")).toEqual(["sched-1:f1"]);
+    expect(firingsIn(stored)).toEqual(["sched-1:f1"]);
     // One write: the firing's mark, the run, its place in the history, its graph and its input.
-    const marked = puts.filter((keys) => keys.includes("firings"));
+    const marked = puts.filter((keys) => keys.some(isFirings));
     expect(marked).toHaveLength(1);
     expect(marked[0]).toEqual(expect.arrayContaining(["runs", `run:${run.id}`, `rungraph:${run.id}`, `out:${run.id}:tick`]));
 
@@ -1573,23 +1603,23 @@ describe("schedule triggers", () => {
     ));
     await gadget.registerSchedule("tick");
     const callback = env.SCHEDULER.every.mock.calls[0][1] as TriggerStub;
-    for (let n = 1; n <= 200; n++) await callback.onSchedule(nthFiring(n));
-    expect(stored.get("firings")).toHaveLength(200);
-    expect(env.SLACK.postMessage).toHaveBeenCalledTimes(200);
+    for (let n = 1; n <= 1_000; n++) await callback.onSchedule(nthFiring(n));
+    expect(firingsIn(stored)).toHaveLength(1_000);
+    expect(env.SLACK.postMessage).toHaveBeenCalledTimes(1_000);
 
     storage.fail = (op, keys) => {
-      if (op === "put" && keys.includes("firings")) throw new Error("Storage is unavailable.");
+      if (op === "put" && keys.some(isFirings)) throw new Error("Storage is unavailable.");
     };
-    await expect(callback.onSchedule(nthFiring(201))).rejects.toThrow(/could not be kept/);
+    await expect(callback.onSchedule(nthFiring(1_001))).rejects.toThrow(/could not be kept/);
     storage.fail = undefined;
-    expect(stored.get("firings")).toHaveLength(200);
+    expect(firingsIn(stored)).toHaveLength(1_000);
     // The oldest is delivered again: answered already, as storage says.
     await callback.onSchedule(nthFiring(1));
-    expect(env.SLACK.postMessage).toHaveBeenCalledTimes(200);
+    expect(env.SLACK.postMessage).toHaveBeenCalledTimes(1_000);
 
-    await callback.onSchedule(nthFiring(201));
-    expect(env.SLACK.postMessage).toHaveBeenCalledTimes(201);
-    expect((stored.get("firings") as string[]).slice(0, 2)).toEqual(["s:f201", "s:f200"]);
+    await callback.onSchedule(nthFiring(1_001));
+    expect(env.SLACK.postMessage).toHaveBeenCalledTimes(1_001);
+    expect(firingsIn(stored).slice(0, 2)).toEqual(["s:f1001", "s:f1000"]);
   });
 
   // Two runs kept at the same moment each add their firing to the one list, and a firing
@@ -1606,7 +1636,7 @@ describe("schedule triggers", () => {
     // The first of three started together is not kept.
     let failed = false;
     storage.fail = (op, keys) => {
-      if (op === "put" && keys.includes("firings") && !failed) {
+      if (op === "put" && keys.some(isFirings) && !failed) {
         failed = true;
         throw new Error("Storage is unavailable.");
       }
@@ -1616,7 +1646,7 @@ describe("schedule triggers", () => {
     expect(one).toMatchObject(notKept);
     expect(oneAgain).toMatchObject(notKept);
     expect([two.status, three.status, twoAgain.status]).toEqual(["fulfilled", "fulfilled", "fulfilled"]);
-    expect(stored.get("firings")).toEqual(["s:f3", "s:f2"]);
+    expect(firingsIn(stored)).toEqual(["s:f3", "s:f2"]);
     expect(env.SLACK.postMessage.mock.calls.map(([id]) => id).toSorted()).toEqual(["f2", "f3"]);
 
     // After a restart, only the firing whose run was not kept starts a run.
@@ -1624,7 +1654,7 @@ describe("schedule triggers", () => {
     const later = await stubFrom<TriggerStub>(restarted.gadget, restored[0]);
     for (const n of [1, 2, 3]) await later.onSchedule(nthFiring(n));
     expect(restarted.env.SLACK.postMessage.mock.calls.map(([id]) => id)).toEqual(["f1"]);
-    expect(stored.get("firings")).toEqual(["s:f1", "s:f3", "s:f2"]);
+    expect(firingsIn(stored)).toEqual(["s:f1", "s:f3", "s:f2"]);
   });
 
   // A hook is the user's leave to start runs from one trigger. A step added later under a removed
@@ -1810,6 +1840,46 @@ describe("event triggers", () => {
     expect(await twice(() => hook.receiveEmail({ subject: "Hello" }))).toBe(9);
     expect(await twice(() => hook.receiveEvent({ n: 1 }))).toBe(11);
     expect(await twice(() => hook.fire({ n: 1 }))).toBe(13);
+  });
+
+  // What a trigger remembers of its deliveries is its own: nothing delivered to another trigger,
+  // however much, makes it take a delivery made again for a new one.
+  it("knows a delivery again after any number of deliveries to other triggers", async () => {
+    const { gadget, env, stored } = await open();
+    await gadget.setWorkflow({
+      nodes: [
+        { id: "mail", kind: "event", x: 0, y: 0 },
+        { id: "post", kind: "call", x: 336, y: 0, config: { binding: "SLACK", method: "postMessage", args: '["{{trigger.info.id}}"]' } },
+        { id: "busy", kind: "event", x: 0, y: 200 },
+        { id: "tick", kind: "schedule", x: 0, y: 400, config: { cadence: "interval" } },
+      ],
+      edges: [{ from: "mail", to: "post" }],
+    });
+    await gadget.registerSchedule("tick");
+    const tick = env.SCHEDULER.every.mock.calls[0][1] as TriggerStub;
+    const mail = await stubFrom<TriggerStub>(gadget, await gadget.triggerParams("mail"));
+    const busy = await stubFrom<TriggerStub>(gadget, await gadget.triggerParams("busy"));
+
+    await mail.receiveMessage({ info: { id: "m1" } });
+    await tick.onSchedule({ scheduleId: "s", runId: "f1" });
+    for (let n = 1; n <= 1_001; n++) await busy.receiveMessage({ info: { id: `b${n}` } });
+    await busy.receiveEvent({ id: "m1" });
+    await mail.receiveMessage({ info: { id: "m1" } });
+    await tick.onSchedule({ scheduleId: "s", runId: "f1" });
+    expect(env.SLACK.postMessage.mock.calls).toEqual([["m1"]]);
+    expect((await gadget.listRuns()).filter((run) => run.trigger === "tick")).toHaveLength(0);
+
+    // A name too long to keep is not one to know a delivery again by: each such delivery runs.
+    const long = "x".repeat(300);
+    await mail.receiveMessage({ info: { id: long } });
+    await mail.receiveMessage({ info: { id: long } });
+    expect(env.SLACK.postMessage).toHaveBeenCalledTimes(3);
+
+    // What was remembered for a trigger goes with its hook.
+    const kept = () => Array.from(stored.keys()).filter(isFirings).length;
+    expect(kept()).toBe(4);
+    await gadget.removeNode("busy");
+    expect(kept()).toBe(2);
   });
 
   // A delivery there was no room to run is not marked as made: delivered again, it runs.

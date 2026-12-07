@@ -44,8 +44,11 @@ passing each step's output to the steps after it.
    to wait; read the result with `getRun(run.id)`: each step's status, error,
    and whole output. A run executes the workflow as it was when the run
    started, so after fixing a step's settings start a new run with `run()`.
-   `retryRun(id)` carries the same run on with the steps as they were, which
-   is for a failure that was not the workflow's (a connection that was down).
+   `retryRun(id, run.retries ?? 0)` carries the same run on with the steps as
+   they were, which is for a failure that was not the workflow's (a
+   connection that was down). It takes the run's `retries` as you read it,
+   and is refused if the run was retried by someone else since: read the run
+   again, since it may have stopped at another step.
    It runs again the step the run stopped at. When that is a `call`, `agent`
    or `code` step, find out first whether it did its work all the same, or
    the email is sent or the record made a second time: a step can fail
@@ -245,8 +248,10 @@ Running:
   showed, with its `born`, so a trigger put in that one's place meanwhile is
   not started instead. `sender` is kept on the run: an editor follows the
   run that carries the name it gave, not one started elsewhere meanwhile.
-- `cancelRun(id)`, `retryRun(id)` (carries a failed or cancelled run on from
-  the step it stopped at, with the steps as they were when it started),
+- `cancelRun(id)`, `retryRun(id, retries)` (carries a failed or cancelled run
+  on from the step it stopped at, with the steps as they were when it
+  started; `retries` is the run's `retries` as read, 0 when it has none, and
+  the call is refused when the run has been retried since),
   `decide(runId, nodeId, { approved, comment?, attempt })`, `clearRuns()`.
   A waiting approval's `wait.attempt` names that asking, and `decide` takes
   it back as `attempt`: read the run, show what `wait.message` asks, and
@@ -267,10 +272,13 @@ as it is now set; that creates a hook, listed in this gadget's Connections
 tab, which the user turns on. After changing the trigger's timetable,
 register again and ask the user to delete the earlier hook: it no longer
 starts runs. Ask the user to turn a hook on only once `registerSchedule` has
-answered for it. A registration is refused when another was asked for after
-it, or when the trigger's settings changed while it was being made: the hook
-it made starts nothing and is to be deleted, and whatever was registered
-before stands as it was.
+answered for it. A registration is refused when a later one was kept before
+it was answered, or when the trigger's settings changed while it was being
+made: the hook it made starts nothing and is to be deleted, and whatever was
+registered before stands as it was. When several were asked for at once and
+more than one answered, the last to answer is the one that stands:
+`subscribe()`'s `schedules[nodeId].scheduleId` names it, and the others'
+hooks are to be deleted.
 
 **Events.** An `event` trigger is called by a connection's hook. From
 `executeCode`, ask the gadget what to make the trigger's persistent stub
@@ -292,8 +300,11 @@ objects a connection sends along to act on the message are not kept. A
 connection may deliver the same thing more than once. Gmail, Google Chat and
 Outlook name each message, and GitHub and PagerDuty each event, by an id, and
 a delivery made again under the same id starts no second run of that
-trigger; so with `fire` when it is given an `id`. An inbound email has no
-id, and each delivery of one starts a run. A delivery the workflow has no
+trigger; so with `fire` when it is given an `id`. Each trigger remembers the
+last 1,000 ids of each kind of hook delivered to it (fewer when the ids are
+long, and none longer than 256 characters), whatever is delivered to other
+triggers meanwhile; they are forgotten when the trigger's hook ends. An
+inbound email has no id, and each delivery of one starts a run. A delivery the workflow has no
 room to run (20 runs are open) is refused, for the connection to deliver
 again. `triggerParams` works for a manual trigger too.
 
@@ -366,15 +377,17 @@ output. What it returns is the step's output, and must be plain JSON data.
   step finished, or the other way round.
 - A run's first write is what starts it. A run that write did not keep is
   taken back whole (`#launch`), never kept as a failure by a later write: a
-  schedule's firing is marked as answered in that same write, and one marked
-  without its steps having run would never run. Those writes take turns in
-  the edits' queue, each adding its firing to the list the one before left,
-  and `#firings` in memory is always what storage holds.
-- The run history and the firings are read when the object starts, before
-  anything else and with no fallback (`#recover`): an object serving without
-  them would write a new history over the kept one.
+  delivery that names itself (a schedule's firing, a message or an event
+  with an id) is marked as made in that same write, and one marked without
+  its steps having run would never run. Those writes take turns in the
+  edits' queue, each adding its firing to the list the one before left in
+  storage.
+- The run history is read when the object starts, before anything else and
+  with no fallback (`#recover`): an object serving without it would write a
+  new history over the kept one.
 - Storage: `workflow`, `runs` (ids, newest first), `run:<id>`,
   `rungraph:<id>`, `out:<runId>:<nodeId>`, `hooks` (by trigger id: the key
-  its stubs carry, and a schedule's registration), `firings` (the schedule
-  firings and the named deliveries already run, newest first), `purge` (runs
+  its stubs carry, and a schedule's registration),
+  `firings:<hook key>:<kind>` (the named deliveries of that kind already
+  run for that hook, newest first), `purge` (runs
   dropped from the history whose records are still being deleted).
