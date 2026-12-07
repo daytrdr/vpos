@@ -1,0 +1,946 @@
+// The workflow's Durable Object. It stores the graph and applies edits to it (./lib/graph.ts),
+// starts runs and drives them through the graph (./lib/engine.ts), does what each kind of step
+// does, and tells every open editor what changed. The mutation queue and the subscriber registry
+// are the sync library's.
+import { DurableObject, RpcTarget, WorkerEntrypoint, restore } from "cloudflare:workers";
+import { MutationQueue, SubscriberRegistry } from "@gadgets/bundled-blueprints/libraries/sync/server";
+import type {
+  ApprovalDecision,
+  CustomStepInfo,
+  EdgeInput,
+  EditResult,
+  GadgetStub,
+  Graph,
+  GraphOp,
+  JsonValue,
+  NodeInput,
+  NodePatch,
+  Pulse,
+  Run,
+  RunDetail,
+  RunOptions,
+  ScheduleState,
+  Snapshot,
+  Subscriber,
+  Surroundings,
+  Workflow,
+  WorkflowEvent,
+  WorkflowNode,
+} from "./lib/protocol.ts";
+import { KINDS, applyOps, fieldApplies, freshNodeId, isTrigger, kindSpec, starterGraph } from "./lib/graph.ts";
+import { FUNCTIONS, evaluate, renderJson, renderTemplate, type Scope } from "./lib/expr.ts";
+import {
+  MAX_OUTPUT_CHARS,
+  advance,
+  errorMessage,
+  halt,
+  prepareRetry,
+  resume,
+  startRun,
+  toJson,
+  type EngineHost,
+  type RunState,
+  type StepOutcome,
+} from "./lib/engine.ts";
+import { autoLayout, placeAfter, placeNear } from "./lib/geometry.ts";
+
+// The runtime exports the symbol a Durable Object names its restore method by; the published
+// Workers types do not declare it yet.
+declare global {
+  namespace CloudflareWorkersModule {
+    export const restore: unique symbol;
+  }
+}
+
+/* ── Custom steps ───────────────────────────────────────────────────────── */
+
+/** What a custom step is handed beside its input. */
+interface StepContext {
+  /** The gadget's connections, by name. */
+  env: Record<string, unknown>;
+  run: { id: string; trigger: string };
+  /** Every earlier step's output, as expressions read them. */
+  scope: Scope;
+}
+
+/** A step written in code: a "Custom step" node names one of these. */
+interface CustomStep {
+  /** One line, shown where the step is picked. */
+  description: string;
+  /** Does the step. `input` is the node's Input setting; what it returns is the node's output. */
+  run(input: JsonValue, context: StepContext): unknown;
+}
+
+/**
+ * The gadget's custom steps, by the name a "Custom step" node picks them by. Add a step here for
+ * anything the other kinds cannot express: a loop over a list, several calls to a connection,
+ * reshaping data.
+ */
+export const CUSTOM_STEPS: Record<string, CustomStep> = {
+  echo: {
+    description: "Returns its input unchanged. An example to copy when adding a step.",
+    run: async (input) => input,
+  },
+};
+
+/* ── Storage ────────────────────────────────────────────────────────────── */
+
+const WORKFLOW_KEY = "workflow";
+const RUN_IDS_KEY = "runs";
+const SCHEDULES_KEY = "schedules";
+const FIRINGS_KEY = "firings";
+const runKey = (id: string) => `run:${id}`;
+const graphKey = (id: string) => `rungraph:${id}`;
+const outputKey = (id: string, nodeId: string) => `out:${id}:${nodeId}`;
+
+/** How many finished runs are kept. */
+const MAX_RUNS = 50;
+/** How many runs may be in progress or waiting at once. */
+const MAX_OPEN_RUNS = 20;
+/** How many schedule firings are remembered, to run each once. */
+const MAX_FIRINGS = 200;
+/** How long one call to a connection, a model or a custom step may take. */
+const STEP_TIMEOUT_MS = 10 * 60_000;
+/** The largest workflow kept, as JSON text. */
+const MAX_WORKFLOW_CHARS = 1_000_000;
+// The storage API reads and deletes at most 128 keys in one call.
+const KEY_BATCH = 100;
+
+const INTERRUPTED = "The run was interrupted before this step finished. Retry the run to carry on from here.";
+
+/** A schedule trigger's registration, as stored: `key` tells its firings from an older one's. */
+interface StoredSchedule {
+  scheduleId: string;
+  signature: string;
+  key: string;
+  registeredAt: number;
+}
+
+type Env = Record<string, unknown>;
+
+/** What an agent step's agent reported: its result, or why it could not do the task. */
+type AgentOutcome = { output: unknown } | { error: unknown };
+
+/** The interface an agent step's agent implements, as the agent spawner hands it to the agent. */
+const AGENT_TYPES = `
+/** One step of an automated workflow, handed to you to carry out. */
+interface WorkflowStepAgent {
+  /**
+   * Carry out \`task\`. When you are finished, report the outcome by calling exactly one method of
+   * \`done\`: the workflow is paused until you do, so always call one, even if the task turns out to
+   * be impossible.
+   */
+  runStep(task: string, done: RpcStub<StepCompletion>): void;
+}
+
+/** How you report the outcome of a workflow step. */
+interface StepCompletion extends RpcTarget {
+  /**
+   * The step is done. \`result\` is handed to the workflow's later steps, so make it plain
+   * JSON-serializable data that answers the task: a string, a number, or an object or array of them.
+   */
+  complete(result: unknown): Promise<void>;
+
+  /** The step could not be done. \`reason\` says why, for the person who reads the run. */
+  fail(reason: string): Promise<void>;
+}
+`.trim();
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function newId(prefix: string): string {
+  return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** `work`, or a rejection once it has taken longer than a step may. */
+function withTimeout<T>(work: T | Promise<T>, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} did not answer within ${STEP_TIMEOUT_MS / 60_000} minutes.`)), STEP_TIMEOUT_MS);
+  });
+  return Promise.race([Promise.resolve(work), timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
+/** Releases what an RPC call returned, once its plain data has been copied out of it. */
+function release(value: unknown): void {
+  if ((typeof value === "object" || typeof value === "function") && value !== null) {
+    (value as Partial<Disposable>)[Symbol.dispose]?.();
+  }
+}
+
+/** The JSON in a model's answer: the answer itself, or what it wrapped in a code fence or prose. */
+function parseModelJson(answer: string): JsonValue {
+  const text = answer.trim();
+  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n?```$/.exec(text)?.[1];
+  const start = text.search(/[[{]/);
+  const end = Math.max(text.lastIndexOf("}"), text.lastIndexOf("]"));
+  for (const candidate of [text, fenced, start >= 0 && end > start ? text.slice(start, end + 1) : undefined]) {
+    if (candidate === undefined) continue;
+    try {
+      return JSON.parse(candidate);
+    } catch {
+      // The next candidate.
+    }
+  }
+  throw new Error(`The model did not answer with JSON. It said: ${text.slice(0, 200)}`);
+}
+
+/** What of a schedule node's settings its registration depends on. */
+function scheduleSignature(node: WorkflowNode): string {
+  const fields = kindSpec("schedule").fields.filter((field) => fieldApplies(field, node.config));
+  return JSON.stringify(fields.map((field) => [field.key, node.config[field.key]]));
+}
+
+/* ── The Durable Object ─────────────────────────────────────────────────── */
+
+export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
+  mutations = new MutationQueue();
+  subscribers = new SubscriberRegistry<Subscriber, { clientId: string }>();
+
+  // Every kept run, and their ids newest first. Loaded once, then kept in step with storage.
+  #runs = new Map<string, Run>();
+  #runIds: string[] = [];
+  // The runs being driven by a call in progress, and those among them asked to stop.
+  #driving = new Set<string>();
+  #cancelling = new Set<string>();
+  // The agent steps whose agent is being started, as `run:node` to the attempt's token, and what
+  // an agent reported before its step had finished starting it.
+  #starting = new Map<string, string>();
+  #early = new Map<string, AgentOutcome>();
+  #lastSurroundings = "";
+
+  #host: EngineHost = {
+    execute: (node, scope, run) => this.#execute(node, scope, run),
+    save: (state) => this.#saveRun(state),
+    saveOutput: (state, nodeId, output) => this.ctx.storage.put(outputKey(state.run.id, nodeId), output),
+    cancelled: (runId) => this.#cancelling.has(runId),
+    now: () => Date.now(),
+  };
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(() => this.#recover());
+  }
+
+  // Loads the kept runs. A run still marked running has lost the call that was driving it (the
+  // object restarted), so it is failed where it stood, for a retry to carry on from.
+  async #recover(): Promise<void> {
+    try {
+      const ids = (await this.ctx.storage.get<string[]>(RUN_IDS_KEY)) ?? [];
+      const stored = await this.#getMany<Run>(ids.map(runKey));
+      for (const id of ids) {
+        const run = stored.get(runKey(id));
+        if (!run) continue;
+        this.#runIds.push(id);
+        this.#runs.set(id, run);
+        if (run.status !== "running") continue;
+        halt({ run, graph: { nodes: [], edges: [] }, outputs: {} }, "failed", Date.now(), INTERRUPTED);
+        await this.ctx.storage.put(runKey(id), run);
+      }
+    } catch (error) {
+      console.error("Workflow: could not load the run history", error);
+    }
+  }
+
+  async #getMany<T>(keys: string[]): Promise<Map<string, T>> {
+    const found = new Map<string, T>();
+    for (let at = 0; at < keys.length; at += KEY_BATCH) {
+      const batch = await this.ctx.storage.get<T>(keys.slice(at, at + KEY_BATCH));
+      for (const [key, value] of batch) found.set(key, value);
+    }
+    return found;
+  }
+
+  async #deleteMany(keys: string[]): Promise<void> {
+    for (let at = 0; at < keys.length; at += KEY_BATCH) await this.ctx.storage.delete(keys.slice(at, at + KEY_BATCH));
+  }
+
+  #broadcast(event: WorkflowEvent): void {
+    this.subscribers.broadcast((send) => send(event));
+  }
+
+  /* ── The graph ────────────────────────────────────────────────────────── */
+
+  // A workflow never stored is the starter: one manual trigger.
+  async #loadWorkflow(): Promise<Workflow> {
+    const stored = await this.ctx.storage.get<Workflow>(WORKFLOW_KEY);
+    if (stored) return stored;
+    const workflow: Workflow = { ...starterGraph(), revision: 1, lastModified: Date.now() };
+    await this.ctx.storage.put(WORKFLOW_KEY, workflow);
+    return workflow;
+  }
+
+  getWorkflow(): Promise<Workflow> {
+    return this.#loadWorkflow();
+  }
+
+  // Every edit goes through here, in the queue's order: `plan` reads the workflow as the edits
+  // before it left it and says what to change.
+  #edit(plan: (current: Workflow) => GraphOp[], senderId?: string, tidy?: (graph: Graph) => Graph): Promise<EditResult> {
+    return this.mutations.run(async () => {
+      const current = await this.#loadWorkflow();
+      const applied = applyOps(current, plan(current));
+      const graph = tidy ? tidy(applied.graph) : applied.graph;
+      if (JSON.stringify(graph) === JSON.stringify({ nodes: current.nodes, edges: current.edges })) {
+        return { workflow: current, created: applied.created };
+      }
+      if (JSON.stringify(graph).length > MAX_WORKFLOW_CHARS) throw new Error("The workflow is too large to save. Shorten its steps' settings.");
+      const workflow: Workflow = { ...graph, revision: current.revision + 1, lastModified: Date.now() };
+      await this.ctx.storage.put(WORKFLOW_KEY, workflow);
+      this.#broadcast({ type: "workflow", workflow, senderId: typeof senderId === "string" ? senderId : undefined });
+      await this.#announceSurroundings(workflow);
+      return { workflow, created: applied.created };
+    });
+  }
+
+  /** Apply a batch of edits together: all of them, or none when one is refused. */
+  applyOps(ops: GraphOp[], senderId?: string): Promise<EditResult> {
+    return this.#edit(() => ops, senderId);
+  }
+
+  /**
+   * Add a step. Without `x`/`y` it is placed clear of the others: beside the step it is connected
+   * from, when `connectFrom` names one.
+   */
+  addNode(node: NodeInput, connectFrom?: { from: string; port?: string }): Promise<EditResult> {
+    return this.#edit((current) => {
+      const spec = kindSpec(node?.kind);
+      const id = node.id || freshNodeId(spec.kind, current.nodes.map((each) => each.id));
+      const port = connectFrom?.port ?? "";
+      const source = connectFrom ? current.nodes.find((each) => each.id === connectFrom.from) : undefined;
+      const placed = Number.isFinite(Number(node.x)) && Number.isFinite(Number(node.y))
+        ? { x: Number(node.x), y: Number(node.y) }
+        : source
+          ? placeAfter(current, source.id, port || kindSpec(source.kind).ports[0].id, spec.kind)
+          : placeNear(current, { x: 200, y: 152 }, spec.kind);
+      const ops: GraphOp[] = [{ op: "addNode", node: { ...node, id, ...placed } }];
+      if (connectFrom) ops.push({ op: "addEdge", from: connectFrom.from, to: id, port: port || undefined });
+      return ops;
+    });
+  }
+
+  /** Change a step: its title, its settings (merged key by key), its name, its place. */
+  updateNode(id: string, patch: NodePatch): Promise<EditResult> {
+    return this.#edit(() => [{ op: "updateNode", id, patch }]);
+  }
+
+  /** Remove a step and its connections. */
+  removeNode(id: string): Promise<EditResult> {
+    return this.#edit((current) => {
+      if (!current.nodes.some((node) => node.id === id)) throw new Error(`There is no step named ${JSON.stringify(id)}.`);
+      return [{ op: "removeNodes", ids: [id] }];
+    });
+  }
+
+  /** Connect `from`'s output (`port`, for a branching step) to `to`. */
+  connectSteps(from: string, to: string, port?: string): Promise<EditResult> {
+    return this.#edit(() => [{ op: "addEdge", from, to, port }]);
+  }
+
+  /** Remove the connection from `from` to `to`: every one, or only the one leaving `port`. */
+  disconnectSteps(from: string, to: string, port?: string): Promise<EditResult> {
+    return this.#edit((current) => {
+      const ids = current.edges
+        .filter((edge) => edge.from === from && edge.to === to && (port === undefined || edge.port === port))
+        .map((edge) => edge.id);
+      if (!ids.length) throw new Error(`"${from}" is not connected to "${to}".`);
+      return [{ op: "removeEdges", ids }];
+    });
+  }
+
+  /**
+   * Replace the whole workflow. Steps given without positions are laid out left to right; when
+   * every step has a position, they are kept.
+   */
+  setWorkflow(graph: { nodes: NodeInput[]; edges?: EdgeInput[] }): Promise<EditResult> {
+    const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+    const placed = nodes.every((node) => Number.isFinite(Number(node?.x)) && Number.isFinite(Number(node?.y)));
+    return this.#edit(
+      () => [{ op: "replace", nodes, edges: Array.isArray(graph?.edges) ? graph.edges : [] }],
+      undefined,
+      (next) => {
+        if (placed) return next;
+        const positions = autoLayout(next);
+        return { nodes: next.nodes.map((node) => ({ ...node, ...positions[node.id] })), edges: next.edges };
+      },
+    );
+  }
+
+  /** What a workflow can be built from: the kinds of step, the connections, the custom steps, the expression functions. */
+  async describe(): Promise<JsonValue> {
+    const workflow = await this.#loadWorkflow();
+    return toJson({
+      kinds: KINDS.map((spec) => ({
+        kind: spec.kind,
+        label: spec.label,
+        isTrigger: spec.group === "trigger",
+        description: spec.description,
+        output: spec.output,
+        outputPorts: spec.ports.map((port) => port.id),
+        config: spec.fields.map((field) => ({
+          key: field.key,
+          type: field.type,
+          default: field.default,
+          label: field.label,
+          help: field.help,
+          options: field.options?.map(([value]) => value),
+          appliesWhen: field.when,
+        })),
+      })),
+      expressions: [
+        "A template setting is text in which {{ expression }} is replaced with its value.",
+        "A json setting is JSON whose strings are templates; a string that is exactly one {{ expression }} takes the value with its type, and the whole setting may be one {{ expression }}.",
+        "An expression reads `trigger` (the trigger's output) and any step's output by the step's name: {{ fetch_issue.title }}. A step that has not run reads as null.",
+        "Operators: ? :  ??  ||  &&  == !=  < <= > >=  + - * / %  ! and parentheses.",
+      ],
+      functions: FUNCTIONS.map((fn) => `${fn.signature}: ${fn.description}`),
+      connections: this.#bindingNames(),
+      customSteps: this.#customSteps(),
+      steps: workflow.nodes.map((node) => ({ id: node.id, kind: node.kind, title: node.title })),
+    });
+  }
+
+  /* ── Editors ──────────────────────────────────────────────────────────── */
+
+  async subscribe(callback: Subscriber, client?: { clientId?: string }): Promise<Snapshot> {
+    this.subscribers.add(callback, { clientId: String(client?.clientId ?? "") });
+    const workflow = await this.#loadWorkflow();
+    return { workflow, runs: this.#listRuns(), ...(await this.#surroundings(workflow)) };
+  }
+
+  // A function subscriber is not told when the object forgets it (a restart does), so an editor
+  // asks now and then, and subscribes again when the answer is no.
+  async heartbeat(clientId: string): Promise<Pulse> {
+    const workflow = await this.#loadWorkflow();
+    return {
+      revision: workflow.revision,
+      subscribed: this.subscribers.members().some((member) => member.clientId === clientId),
+    };
+  }
+
+  #bindingNames(): string[] {
+    return Object.keys(this.env ?? {}).filter((name) => name !== "GADGET").sort();
+  }
+
+  #customSteps(): CustomStepInfo[] {
+    return Object.entries(CUSTOM_STEPS).map(([name, step]) => ({ name, description: String(step.description ?? "") }));
+  }
+
+  async #surroundings(workflow: Workflow): Promise<Surroundings> {
+    const stored = (await this.ctx.storage.get<Record<string, StoredSchedule>>(SCHEDULES_KEY)) ?? {};
+    const schedules: Record<string, ScheduleState> = {};
+    for (const node of workflow.nodes) {
+      const registration = node.kind === "schedule" ? stored[node.id] : undefined;
+      if (!registration) continue;
+      schedules[node.id] = {
+        scheduleId: registration.scheduleId,
+        current: registration.signature === scheduleSignature(node),
+        registeredAt: registration.registeredAt,
+      };
+    }
+    return { bindings: this.#bindingNames(), customSteps: this.#customSteps(), schedules };
+  }
+
+  // Told only when it changed: most edits leave the surroundings as they were.
+  async #announceSurroundings(workflow: Workflow): Promise<void> {
+    const surroundings = await this.#surroundings(workflow);
+    const text = JSON.stringify(surroundings);
+    if (text === this.#lastSurroundings) return;
+    this.#lastSurroundings = text;
+    this.#broadcast({ type: "surroundings", surroundings });
+  }
+
+  /* ── Runs ─────────────────────────────────────────────────────────────── */
+
+  #listRuns(): Run[] {
+    return this.#runIds.map((id) => this.#runs.get(id)!);
+  }
+
+  /** The kept runs, most recent first. */
+  async listRuns(): Promise<Run[]> {
+    return this.#listRuns();
+  }
+
+  #requireRun(id: string): Run {
+    const run = this.#runs.get(String(id));
+    if (!run) throw new Error(`There is no run ${JSON.stringify(id)}. It may have been cleared: the last ${MAX_RUNS} are kept.`);
+    return run;
+  }
+
+  async #loadState(run: Run): Promise<RunState> {
+    const graph = (await this.ctx.storage.get<Graph>(graphKey(run.id))) ?? { nodes: [], edges: [] };
+    const stored = await this.#getMany<JsonValue>(Object.keys(run.steps).map((nodeId) => outputKey(run.id, nodeId)));
+    const outputs: Record<string, JsonValue> = {};
+    for (const nodeId of Object.keys(run.steps)) {
+      const output = stored.get(outputKey(run.id, nodeId));
+      if (output !== undefined) outputs[nodeId] = output;
+    }
+    return { run, graph, outputs };
+  }
+
+  /** One run with the graph it executes and every finished step's whole output. */
+  async getRun(id: string): Promise<RunDetail> {
+    const state = await this.#loadState(this.#requireRun(id));
+    return { ...state.run, graph: state.graph, outputs: state.outputs };
+  }
+
+  async #saveRun(state: RunState): Promise<void> {
+    this.#runs.set(state.run.id, state.run);
+    await this.ctx.storage.put(runKey(state.run.id), state.run);
+    // A copy: the engine goes on changing the run it was given.
+    this.#broadcast({ type: "run", run: structuredClone(state.run) });
+  }
+
+  // Runs `work` as the one driver of `run`, then drops the runs past the kept number. The run is
+  // claimed before anything is awaited -- its state is loaded here, unless the caller has it
+  // `ready` -- so that between a caller's checks and its work nothing else can drive the run, or
+  // clear it away.
+  async #drive(run: Run, work: (state: RunState) => Promise<void>, ready?: RunState): Promise<Run> {
+    const { id } = run;
+    if (this.#driving.has(id)) throw new Error("That run is busy. Try again in a moment.");
+    this.#driving.add(id);
+    let state = ready;
+    try {
+      state ??= await this.#loadState(run);
+      await work(state);
+    } catch (error) {
+      // Not a step's failure (the engine records those): the run itself could not be kept.
+      console.error("Workflow: a run stopped unexpectedly", error);
+      state ??= { run, graph: { nodes: [], edges: [] }, outputs: {} };
+      halt(state, "failed", Date.now(), errorMessage(error));
+      await this.#saveRun(state).catch(() => {});
+    } finally {
+      this.#driving.delete(id);
+      this.#cancelling.delete(id);
+    }
+    await this.#prune();
+    return run;
+  }
+
+  // The trigger a run starts from: the one named, or the workflow's only candidate.
+  #pickTrigger(workflow: Workflow, named: unknown): WorkflowNode {
+    const triggers = workflow.nodes.filter((node) => isTrigger(node.kind));
+    if (named !== undefined && named !== null && named !== "") {
+      const node = triggers.find((each) => each.id === named);
+      if (!node) throw new Error(`There is no trigger named ${JSON.stringify(named)}. The triggers: ${triggers.map((each) => each.id).join(", ") || "none"}.`);
+      return node;
+    }
+    const manual = triggers.filter((node) => node.kind === "manual");
+    const candidates = manual.length ? manual : triggers;
+    if (candidates.length === 1) return candidates[0];
+    if (!candidates.length) throw new Error("The workflow has no trigger to start from. Add one first.");
+    throw new Error(`The workflow has several triggers. Say which to start from: ${candidates.map((node) => node.id).join(", ")}.`);
+  }
+
+  async #launch(workflow: Workflow, trigger: WorkflowNode, input: unknown): Promise<Run> {
+    const open = this.#listRuns().filter((run) => run.status === "running" || run.status === "waiting").length;
+    if (open >= MAX_OPEN_RUNS) throw new Error(`${open} runs are in progress or waiting. Let some finish, or cancel them, before starting another.`);
+    const graph: Graph = structuredClone({ nodes: workflow.nodes, edges: workflow.edges });
+    const state = startRun(graph, trigger.id, input, workflow.revision, newId("r"), Date.now());
+    const { run } = state;
+    if (JSON.stringify(state.outputs[trigger.id]).length > MAX_OUTPUT_CHARS) {
+      throw new Error(`The run's input is too large: a run may start with ${MAX_OUTPUT_CHARS / 1000} KB.`);
+    }
+    this.#runIds.unshift(run.id);
+    this.#runs.set(run.id, run);
+    await this.ctx.storage.put({
+      [RUN_IDS_KEY]: this.#runIds,
+      [runKey(run.id)]: run,
+      [graphKey(run.id)]: graph,
+      [outputKey(run.id, trigger.id)]: state.outputs[trigger.id],
+    });
+    return this.#drive(run, (claimed) => advance(claimed, this.#host), state);
+  }
+
+  /**
+   * Start a run and wait until it finishes or has to wait (for an approval, for an agent). The
+   * answer is the run as it then stands. `input` is the trigger's output; a manual trigger's own
+   * test input when omitted.
+   */
+  async run(options: RunOptions = {}): Promise<Run> {
+    const workflow = await this.#loadWorkflow();
+    const trigger = this.#pickTrigger(workflow, options?.trigger);
+    let input = options?.input;
+    if (input === undefined && trigger.kind === "manual") {
+      const text = String(trigger.config.input ?? "").trim();
+      try {
+        input = text ? JSON.parse(text) : {};
+      } catch (error) {
+        throw new Error(`${trigger.title}: the test input is not valid JSON (${errorMessage(error)}).`);
+      }
+    }
+    const finished = this.#launch(workflow, trigger, input);
+    // The run outlives a caller that stops listening for the answer.
+    this.ctx.waitUntil(finished.catch(() => {}));
+    return finished;
+  }
+
+  /** Stop a run. A step already running finishes, and the run goes no further. */
+  async cancelRun(id: string): Promise<Run> {
+    const run = this.#requireRun(id);
+    if (run.status !== "running" && run.status !== "waiting") return run;
+    if (this.#driving.has(run.id)) {
+      this.#cancelling.add(run.id);
+      return run;
+    }
+    return this.#drive(run, async (state) => {
+      halt(state, "cancelled", Date.now());
+      await this.#saveRun(state);
+    });
+  }
+
+  /** Carry a failed or cancelled run on from the step it stopped at, with the graph it started with. */
+  async retryRun(id: string): Promise<Run> {
+    const run = this.#requireRun(id);
+    if (run.status !== "failed" && run.status !== "cancelled") throw new Error("Only a failed or cancelled run can be retried.");
+    const finished = this.#drive(run, (state) => {
+      prepareRetry(state);
+      return advance(state, this.#host);
+    });
+    this.ctx.waitUntil(finished.catch(() => {}));
+    return finished;
+  }
+
+  /** Answer the approval step a run waits on, and carry the run on. */
+  async decide(runId: string, nodeId: string, decision: ApprovalDecision): Promise<Run> {
+    const run = this.#requireRun(runId);
+    const step = run.steps[String(nodeId)];
+    if (run.status !== "waiting" || step?.status !== "waiting" || step.wait?.kind !== "approval") {
+      throw new Error("That run is not waiting for an approval at that step.");
+    }
+    const approved = decision?.approved === true;
+    const comment = String(decision?.comment ?? "").slice(0, 2_000);
+    const finished = this.#drive(run, (state) =>
+      resume(state, this.#host, String(nodeId), { output: { approved, comment }, port: approved ? "approved" : "rejected" }));
+    this.ctx.waitUntil(finished.catch(() => {}));
+    return finished;
+  }
+
+  // Keeps the newest finished runs; a run in progress or waiting, or one a call has claimed (a
+  // retry about to start), is never dropped.
+  async #prune(keep = MAX_RUNS): Promise<void> {
+    const finished = this.#runIds.filter((id) => {
+      const status = this.#runs.get(id)!.status;
+      return status !== "running" && status !== "waiting" && !this.#driving.has(id);
+    });
+    const gone = finished.slice(keep);
+    if (!gone.length) return;
+    const dropped = new Set(gone);
+    const keys: string[] = [];
+    for (const id of gone) {
+      keys.push(runKey(id), graphKey(id), ...Object.keys(this.#runs.get(id)!.steps).map((nodeId) => outputKey(id, nodeId)));
+      this.#runs.delete(id);
+    }
+    this.#runIds = this.#runIds.filter((id) => !dropped.has(id));
+    await this.ctx.storage.put(RUN_IDS_KEY, this.#runIds);
+    await this.#deleteMany(keys);
+    this.#broadcast({ type: "runsRemoved", ids: gone });
+  }
+
+  /** Forget every finished run. */
+  async clearRuns(): Promise<void> {
+    await this.#prune(0);
+  }
+
+  /* ── Steps ────────────────────────────────────────────────────────────── */
+
+  #binding(name: unknown, what: string): any {
+    const names = this.#bindingNames();
+    if (typeof name !== "string" || name === "") throw new Error(`Choose ${what} for this step.`);
+    if (!names.includes(name)) {
+      throw new Error(`This gadget has no connection named "${name}". Its connections: ${names.join(", ") || "none yet"}. Add one in the Connections panel, or ask the agent to connect one.`);
+    }
+    return this.env[name];
+  }
+
+  // What each kind of step does. A rejection fails the step with its message.
+  async #execute(node: WorkflowNode, scope: Scope, run: Run): Promise<StepOutcome> {
+    const { config } = node;
+    switch (node.kind) {
+      case "call": {
+        const binding = this.#binding(config.binding, "a connection");
+        const path = String(config.method).trim().split(".");
+        if (!path.every((part) => /^[A-Za-z_$][\w$]*$/.test(part))) {
+          throw new Error("Give the method's name, like postMessage, or issues.create to reach into the connection.");
+        }
+        const args = renderJson(String(config.args), scope);
+        if (!Array.isArray(args)) throw new Error("The arguments must be a JSON array, one item per argument: [] for none.");
+        let target = binding;
+        for (const part of path.slice(0, -1)) target = target[part];
+        const method = target?.[path[path.length - 1]];
+        if (typeof method !== "function") throw new Error(`"${config.binding}" has no method "${config.method}".`);
+        const result = await withTimeout(method.apply(target, args), `${config.binding}.${config.method}`);
+        try {
+          return { output: toJson(result), input: { connection: config.binding, method: config.method, arguments: args } };
+        } finally {
+          release(result);
+        }
+      }
+      case "ai": {
+        const model = this.#binding(config.binding, "an AI model connection");
+        const prompt = renderTemplate(String(config.prompt), scope);
+        if (!prompt.trim()) throw new Error("The prompt is empty.");
+        const systemPrompt = renderTemplate(String(config.system), scope);
+        const answer = await withTimeout(model.run(systemPrompt.trim() ? { prompt, systemPrompt } : { prompt }), "The model");
+        const text = typeof answer === "string" ? answer : JSON.stringify(toJson(answer));
+        return { output: config.json ? parseModelJson(text) : text, input: { prompt, systemPrompt } };
+      }
+      case "agent": {
+        const spawner = this.#binding(config.binding, "an agent spawner connection");
+        const title = renderTemplate(String(config.title), scope).trim().slice(0, 120) || node.title;
+        const task = renderTemplate(String(config.prompt), scope);
+        if (!task.trim()) throw new Error("The task is empty.");
+        const input = { title, task };
+        if (!config.wait) {
+          await withTimeout(spawner.spawn(title, task), "The agent spawner");
+          return { output: { started: true }, input };
+        }
+        // The agent answers through a stub that outlives this call: restoring it names the run,
+        // the step and this attempt, so a late answer to an earlier attempt is refused.
+        const attempt = newId("a");
+        const key = `${run.id}:${node.id}`;
+        const done = await this.ctx.restore({ type: "agentDone", run: run.id, node: node.id, attempt });
+        this.#starting.set(key, attempt);
+        try {
+          const spawned = await withTimeout(spawner.spawnAgent(title, { types: AGENT_TYPES, mainType: "WorkflowStepAgent" }), "The agent spawner");
+          try {
+            const [, chatToken] = await Promise.all([spawned.getAgent().runStep(task, done), spawned.getChatToken()]);
+            // An agent may answer before runStep returns, and there is then nothing to wait for.
+            const early = this.#early.get(key);
+            if (early && "error" in early) throw early.error;
+            if (early) return { output: early.output, input };
+            return { wait: { kind: "agent", chatToken: typeof chatToken === "string" ? chatToken : undefined, attempt }, input };
+          } finally {
+            release(spawned);
+          }
+        } finally {
+          this.#starting.delete(key);
+          this.#early.delete(key);
+        }
+      }
+      case "condition": {
+        const expression = String(config.expression).trim();
+        if (!expression) throw new Error("The condition is empty.");
+        const result = !!evaluate(expression, scope);
+        return { output: { result }, port: result ? "true" : "false", input: { expression } };
+      }
+      case "set":
+        return { output: renderJson(String(config.value), scope) };
+      case "approval":
+        return { wait: { kind: "approval", message: renderTemplate(String(config.message), scope).slice(0, 4_000) } };
+      case "code": {
+        const name = String(config.step);
+        const step = Object.hasOwn(CUSTOM_STEPS, name) ? CUSTOM_STEPS[name] : undefined;
+        if (!step) {
+          throw new Error(`There is no custom step named "${name}". The custom steps: ${Object.keys(CUSTOM_STEPS).join(", ") || "none"}. An agent can add one to CUSTOM_STEPS in server.js.`);
+        }
+        const input = renderJson(String(config.input), scope);
+        const output = await withTimeout(step.run(input, { env: this.env, run: { id: run.id, trigger: run.trigger }, scope }), `The custom step "${name}"`);
+        return { output, input };
+      }
+      default:
+        throw new Error(`A ${kindSpec(node.kind).label.toLowerCase()} starts a run; it is not a step.`);
+    }
+  }
+
+  /* ── Triggers and waits ───────────────────────────────────────────────── */
+
+  /**
+   * Register a schedule trigger with its Scheduled Tasks connection, as the trigger is now set.
+   * The registration is a hook the user then enables under Connections. Registering again after a
+   * change makes a new hook; the earlier one stops starting runs and can be deleted there.
+   */
+  async registerSchedule(nodeId: string): Promise<ScheduleState> {
+    const workflow = await this.#loadWorkflow();
+    const node = workflow.nodes.find((each) => each.id === nodeId);
+    if (node?.kind !== "schedule") throw new Error(`There is no schedule trigger named ${JSON.stringify(nodeId)}.`);
+    const scheduler = this.#binding(node.config.binding, "a Scheduled Tasks connection");
+    const { cadence } = node.config;
+    const options = { title: node.title, description: `Starts a run of this workflow from its "${node.title}" trigger.` };
+    const key = newId("k");
+    const callback = await this.ctx.restore({ type: "trigger", node: node.id, key });
+
+    let scheduleId: unknown;
+    if (cadence === "interval") {
+      scheduleId = await scheduler.every(Number(node.config.everyMinutes) * 60_000, callback, options);
+    } else {
+      const timeZone = String(node.config.timeZone).trim();
+      if (!timeZone) throw new Error("Set the trigger's time zone first, such as America/Chicago.");
+      const minute = Number(node.config.minute);
+      const hour = Number(node.config.hour);
+      const byDay = String(node.config.days).split(",").filter(Boolean);
+      if (cadence === "weekly" && !byDay.length) throw new Error("Pick at least one day for the trigger.");
+      const rule = cadence === "hourly"
+        ? { timeZone, freq: "hourly", minute }
+        : cadence === "daily"
+          ? { timeZone, freq: "daily", hour, minute }
+          : { timeZone, freq: "weekly", byDay, hour, minute };
+      scheduleId = await scheduler.calendarAt(rule, callback, options);
+    }
+
+    const registration: StoredSchedule = { scheduleId: String(scheduleId), signature: scheduleSignature(node), key, registeredAt: Date.now() };
+    await this.mutations.run(async () => {
+      const stored = (await this.ctx.storage.get<Record<string, StoredSchedule>>(SCHEDULES_KEY)) ?? {};
+      await this.ctx.storage.put(SCHEDULES_KEY, { ...stored, [node.id]: registration });
+    });
+    await this.#announceSurroundings(await this.#loadWorkflow());
+    return { scheduleId: registration.scheduleId, current: true, registeredAt: registration.registeredAt };
+  }
+
+  // A trigger's event arrived: start a run from it, and wait for the run so that the call that
+  // delivered the event keeps this object running. A run that fails is in the history; the
+  // delivery itself succeeded, so nothing is thrown for the sender to retry.
+  async #fire(nodeId: string, key: unknown, payload: unknown, firing?: string): Promise<void> {
+    const workflow = await this.#loadWorkflow();
+    const node = workflow.nodes.find((each) => each.id === nodeId);
+    if (!node || !isTrigger(node.kind)) return;
+    if (node.kind === "schedule") {
+      // Only the current registration starts runs: one made before the trigger's settings
+      // changed keeps firing at the old times until its hook is deleted.
+      const stored = (await this.ctx.storage.get<Record<string, StoredSchedule>>(SCHEDULES_KEY)) ?? {};
+      if (stored[node.id]?.key !== key) return;
+    }
+    if (firing !== undefined) {
+      // A delivery retried by the scheduler names the same firing: run it once.
+      const fresh = await this.mutations.run(async () => {
+        const seen = (await this.ctx.storage.get<string[]>(FIRINGS_KEY)) ?? [];
+        if (seen.includes(firing)) return false;
+        await this.ctx.storage.put(FIRINGS_KEY, [firing, ...seen].slice(0, MAX_FIRINGS));
+        return true;
+      });
+      if (!fresh) return;
+    }
+    try {
+      await this.#launch(workflow, node, payload);
+    } catch (error) {
+      console.error("Workflow: a trigger could not start a run", error);
+    }
+  }
+
+  // An agent step's agent reported its outcome.
+  async #agentDone(runId: string, nodeId: string, attempt: unknown, outcome: AgentOutcome): Promise<void> {
+    const key = `${runId}:${nodeId}`;
+    // Still being started (the agent answered from inside runStep): the step takes the outcome
+    // when the start returns. The first answer stands.
+    if (this.#starting.get(key) === attempt) {
+      if (!this.#early.has(key)) this.#early.set(key, outcome);
+      return;
+    }
+    const waiting = () => {
+      const step = this.#runs.get(runId)?.steps[nodeId];
+      return step?.status === "waiting" && step.wait?.kind === "agent" && step.wait.attempt === attempt;
+    };
+    // The call that marked the step as waiting may not have let go of the run yet.
+    for (let tries = 0; tries < 50 && waiting() && this.#driving.has(runId); tries++) await sleep(100);
+    const run = this.#runs.get(runId);
+    if (!run || !waiting()) {
+      throw new Error("The workflow is no longer waiting for this step: it was answered already, or its run was cancelled, retried or cleared.");
+    }
+    await this.#drive(run, (state) => resume(state, this.#host, nodeId, outcome));
+  }
+
+  // The persistent stubs this gadget hands out: a trigger's callback, which a connection calls
+  // when its event occurs, and an agent step's completion, which the agent calls when it is done.
+  async [restore](params: unknown): Promise<RpcTarget> {
+    if (isRecord(params) && params.type === "trigger" && typeof params.node === "string") {
+      const { node, key } = params;
+      return new TriggerCallback((payload, firing) => this.#fire(node, key, payload, firing));
+    }
+    if (isRecord(params) && params.type === "agentDone" && typeof params.run === "string" && typeof params.node === "string") {
+      const { run, node, attempt } = params;
+      return new StepCompletion((outcome) => this.#agentDone(run, node, attempt, outcome));
+    }
+    throw new TypeError("Unknown restore parameters.");
+  }
+}
+
+/**
+ * What a trigger hands a connection to call when its event occurs. It answers to every
+ * connection's hook method, so one trigger works with any of them: Scheduled Tasks
+ * (`onSchedule`), Email (`receiveEmail`), Gmail, Outlook and Google Chat (`receiveMessage`),
+ * GitHub and PagerDuty (`receiveEvent`). The event becomes the run's `{{trigger}}`.
+ */
+class TriggerCallback extends RpcTarget {
+  #fire: (payload: unknown, firing?: string) => Promise<void>;
+
+  constructor(fire: (payload: unknown, firing?: string) => Promise<void>) {
+    super();
+    this.#fire = fire;
+  }
+
+  onSchedule(firing: unknown): Promise<void> {
+    const id = isRecord(firing) && firing.scheduleId !== undefined && firing.runId !== undefined
+      ? `${firing.scheduleId}:${firing.runId}`
+      : undefined;
+    return this.#fire(firing, id);
+  }
+
+  receiveEmail(email: unknown): Promise<void> {
+    return this.#fire(email);
+  }
+
+  receiveMessage(message: unknown): Promise<void> {
+    return this.#fire(message);
+  }
+
+  receiveEvent(event: unknown): Promise<void> {
+    return this.#fire(event);
+  }
+
+  /** For a connection whose hook has another name: wrap this in a function with that name. */
+  fire(payload: unknown): Promise<void> {
+    return this.#fire(payload);
+  }
+}
+
+/** What an agent step hands its agent to report the outcome with (see AGENT_TYPES). */
+class StepCompletion extends RpcTarget {
+  #settle: (outcome: AgentOutcome) => Promise<void>;
+
+  constructor(settle: (outcome: AgentOutcome) => Promise<void>) {
+    super();
+    this.#settle = settle;
+  }
+
+  complete(result: unknown): Promise<void> {
+    return this.#settle({ output: result });
+  }
+
+  fail(reason: unknown): Promise<void> {
+    return this.#settle({ error: new Error(String(reason || "The agent could not do the task.")) });
+  }
+}
+
+/* ── Exports ────────────────────────────────────────────────────────────── */
+
+// An export format as the Workshop lists it: a `server` format is produced by ExportHandler.export.
+interface ExportFormat {
+  id: string;
+  label: string;
+  mode: "server" | "browser";
+  contentType: string;
+  fileExtension: string;
+}
+
+const WORKFLOW_EXPORT_FORMATS: ExportFormat[] = [
+  { id: "json", label: "Workflow JSON", mode: "server", contentType: "application/json", fileExtension: ".json" },
+];
+
+export class ExportHandler extends WorkerEntrypoint {
+  async getExportFormats(): Promise<ExportFormat[]> {
+    return WORKFLOW_EXPORT_FORMATS;
+  }
+
+  // The steps and connections, in the shape setWorkflow() takes back.
+  async export(gadget: GadgetStub, id: string): Promise<ReadableStream<Uint8Array>> {
+    if (id !== "json") throw new Error("Unsupported workflow export format: " + id);
+    const { nodes, edges } = await gadget.getWorkflow();
+    return new Response(JSON.stringify({ nodes, edges }, null, 2)).body!;
+  }
+}

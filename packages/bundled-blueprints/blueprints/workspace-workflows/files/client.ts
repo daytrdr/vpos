@@ -1,0 +1,494 @@
+// Workflow: a visual editor for a multi-step automation. The graph of steps is drawn on a canvas
+// that pans and zooms; a side panel edits the selected step, or lists the runs; and a run's
+// progress is marked on the canvas as it happens.
+//
+// This file is the shell: the state, the toolbar, the menu a step is added from, and the
+// connection to the gadget's Durable Object. The parts it assembles are in lib/: the canvas
+// (canvas.ts), the step panel (step-panel.ts) and the runs panel (runs-panel.ts), each handed the
+// `App` defined in app.ts.
+
+import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
+import type { EditResult, GadgetHost, GadgetStub, GraphOp, NodeKind, Run, Snapshot, Workflow, WorkflowEvent } from "./lib/protocol.ts";
+import { type App, type AppState, type ConnectFrom, type Selection, selectedNode, viewedRun } from "./lib/app.ts";
+import { createCanvas } from "./lib/canvas.ts";
+import { KINDS, isTrigger, kindSpec } from "./lib/graph.ts";
+import { type Point, autoLayout, nodeBox, placeNear, toScreen } from "./lib/geometry.ts";
+import { KIND_ICONS, UI_ICONS } from "./lib/icons.ts";
+import { createRunsPanel, describeRun } from "./lib/runs-panel.ts";
+import { createStepPanel } from "./lib/step-panel.ts";
+import { APP_CSS } from "./lib/styles.ts";
+
+/** How often the editor asks the server whether it is still subscribed and up to date. */
+const HEARTBEAT_MS = 20_000;
+const TOAST_MS = 5_000;
+const GROUPS: [KindGroup, string][] = [["trigger", "Triggers"], ["action", "Actions"], ["logic", "Logic"]];
+type KindGroup = "trigger" | "action" | "logic";
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function button(className: string, title: string, paths: string, label?: string): HTMLButtonElement {
+  const node = el("button", { class: className, type: "button", title, "aria-label": title, html: icon(paths) });
+  if (label) node.append(el("span", { class: "lbl", text: label }));
+  return node;
+}
+
+/** The running editor: `stop` ends its timers and listeners. */
+export interface Editor {
+  stop(): void;
+}
+
+function start(gadget: GadgetStub, host: GadgetHost): Editor {
+  const clientId = "c" + Math.random().toString(36).slice(2, 12);
+  const state: AppState = {
+    workflow: { nodes: [], edges: [], revision: 0, lastModified: 0 },
+    runs: [],
+    surroundings: { bindings: [], customSteps: [], schedules: {} },
+    selection: null,
+    view: { scale: 1, x: 0, y: 0 },
+    viewingRun: null,
+    runDetail: null,
+    panel: "none",
+  };
+  let stopped = false;
+  // Set while a run started here has not been heard of yet: the first new run is then shown.
+  let followNextRun = false;
+  let menu: HTMLElement | null = null;
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /* ── Shell ────────────────────────────────────────────────────────────── */
+
+  document.head.append(el("style", { text: APP_CSS }));
+
+  const addButton = button("tb labeled", "Add a step", UI_ICONS.plus, "Add step");
+  const tidyButton = button("tb", "Tidy the layout", UI_ICONS.tidy);
+  const zoomOut = button("tb wide-only", "Zoom out", UI_ICONS.minus);
+  const zoomLabel = el("button", { class: "tb zoom wide-only", type: "button", title: "Show the whole workflow" });
+  const zoomIn = button("tb wide-only", "Zoom in", UI_ICONS.plus);
+  const fitButton = button("tb", "Show the whole workflow", UI_ICONS.fit);
+  const runsCount = el("span", { class: "count", hidden: true });
+  const runsButton = button("tb labeled", "Runs", UI_ICONS.history, "Runs");
+  runsButton.append(runsCount);
+  const runButton = button("tb primary", "Run the workflow", UI_ICONS.play, "Run");
+  const sync = el("div", { class: "sync", role: "status", hidden: true, text: "Reconnecting…" });
+  const bar = el("header", { class: "bar" }, [
+    addButton,
+    tidyButton,
+    el("div", { class: "bar-space" }),
+    sync,
+    zoomOut,
+    zoomLabel,
+    zoomIn,
+    fitButton,
+    el("div", { class: "sep" }),
+    runsButton,
+    runButton,
+  ]);
+
+  const banner = el("div", { class: "banner", hidden: true });
+  const hint = el("div", { class: "hint", hidden: true });
+  const toastBox = el("div", { class: "toast", role: "status", "aria-live": "polite", hidden: true });
+
+  const app: App = {
+    state,
+    gadget,
+    host,
+    clientId,
+    edit,
+    attempt,
+    select,
+    openPanel,
+    setView,
+    viewRun,
+    offerSteps,
+    addStep,
+    removeSelection,
+    startRun,
+    toast,
+    refresh,
+  };
+
+  const canvas = createCanvas(app);
+  const stepPanel = createStepPanel(app);
+  const runsPanel = createRunsPanel(app);
+  canvas.element.append(banner, hint);
+  const root = el("div", { id: "root" }, [bar, el("div", { class: "body" }, [canvas.element, stepPanel.element, runsPanel.element]), toastBox]);
+  document.body.append(root);
+
+  /* ── Drawing ──────────────────────────────────────────────────────────── */
+
+  function refresh(): void {
+    canvas.render();
+    stepPanel.render();
+    runsPanel.render();
+
+    const waiting = state.runs.filter((run) => run.status === "waiting").length;
+    runsCount.textContent = String(waiting);
+    runsCount.hidden = waiting === 0;
+    runsCount.title = `${waiting} waiting`;
+    runsButton.classList.toggle("on", state.panel === "runs");
+
+    const run = viewedRun(state);
+    banner.hidden = !run;
+    if (run) {
+      const stale = run.revision !== state.workflow.revision;
+      const retry = (run.status === "failed" || run.status === "cancelled") && button("tb labeled", "Carry on from the step it stopped at", UI_ICONS.retry, "Retry");
+      if (retry) retry.addEventListener("click", () => void attempt(() => gadget.retryRun(run.id)));
+      const cancel = (run.status === "running" || run.status === "waiting") && button("tb labeled", "Stop this run", UI_ICONS.stop, "Stop");
+      if (cancel) cancel.addEventListener("click", () => void attempt(() => gadget.cancelRun(run.id)));
+      const close = button("tb", "Back to editing", UI_ICONS.close);
+      close.addEventListener("click", () => viewRun(null));
+      banner.replaceChildren(
+        el("span", { class: `pill s-${run.status}`, text: describeRun(run).split(" · ")[0] }),
+        el("span", { class: "what", text: describeRun(run).split(" · ").slice(1).join(" · ") + (stale ? " · the workflow has changed since" : "") }),
+        ...[retry, cancel, close].filter((each) => each !== false),
+      );
+    }
+
+    const onlyTriggers = state.workflow.nodes.every((node) => isTrigger(node.kind));
+    hint.hidden = !!run || !onlyTriggers || state.workflow.revision === 0;
+    hint.textContent = state.workflow.nodes.length
+      ? "Click the dot on the trigger's right edge to add the first step. Or ask the agent: “When this runs, summarize my unread email and post it to Slack.”"
+      : "Add a trigger to start: press Add step.";
+  }
+
+  function setView(view: AppState["view"]): void {
+    state.view = view;
+    canvas.applyView();
+    zoomLabel.textContent = `${Math.round(view.scale * 100)}%`;
+    closeMenu();
+  }
+
+  function toast(message: string): void {
+    clearTimeout(toastTimer);
+    toastBox.textContent = message;
+    toastBox.hidden = false;
+    toastTimer = setTimeout(() => { toastBox.hidden = true; }, TOAST_MS);
+  }
+
+  // Brings a node into view when it is outside what the canvas shows, or under a panel that lies
+  // over the canvas (on a narrow screen the panels are sheets over its lower part).
+  function reveal(id: string): void {
+    const node = state.workflow.nodes.find((each) => each.id === id);
+    const stage = canvas.element.getBoundingClientRect();
+    if (!node || !stage.width || !stage.height) return;
+    const panel = state.panel === "step" ? stepPanel.element : state.panel === "runs" ? runsPanel.element : null;
+    const cover = panel?.getBoundingClientRect();
+    const sheet = cover && cover.height > 0 && cover.left < stage.right && cover.top > stage.top && cover.top < stage.bottom;
+    const w = stage.width;
+    const h = sheet ? cover.top - stage.top : stage.height;
+    const box = nodeBox(node);
+    const { scale } = state.view;
+    const topLeft = toScreen(state.view, box);
+    const margin = Math.min(24, w / 8, h / 8);
+    const dx = topLeft.x < margin ? margin - topLeft.x : Math.min(0, w - margin - (topLeft.x + box.w * scale));
+    const dy = topLeft.y < margin ? margin - topLeft.y : Math.min(0, h - margin - (topLeft.y + box.h * scale));
+    if (dx || dy) setView({ ...state.view, x: state.view.x + dx, y: state.view.y + dy });
+  }
+
+  /* ── State ────────────────────────────────────────────────────────────── */
+
+  function takeWorkflow(workflow: Workflow, always = false): void {
+    if (!always && workflow.revision < state.workflow.revision) return;
+    state.workflow = workflow;
+    const { selection } = state;
+    const stillThere = selection?.type === "node"
+      ? workflow.nodes.some((node) => node.id === selection.id)
+      : selection?.type === "edge" && workflow.edges.some((edge) => edge.id === selection.id);
+    if (selection && !stillThere) {
+      state.selection = null;
+      if (state.panel === "step") state.panel = "none";
+    }
+  }
+
+  function takeRun(run: Run): void {
+    const at = state.runs.findIndex((each) => each.id === run.id);
+    if (at >= 0) state.runs[at] = run;
+    else state.runs.unshift(run);
+    if (at < 0 && followNextRun) {
+      followNextRun = false;
+      viewRun(run.id);
+    } else if (state.viewingRun === run.id) {
+      void loadRunDetail(run.id);
+    }
+  }
+
+  // A viewed run's whole outputs: fetched when it is picked, and again as it moves on.
+  let detailLoading = false;
+  let detailStale = false;
+  async function loadRunDetail(id: string): Promise<void> {
+    if (detailLoading) {
+      detailStale = true;
+      return;
+    }
+    detailLoading = true;
+    try {
+      const detail = await gadget.getRun(id);
+      if (state.viewingRun === id) {
+        state.runDetail = detail;
+        stepPanel.render();
+      }
+    } catch {
+      // The previews the run already carries stay on show.
+    } finally {
+      detailLoading = false;
+      if (detailStale) {
+        detailStale = false;
+        if (state.viewingRun !== null) void loadRunDetail(state.viewingRun);
+      }
+    }
+  }
+
+  function onEvent(event: WorkflowEvent): void {
+    if (stopped) return;
+    if (event.type === "workflow") takeWorkflow(event.workflow);
+    else if (event.type === "run") takeRun(event.run);
+    else if (event.type === "surroundings") state.surroundings = event.surroundings;
+    else if (event.type === "runsRemoved") {
+      state.runs = state.runs.filter((run) => !event.ids.includes(run.id));
+      if (state.viewingRun !== null && event.ids.includes(state.viewingRun)) {
+        state.viewingRun = null;
+        state.runDetail = null;
+      }
+    }
+    refresh();
+  }
+
+  /* ── Actions ──────────────────────────────────────────────────────────── */
+
+  async function attempt<T>(call: () => Promise<T>): Promise<T | null> {
+    try {
+      return await call();
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error));
+      return null;
+    }
+  }
+
+  async function edit(ops: GraphOp[]): Promise<EditResult | null> {
+    const result = await attempt(() => gadget.applyOps(ops, clientId));
+    if (result) {
+      takeWorkflow(result.workflow);
+      refresh();
+    }
+    return result;
+  }
+
+  function select(selection: Selection | null): void {
+    state.selection = selection;
+    if (!selection && state.panel === "step") state.panel = "none";
+    // While a run is viewed, picking a step shows what it did.
+    const opens = selection?.type === "node" && state.viewingRun !== null && state.panel !== "step";
+    if (opens) state.panel = "step";
+    refresh();
+    if (opens) reveal(selection.id);
+  }
+
+  function openPanel(panel: AppState["panel"]): void {
+    state.panel = panel;
+    refresh();
+    // The panel takes room from the canvas, and may have taken the step it is about.
+    if (panel === "step" && state.selection?.type === "node") reveal(state.selection.id);
+  }
+
+  function viewRun(id: string | null): void {
+    state.viewingRun = id;
+    state.runDetail = null;
+    refresh();
+    if (id !== null) void loadRunDetail(id);
+  }
+
+  async function addStep(kind: NodeKind, from?: ConnectFrom): Promise<void> {
+    await stepPanel.flush();
+    // A schedule starts in the time zone of whoever adds it.
+    const config = kind === "schedule" ? { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? "" } : undefined;
+    const result = await attempt(() => from
+      ? gadget.addNode({ kind, config }, from)
+      : gadget.addNode({ kind, config, ...placeNear(state.workflow, canvas.center(), kind) }));
+    const id = result?.created[0];
+    if (!result || !id) return;
+    takeWorkflow(result.workflow);
+    state.viewingRun = null;
+    state.selection = { type: "node", id };
+    state.panel = "step";
+    refresh();
+    reveal(id);
+  }
+
+  function removeSelection(): void {
+    const { selection } = state;
+    if (!selection) return;
+    void edit([selection.type === "node" ? { op: "removeNodes", ids: [selection.id] } : { op: "removeEdges", ids: [selection.id] }]);
+  }
+
+  function startRun(trigger?: string): void {
+    const picked = selectedNode(state);
+    const from = trigger ?? (picked && isTrigger(picked.kind) ? picked.id : undefined);
+    followNextRun = true;
+    void stepPanel.flush()
+      .then(() => attempt(() => gadget.run(from === undefined ? {} : { trigger: from })))
+      .then((run) => {
+        followNextRun = false;
+        // A run that failed to start was never announced; one that ran was, step by step.
+        if (run && !state.runs.some((each) => each.id === run.id)) {
+          takeRun(run);
+          viewRun(run.id);
+        }
+      });
+  }
+
+  /* ── The menu a step is added from ────────────────────────────────────── */
+
+  function closeMenu(): void {
+    menu?.remove();
+    menu = null;
+  }
+
+  function offerSteps(at: Point, from?: ConnectFrom): void {
+    closeMenu();
+    const source = from ? state.workflow.nodes.find((node) => node.id === from.from) : undefined;
+    const items: HTMLElement[] = [];
+    const opened = el("div", { class: "menu", role: "menu", "aria-label": "Add a step" });
+    if (source) opened.append(el("div", { class: "menu-group", text: `After “${source.title}”` }));
+    for (const [group, label] of GROUPS) {
+      // Nothing connects into a trigger, so none is offered after a step.
+      if (source && group === "trigger") continue;
+      if (!source) opened.append(el("div", { class: "menu-group", text: label }));
+      for (const spec of KINDS.filter((kind) => kind.group === group)) {
+        const item = el("button", { class: `menu-item g-${group}`, type: "button", role: "menuitem" }, [
+          el("span", { class: "node-icon", html: icon(KIND_ICONS[spec.kind]) }),
+          el("div", {}, [el("div", { class: "menu-label", text: spec.label }), el("div", { class: "menu-desc", text: spec.description })]),
+        ]);
+        item.addEventListener("click", () => {
+          closeMenu();
+          void addStep(spec.kind, source ? from : undefined);
+        });
+        items.push(item);
+        opened.append(item);
+      }
+    }
+    opened.addEventListener("keydown", (event) => {
+      const index = items.indexOf(document.activeElement as HTMLElement);
+      if (event.key === "Escape") closeMenu();
+      else if (event.key === "ArrowDown") items[(index + 1) % items.length].focus();
+      else if (event.key === "ArrowUp") items[(index - 1 + items.length) % items.length].focus();
+      else return;
+      event.preventDefault();
+    });
+    document.body.append(opened);
+    menu = opened;
+    // Kept on screen: to the left of or above the point when there is no room after it.
+    opened.style.left = `${Math.max(8, Math.min(at.x, window.innerWidth - opened.offsetWidth - 8))}px`;
+    opened.style.top = `${Math.max(8, Math.min(at.y, window.innerHeight - opened.offsetHeight - 8))}px`;
+    items[0]?.focus();
+  }
+
+  const onPointerDown = (event: Event) => {
+    if (menu && !menu.contains(event.target as Node)) closeMenu();
+  };
+  document.addEventListener("pointerdown", onPointerDown, true);
+
+  /* ── Toolbar ──────────────────────────────────────────────────────────── */
+
+  addButton.addEventListener("click", () => {
+    if (menu) return closeMenu();
+    const box = addButton.getBoundingClientRect();
+    const picked = selectedNode(state);
+    offerSteps({ x: box.left, y: box.bottom + 6 }, picked ? { from: picked.id, port: kindSpec(picked.kind).ports[0].id } : undefined);
+  });
+  tidyButton.addEventListener("click", async () => {
+    await stepPanel.flush();
+    if (await edit([{ op: "moveNodes", positions: autoLayout(state.workflow) }])) canvas.fit();
+  });
+  zoomOut.addEventListener("click", () => canvas.zoom(-1));
+  zoomIn.addEventListener("click", () => canvas.zoom(1));
+  zoomLabel.addEventListener("click", () => canvas.fit());
+  fitButton.addEventListener("click", () => canvas.fit());
+  runsButton.addEventListener("click", () => openPanel(state.panel === "runs" ? "none" : "runs"));
+  runButton.addEventListener("click", () => startRun());
+
+  /* ── Connection ───────────────────────────────────────────────────────── */
+
+  let shownOnce = false;
+  function takeSnapshot(snapshot: Snapshot): void {
+    takeWorkflow(snapshot.workflow, true);
+    state.runs = snapshot.runs;
+    state.surroundings = { bindings: snapshot.bindings, customSteps: snapshot.customSteps, schedules: snapshot.schedules };
+    if (state.viewingRun !== null && !viewedRun(state)) state.viewingRun = null;
+    sync.hidden = true;
+    refresh();
+    if (!shownOnce) {
+      shownOnce = true;
+      canvas.fit(true);
+    }
+  }
+
+  let connecting: Promise<void> | null = null;
+  function connect(): Promise<void> {
+    connecting ??= (async () => {
+      for (let tries = 0; !stopped; tries++) {
+        try {
+          takeSnapshot(await gadget.subscribe(onEvent, { clientId }));
+          return;
+        } catch (error) {
+          console.error("Workflow: could not reach the gadget", error);
+          sync.hidden = false;
+          await sleep(Math.min(10_000, 500 * 2 ** tries));
+        }
+      }
+    })().finally(() => { connecting = null; });
+    return connecting;
+  }
+
+  // The server calls a plain function back, so nothing tells this page when the server has
+  // forgotten it (the object restarted) or when an event went missing. It asks.
+  async function heartbeat(): Promise<void> {
+    if (stopped || connecting || document.hidden) return;
+    try {
+      const pulse = await gadget.heartbeat(clientId);
+      if (!pulse.subscribed) {
+        await connect();
+      } else if (pulse.revision !== state.workflow.revision) {
+        const [workflow, runs] = await Promise.all([gadget.getWorkflow(), gadget.listRuns()]);
+        takeWorkflow(workflow, true);
+        state.runs = runs;
+        refresh();
+      } else {
+        // Keeps "3 min ago" honest.
+        runsPanel.render();
+      }
+      sync.hidden = true;
+    } catch {
+      sync.hidden = false;
+      await connect();
+    }
+  }
+  const beat = setInterval(() => void heartbeat(), HEARTBEAT_MS);
+  const onVisible = () => void heartbeat();
+  document.addEventListener("visibilitychange", onVisible);
+  // A change still waiting out its delay is sent before the page goes away.
+  const onHide = () => void stepPanel.flush();
+  window.addEventListener("pagehide", onHide);
+
+  setView(state.view);
+  refresh();
+  void connect();
+
+  return {
+    stop() {
+      stopped = true;
+      clearInterval(beat);
+      clearTimeout(toastTimer);
+      document.removeEventListener("visibilitychange", onVisible);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("pagehide", onHide);
+      closeMenu();
+      root.remove();
+    },
+  };
+}
+
+export default {
+  main(gadget: GadgetStub, host: GadgetHost): Editor {
+    return start(gadget, host);
+  },
+};

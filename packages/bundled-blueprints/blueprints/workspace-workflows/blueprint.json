@@ -1,0 +1,22 @@
+{
+  "$comment": "output.id is generic (\"workflow\", not \"workspace-workflows\") because it is the grouping key on the Outputs page: an org's own blueprint declaring \"workflow\" files sits alongside this one.",
+  "blueprintId": "format.workflow",
+  "title": "Workspace Workflows",
+  "description": "Use to build a multi-step automation as a visual graph of steps: triggers, connection calls, AI and agent steps, conditions and approvals, with a history of runs.",
+  "output": {
+    "id": "workflow",
+    "noun": "Workflow",
+    "plural": "Workflows",
+    "icon": "flowArrow"
+  },
+  "author": {
+    "type": "user",
+    "name": "Cloudflare",
+    "id": "agent@cloudflare.com"
+  },
+  "revision": 1,
+  "created": "2026-12-07T00:00:00.000Z",
+  "version": 1,
+  "lastUpdated": "2026-12-07T00:00:00.000Z",
+  "bindings": {}
+}

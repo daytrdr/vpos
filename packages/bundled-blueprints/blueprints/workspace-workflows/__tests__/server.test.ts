@@ -1,0 +1,1137 @@
+// @vitest-environment node
+import { restore } from "cloudflare:workers";
+import { describe, expect, it, vi } from "vitest";
+import { ExportHandler, Gadget } from "../files/server.ts";
+import { nodeBox } from "../files/lib/geometry.ts";
+import type { EdgeInput, NodeInput, WorkflowEvent, WorkflowNode } from "../files/lib/protocol.ts";
+
+/* ── Harness ────────────────────────────────────────────────────────────── */
+
+/** The stub a trigger hands a connection, as a test calls it. */
+interface TriggerStub {
+  onSchedule(firing: unknown): Promise<void>;
+  receiveEmail(email: unknown): Promise<void>;
+  receiveMessage(message: unknown): Promise<void>;
+  receiveEvent(event: unknown): Promise<void>;
+  fire(payload: unknown): Promise<void>;
+}
+
+/** The stub an agent step hands its agent, as a test calls it. */
+interface CompletionStub {
+  complete(result: unknown): Promise<void>;
+  fail(reason: unknown): Promise<void>;
+}
+
+// The gadget's connections: plain objects standing in for the RPC stubs the runtime would bind.
+// `completions` collects the completion stub each waiting agent step hands its agent.
+function fakeEnv() {
+  const completions: CompletionStub[] = [];
+  const runStep = vi.fn(async (_task: string, done: unknown) => {
+    completions.push(done as CompletionStub);
+  });
+  const env = {
+    // The gadget's own binding: never a connection a step may call.
+    GADGET: {},
+    SLACK: {
+      postMessage: vi.fn(async (...args: unknown[]) => ({ ok: true, args })),
+      chat: { post: vi.fn(async (...args: unknown[]) => ({ posted: args })) },
+    },
+    MODEL: { run: vi.fn(async ({ prompt }: { prompt: string; systemPrompt?: string }) => `answer to ${prompt}`) },
+    AGENTS: {
+      spawn: vi.fn(async (_title: string, _task: string) => {}),
+      spawnAgent: vi.fn(async (_title: string, _options: unknown) => ({
+        getAgent: () => ({ runStep }),
+        getChatToken: async () => "chat-token",
+      })),
+    },
+    SCHEDULER: {
+      every: vi.fn(async (_ms: number, _callback: unknown, _options: unknown) => "sched-1"),
+      calendarAt: vi.fn(async (_rule: unknown, _callback: unknown, _options: unknown) => "sched-2"),
+    },
+  };
+  return { env, completions, runStep };
+}
+
+type FakeEnv = ReturnType<typeof fakeEnv>;
+
+// The workflow's Durable Object over in-memory storage: a real instance, over a state that is only
+// what the gadget uses -- the `cloudflare:workers` stub accepts it, where the runtime's base would
+// refuse a state that is not a real DurableObjectState. Values are cloned on the way in and out, as
+// the runtime's storage does. `restore(params)` answers as the runtime's persistent stub would once
+// called: with what the object's own `[restore](params)` makes. `ready` settles once the
+// constructor's blockConcurrencyWhile (loading the run history) has; `settle()` once every promise
+// handed to waitUntil has.
+function harness(options: { stored?: Map<string, unknown>; fake?: FakeEnv } = {}) {
+  const stored = options.stored ?? new Map<string, unknown>();
+  const fake = options.fake ?? fakeEnv();
+  const restored: unknown[] = [];
+  const pending: Promise<unknown>[] = [];
+  let ready: Promise<unknown> = Promise.resolve();
+  let gadget: Gadget | undefined;
+  const state = {
+    storage: {
+      get: async (key: string | string[]) => {
+        if (!Array.isArray(key)) return structuredClone(stored.get(key));
+        const found = new Map<string, unknown>();
+        for (const each of key) if (stored.has(each)) found.set(each, structuredClone(stored.get(each)));
+        return found;
+      },
+      put: async (key: string | Record<string, unknown>, value?: unknown) => {
+        const entries: [string, unknown][] = typeof key === "string" ? [[key, value]] : Object.entries(key);
+        for (const [k, v] of entries) stored.set(k, structuredClone(v));
+      },
+      delete: async (key: string | string[]) => {
+        for (const each of Array.isArray(key) ? key : [key]) stored.delete(each);
+      },
+    },
+    blockConcurrencyWhile: (fn: () => Promise<unknown>) => (ready = fn()),
+    waitUntil: (promise: Promise<unknown>) => {
+      pending.push(promise);
+    },
+    restore: async (params: unknown) => {
+      restored.push(structuredClone(params));
+      return gadget![restore](params);
+    },
+  } as unknown as DurableObjectState;
+  gadget = new Gadget(state, fake.env);
+  return {
+    gadget,
+    stored,
+    ready,
+    restored,
+    ...fake,
+    settle: () => Promise.all(pending),
+  };
+}
+
+// A harness whose constructor has finished loading the run history.
+async function open(options: Parameters<typeof harness>[0] = {}) {
+  const h = harness(options);
+  await h.ready;
+  return h;
+}
+
+// What the runtime would hand back for a persistent stub with these params, once it was called.
+async function stubFrom<T>(gadget: Gadget, params: unknown): Promise<T> {
+  return (await gadget[restore](params)) as unknown as T;
+}
+
+// A subscriber as the RPC layer delivers it: the editor's plain function plus the stub's own
+// methods, which the subscriber registry calls to keep and release it.
+function subscriber() {
+  const events: WorkflowEvent[] = [];
+  const callback = Object.assign(
+    (event: WorkflowEvent) => {
+      events.push(event);
+    },
+    {
+      dup() {
+        return this;
+      },
+      onRpcBroken() {},
+      [Symbol.dispose]() {},
+    },
+  );
+  return { callback, events };
+}
+
+// A workflow of nodes laid out left to right, each connected to the next.
+function chain(...nodes: NodeInput[]): { nodes: NodeInput[]; edges: EdgeInput[] } {
+  return {
+    nodes: nodes.map((node, index) => ({ x: 80 + index * 336, y: 120, ...node })),
+    edges: nodes.slice(1).map((node, index) => ({ from: nodes[index].id!, to: node.id! })),
+  };
+}
+
+const start = (input: unknown = {}): NodeInput => ({ id: "start", kind: "manual", title: "Start", config: { input: JSON.stringify(input) } });
+
+function overlaps(a: WorkflowNode, b: WorkflowNode): boolean {
+  const boxA = nodeBox(a), boxB = nodeBox(b);
+  return boxA.x < boxB.x + boxB.w && boxB.x < boxA.x + boxA.w && boxA.y < boxB.y + boxB.h && boxB.y < boxA.y + boxA.h;
+}
+
+const byId = (nodes: WorkflowNode[], id: string) => nodes.find((node) => node.id === id)!;
+
+// A trigger, an approval and a step on each of its ports.
+const approvalFlow = () => ({
+  nodes: [
+    { ...start({ name: "Ada" }), x: 80, y: 120 },
+    { id: "gate", kind: "approval" as const, title: "Gate", x: 400, y: 120, config: { message: "Ship {{trigger.name}}?" } },
+    { id: "ship", kind: "set" as const, x: 720, y: 40, config: { value: '"shipped"' } },
+    { id: "drop", kind: "set" as const, x: 720, y: 240, config: { value: '"dropped"' } },
+  ],
+  edges: [{ from: "start", to: "gate" }, { from: "gate", to: "ship", port: "approved" }, { from: "gate", to: "drop", port: "rejected" }],
+});
+
+// A trigger, an agent step (waiting for its result or not) and a step reading its result.
+const agentFlow = (wait = true) => chain(
+  start({ topic: "otters" }),
+  { id: "research", kind: "agent", title: "Research", config: { binding: "AGENTS", title: "On {{trigger.topic}}", prompt: "Find facts about {{trigger.topic}}", wait } },
+  { id: "after", kind: "set", config: { value: '"{{research.summary}}"' } },
+);
+
+// A schedule trigger and a step reading the firing.
+const scheduleFlow = (config: Record<string, unknown>) => chain(
+  { id: "tick", kind: "schedule", title: "Tick", config: { binding: "SCHEDULER", ...config } },
+  { id: "seen", kind: "set", config: { value: '"{{trigger.runId}}"' } },
+);
+
+const handler = () => new ExportHandler({} as ExecutionContext, {});
+
+// An edge without its id, which a graph rebuilt from an export gets anew.
+const ends = (edges: { from: string; port: string; to: string }[]) => edges.map(({ from, port, to }) => ({ from, port, to }));
+
+/* ── The graph ──────────────────────────────────────────────────────────── */
+
+describe("the stored workflow", () => {
+  // A gadget nobody has edited starts from the starter graph, and stores it so that its revision
+  // and timestamp stay put from one read to the next.
+  it("starts as one manual trigger at revision 1, stored on first read", async () => {
+    const { gadget, stored } = await open();
+    expect(stored.has("workflow")).toBe(false);
+
+    const workflow = await gadget.getWorkflow();
+    expect(workflow).toMatchObject({ revision: 1, edges: [] });
+    expect(workflow.nodes).toEqual([expect.objectContaining({ id: "start", kind: "manual", title: "Run manually" })]);
+    expect(stored.get("workflow")).toEqual(workflow);
+    expect(await gadget.getWorkflow()).toEqual(workflow);
+  });
+});
+
+describe("editing", () => {
+  // A step added with no position or source is placed clear of the trigger, unconnected.
+  it("adds a step without connecting it, placed clear of the others", async () => {
+    const { gadget } = await open();
+    const { workflow, created } = await gadget.addNode({ kind: "set" });
+
+    expect(created).toEqual(["set"]);
+    expect(workflow.revision).toBe(2);
+    expect(workflow.edges).toEqual([]);
+    expect(overlaps(byId(workflow.nodes, "set"), byId(workflow.nodes, "start"))).toBe(false);
+  });
+
+  // `connectFrom` both wires the new step to its source and places it to the source's right.
+  it("adds a step connected from another, to its right", async () => {
+    const { gadget } = await open();
+    const { workflow, created } = await gadget.addNode({ kind: "call", title: "Post" }, { from: "start" });
+
+    expect(created).toEqual(["call"]);
+    expect(workflow.edges).toEqual([{ id: expect.any(String), from: "start", port: "out", to: "call" }]);
+    const source = byId(workflow.nodes, "start"), added = byId(workflow.nodes, "call");
+    expect(added.x).toBeGreaterThan(source.x);
+    expect(overlaps(added, source)).toBe(false);
+  });
+
+  // A branching step's new successor leaves from the port it was added from.
+  it("connects an added step from the named port of a branching step", async () => {
+    const { gadget } = await open();
+    await gadget.addNode({ kind: "condition", id: "check" }, { from: "start" });
+    const { workflow } = await gadget.addNode({ kind: "set", id: "no" }, { from: "check", port: "false" });
+
+    expect(workflow.edges).toContainEqual({ id: expect.any(String), from: "check", port: "false", to: "no" });
+  });
+
+  // updateNode merges the settings it is given into the node's, keeping those it does not name.
+  it("updates a step's title and merges its settings key by key", async () => {
+    const { gadget } = await open();
+    await gadget.addNode({ kind: "call", id: "post", config: { binding: "SLACK", method: "postMessage" } });
+    const { workflow } = await gadget.updateNode("post", { title: "Post it", config: { method: "chat.post" } });
+
+    expect(byId(workflow.nodes, "post")).toMatchObject({
+      title: "Post it",
+      config: { binding: "SLACK", method: "chat.post", args: "[]" },
+    });
+  });
+
+  // Removing a step takes its connections with it; an unknown name is refused rather than ignored.
+  it("removes a step and its connections, and refuses an unknown step", async () => {
+    const { gadget } = await open();
+    await gadget.addNode({ kind: "set" }, { from: "start" });
+    const { workflow } = await gadget.removeNode("set");
+
+    expect(workflow.nodes.map((node) => node.id)).toEqual(["start"]);
+    expect(workflow.edges).toEqual([]);
+    await expect(gadget.removeNode("ghost")).rejects.toThrow(/There is no step named "ghost"/);
+    expect((await gadget.getWorkflow()).revision).toBe(workflow.revision);
+  });
+
+  // Connecting and disconnecting are edits of their own; disconnecting steps that are not
+  // connected is refused.
+  it("connects and disconnects two steps", async () => {
+    const { gadget } = await open();
+    await gadget.addNode({ kind: "set" });
+
+    const connected = await gadget.connectSteps("start", "set");
+    expect(connected.workflow.edges).toEqual([{ id: expect.any(String), from: "start", port: "out", to: "set" }]);
+
+    const disconnected = await gadget.disconnectSteps("start", "set");
+    expect(disconnected.workflow.edges).toEqual([]);
+    await expect(gadget.disconnectSteps("start", "set")).rejects.toThrow(/"start" is not connected to "set"/);
+  });
+
+  // A batch applies whole or not at all: the node added before the refused edge is not kept.
+  it("applies a batch atomically", async () => {
+    const { gadget } = await open();
+    await expect(gadget.applyOps([
+      { op: "addNode", node: { kind: "set", id: "kept" } },
+      { op: "addEdge", from: "start", to: "ghost" },
+    ])).rejects.toThrow(/There is no step named "ghost"/);
+
+    const workflow = await gadget.getWorkflow();
+    expect(workflow.revision).toBe(1);
+    expect(workflow.nodes.map((node) => node.id)).toEqual(["start"]);
+  });
+
+  // The editor that made an edit recognizes its own echo by the senderId the broadcast carries.
+  it("broadcasts an accepted batch with its senderId", async () => {
+    const { gadget } = await open();
+    const { callback, events } = subscriber();
+    await gadget.subscribe(callback, { clientId: "c1" });
+
+    const { workflow } = await gadget.applyOps([{ op: "addNode", node: { kind: "set" } }], "c1");
+    expect(events.filter((event) => event.type === "workflow")).toEqual([{ type: "workflow", workflow, senderId: "c1" }]);
+  });
+
+  // An edit that changes nothing is not a new revision, and nobody is told about it.
+  it("neither bumps the revision nor broadcasts for an edit that changes nothing", async () => {
+    const { gadget } = await open();
+    const before = await gadget.getWorkflow();
+    const { callback, events } = subscriber();
+    await gadget.subscribe(callback);
+
+    const result = await gadget.applyOps([{ op: "moveNodes", positions: { start: { x: before.nodes[0].x, y: before.nodes[0].y } } }]);
+    expect(result.workflow).toEqual(before);
+    expect(events).toEqual([]);
+  });
+
+  // setWorkflow lays the steps out when any lacks a position, so an agent can write a graph
+  // without coordinates and still get a readable canvas.
+  it("lays out a workflow given without positions", async () => {
+    const { gadget } = await open();
+    const { workflow, created } = await gadget.setWorkflow({
+      nodes: [{ kind: "manual", id: "go" }, { kind: "set", id: "a" }, { kind: "set", id: "b" }],
+      edges: [{ from: "go", to: "a" }, { from: "a", to: "b" }],
+    });
+
+    expect(created).toEqual(["go", "a", "b"]);
+    const [go, a, b] = ["go", "a", "b"].map((id) => byId(workflow.nodes, id));
+    expect(go.x).toBeLessThan(a.x);
+    expect(a.x).toBeLessThan(b.x);
+    expect(overlaps(go, a) || overlaps(a, b) || overlaps(go, b)).toBe(false);
+  });
+
+  // When every step has a position, setWorkflow keeps them as given.
+  it("keeps the positions of a workflow given with them", async () => {
+    const { gadget } = await open();
+    const { workflow } = await gadget.setWorkflow({
+      nodes: [{ kind: "manual", id: "go", x: 400, y: 40 }, { kind: "set", id: "a", x: 16, y: 800 }],
+      edges: [{ from: "go", to: "a" }],
+    });
+
+    expect(workflow.nodes.map(({ id, x, y }) => ({ id, x, y }))).toEqual([{ id: "go", x: 400, y: 40 }, { id: "a", x: 16, y: 800 }]);
+  });
+
+  // Edits issued together go through the mutation queue one after another, each seeing what the
+  // one before left: none is lost to another computed from the same revision.
+  it("lands every one of several edits issued without waiting", async () => {
+    const { gadget } = await open();
+    const results = await Promise.all([
+      gadget.addNode({ kind: "set" }),
+      gadget.addNode({ kind: "set" }),
+      gadget.addNode({ kind: "set" }),
+    ]);
+
+    expect(results.map((result) => result.created)).toEqual([["set"], ["set_2"], ["set_3"]]);
+    const workflow = await gadget.getWorkflow();
+    expect(workflow.revision).toBe(4);
+    expect(workflow.nodes.map((node) => node.id)).toEqual(["start", "set", "set_2", "set_3"]);
+  });
+
+  // describe() is what an agent builds a workflow from: the kinds, the connections it may call (not
+  // the gadget's own binding), the custom steps, and the steps already there.
+  it("describes the kinds, connections, custom steps and steps", async () => {
+    const { gadget } = await open();
+    const description = (await gadget.describe()) as {
+      kinds: { kind: string; isTrigger: boolean; outputPorts: string[] }[];
+      connections: string[];
+      customSteps: { name: string; description: string }[];
+      steps: { id: string; kind: string; title: string }[];
+    };
+
+    expect(description.kinds.map((kind) => kind.kind)).toEqual(
+      ["manual", "schedule", "event", "call", "ai", "agent", "condition", "set", "approval", "code"],
+    );
+    expect(description.kinds.find((kind) => kind.kind === "condition")).toMatchObject({ isTrigger: false, outputPorts: ["true", "false"] });
+    expect(description.kinds.find((kind) => kind.kind === "schedule")).toMatchObject({ isTrigger: true });
+    expect(description.connections).toEqual(["AGENTS", "MODEL", "SCHEDULER", "SLACK"]);
+    expect(description.customSteps).toEqual([{ name: "echo", description: expect.any(String) }]);
+    expect(description.steps).toEqual([{ id: "start", kind: "manual", title: "Run manually" }]);
+  });
+});
+
+/* ── Editors ────────────────────────────────────────────────────────────── */
+
+describe("subscribing", () => {
+  // The snapshot is everything the editor draws: the graph, the history and the surroundings.
+  it("answers with the workflow, the runs and the surroundings", async () => {
+    const { gadget } = await open();
+    const { callback } = subscriber();
+    const snapshot = await gadget.subscribe(callback, { clientId: "c1" });
+
+    expect(snapshot).toEqual({
+      workflow: expect.objectContaining({ revision: 1 }),
+      runs: [],
+      bindings: ["AGENTS", "MODEL", "SCHEDULER", "SLACK"],
+      customSteps: [{ name: "echo", description: expect.any(String) }],
+      schedules: {},
+    });
+  });
+
+  // A function subscriber is not told when the object forgets it, so the heartbeat is how an
+  // editor learns it has to subscribe again.
+  it("reports in the heartbeat whether a client is subscribed", async () => {
+    const { gadget } = await open();
+    const { callback } = subscriber();
+    await gadget.subscribe(callback, { clientId: "c1" });
+
+    expect(await gadget.heartbeat("c1")).toEqual({ revision: 1, subscribed: true });
+    expect(await gadget.heartbeat("c2")).toEqual({ revision: 1, subscribed: false });
+  });
+
+  // Each change of a run is sent as a copy of the run as it then stood, so an editor sees the run
+  // go from running to succeeded rather than only its last state, many times over.
+  it("tells the subscriber about edits and about runs as they progress", async () => {
+    const { gadget } = await open();
+    const { callback, events } = subscriber();
+    await gadget.subscribe(callback);
+
+    await gadget.addNode({ kind: "set" }, { from: "start" });
+    expect(events).toContainEqual(expect.objectContaining({ type: "workflow", workflow: expect.objectContaining({ revision: 2 }) }));
+
+    const run = await gadget.run();
+    const runEvents = events.flatMap((event) => (event.type === "run" ? [event.run] : []));
+    expect(runEvents.every((each) => each.id === run.id)).toBe(true);
+    expect(runEvents[0].status).toBe("running");
+    expect(runEvents.at(-1)).toEqual(run);
+  });
+});
+
+/* ── Running ────────────────────────────────────────────────────────────── */
+
+describe("running", () => {
+  // The Run button starts a manual run with the trigger's test input as `{{trigger}}`.
+  it("starts a manual run with the trigger's test input", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(chain(start({ name: "Ada" }), { id: "greet", kind: "set", config: { value: '{"greeting": "Hi {{trigger.name}}"}' } }));
+
+    const run = await gadget.run();
+    expect(run).toMatchObject({ status: "succeeded", trigger: "start", steps: { start: { status: "succeeded" }, greet: { status: "succeeded" } } });
+    expect((await gadget.getRun(run.id)).outputs).toEqual({ start: { name: "Ada" }, greet: { greeting: "Hi Ada" } });
+  });
+
+  // A test input that is not JSON is the person's mistake to fix: it starts no run.
+  it("refuses a manual run whose test input is not JSON", async () => {
+    const { gadget } = await open();
+    await gadget.updateNode("start", { config: { input: "{not json" } });
+
+    await expect(gadget.run()).rejects.toThrow(/the test input is not valid JSON/);
+    expect(await gadget.listRuns()).toEqual([]);
+  });
+
+  // An input given to run() is the trigger's output, in place of the test input.
+  it("takes the input run() is given over the test input", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(chain(start({ name: "Ada" }), { id: "greet", kind: "set", config: { value: '"{{trigger.name}}"' } }));
+
+    const run = await gadget.run({ input: { name: "Grace" } });
+    expect((await gadget.getRun(run.id)).outputs.greet).toBe("Grace");
+  });
+
+  // A call step reaches into the connection by a dotted path, calls the method on the object that
+  // holds it, and fills its arguments from the trigger and from earlier steps -- a sole expression
+  // keeping its value's type.
+  it("calls a connection's method with templated arguments", async () => {
+    const { gadget, env } = await open();
+    await gadget.setWorkflow(chain(
+      start({ channel: "#general", name: "Ada" }),
+      { id: "count", kind: "set", config: { value: '{"n": 3}' } },
+      { id: "post", kind: "call", config: { binding: "SLACK", method: "chat.post", args: '["{{trigger.channel}}", "Hello {{trigger.name}}", "{{count.n}}"]' } },
+    ));
+
+    const run = await gadget.run();
+    expect(run.status).toBe("succeeded");
+    expect(env.SLACK.chat.post).toHaveBeenCalledWith("#general", "Hello Ada", 3);
+    expect(env.SLACK.chat.post.mock.contexts[0]).toBe(env.SLACK.chat);
+    expect((await gadget.getRun(run.id)).outputs.post).toEqual({ posted: ["#general", "Hello Ada", 3] });
+    expect(JSON.parse(run.steps.post.input!)).toEqual({ connection: "SLACK", method: "chat.post", arguments: ["#general", "Hello Ada", 3] });
+  });
+
+  // Arguments are one array item per argument; anything else fails the step, and with it the run.
+  it("fails a call step whose arguments are not an array", async () => {
+    const { gadget, env } = await open();
+    await gadget.setWorkflow(chain(start(), { id: "post", kind: "call", title: "Post", config: { binding: "SLACK", method: "postMessage", args: '{"text": "hi"}' } }));
+
+    const run = await gadget.run();
+    expect(run.status).toBe("failed");
+    expect(run.steps.post).toMatchObject({ status: "failed", error: expect.stringMatching(/The arguments must be a JSON array/) });
+    expect(run.error).toMatch(/^Post: The arguments must be a JSON array/);
+    expect(env.SLACK.postMessage).not.toHaveBeenCalled();
+  });
+
+  // A connection that does not exist fails the step with the names of those that do (and not the
+  // gadget's own binding), so the person or agent can fix the setting.
+  it("fails a step naming an unknown connection, listing the gadget's connections", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(chain(start(), { id: "post", kind: "call", config: { binding: "GITHUB", method: "issues.create" } }));
+
+    const run = await gadget.run();
+    expect(run.steps.post.status).toBe("failed");
+    expect(run.steps.post.error).toMatch(/no connection named "GITHUB"\. Its connections: AGENTS, MODEL, SCHEDULER, SLACK\./);
+  });
+
+  // An ai step sends the rendered prompt, and the instructions only when there are some.
+  it("asks a model and takes its answer as text", async () => {
+    const { gadget, env } = await open();
+    await gadget.setWorkflow(chain(
+      start({ name: "Ada" }),
+      { id: "plain", kind: "ai", config: { binding: "MODEL", prompt: "About {{trigger.name}}" } },
+      { id: "styled", kind: "ai", config: { binding: "MODEL", prompt: "Again", system: "Be brief, {{trigger.name}}" } },
+    ));
+
+    const run = await gadget.run();
+    expect(env.MODEL.run.mock.calls).toEqual([[{ prompt: "About Ada" }], [{ prompt: "Again", systemPrompt: "Be brief, Ada" }]]);
+    expect((await gadget.getRun(run.id)).outputs).toMatchObject({ plain: "answer to About Ada", styled: "answer to Again" });
+  });
+
+  // With "Answer as JSON" the answer is parsed, also when the model wrapped it in a code fence.
+  it("parses a model's JSON answer, bare or in a code fence", async () => {
+    const { gadget, env } = await open();
+    env.MODEL.run.mockResolvedValueOnce('{"score": 4}').mockResolvedValueOnce('```json\n{"score": 5}\n```');
+    await gadget.setWorkflow(chain(
+      start(),
+      { id: "bare", kind: "ai", config: { binding: "MODEL", prompt: "Rate", json: true } },
+      { id: "fenced", kind: "ai", config: { binding: "MODEL", prompt: "Rate again", json: true } },
+    ));
+
+    const run = await gadget.run();
+    expect(run.status).toBe("succeeded");
+    expect((await gadget.getRun(run.id)).outputs).toMatchObject({ bare: { score: 4 }, fenced: { score: 5 } });
+  });
+
+  // A condition sends the run down the port its expression chose; the other branch is skipped.
+  it("branches on a condition", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow({
+      nodes: [
+        { ...start({ n: 2 }), x: 80, y: 120 },
+        { id: "check", kind: "condition", x: 400, y: 120, config: { expression: "trigger.n > 1" } },
+        { id: "yes", kind: "set", x: 720, y: 40, config: { value: '"big"' } },
+        { id: "no", kind: "set", x: 720, y: 240, config: { value: '"small"' } },
+      ],
+      edges: [{ from: "start", to: "check" }, { from: "check", to: "yes", port: "true" }, { from: "check", to: "no", port: "false" }],
+    });
+
+    const big = await gadget.run();
+    expect(big.steps).toMatchObject({ check: { status: "succeeded", port: "true" }, yes: { status: "succeeded" }, no: { status: "skipped" } });
+
+    const small = await gadget.run({ input: { n: 0 } });
+    expect(small.steps).toMatchObject({ check: { port: "false" }, yes: { status: "skipped" }, no: { status: "succeeded" } });
+  });
+
+  // A set step's sole expression keeps its value's type, so a list stays a list for later steps.
+  it("builds a value in a set step", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(chain(start({ items: [1, 2] }), { id: "pick", kind: "set", config: { value: '{"items": "{{trigger.items}}", "label": "{{length(trigger.items)}} items"}' } }));
+
+    const run = await gadget.run();
+    expect((await gadget.getRun(run.id)).outputs.pick).toEqual({ items: [1, 2], label: "2 items" });
+  });
+
+  // A custom step gets its rendered input and returns the step's output.
+  it("runs a custom step from CUSTOM_STEPS", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(chain(start({ name: "Ada" }), { id: "code", kind: "code", config: { step: "echo", input: '{"who": "{{trigger.name}}"}' } }));
+
+    const run = await gadget.run();
+    expect(run.status).toBe("succeeded");
+    expect((await gadget.getRun(run.id)).outputs.code).toEqual({ who: "Ada" });
+  });
+
+  // A custom step that does not exist fails with the names of those that do.
+  it("fails a custom step that does not exist", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(chain(start(), { id: "code", kind: "code", config: { step: "nope" } }));
+
+    const run = await gadget.run();
+    expect(run.steps.code.error).toMatch(/There is no custom step named "nope"\. The custom steps: echo\./);
+  });
+
+  // A step set to continue on error hands `{ error }` on, and the run carries on past it.
+  it("carries on past a failed step set to continue on error", async () => {
+    const { gadget, env } = await open();
+    env.SLACK.postMessage.mockRejectedValueOnce(new Error("Slack is down"));
+    await gadget.setWorkflow(chain(
+      start(),
+      { id: "post", kind: "call", continueOnError: true, config: { binding: "SLACK", method: "postMessage", args: '["hi"]' } },
+      { id: "after", kind: "set", config: { value: '"saw {{post.error}}"' } },
+    ));
+
+    const run = await gadget.run();
+    expect(run.status).toBe("succeeded");
+    expect(run.steps.post).toMatchObject({ status: "failed", continued: true, error: "Slack is down" });
+    expect((await gadget.getRun(run.id)).outputs).toMatchObject({ post: { error: "Slack is down" }, after: "saw Slack is down" });
+  });
+
+  // The listed run carries previews cut short; getRun has the graph the run executes and each
+  // step's whole output.
+  it("keeps whole outputs for getRun and previews in the listed run", async () => {
+    const { gadget } = await open();
+    const long = "a".repeat(3_000);
+    await gadget.setWorkflow(chain(start(), { id: "big", kind: "set", config: { value: '"{{trigger.text}}"' } }));
+
+    const run = await gadget.run({ input: { text: long } });
+    const [listed] = await gadget.listRuns();
+    expect(listed.steps.big.output!.length).toBeLessThan(long.length);
+    expect(listed.steps.big.output!.endsWith("…")).toBe(true);
+
+    const detail = await gadget.getRun(run.id);
+    expect(detail.outputs.big).toBe(long);
+    const workflow = await gadget.getWorkflow();
+    expect(detail.graph).toEqual({ nodes: workflow.nodes, edges: workflow.edges });
+  });
+
+  it("lists runs newest first", async () => {
+    const { gadget } = await open();
+    const first = await gadget.run();
+    const second = await gadget.run();
+
+    expect((await gadget.listRuns()).map((run) => run.id)).toEqual([second.id, first.id]);
+  });
+
+  // A run executes the graph as it was when it started: an edit made while it waits does not
+  // change what its later steps do.
+  it("runs a waiting run on with the graph it started with", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(chain(start(), { id: "gate", kind: "approval" }, { id: "after", kind: "set", config: { value: '"old"' } }));
+    const waiting = await gadget.run();
+    await gadget.updateNode("after", { config: { value: '"new"' } });
+
+    await gadget.decide(waiting.id, "gate", { approved: true });
+    const detail = await gadget.getRun(waiting.id);
+    expect(detail.outputs.after).toBe("old");
+    expect(byId(detail.graph.nodes, "after").config.value).toBe('"old"');
+  });
+
+  // With more than one trigger to start from, run() has to be told which.
+  it("needs the trigger named when there are several", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow({ nodes: [{ id: "a", kind: "manual", x: 0, y: 0 }, { id: "b", kind: "manual", x: 0, y: 200 }] });
+
+    await expect(gadget.run()).rejects.toThrow(/several triggers\. Say which to start from: a, b\./);
+    await expect(gadget.run({ trigger: "c" })).rejects.toThrow(/There is no trigger named "c"/);
+    expect(await gadget.run({ trigger: "b" })).toMatchObject({ trigger: "b", status: "succeeded" });
+  });
+
+  it("refuses to run a workflow with no trigger", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow({ nodes: [{ id: "only", kind: "set", x: 0, y: 0 }] });
+
+    await expect(gadget.run()).rejects.toThrow(/has no trigger to start from/);
+  });
+});
+
+/* ── Waiting ────────────────────────────────────────────────────────────── */
+
+describe("waiting for approval", () => {
+  // An approval step parks the run, with the rendered question for the person who decides.
+  it("parks the run as waiting", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(approvalFlow());
+
+    const run = await gadget.run();
+    expect(run.status).toBe("waiting");
+    expect(run.steps.gate).toMatchObject({ status: "waiting", wait: { kind: "approval", message: "Ship Ada?" } });
+    expect(run.steps.ship).toBeUndefined();
+  });
+
+  it("takes the approved port when approved", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(approvalFlow());
+    const waiting = await gadget.run();
+
+    const run = await gadget.decide(waiting.id, "gate", { approved: true, comment: "go" });
+    expect(run.status).toBe("succeeded");
+    expect(run.steps).toMatchObject({ gate: { status: "succeeded", port: "approved" }, ship: { status: "succeeded" }, drop: { status: "skipped" } });
+    expect((await gadget.getRun(run.id)).outputs.gate).toEqual({ approved: true, comment: "go" });
+  });
+
+  it("takes the rejected port when rejected", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(approvalFlow());
+    const waiting = await gadget.run();
+
+    const run = await gadget.decide(waiting.id, "gate", { approved: false });
+    expect(run.status).toBe("succeeded");
+    expect(run.steps).toMatchObject({ gate: { port: "rejected" }, ship: { status: "skipped" }, drop: { status: "succeeded" } });
+  });
+
+  // A decision for a run, or a step, that is not waiting for one is refused rather than applied.
+  it("refuses a decision for a run not waiting at that step", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(approvalFlow());
+    const waiting = await gadget.run();
+
+    await expect(gadget.decide(waiting.id, "ship", { approved: true })).rejects.toThrow(/not waiting for an approval at that step/);
+    await gadget.decide(waiting.id, "gate", { approved: true });
+    await expect(gadget.decide(waiting.id, "gate", { approved: true })).rejects.toThrow(/not waiting for an approval at that step/);
+  });
+});
+
+describe("waiting for an agent", () => {
+  // The step spawns an agent, hands it a completion stub naming this run, step and attempt, and
+  // parks the run with the agent's chat for the person to open.
+  it("parks the run with the agent's chat token", async () => {
+    const { gadget, env, runStep, restored } = await open();
+    await gadget.setWorkflow(agentFlow());
+
+    const run = await gadget.run();
+    expect(run.status).toBe("waiting");
+    expect(run.steps.research).toMatchObject({ status: "waiting", wait: { kind: "agent", chatToken: "chat-token" } });
+    expect(env.AGENTS.spawnAgent).toHaveBeenCalledWith("On otters", { types: expect.stringContaining("interface WorkflowStepAgent"), mainType: "WorkflowStepAgent" });
+    expect(runStep).toHaveBeenCalledWith("Find facts about otters", expect.anything());
+    // The completion stub names the attempt the step now waits on.
+    const wait = run.steps.research.wait;
+    expect(wait).toMatchObject({ attempt: expect.any(String) });
+    expect(restored).toEqual([{ type: "agentDone", run: run.id, node: "research", attempt: wait?.kind === "agent" ? wait.attempt : undefined }]);
+  });
+
+  // An agent that is quick, or that waits on `done` before returning from runStep, answers while
+  // the step is still starting it. The answer is the step's outcome; were the step to wait for
+  // runStep first, each would wait on the other.
+  it("takes an answer the agent gives before runStep returns", async () => {
+    const { gadget, runStep } = await open();
+    runStep.mockImplementationOnce(async (_task, done) => {
+      await (done as CompletionStub).complete({ summary: "Already known" });
+    });
+    await gadget.setWorkflow(agentFlow());
+
+    const run = await gadget.run();
+    expect(run).toMatchObject({ status: "succeeded", steps: { research: { status: "succeeded" } } });
+    expect((await gadget.getRun(run.id)).outputs).toMatchObject({ research: { summary: "Already known" }, after: "Already known" });
+  });
+
+  it("fails the step when the agent reports failure before runStep returns", async () => {
+    const { gadget, runStep } = await open();
+    runStep.mockImplementationOnce(async (_task, done) => {
+      await (done as CompletionStub).fail("Cannot reach the wiki");
+    });
+    await gadget.setWorkflow(agentFlow());
+
+    const run = await gadget.run();
+    expect(run).toMatchObject({ status: "failed", steps: { research: { status: "failed", error: "Cannot reach the wiki" } } });
+  });
+
+  // A retried step waits on a new agent. The first attempt's agent may still answer, and its
+  // answer is not the one being waited for.
+  it("refuses an earlier attempt's answer once the step was retried", async () => {
+    const { gadget, completions } = await open();
+    await gadget.setWorkflow(agentFlow());
+    const waiting = await gadget.run();
+    await gadget.cancelRun(waiting.id);
+    await gadget.retryRun(waiting.id);
+    expect(completions).toHaveLength(2);
+
+    await expect(completions[0].complete({ summary: "stale" })).rejects.toThrow(/no longer waiting for this step/);
+    expect((await gadget.listRuns())[0].status).toBe("waiting");
+    await completions[1].complete({ summary: "fresh" });
+    expect((await gadget.getRun(waiting.id)).outputs.research).toEqual({ summary: "fresh" });
+  });
+
+  it("takes the first of two answers and refuses the second", async () => {
+    const { gadget, completions } = await open();
+    await gadget.setWorkflow(agentFlow());
+    const waiting = await gadget.run();
+
+    const [first, second] = await Promise.allSettled([completions[0].complete({ summary: "one" }), completions[0].complete({ summary: "two" })]);
+    expect(first.status).toBe("fulfilled");
+    expect(second).toMatchObject({ status: "rejected", reason: { message: expect.stringMatching(/no longer waiting for this step/) } });
+    expect((await gadget.getRun(waiting.id)).outputs.research).toEqual({ summary: "one" });
+  });
+
+  // The agent's result is the step's output, and the run carries on from it.
+  it("resumes the run with what the agent completes with", async () => {
+    const { gadget, completions } = await open();
+    await gadget.setWorkflow(agentFlow());
+    const waiting = await gadget.run();
+
+    await completions[0].complete({ summary: "Otters hold hands" });
+    const [run] = await gadget.listRuns();
+    expect(run).toMatchObject({ id: waiting.id, status: "succeeded", steps: { research: { status: "succeeded" } } });
+    expect((await gadget.getRun(run.id)).outputs).toMatchObject({ research: { summary: "Otters hold hands" }, after: "Otters hold hands" });
+  });
+
+  it("fails the run when the agent reports it could not do the task", async () => {
+    const { gadget, completions } = await open();
+    await gadget.setWorkflow(agentFlow());
+    await gadget.run();
+
+    await completions[0].fail("No otters found");
+    const [run] = await gadget.listRuns();
+    expect(run.status).toBe("failed");
+    expect(run.steps.research).toMatchObject({ status: "failed", error: "No otters found" });
+    expect(run.error).toBe("Research: No otters found");
+  });
+
+  // An agent that answers after its run was cancelled is told so, and changes nothing.
+  it("refuses a completion for a cancelled run", async () => {
+    const { gadget, completions } = await open();
+    await gadget.setWorkflow(agentFlow());
+    const waiting = await gadget.run();
+    await gadget.cancelRun(waiting.id);
+
+    await expect(completions[0].complete({ summary: "late" })).rejects.toThrow(/no longer waiting for this step/);
+    expect((await gadget.listRuns())[0].status).toBe("cancelled");
+  });
+
+  // With "wait" off the agent is only started, and the run carries straight on.
+  it("starts the agent and carries on when not waiting", async () => {
+    const { gadget, env } = await open();
+    await gadget.setWorkflow(agentFlow(false));
+
+    const run = await gadget.run();
+    expect(run.status).toBe("succeeded");
+    expect(env.AGENTS.spawn).toHaveBeenCalledWith("On otters", "Find facts about otters");
+    expect(env.AGENTS.spawnAgent).not.toHaveBeenCalled();
+    expect((await gadget.getRun(run.id)).outputs.research).toEqual({ started: true });
+  });
+});
+
+/* ── Cancel and retry ───────────────────────────────────────────────────── */
+
+describe("cancelling and retrying", () => {
+  // A waiting run nothing is driving is stopped at once, its waiting step marked as not done.
+  it("cancels a waiting run", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(chain(start(), { id: "gate", kind: "approval" }));
+    const waiting = await gadget.run();
+
+    const run = await gadget.cancelRun(waiting.id);
+    expect(run.status).toBe("cancelled");
+    expect(run.steps.gate.status).toBe("skipped");
+    expect(run.steps.gate.wait).toBeUndefined();
+    await expect(gadget.decide(waiting.id, "gate", { approved: true })).rejects.toThrow(/not waiting for an approval/);
+  });
+
+  // A retry carries the run on from the step it failed at: the earlier steps are not called again,
+  // and their outputs are still there for the later ones.
+  it("retries a failed run from the failed step", async () => {
+    const { gadget, env } = await open();
+    env.SLACK.postMessage.mockRejectedValueOnce(new Error("Slack is down"));
+    await gadget.setWorkflow(chain(
+      start(),
+      { id: "note", kind: "call", config: { binding: "SLACK", method: "chat.post", args: '["first"]' } },
+      { id: "post", kind: "call", title: "Post", config: { binding: "SLACK", method: "postMessage", args: '["{{note.posted[0]}}"]' } },
+    ));
+    const failed = await gadget.run();
+    expect(failed).toMatchObject({ status: "failed", error: "Post: Slack is down" });
+
+    const run = await gadget.retryRun(failed.id);
+    expect(run).toMatchObject({ id: failed.id, status: "succeeded", steps: { post: { status: "succeeded" } } });
+    expect(run.error).toBeUndefined();
+    expect(env.SLACK.chat.post).toHaveBeenCalledTimes(1);
+    expect(env.SLACK.postMessage.mock.calls).toEqual([["first"], ["first"]]);
+    expect((await gadget.getRun(run.id)).outputs).toMatchObject({ note: { posted: ["first"] }, post: { ok: true } });
+  });
+
+  // A retry claims its run before it reads anything, so a clear that lands meanwhile leaves the
+  // run alone -- it would otherwise be saved again with no place in the history, and never pruned.
+  it("keeps a run that is being retried when the history is cleared", async () => {
+    const { gadget, env, stored } = await open();
+    env.SLACK.postMessage.mockRejectedValueOnce(new Error("Slack is down"));
+    await gadget.setWorkflow(chain(start(), { id: "post", kind: "call", config: { binding: "SLACK", method: "postMessage", args: "[]" } }));
+    const failed = await gadget.run();
+
+    const retry = gadget.retryRun(failed.id);
+    await gadget.clearRuns();
+    expect((await retry).status).toBe("succeeded");
+    expect((await gadget.listRuns()).map((run) => run.id)).toEqual([failed.id]);
+    expect(stored.get("runs")).toEqual([failed.id]);
+  });
+
+  // The decision landed first, so it stands; the run then stops before its next step.
+  it("stops a run after the approval it was deciding when cancelled at the same moment", async () => {
+    const { gadget, env } = await open();
+    await gadget.setWorkflow(chain(
+      start(),
+      { id: "gate", kind: "approval" },
+      { id: "post", kind: "call", config: { binding: "SLACK", method: "postMessage", args: "[]" } },
+    ));
+    const waiting = await gadget.run();
+
+    const decided = gadget.decide(waiting.id, "gate", { approved: true });
+    await gadget.cancelRun(waiting.id);
+    const run = await decided;
+    expect(run.status).toBe("cancelled");
+    expect(run.steps.gate.status).toBe("succeeded");
+    expect(run.steps).not.toHaveProperty("post");
+    expect(env.SLACK.postMessage).not.toHaveBeenCalled();
+  });
+
+  it("refuses to retry a run that succeeded", async () => {
+    const { gadget } = await open();
+    const run = await gadget.run();
+
+    await expect(gadget.retryRun(run.id)).rejects.toThrow(/Only a failed or cancelled run can be retried/);
+  });
+});
+
+/* ── Restart ────────────────────────────────────────────────────────────── */
+
+describe("after a restart", () => {
+  // A run stored as running lost the call driving it: the new object fails it where it stood, so
+  // a retry can carry it on, rather than leaving it running forever.
+  it("fails a run that was running, at the step it was on", async () => {
+    const first = await open();
+    const held = Promise.withResolvers<{ ok: boolean; args: unknown[] }>();
+    first.env.SLACK.postMessage.mockImplementationOnce(() => held.promise);
+    await first.gadget.setWorkflow(chain(start(), { id: "post", kind: "call", config: { binding: "SLACK", method: "postMessage", args: "[]" } }));
+    const running = first.gadget.run();
+    await vi.waitFor(() => expect(first.env.SLACK.postMessage).toHaveBeenCalled());
+
+    const second = await open({ stored: first.stored });
+    const [run] = await second.gadget.listRuns();
+    expect(run.status).toBe("failed");
+    expect(run.error).toMatch(/The run was interrupted before this step finished/);
+    expect(run.steps.post).toMatchObject({ status: "failed", error: expect.stringMatching(/interrupted/) });
+    expect(second.stored.get(`run:${run.id}`)).toEqual(run);
+
+    held.resolve({ ok: true, args: [] });
+    await running;
+  });
+
+  // A waiting run has nothing driving it to lose: it is still waiting, and can still be decided.
+  it("keeps a waiting run waiting, and lets it be decided", async () => {
+    const first = await open();
+    await first.gadget.setWorkflow(chain(start(), { id: "gate", kind: "approval" }, { id: "after", kind: "set", config: { value: '"done"' } }));
+    const waiting = await first.gadget.run();
+
+    const second = await open({ stored: first.stored });
+    expect((await second.gadget.listRuns())[0]).toMatchObject({ id: waiting.id, status: "waiting" });
+    const run = await second.gadget.decide(waiting.id, "gate", { approved: true });
+    expect(run.status).toBe("succeeded");
+    expect((await second.gadget.getRun(run.id)).outputs.after).toBe("done");
+  });
+
+  // The completion stub is persistent: restored from its params by the new object, it still
+  // resumes the run waiting on that agent.
+  it("resumes a run waiting on an agent through a re-created completion stub", async () => {
+    const first = await open();
+    await first.gadget.setWorkflow(chain(start(), { id: "research", kind: "agent", config: { binding: "AGENTS", prompt: "Look" } }));
+    const waiting = await first.gadget.run();
+
+    const second = await open({ stored: first.stored });
+    const done = await stubFrom<CompletionStub>(second.gadget, first.restored[0]);
+    await done.complete("found it");
+    expect((await second.gadget.listRuns())[0]).toMatchObject({ id: waiting.id, status: "succeeded" });
+    expect((await second.gadget.getRun(waiting.id)).outputs.research).toBe("found it");
+  });
+});
+
+/* ── History ────────────────────────────────────────────────────────────── */
+
+describe("clearing the history", () => {
+  // Clearing forgets finished runs, everything stored for them, and tells the editors; a run still
+  // waiting is not history yet and stays, with what it stored.
+  it("removes finished runs and their storage, but keeps a waiting run", async () => {
+    const { gadget, stored } = await open();
+    await gadget.setWorkflow({
+      nodes: [
+        { id: "start", kind: "manual", x: 0, y: 0 },
+        { id: "done", kind: "set", x: 336, y: 0 },
+        { id: "hook", kind: "event", x: 0, y: 200 },
+        { id: "gate", kind: "approval", x: 336, y: 200 },
+      ],
+      edges: [{ from: "start", to: "done" }, { from: "hook", to: "gate" }],
+    });
+    const finished = await gadget.run({ trigger: "start" });
+    const waiting = await gadget.run({ trigger: "hook", input: { ok: 1 } });
+    const { callback, events } = subscriber();
+    await gadget.subscribe(callback);
+
+    await gadget.clearRuns();
+    expect((await gadget.listRuns()).map((run) => run.id)).toEqual([waiting.id]);
+    expect(stored.get("runs")).toEqual([waiting.id]);
+    expect(Array.from(stored.keys()).filter((key) => key.includes(finished.id))).toEqual([]);
+    expect(Array.from(stored.keys()).filter((key) => key.includes(waiting.id)).toSorted()).toEqual(
+      [`out:${waiting.id}:hook`, `run:${waiting.id}`, `rungraph:${waiting.id}`],
+    );
+    expect(events).toEqual([{ type: "runsRemoved", ids: [finished.id] }]);
+  });
+});
+
+/* ── Schedules and triggers ─────────────────────────────────────────────── */
+
+describe("schedule triggers", () => {
+  // An interval cadence registers with every(), in milliseconds, and hands over a persistent
+  // callback naming this trigger and this registration.
+  it("registers an interval with every()", async () => {
+    const { gadget, env, restored } = await open();
+    await gadget.setWorkflow(scheduleFlow({ cadence: "interval", everyMinutes: 15 }));
+
+    const state = await gadget.registerSchedule("tick");
+    expect(state).toEqual({ scheduleId: "sched-1", current: true, registeredAt: expect.any(Number) });
+    expect(env.SCHEDULER.every).toHaveBeenCalledWith(15 * 60_000, expect.anything(), {
+      title: "Tick",
+      description: expect.stringMatching(/from its "Tick" trigger/),
+    });
+    expect(restored).toEqual([{ type: "trigger", node: "tick", key: expect.any(String) }]);
+  });
+
+  // A calendar cadence registers with calendarAt(), with the rule built from the trigger's settings.
+  it("registers a daily or weekly cadence with calendarAt()", async () => {
+    const { gadget, env } = await open();
+    await gadget.setWorkflow(scheduleFlow({ cadence: "daily", hour: 7, minute: 30, timeZone: "Europe/Paris" }));
+    await gadget.registerSchedule("tick");
+    await gadget.updateNode("tick", { config: { cadence: "weekly", days: "FR,MO" } });
+    expect(await gadget.registerSchedule("tick")).toMatchObject({ scheduleId: "sched-2", current: true });
+
+    expect(env.SCHEDULER.calendarAt.mock.calls.map(([rule]) => rule)).toEqual([
+      { timeZone: "Europe/Paris", freq: "daily", hour: 7, minute: 30 },
+      { timeZone: "Europe/Paris", freq: "weekly", byDay: ["MO", "FR"], hour: 7, minute: 30 },
+    ]);
+  });
+
+  // A calendar cadence needs a time zone, and a weekly one a day: refused before anything is stored.
+  it("refuses a calendar cadence with no time zone or no day", async () => {
+    const { gadget, stored } = await open();
+    await gadget.setWorkflow(scheduleFlow({ cadence: "daily" }));
+    await expect(gadget.registerSchedule("tick")).rejects.toThrow(/Set the trigger's time zone first/);
+    await gadget.updateNode("tick", { config: { cadence: "weekly", timeZone: "UTC", days: "" } });
+    await expect(gadget.registerSchedule("tick")).rejects.toThrow(/Pick at least one day/);
+    expect(stored.has("schedules")).toBe(false);
+  });
+
+  it("refuses to register a node that is not a schedule trigger", async () => {
+    const { gadget } = await open();
+    await expect(gadget.registerSchedule("start")).rejects.toThrow(/There is no schedule trigger named "start"/);
+  });
+
+  // The editor shows a registration as out of date once the settings it was made from change; a
+  // change to anything else (the title) leaves it current.
+  it("reports a registration as no longer current once the cadence changes", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(scheduleFlow({ cadence: "interval", everyMinutes: 15 }));
+    await gadget.registerSchedule("tick");
+    const { callback, events } = subscriber();
+    expect((await gadget.subscribe(callback)).schedules.tick).toMatchObject({ scheduleId: "sched-1", current: true });
+
+    await gadget.updateNode("tick", { title: "Renamed" });
+    expect(events.filter((event) => event.type === "surroundings")).toEqual([]);
+
+    await gadget.updateNode("tick", { config: { everyMinutes: 30 } });
+    expect(events).toContainEqual({ type: "surroundings", surroundings: expect.objectContaining({ schedules: { tick: expect.objectContaining({ current: false }) } }) });
+    expect((await gadget.subscribe(subscriber().callback)).schedules.tick.current).toBe(false);
+  });
+
+  // The registered callback's onSchedule starts a run whose trigger output is the firing itself.
+  it("starts a run from a firing, with the firing as {{trigger}}", async () => {
+    const { gadget, env } = await open();
+    await gadget.setWorkflow(scheduleFlow({ cadence: "interval" }));
+    await gadget.registerSchedule("tick");
+    const callback = env.SCHEDULER.every.mock.calls[0][1] as TriggerStub;
+
+    const firing = { scheduleId: "sched-1", runId: "f1", scheduledTime: 1 };
+    await callback.onSchedule(firing);
+    const [run] = await gadget.listRuns();
+    expect(run).toMatchObject({ trigger: "tick", status: "succeeded" });
+    expect((await gadget.getRun(run.id)).outputs).toEqual({ tick: firing, seen: "f1" });
+  });
+
+  // The scheduler may deliver a firing more than once; it runs once, even delivered together.
+  it("runs a firing delivered twice once", async () => {
+    const { gadget, env } = await open();
+    await gadget.setWorkflow(scheduleFlow({ cadence: "interval" }));
+    await gadget.registerSchedule("tick");
+    const callback = env.SCHEDULER.every.mock.calls[0][1] as TriggerStub;
+
+    const firing = { scheduleId: "sched-1", runId: "f1" };
+    await Promise.all([callback.onSchedule(firing), callback.onSchedule(firing)]);
+    await callback.onSchedule(firing);
+    expect(await gadget.listRuns()).toHaveLength(1);
+
+    await callback.onSchedule({ scheduleId: "sched-1", runId: "f2" });
+    expect(await gadget.listRuns()).toHaveLength(2);
+  });
+
+  // A hook registered before the trigger was registered again keeps firing at the old times until
+  // deleted; only the current registration starts runs.
+  it("ignores a firing from an earlier registration", async () => {
+    const { gadget, env } = await open();
+    await gadget.setWorkflow(scheduleFlow({ cadence: "interval" }));
+    await gadget.registerSchedule("tick");
+    await gadget.registerSchedule("tick");
+    const [stale, current] = env.SCHEDULER.every.mock.calls.map((call) => call[1] as TriggerStub);
+
+    await stale.onSchedule({ scheduleId: "old", runId: "f1" });
+    expect(await gadget.listRuns()).toEqual([]);
+    await current.onSchedule({ scheduleId: "new", runId: "f1" });
+    expect(await gadget.listRuns()).toHaveLength(1);
+  });
+});
+
+describe("event triggers", () => {
+  // One trigger answers to every connection's hook method, so it works with whichever is wired.
+  it("starts a run for each hook method, with the event as {{trigger}}", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow(chain({ id: "hook", kind: "event" }, { id: "seen", kind: "set", config: { value: '"{{trigger.via}}"' } }));
+    const callback = await stubFrom<TriggerStub>(gadget, { type: "trigger", node: "hook" });
+
+    await callback.receiveEvent({ via: "event" });
+    await callback.receiveEmail({ via: "email" });
+    await callback.receiveMessage({ via: "message" });
+    await callback.fire({ via: "fire" });
+
+    const runs = await gadget.listRuns();
+    expect(runs.map((run) => run.status)).toEqual(["succeeded", "succeeded", "succeeded", "succeeded"]);
+    const seen = await Promise.all(runs.map(async (run) => (await gadget.getRun(run.id)).outputs.seen));
+    expect(seen).toEqual(["fire", "message", "email", "event"]);
+  });
+
+  it("refuses restore parameters it did not hand out", async () => {
+    const { gadget } = await open();
+    await expect(gadget[restore]({ type: "other" })).rejects.toThrow(/Unknown restore parameters/);
+    await expect(gadget[restore]({ type: "agentDone", run: 1, node: "x" })).rejects.toThrow(/Unknown restore parameters/);
+  });
+});
+
+/* ── Exports ────────────────────────────────────────────────────────────── */
+
+describe("ExportHandler", () => {
+  it("offers the workflow as JSON", async () => {
+    expect(await handler().getExportFormats()).toEqual([
+      { id: "json", label: "Workflow JSON", mode: "server", contentType: "application/json", fileExtension: ".json" },
+    ]);
+  });
+
+  // The export is the steps and connections in the shape setWorkflow() takes back, so a workflow
+  // exported from one gadget can be loaded into another.
+  it("exports JSON that setWorkflow accepts back", async () => {
+    const source = await open();
+    await source.gadget.setWorkflow(chain(start({ a: 1 }), { id: "gate", kind: "approval" }, { id: "after", kind: "set", config: { value: '"x"' } }));
+    const exported = await source.gadget.getWorkflow();
+
+    const text = await new Response(await handler().export(source.gadget, "json")).text();
+    const parsed = JSON.parse(text);
+    expect(Object.keys(parsed)).toEqual(["nodes", "edges"]);
+
+    const target = await open();
+    const { workflow } = await target.gadget.setWorkflow(parsed);
+    expect(workflow.nodes).toEqual(exported.nodes);
+    expect(ends(workflow.edges)).toEqual(ends(exported.edges));
+  });
+
+  it("refuses an unknown format", async () => {
+    const { gadget } = await open();
+    await expect(handler().export(gadget, "pdf")).rejects.toThrow(/Unsupported workflow export format: pdf/);
+  });
+});
