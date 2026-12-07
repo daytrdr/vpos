@@ -176,7 +176,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     const onlyTriggers = state.workflow.nodes.every((node) => isTrigger(node.kind));
     hint.hidden = !!run || !onlyTriggers || state.workflow.revision === 0;
     hint.textContent = state.workflow.nodes.length
-      ? "Click the dot on the trigger's right edge to add the first step. Or ask the agent: “When this runs, summarize my unread email and post it to Slack.”"
+      ? "Click the dot on the trigger's right edge to add the first step. Or ask the agent: “When this runs, search the web for news about my company and email me a summary.”"
       : "Add a trigger to start: press Add step.";
   }
 

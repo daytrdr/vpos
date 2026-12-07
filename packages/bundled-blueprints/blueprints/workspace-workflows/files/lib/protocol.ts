@@ -188,6 +188,12 @@ export interface CustomStepInfo {
 export interface ScheduleState {
   /** The registration's id, as the connection reported it. */
   scheduleId: string;
+  /**
+   * A short mark this registration's hook carries in the Connections tab, in its title and its
+   * description, to tell it from the hooks of the trigger's earlier registrations. Empty for a
+   * registration made before hooks were marked.
+   */
+  label: string;
   /** Whether the node's settings still match what was registered. */
   current: boolean;
   registeredAt: number;

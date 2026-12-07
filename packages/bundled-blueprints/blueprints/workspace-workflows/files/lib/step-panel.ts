@@ -524,11 +524,14 @@ export function createStepPanel(app: App): StepPanel {
 
     if (node.kind === "schedule") {
       const registered = app.state.surroundings.schedules[node.id];
+      // Each registration made a hook of this trigger's title, and only the latest starts runs:
+      // the mark it carries in the Connections tab says which that is.
+      const marked = registered?.label ? `the hook marked ${registered.label}` : "its hook";
       const text = !registered
         ? "Not registered yet. Registering makes a hook in this gadget's Connections tab, which you then turn on."
         : registered.current
-          ? "Registered. Turn its hook on in the Connections tab, under Hooks, if you have not yet."
-          : "The schedule changed since it was registered. Register it again, then delete the earlier hook in the Connections tab.";
+          ? `Registered. In the Connections tab, under Hooks, turn on ${marked} if you have not yet, and delete any other hook of this trigger: those start nothing.`
+          : `The schedule changed since it was registered. Register it again, then delete ${marked} in the Connections tab.`;
       const button = el("button", { class: "btn", type: "button", text: registered ? "Register again" : "Register schedule" });
       button.addEventListener("click", async () => {
         button.disabled = true;
@@ -537,7 +540,7 @@ export function createStepPanel(app: App): StepPanel {
         const done = await flush() && await app.attempt(() => app.gadget.registerSchedule(node.id, born));
         button.disabled = false;
         // (A registration the schedule was changed during is refused, and says what to do.)
-        if (done) app.toast("Registered. Turn the hook on in the Connections tab, under Hooks.");
+        if (done) app.toast(`Registered. In the Connections tab, under Hooks, turn on the hook marked ${done.label}, and delete this trigger's earlier hooks.`);
       });
       parts.push(el("div", { class: `note${registered?.current ? "" : " warn"}`, text }), el("div", { class: "row" }, [button]));
     }

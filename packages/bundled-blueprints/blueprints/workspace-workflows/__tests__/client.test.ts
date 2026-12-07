@@ -1610,16 +1610,22 @@ describe("the step an action is for", () => {
   it("does not say to turn on a hook when the registration was refused", async () => {
     const fake = fakeGadget();
     fake.commit([{ op: "addNode", node: { id: "nightly", kind: "schedule" } }]);
-    const { gadget } = await open(fake);
+    const { gadget, emit } = await open(fake);
     const registered = vi.spyOn(gadget, "registerSchedule").mockRejectedValueOnce(new Error("“nightly” was changed while it was being registered."));
     tap("nightly");
     buttonSaying("Register schedule").click();
     await tick();
     expect(toastText()).toMatch(/was changed while it was being registered/);
-    registered.mockResolvedValueOnce({ scheduleId: "s2", current: true, registeredAt: 2 });
+    // Registered, it says which hook to turn on: the trigger's earlier hooks look the same.
+    registered.mockResolvedValueOnce({ scheduleId: "s2", label: "K7QF", current: true, registeredAt: 2 });
     buttonSaying("Register schedule").click();
     await tick();
-    expect(toastText()).toMatch(/^Registered\. Turn the hook on/);
+    expect(toastText()).toBe("Registered. In the Connections tab, under Hooks, turn on the hook marked K7QF, and delete this trigger's earlier hooks.");
+    // And so does the step's panel, for as long as that registration stands.
+    emit({ type: "surroundings", surroundings: { bindings: [], customSteps: [], schedules: { nightly: { scheduleId: "s2", label: "K7QF", current: true, registeredAt: 2 } } } });
+    expect($(".panel .note")!.textContent).toMatch(/turn on the hook marked K7QF if you have not yet, and delete any other hook of this trigger/);
+    emit({ type: "surroundings", surroundings: { bindings: [], customSteps: [], schedules: { nightly: { scheduleId: "s2", label: "K7QF", current: false, registeredAt: 2 } } } });
+    expect($(".panel .note")!.textContent).toMatch(/Register it again, then delete the hook marked K7QF/);
   });
 
   // A run whose graph could not be fetched is asked for again when the workflow next changes,

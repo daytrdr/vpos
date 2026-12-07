@@ -20,8 +20,8 @@ passing each step's output to the steps after it.
 ## How agents should build a workflow (read this first)
 
 1. **Ask the gadget what exists.** `describe()` lists every kind of step with
-   its settings, the gadget's connections by name, the custom steps and the
-   expression functions. `getWorkflow()` is the graph as it stands.
+   its settings, the gadget's connections by name, the custom steps, the
+   expression functions and each schedule trigger's registration. `getWorkflow()` is the graph as it stands.
 2. **Add steps one at a time, connected as you go.** `addNode(node,
    { from })` places the new step beside the one it follows and connects
    them, and the person watching sees the workflow grow. Give each step a
@@ -269,16 +269,23 @@ another trigger, and needs its own.
 **Schedule.** The gadget needs a Scheduled Tasks connection (the `SCHEDULER`
 binding by default). `registerSchedule(nodeId, born?)` registers the trigger
 as it is now set; that creates a hook, listed in this gadget's Connections
-tab, which the user turns on. After changing the trigger's timetable,
-register again and ask the user to delete the earlier hook: it no longer
-starts runs. Ask the user to turn a hook on only once `registerSchedule` has
-answered for it. A registration is refused when a later one was kept before
+tab, which the user turns on. It answers `{ scheduleId, label, current,
+registeredAt }`. Every registration of a trigger makes a hook of the same
+title, so each hook carries its registration's `label` (four characters,
+such as `K7QF`) at the end of its title and in its description, with the
+timetable it was made for. After changing the trigger's timetable, register
+again and ask the user to delete the earlier hook: it no longer starts runs.
+Ask the user to turn a hook on only once `registerSchedule` has answered for
+it, and name the hook by that answer's `label`: “turn on the hook marked
+K7QF, and delete this trigger's other hooks”. A registration is refused when a later one was kept before
 it was answered, or when the trigger's settings changed while it was being
 made: the hook it made starts nothing and is to be deleted, and whatever was
 registered before stands as it was. When several were asked for at once and
 more than one answered, the last to answer is the one that stands:
-`subscribe()`'s `schedules[nodeId].scheduleId` names it, and the others'
-hooks are to be deleted.
+`(await describe()).schedules[nodeId]` is the registration that stands
+(`{ scheduleId, label, current, registeredAt }`, absent when there is none),
+its `label` marks the hook to turn on, and the others' hooks are to be
+deleted.
 
 **Events.** An `event` trigger is called by a connection's hook. From
 `executeCode`, ask the gadget what to make the trigger's persistent stub
@@ -292,6 +299,9 @@ const { born } = await flow.getWorkflow(); // as read when the trigger was found
 const hook = flow[restore](await flow.triggerParams("new_email", born.new_email));
 await env.GMAIL.subscribeNewMessages(hook); // whichever hook the connection offers
 ```
+
+That makes a hook in the Connections tab, turned off: ask the user to turn it
+on there. Nothing is delivered until they do.
 
 The stub answers to `onSchedule`, `receiveEmail`, `receiveMessage` and
 `receiveEvent`, and to `fire(payload, id?)` for anything else. Each delivery

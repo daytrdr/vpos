@@ -1400,12 +1400,38 @@ describe("schedule triggers", () => {
     await gadget.setWorkflow(scheduleFlow({ cadence: "interval", everyMinutes: 15 }));
 
     const state = await gadget.registerSchedule("tick");
-    expect(state).toEqual({ scheduleId: "sched-1", current: true, registeredAt: expect.any(Number) });
+    expect(state).toEqual({ scheduleId: "sched-1", label: expect.stringMatching(/^[A-Z2-9]{4}$/), current: true, registeredAt: expect.any(Number) });
     expect(env.SCHEDULER.every).toHaveBeenCalledWith(15 * 60_000, expect.anything(), {
-      title: "Tick",
-      description: expect.stringMatching(/from its "Tick" trigger/),
+      title: `Tick (${state.label})`,
+      description: `Registration ${state.label}, every 15 minutes. Starts a run of this workflow from its "Tick" trigger.`,
     });
     expect(restored).toEqual([{ type: "trigger", node: "tick", key: expect.any(String) }]);
+  });
+
+  // Every registration of a trigger makes a hook of the same title in the Connections tab, and
+  // only the latest starts runs. Each hook carries its registration's mark, and the gadget says
+  // which registration stands, so the one to turn on can be told from the ones to delete.
+  it("marks each registration's hook, and says which registration stands", async () => {
+    const { gadget, env } = await open();
+    await gadget.setWorkflow(scheduleFlow({ cadence: "interval", everyMinutes: 15 }));
+    const schedules = async () => ((await gadget.describe()) as { schedules: Record<string, unknown> }).schedules;
+    expect(await schedules()).toEqual({});
+
+    const first = await gadget.registerSchedule("tick");
+    await gadget.updateNode("tick", { config: { everyMinutes: 30 } });
+    expect(await schedules()).toEqual({ tick: { ...first, current: false } });
+    const second = await gadget.registerSchedule("tick");
+    expect(second.label).not.toBe(first.label);
+    expect(env.SCHEDULER.every.mock.calls.map(([, , options]) => options)).toEqual([
+      { title: `Tick (${first.label})`, description: expect.stringContaining(`Registration ${first.label}, every 15 minutes.`) },
+      { title: `Tick (${second.label})`, description: expect.stringContaining(`Registration ${second.label}, every 30 minutes.`) },
+    ]);
+    expect(await schedules()).toEqual({ tick: second });
+
+    // A calendar cadence says when, and where.
+    await gadget.updateNode("tick", { config: { cadence: "weekly", days: "MO,FR", hour: 7, minute: 5, timeZone: "Europe/Paris" } });
+    const third = await gadget.registerSchedule("tick");
+    expect(env.SCHEDULER.calendarAt.mock.calls[0][2]).toMatchObject({ description: expect.stringContaining(`Registration ${third.label}, MO, FR at 07:05 Europe/Paris.`) });
   });
 
   // A calendar cadence registers with calendarAt(), with the rule built from the trigger's settings.
@@ -1798,7 +1824,7 @@ describe("schedule triggers", () => {
     await vi.waitFor(() => expect(env.SCHEDULER.every).toHaveBeenCalledTimes(2));
     await gadget.updateNode("tick", { config: { everyMinutes: 30 } });
     answers[0]("sched-9");
-    await expect(registering).rejects.toThrow(/"tick" was changed while it was being registered, so the hook just made starts nothing/);
+    await expect(registering).rejects.toThrow(/"tick" was changed while it was being registered, so the hook just made \(marked [A-Z2-9]{4}\) starts nothing/);
 
     const [earlier, refused] = env.SCHEDULER.every.mock.calls.map(([, callback]) => callback as TriggerStub);
     await refused.onSchedule({ scheduleId: "sched-9", runId: "f1" });

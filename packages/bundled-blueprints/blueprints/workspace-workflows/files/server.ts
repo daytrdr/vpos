@@ -128,7 +128,7 @@ const INTERRUPTED = "The run was interrupted before this step finished. The step
 interface StoredHook {
   key: string;
   /** A schedule trigger's registration with its Scheduled Tasks connection. */
-  schedule?: { scheduleId: string; signature: string; registeredAt: number };
+  schedule?: { scheduleId: string; signature: string; registeredAt: number; label?: string };
 }
 
 /** An event as `#broadcast` is given it, before it is numbered. */
@@ -218,6 +218,12 @@ function parseModelJson(answer: string): JsonValue {
 }
 
 /** What of a schedule node's settings its registration depends on. */
+// A mark for one registration's hook: four characters, none easily taken for another.
+function newLabel(): string {
+  const letters = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  return Array.from(crypto.getRandomValues(new Uint8Array(4)), (byte) => letters[byte % letters.length]).join("");
+}
+
 function scheduleSignature(node: WorkflowNode): string {
   const fields = kindSpec("schedule").fields.filter((field) => fieldApplies(field, node.config));
   return JSON.stringify(fields.map((field) => [field.key, node.config[field.key]]));
@@ -486,6 +492,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       connections: this.#bindingNames(),
       customSteps: this.#customSteps(),
       steps: workflow.nodes.map((node) => ({ id: node.id, kind: node.kind, title: node.title })),
+      // Each schedule trigger's registration that stands, by the trigger's id (see `registerSchedule`).
+      schedules: (await this.#surroundings(workflow)).schedules,
     });
   }
 
@@ -538,6 +546,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       if (!registration) continue;
       schedules[node.id] = {
         scheduleId: registration.scheduleId,
+        label: registration.label ?? "",
         current: registration.signature === scheduleSignature(node),
         registeredAt: registration.registeredAt,
       };
@@ -945,7 +954,9 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
 
   /**
    * Register a schedule trigger with its Scheduled Tasks connection, as the trigger is now set.
-   * The registration is a hook the user then enables under Connections. Registering again after a
+   * The registration is a hook the user then enables under Connections; the answer's `label` is
+   * the mark that hook carries there, which tells it from the trigger's other hooks, and
+   * `describe()` gives the registration that stands. Registering again after a
    * change makes a new hook; the earlier one stops starting runs and can be deleted there. A
    * registration refused (the trigger changed while it was made) leaves the earlier one as it
    * was. With `born`, refused unless the trigger is still the step that came to be at that revision.
@@ -957,9 +968,21 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     this.#requireStep(workflow, node.id, born);
     const scheduler = this.#binding(node.config.binding, "a Scheduled Tasks connection");
     const { cadence } = node.config;
-    const options = { title: node.title, description: `Starts a run of this workflow from its "${node.title}" trigger.` };
     const timeZone = String(node.config.timeZone).trim();
     const byDay = String(node.config.days).split(",").filter(Boolean);
+    // Every registration of a trigger makes a hook of the same title, and the user is to turn on
+    // the latest and delete the others: each is marked, where the Connections tab shows it.
+    const label = newLabel();
+    const at = `${String(node.config.hour).padStart(2, "0")}:${String(node.config.minute).padStart(2, "0")} ${timeZone}`;
+    const timetable = cadence === "interval"
+      ? `every ${node.config.everyMinutes} minutes`
+      : cadence === "hourly"
+        ? `hourly at minute ${node.config.minute}, ${timeZone}`
+        : cadence === "daily" ? `daily at ${at}` : `${byDay.join(", ")} at ${at}`;
+    const options = {
+      title: `${node.title.slice(0, 80)} (${label})`,
+      description: `Registration ${label}, ${timetable}. Starts a run of this workflow from its "${node.title}" trigger.`,
+    };
     if (cadence !== "interval" && !timeZone) throw new Error("Set the trigger's time zone first, such as America/Chicago.");
     if (cadence === "weekly" && !byDay.length) throw new Error("Pick at least one day for the trigger.");
 
@@ -983,16 +1006,16 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         scheduleId = await scheduler.calendarAt(rule, callback, options);
       }
 
-      const schedule = { scheduleId: String(scheduleId), signature: scheduleSignature(node), registeredAt: Date.now() };
+      const schedule = { scheduleId: String(scheduleId), signature: scheduleSignature(node), registeredAt: Date.now(), label };
       return await this.mutations.run(async () => {
         // The connection may have taken a while to answer, and an edit that removed, renamed or
         // replaced the trigger meanwhile called this off: the hook is not that step's to keep.
         if (!this.#registering.has(key)) {
-          throw new Error(`"${node.id}" was removed or renamed while it was being registered, so the hook made for it starts nothing. Delete that hook under Connections, and register the trigger as it now is.`);
+          throw new Error(`"${node.id}" was removed or renamed while it was being registered, so the hook made for it (marked ${label}) starts nothing. Delete that hook under Connections, and register the trigger as it now is.`);
         }
         // Nor is it to replace a registration asked for after it, which the connection answered first.
         if ((this.#registered.get(node.id) ?? 0) > order) {
-          throw new Error(`"${node.id}" was registered again while this registration was being made, and the later one stands: the hook this one made starts nothing. Delete that hook under Connections.`);
+          throw new Error(`"${node.id}" was registered again while this registration was being made, and the later one stands: the hook this one made (marked ${label}) starts nothing. Delete that hook under Connections.`);
         }
         // Nor is it kept when the trigger's settings changed while the connection answered: the
         // hook is for a timetable the trigger no longer has, and keeping it would end the
@@ -1000,14 +1023,14 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         const now = await this.#loadWorkflow();
         const trigger = now.nodes.find((each) => each.id === node.id);
         if (!trigger || scheduleSignature(trigger) !== schedule.signature) {
-          throw new Error(`"${node.id}" was changed while it was being registered, so the hook just made starts nothing, and what was registered before stands. Delete the new hook under Connections, and register the trigger as it now is.`);
+          throw new Error(`"${node.id}" was changed while it was being registered, so the hook just made (marked ${label}) starts nothing, and what was registered before stands. Delete that hook under Connections, and register the trigger as it now is.`);
         }
         const hooks = await this.#hooks();
         await this.ctx.storage.put(HOOKS_KEY, { ...hooks, [node.id]: { key, schedule } satisfies StoredHook });
         if (Object.hasOwn(hooks, node.id)) await this.#forgetFirings([hooks[node.id].key]);
         this.#registered.set(node.id, order);
         await this.#announceSurroundings(now);
-        return { scheduleId: schedule.scheduleId, current: true, registeredAt: schedule.registeredAt };
+        return { scheduleId: schedule.scheduleId, label, current: true, registeredAt: schedule.registeredAt };
       });
     } finally {
       this.#registering.delete(key);
