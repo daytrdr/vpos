@@ -213,6 +213,7 @@ export class GatekeeperVendor extends WorkerEntrypoint<Env> implements Gatekeepe
       tagline: "Sign in with your Clerk account",
       description: "Signs users in to this deployment through its Clerk instance.",
       providesAuth: true,
+      accountUrl: clerkConfig(this.env)?.accountUrl,
     };
   }
 

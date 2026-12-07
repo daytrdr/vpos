@@ -37,6 +37,8 @@ export type ClerkConfig = {
   authorizeUrl: string;
   tokenUrl: string;
   userInfoUrl: string;
+  /** The instance's page where a user manages their Clerk account, when it has one we can name. */
+  accountUrl?: string;
 };
 
 /**
@@ -56,6 +58,19 @@ function frontendApiOrigin(raw: string): string | null {
   return url.origin;
 }
 
+/**
+ * The user profile page of the instance's Account Portal, where a user manages their account.
+ * Clerk serves a production instance's Frontend API at `clerk.<domain>` and its portal at
+ * `accounts.<domain>`, and a development instance's at `<slug>.clerk.accounts.dev` and
+ * `<slug>.accounts.dev`. Undefined for a Frontend API served under any other name.
+ */
+function accountPortalUrl(origin: string): string | undefined {
+  const host = new URL(origin).host;
+  const development = /^([a-z0-9-]+)\.clerk\.accounts\.dev$/.exec(host);
+  if (development) return `https://${development[1]}.accounts.dev/user`;
+  return host.startsWith("clerk.") ? `https://accounts.${host.slice("clerk.".length)}/user` : undefined;
+}
+
 /** The configured OAuth application, or null while a setting is missing or malformed. */
 export function clerkConfig(env: Env): ClerkConfig | null {
   const origin = frontendApiOrigin(env.CLERK_FRONTEND_API_URL ?? "");
@@ -67,6 +82,7 @@ export function clerkConfig(env: Env): ClerkConfig | null {
     authorizeUrl: `${origin}/oauth/authorize`,
     tokenUrl: `${origin}/oauth/token`,
     userInfoUrl: `${origin}/oauth/userinfo`,
+    accountUrl: accountPortalUrl(origin),
   };
 }
 

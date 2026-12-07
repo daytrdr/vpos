@@ -12,6 +12,11 @@ import { siteLogoImage } from "./site-logo.js";
 
 const logger = createWorkshopLogger("workshop.deployment.config");
 
+/** `raw` when it is an `https` URL, the only kind the client is given to link to. */
+function httpsUrl(raw: string | undefined): string | undefined {
+  return raw !== undefined && URL.parse(raw)?.protocol === "https:" ? raw : undefined;
+}
+
 /**
  * Resolve the auth-capable, allowlisted gatekeeper vendors offered as sign-in methods, querying
  * each gatekeeper's describe() for display info. Skips vendors with no binding, that don't advertise
@@ -28,7 +33,10 @@ export async function getAuthVendors(env: Cloudflare.Env): Promise<AuthVendorInf
     try {
       const desc = await binding.describe();
       if (!desc.providesAuth) return null;
-      return { vendorId, displayName: desc.displayName, logo: desc.logo, color: desc.color };
+      return {
+        vendorId, displayName: desc.displayName, logo: desc.logo, color: desc.color,
+        accountUrl: httpsUrl(desc.accountUrl),
+      };
     } catch (err) {
       logger.error("failed to describe auth gatekeeper", {
         event: "auth.gatekeeper.describe.failed", vendorId, error: err,

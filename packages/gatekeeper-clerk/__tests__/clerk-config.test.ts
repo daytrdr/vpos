@@ -131,7 +131,17 @@ describe("clerkConfig", () => {
       authorizeUrl: "https://clerk.example.test/oauth/authorize",
       tokenUrl: "https://clerk.example.test/oauth/token",
       userInfoUrl: "https://clerk.example.test/oauth/userinfo",
+      accountUrl: "https://accounts.example.test/user",
     });
+  });
+
+  it.each([
+    ["a production instance", "https://clerk.ai.example.test", "https://accounts.ai.example.test/user"],
+    ["a development instance", "https://verb-noun-00.clerk.accounts.dev", "https://verb-noun-00.accounts.dev/user"],
+    ["a Frontend API under another name", "https://auth.example.test", undefined],
+    ["a host that only resembles a development instance", "https://a.b.clerk.accounts.dev", undefined],
+  ])("names the account page of %s", (_name, frontendApi, accountUrl) => {
+    expect(clerkConfig(env({ ...CONFIGURED, CLERK_FRONTEND_API_URL: frontendApi }))?.accountUrl).toBe(accountUrl);
   });
 
   it("accepts a trailing slash and surrounding space", () => {

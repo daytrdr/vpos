@@ -77,6 +77,19 @@ CLERK_FRONTEND_API_URL=https://verb-noun-00.clerk.accounts.dev
 `CLIENT_ID` and `CLIENT_SECRET`, and passes `CLERK_FRONTEND_API_URL` through. Add `http://localhost:8787/gatekeeper/clerk/oauth` to the OAuth
 application's Redirect URIs.
 
+## Managing the account
+
+A signed-in user's menu in the Workshop has a **Manage account** link, which opens the user profile
+page of the instance's [Account Portal](https://clerk.com/docs/guides/account-portal/overview) in a
+new tab. That page is Clerk's own: the user's email addresses, connected accounts (Google, GitHub
+and the like), passkeys, and the devices they are signed in on. Which ways of signing in Clerk
+offers there, and on its sign-in page, is the instance's configuration in the Clerk dashboard; the
+gatekeeper reads only the verified email of whoever Clerk signed in.
+
+The link is derived from `CLERK_FRONTEND_API_URL`: `https://accounts.example.com/user` for a
+production instance at `https://clerk.example.com`, and `https://verb-noun-00.accounts.dev/user`
+for a development one. A Frontend API served under any other name gets no link.
+
 ## What it keeps
 
 Nothing past the sign-in. Each sign-in is one `SignInAttempt` Durable Object, holding the Workshop's
