@@ -211,6 +211,9 @@ const scheduleFlow = (config: Record<string, unknown>) => chain(
   { id: "seen", kind: "set", config: { value: '"{{trigger.runId}}"' } },
 );
 
+// The `n`th firing of one schedule, as Scheduled Tasks delivers it.
+const nthFiring = (n: number) => ({ scheduleId: "s", runId: `f${n}` });
+
 // Starts `count` runs from `trigger`, for a test that needs that many open: each must wait.
 async function startRuns(gadget: Gadget, count: number, trigger: string): Promise<Run[]> {
   const runs: Run[] = [];
@@ -350,6 +353,19 @@ describe("editing", () => {
 
     ({ workflow } = await gadget.setWorkflow(chain(start(), { id: "b", kind: "set" })));
     expect(workflow.born).toEqual({ start: 7, b: 7 });
+  });
+
+  // A workflow stored before `born` was kept: its steps count as the steps they have been.
+  it("edits a workflow stored without the revisions its steps came to be at", async () => {
+    const first = await open();
+    await first.gadget.addNode({ id: "a", kind: "set" }, { from: "start" });
+    const { born: _born, ...older } = first.stored.get("workflow") as Record<string, unknown>;
+    const { gadget, stored } = await open({ stored: new Map([["workflow", older]]) });
+    expect((await gadget.getWorkflow()).born).toEqual({ start: 2, a: 2 });
+    const { workflow } = await gadget.applyOps([{ op: "updateNode", id: "a", born: 2, patch: { title: "Renamed" } }]);
+    expect(byId(workflow.nodes, "a").title).toBe("Renamed");
+    expect(workflow.born).toEqual({ start: 2, a: 2 });
+    expect(stored.get("workflow")).toMatchObject({ revision: 3, born: { start: 2, a: 2 } });
   });
 
   it("broadcasts an accepted batch with its senderId", async () => {
@@ -1474,6 +1490,70 @@ describe("schedule triggers", () => {
     expect(env.SLACK.postMessage).toHaveBeenCalledWith("f1");
     expect(await gadget.listRuns()).toEqual([expect.objectContaining({ status: "succeeded" })]);
     expect(await (await open({ stored })).gadget.listRuns()).toHaveLength(1);
+  });
+
+  // The firings remembered are what storage holds, and a run that was not kept changes neither:
+  // remembering one more for a moment must not push the oldest out for good.
+  it("still knows every firing it answered after a firing's run could not be kept", async () => {
+    const { gadget, env, stored, storage } = await open();
+    await gadget.setWorkflow(chain(
+      { id: "tick", kind: "schedule", title: "Tick", config: { binding: "SCHEDULER", cadence: "interval" } },
+      { id: "post", kind: "call", config: { binding: "SLACK", method: "postMessage", args: '["{{trigger.runId}}"]' } },
+    ));
+    await gadget.registerSchedule("tick");
+    const callback = env.SCHEDULER.every.mock.calls[0][1] as TriggerStub;
+    for (let n = 1; n <= 200; n++) await callback.onSchedule(nthFiring(n));
+    expect(stored.get("firings")).toHaveLength(200);
+    expect(env.SLACK.postMessage).toHaveBeenCalledTimes(200);
+
+    storage.fail = (op, keys) => {
+      if (op === "put" && keys.includes("firings")) throw new Error("Storage is unavailable.");
+    };
+    await expect(callback.onSchedule(nthFiring(201))).rejects.toThrow(/could not be kept/);
+    storage.fail = undefined;
+    expect(stored.get("firings")).toHaveLength(200);
+    // The oldest is delivered again: answered already, as storage says.
+    await callback.onSchedule(nthFiring(1));
+    expect(env.SLACK.postMessage).toHaveBeenCalledTimes(200);
+
+    await callback.onSchedule(nthFiring(201));
+    expect(env.SLACK.postMessage).toHaveBeenCalledTimes(201);
+    expect((stored.get("firings") as string[]).slice(0, 2)).toEqual(["s:f201", "s:f200"]);
+  });
+
+  // Two runs kept at the same moment each add their firing to the one list, and a firing
+  // delivered again before its run is kept shares the first delivery's outcome.
+  it("keeps every firing of runs started together, and answers one delivered again meanwhile as the first", async () => {
+    const { gadget, env, stored, storage, restored } = await open();
+    await gadget.setWorkflow(chain(
+      { id: "tick", kind: "schedule", title: "Tick", config: { binding: "SCHEDULER", cadence: "interval" } },
+      { id: "post", kind: "call", config: { binding: "SLACK", method: "postMessage", args: '["{{trigger.runId}}"]' } },
+    ));
+    await gadget.registerSchedule("tick");
+    const callback = env.SCHEDULER.every.mock.calls[0][1] as TriggerStub;
+
+    // The first of three started together is not kept.
+    let failed = false;
+    storage.fail = (op, keys) => {
+      if (op === "put" && keys.includes("firings") && !failed) {
+        failed = true;
+        throw new Error("Storage is unavailable.");
+      }
+    };
+    const [one, two, three, oneAgain, twoAgain] = await Promise.allSettled([1, 2, 3, 1, 2].map((n) => callback.onSchedule(nthFiring(n))));
+    const notKept = { status: "rejected", reason: expect.objectContaining({ message: expect.stringMatching(/could not be kept/) }) };
+    expect(one).toMatchObject(notKept);
+    expect(oneAgain).toMatchObject(notKept);
+    expect([two.status, three.status, twoAgain.status]).toEqual(["fulfilled", "fulfilled", "fulfilled"]);
+    expect(stored.get("firings")).toEqual(["s:f3", "s:f2"]);
+    expect(env.SLACK.postMessage.mock.calls.map(([id]) => id).toSorted()).toEqual(["f2", "f3"]);
+
+    // After a restart, only the firing whose run was not kept starts a run.
+    const restarted = await open({ stored });
+    const later = await stubFrom<TriggerStub>(restarted.gadget, restored[0]);
+    for (const n of [1, 2, 3]) await later.onSchedule(nthFiring(n));
+    expect(restarted.env.SLACK.postMessage.mock.calls.map(([id]) => id)).toEqual(["f1"]);
+    expect(stored.get("firings")).toEqual(["s:f1", "s:f3", "s:f2"]);
   });
 
   // A hook is the user's leave to start runs from one trigger. A step added later under a removed

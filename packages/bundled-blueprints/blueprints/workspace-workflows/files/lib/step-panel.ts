@@ -567,6 +567,8 @@ export function createStepPanel(app: App): StepPanel {
       : JSON.stringify([
         "edit",
         node.id,
+        // Another step under the same name is another step: its controls start from its own values.
+        bornOf(node.id),
         node.kind,
         visibleFields(node).map((field) => field.key),
         state.surroundings,

@@ -452,6 +452,22 @@ describe("advance", () => {
       expect(host.executed).toEqual(["a"]);
     });
 
+    // Carrying on would keep the refused step's error as one more output, past what a run may keep.
+    it("ends the run at a step refused for want of room, though the step is set to continue on error", async () => {
+      const graph = applyOps(linear(), [{ op: "updateNode", id: "a", patch: { continueOnError: true } }]).graph;
+      const state = begin(graph);
+      state.run.steps.start.size = MAX_RUN_OUTPUT_CHARS;
+      const host = new FakeHost();
+      await advance(state, host);
+      expect(host.executed).toEqual([]);
+      expect(state.run.steps.a).toMatchObject({ status: "failed", error: expect.stringMatching(/was not started/) });
+      expect(state.run.steps.a).not.toHaveProperty("continued");
+      expect(state.run.steps.a).not.toHaveProperty("output");
+      expect(state.outputs).not.toHaveProperty("a");
+      expect(state.run.status).toBe("failed");
+      expect(Object.values(state.run.steps).reduce((sum, step) => sum + (step.size ?? 0), 0)).toBe(MAX_RUN_OUTPUT_CHARS);
+    });
+
     it("keeps the output of a step that started with room, however much it hands on", async () => {
       const state = begin(linear());
       state.run.steps.start.size = MAX_RUN_OUTPUT_CHARS - MAX_OUTPUT_CHARS;

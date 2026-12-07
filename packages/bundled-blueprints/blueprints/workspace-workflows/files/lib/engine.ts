@@ -253,8 +253,11 @@ function succeed(state: RunState, host: EngineHost, node: WorkflowNode, value: u
   else step.port = port;
 }
 
-/** Records that `node`'s step failed. Returns whether the run carries on past it. */
-function fail(state: RunState, host: EngineHost, node: WorkflowNode, error: unknown): boolean {
+/**
+ * Records that `node`'s step failed. Returns whether the run carries on past it: when the node is
+ * set to continue on error, unless `final` (the failure is the run's, not the step's own).
+ */
+function fail(state: RunState, host: EngineHost, node: WorkflowNode, error: unknown, final = false): boolean {
   const step = state.run.steps[node.id];
   // Many steps may each fail and carry on, so a step's error is cut with the previews.
   const message = errorMessage(error, Math.max(200, previewChars(state.graph)));
@@ -262,7 +265,7 @@ function fail(state: RunState, host: EngineHost, node: WorkflowNode, error: unkn
   step.finishedAt = host.now();
   step.error = message;
   delete step.wait;
-  if (!node.continueOnError) return false;
+  if (!node.continueOnError || final) return false;
   const output: JsonValue = { error: message };
   keep(state, node, output, JSON.stringify(output).length);
   step.continued = true;
@@ -336,7 +339,9 @@ export async function advance(state: RunState, host: EngineHost): Promise<void> 
         failure = error;
       }
     }
-    if (failure !== undefined && !fail(state, host, node, failure)) {
+    // Out of room, the run ends here whatever the step is set to: carrying on would keep the
+    // step's error as one more output, and refuse every step after it the same way.
+    if (failure !== undefined && !fail(state, host, node, failure, !room)) {
       finish(state, "failed", host.now(), `${node.title}: ${step.error}`);
     }
     // A step that ran while the run was asked to stop keeps what it did -- a retry must not do

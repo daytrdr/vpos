@@ -97,7 +97,9 @@ nodes and 600 edges.
 | `code` | Runs a function from `CUSTOM_STEPS` | `step` (its name), `input` (JSON) | what it returned |
 
 `continueOnError: true` on a node lets the run carry on when that step fails:
-its output is `{ error: "…" }`, and a branching step takes its last port.
+its output is `{ error: "…" }`, and a branching step takes its last port. A
+step refused because the run has no room left for outputs (see How a run
+goes) ends the run all the same.
 
 ## Expressions
 
@@ -247,7 +249,9 @@ output. What it returns is the step's output, and must be plain JSON data.
 - A run's first write is what starts it. A run that write did not keep is
   taken back whole (`#launch`), never kept as a failure by a later write: a
   schedule's firing is marked as answered in that same write, and one marked
-  without its steps having run would never run.
+  without its steps having run would never run. Those writes take turns in
+  the edits' queue, each adding its firing to the list the one before left,
+  and `#firings` in memory is always what storage holds.
 - The run history and the firings are read when the object starts, before
   anything else and with no fallback (`#recover`): an object serving without
   them would write a new history over the kept one.

@@ -227,11 +227,13 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   #driving = new Set<string>();
   #cancelling = new Set<string>();
   // The runs started but not yet kept, with what the write that first keeps one holds beside it.
-  #unkept = new Map<string, { graph: Graph; firing: boolean }>();
+  #unkept = new Map<string, { graph: Graph; firing?: string }>();
   // The runs dropped from the history whose records are still being deleted.
   #purging = new Set<string>();
-  // The schedule firings that started a run, newest first, to start each once.
+  // The schedule firings that started a kept run, newest first, to start each once: what storage holds.
   #firings: string[] = [];
+  // The firings being answered now, each with the run its delivery started.
+  #answering = new Map<string, Promise<Run>>();
   // The schedule registrations waiting on their connection's answer, as key to node id.
   #registering = new Map<string, string>();
   // The editors' subscriptions by client id, and how many events they have been sent.
@@ -302,7 +304,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   // A workflow never stored is the starter: one manual trigger.
   async #loadWorkflow(): Promise<Workflow> {
     const stored = await this.ctx.storage.get<Workflow>(WORKFLOW_KEY);
-    if (stored) return stored;
+    // One stored before `born` was kept takes every step as it stands for the step it has been.
+    if (stored) return stored.born ? stored : { ...stored, born: bornAfter({}, stored, [], stored.revision) };
     const graph = starterGraph();
     const workflow: Workflow = { ...graph, revision: 1, born: bornAfter({}, graph, [], 1), lastModified: Date.now() };
     await this.ctx.storage.put(WORKFLOW_KEY, workflow);
@@ -571,19 +574,28 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   // whole or not at all.
   async #saveRun(state: RunState): Promise<void> {
     const { run } = state;
-    const outputs = [...state.unsaved];
     const first = this.#unkept.get(run.id);
     this.#runs.set(run.id, run);
-    await this.ctx.storage.put({
-      ...(first && { [RUN_IDS_KEY]: this.#runIds, [graphKey(run.id)]: first.graph }),
-      ...(first?.firing && { [FIRINGS_KEY]: this.#firings }),
-      [runKey(run.id)]: run,
-      ...Object.fromEntries(outputs.map((nodeId) => [outputKey(run.id, nodeId), state.outputs[nodeId]])),
-    });
-    this.#unkept.delete(run.id);
-    for (const nodeId of outputs) state.unsaved.delete(nodeId);
-    // A copy: the engine goes on changing the run it was given.
-    this.#broadcast({ type: "run", run: structuredClone(run) });
+    const write = async (firings?: string[]) => {
+      const outputs = [...state.unsaved];
+      await this.ctx.storage.put({
+        ...(first && { [RUN_IDS_KEY]: this.#runIds, [graphKey(run.id)]: first.graph }),
+        ...(firings && { [FIRINGS_KEY]: firings }),
+        [runKey(run.id)]: run,
+        ...Object.fromEntries(outputs.map((nodeId) => [outputKey(run.id, nodeId), state.outputs[nodeId]])),
+      });
+      if (firings) this.#firings = firings;
+      this.#unkept.delete(run.id);
+      for (const nodeId of outputs) state.unsaved.delete(nodeId);
+      // A copy: the engine goes on changing the run it was given.
+      this.#broadcast({ type: "run", run: structuredClone(run) });
+    };
+    const firing = first?.firing;
+    if (firing === undefined) return write();
+    // The firings are one list. The writes that add to it take turns (in the edits' queue), each
+    // adding to what the one before left in storage, so that the list never holds a firing whose
+    // run was not kept, nor loses one whose run was.
+    return this.mutations.run(() => write([firing, ...this.#firings].slice(0, MAX_FIRINGS)));
   }
 
   // Runs `work` as the one driver of `run`, then drops the runs past the kept number. The run is
@@ -649,15 +661,13 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const { run } = state;
     this.#runIds.unshift(run.id);
     this.#runs.set(run.id, run);
-    this.#unkept.set(run.id, { graph, firing: firing !== undefined });
-    if (firing !== undefined) this.#firings = [firing, ...this.#firings].slice(0, MAX_FIRINGS);
+    this.#unkept.set(run.id, { graph, firing });
     await this.#drive(run, () => advance(state, this.#host), state);
     if (this.#unkept.delete(run.id)) {
       // Storage took none of it, and the engine keeps a run before it runs a step: nothing
       // happened, nothing is left, and the caller hears, so that a firing is delivered again.
       this.#runs.delete(run.id);
       this.#runIds = this.#runIds.filter((id) => id !== run.id);
-      this.#firings = this.#firings.filter((id) => id !== firing);
       this.#broadcast({ type: "runsRemoved", ids: [run.id] });
       throw new Error("The run could not be kept, so it was not started. Try again in a moment.");
     }
@@ -971,9 +981,19 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     // firing at the old times until its hook is deleted.)
     const hooks = await this.#hooks();
     if (typeof key !== "string" || !Object.hasOwn(hooks, node.id) || hooks[node.id].key !== key) return;
-    // A delivery retried by the scheduler names the same firing: run it once.
-    if (firing !== undefined && this.#firings.includes(firing)) return;
-    await this.#launch(workflow, node, payload, firing);
+    if (firing === undefined) {
+      await this.#launch(workflow, node, payload);
+      return;
+    }
+    // A delivery retried by the scheduler names the same firing: run it once. One that comes
+    // while the first is still being answered shares its outcome, a run that was not kept included.
+    if (this.#firings.includes(firing)) return;
+    let answer = this.#answering.get(firing);
+    if (!answer) {
+      answer = this.#launch(workflow, node, payload, firing).finally(() => this.#answering.delete(firing));
+      this.#answering.set(firing, answer);
+    }
+    await answer;
   }
 
   // An agent step's agent reported its outcome.

@@ -460,6 +460,36 @@ describe("saving settings", () => {
     expect(workflow().nodes[0]).toMatchObject({ title: "Ours now", config: { input: '{"theirs": 1}' } });
   });
 
+  // A field being typed in keeps its text when the server sends the step's values. The text of a
+  // step that was replaced is not the new step's, though: the panel starts over from that step.
+  it("does not carry a focused field's text over to a step put in the step's place", async () => {
+    const { gadget, commit, emit, workflow } = await open();
+    const applied = vi.spyOn(gadget, "applyOps").mockRejectedValueOnce(new Error("offline"));
+    tap("start");
+    $<HTMLTextAreaElement>("#f-input")!.focus();
+    typeInto("#f-input", '{"mine": true}');
+    await tick(1_000);
+    expect(applied).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe($("#f-input"));
+
+    // Elsewhere, in one edit: the trigger is deleted and another of its kind made under its name.
+    emit({ type: "workflow", workflow: commit([
+      { op: "removeNodes", ids: ["start"] },
+      { op: "addNode", node: { id: "start", kind: "manual", title: "Theirs", config: { input: '{"theirs": 1}' } } },
+    ]).workflow });
+    await tick();
+    expect($<HTMLTextAreaElement>("#f-input")!.value).toBe('{"theirs": 1}');
+    expect($<HTMLInputElement>("#f-title")!.value).toBe("Theirs");
+
+    // Typing on is typing into the new step, from its own text.
+    const input = $<HTMLTextAreaElement>("#f-input")!;
+    input.focus();
+    typeInto("#f-input", `${input.value} `);
+    await tick(1_000);
+    expect(applied.mock.calls[1][0]).toEqual([{ op: "updateNode", id: "start", born: 2, patch: { config: { input: '{"theirs": 1} ' } } }]);
+    expect(workflow().nodes[0]).toMatchObject({ title: "Theirs", config: { input: '{"theirs": 1} ' } });
+  });
+
   // The other editor's change may land before this page hears of it: the server refuses the
   // change, and once the page has heard, it lets the change go.
   it("has the server refuse a change to a step replaced before this page heard of it", async () => {
