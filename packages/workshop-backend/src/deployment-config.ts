@@ -16,9 +16,11 @@ const logger = createWorkshopLogger("workshop.deployment.config");
  * `raw` as the client may link to it: the URL it parses to, when that is `https` and holds no
  * credentials. The parsed form is what is handed on, because a browser resolves the same text
  * against the page it is on, where `https:host/path` is a path on the Workshop's own origin.
+ * `raw` is what a gatekeeper answered, so it is not trusted to be text: a bad link is dropped,
+ * and the vendor still signs users in.
  */
-function publicHttpsUrl(raw: string | undefined): string | undefined {
-  const url = raw === undefined ? null : URL.parse(raw);
+function publicHttpsUrl(raw: unknown): string | undefined {
+  const url = typeof raw === "string" ? URL.parse(raw) : null;
   return url?.protocol === "https:" && !url.username && !url.password ? url.href : undefined;
 }
 

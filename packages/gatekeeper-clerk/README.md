@@ -80,9 +80,9 @@ application's Redirect URIs.
 
 ## Managing the account
 
-A signed-in user's menu in the Workshop has a **Manage account** link (**Manage Clerk account**
-where Clerk is not the only way to sign in), which opens the user profile page of the instance's
-[Account Portal](https://clerk.com/docs/guides/account-portal/overview) in a new tab. That page is Clerk's own: the user's email addresses, connected accounts (Google, GitHub
+A signed-in user's menu in the Workshop has a **Manage Clerk account** link, which opens the user
+profile page of the instance's [Account Portal](https://clerk.com/docs/guides/account-portal/overview)
+in a new tab. That page is Clerk's own: the user's email addresses, connected accounts (Google, GitHub
 and the like), passkeys, and the devices they are signed in on. Which ways of signing in Clerk
 offers there, and on its sign-in page, is the instance's configuration in the Clerk dashboard; the
 gatekeeper reads only the verified email of whoever Clerk signed in.
