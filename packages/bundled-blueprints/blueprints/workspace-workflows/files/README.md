@@ -38,6 +38,10 @@ passing each step's output to the steps after it.
    started, so after fixing a step's settings start a new run with `run()`.
    `retryRun(id)` carries the same run on with the steps as they were, which
    is for a failure that was not the workflow's (a connection that was down).
+   It runs the failed step again: when that step's error says it may have
+   done its work all the same (it timed out, its answer was too large, or
+   the run was interrupted), find out whether it did before retrying, or the
+   email is sent or the record made a second time.
 5. **Leave positions out.** Steps given without `x`/`y` are placed clear of
    the others. Don't move steps the user arranged.
 6. **Say which step you mean when you act on one you read.** People and other
@@ -54,10 +58,13 @@ passing each step's output to the steps after it.
 ```js
 const flow = env.MY_WORKFLOW.rpc; // use this gadget's binding name
 
+// "start" was there already, so it is named with its `born`: when it is wired
+// to, and again when a run is started from it.
+const { born: { start } } = await flow.getWorkflow();
 await flow.addNode(
   { id: "unread", kind: "call", title: "Fetch unread email",
     config: { binding: "GMAIL", method: "listUnread", args: "[]" } },
-  { from: "start" });
+  { from: "start", born: start });
 await flow.addNode(
   { id: "summary", kind: "ai", title: "Summarize",
     config: { binding: "MODEL", prompt: "Summarize in two sentences:\n{{ json(unread) }}" } },
@@ -71,19 +78,25 @@ await flow.addNode(
     config: { binding: "SLACK", method: "postMessage", args: '["#team", "{{ summary }}"]' } },
   { from: "any", port: "true" });
 
-const run = await flow.run();            // from the manual trigger, with its test input
+const run = await flow.run({ trigger: "start", born: start }); // with the trigger's test input
 const detail = await flow.getRun(run.id); // detail.steps.post.status, detail.outputs.post
 
-// Later, changing steps that were read rather than just added:
+// Later, changing steps that were read rather than just added. The new text
+// reads `summary`, so the batch checks that step too: an update with an empty
+// patch changes nothing, and refuses the whole batch if the step is another.
 const { nodes, born } = await flow.getWorkflow();
 const post = nodes.find((node) => node.title === "Post to Slack");
-await flow.updateNode(post.id, { config: { args: '["#alerts", "{{ summary }}"]' } }, born[post.id]);
 await flow.applyOps([
-  { op: "updateNode", id: "summary", born: born.summary, patch: {} }, // only checks
-  { op: "updateNode", id: post.id, born: born[post.id], patch: {} },
-  { op: "addEdge", from: "summary", to: post.id },
+  { op: "updateNode", id: "summary", born: born.summary, patch: {} },
+  { op: "updateNode", id: post.id, born: born[post.id],
+    patch: { config: { args: '["#alerts", "{{ summary }}"]' } } },
 ]);
 ```
+
+A step runs when any one connection into it is live. `post` hangs off the
+condition's `true` port alone, which is what keeps it from running when there
+is nothing to report: a second connection into it, from `summary` say, would
+run it every time.
 
 ## The graph
 
@@ -219,10 +232,11 @@ Running:
   run that carries the name it gave, not one started elsewhere meanwhile.
 - `cancelRun(id)`, `retryRun(id)` (carries a failed or cancelled run on from
   the step it stopped at, with the steps as they were when it started),
-  `decide(runId, nodeId, { approved, comment?, attempt? })`, `clearRuns()`.
-  A waiting approval's `wait.attempt` names that asking; given back as
-  `attempt`, the answer is refused if the run was stopped and retried since,
-  which asks again.
+  `decide(runId, nodeId, { approved, comment?, attempt })`, `clearRuns()`.
+  A waiting approval's `wait.attempt` names that asking, and `decide` takes
+  it back as `attempt`: read the run, show what `wait.message` asks, and
+  answer with the `attempt` read with it. The answer is refused if the run
+  was stopped and retried since, which asks again.
 
 ## Triggers
 

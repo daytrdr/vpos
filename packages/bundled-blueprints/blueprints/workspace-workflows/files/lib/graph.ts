@@ -10,6 +10,8 @@ import type {
   NodeInput,
   NodeKind,
   NodePatch,
+  Run,
+  StepState,
   WorkflowEdge,
   WorkflowNode,
 } from "./protocol.ts";
@@ -548,6 +550,23 @@ export function findCycle(graph: Graph): string[] | null {
     }
   }
   return null;
+}
+
+/** Whether `step` finished in a way its run carries on from. */
+export function passed(step: StepState | undefined): step is StepState {
+  return !!step && (step.status === "succeeded" || (step.status === "failed" && step.continued === true));
+}
+
+/**
+ * The steps of a failed or cancelled `run` that a retry runs again: the step it stopped at, and
+ * any it left unfinished. Each had begun, and may have done some of its work. (A step the
+ * cancellation skipped was waiting, and is asked again; one a branch skipped stays skipped.)
+ */
+export function rerunOnRetry(run: Run): string[] {
+  return Object.keys(run.steps).filter((id) => {
+    const step = run.steps[id];
+    return step.status === "skipped" ? step.finishedAt !== undefined : !passed(step);
+  });
 }
 
 /**

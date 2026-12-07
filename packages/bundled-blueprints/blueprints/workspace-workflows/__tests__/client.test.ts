@@ -349,7 +349,7 @@ describe("a viewed run", () => {
       status: "waiting",
       startedAt: Date.now(),
       revision: 2,
-      steps: { start: { status: "succeeded" }, approve: { status: "waiting", wait: { kind: "approval", message: "Ship it?" } } },
+      steps: { start: { status: "succeeded" }, approve: { status: "waiting", wait: { kind: "approval", message: "Ship it?", attempt: "a1" } } },
     };
     addRun(waiting);
     emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "approve", patch: { id: "sign_off" } }]).workflow });
@@ -370,7 +370,7 @@ describe("a viewed run", () => {
     const decided = vi.spyOn(gadget, "decide").mockResolvedValue({ ...waiting, status: "running" });
     buttonSaying("Approve").click();
     await tick();
-    expect(decided).toHaveBeenCalledWith("r1", "approve", { approved: true, comment: "" });
+    expect(decided).toHaveBeenCalledWith("r1", "approve", { approved: true, comment: "", attempt: "a1" });
 
     $<HTMLElement>('.banner button[title="Back to editing"]')!.click();
     expect(nodeIds()).toEqual(["start"]);
@@ -991,6 +991,47 @@ const viewTheRun = async () => {
   await tick();
 };
 
+// Holds the answer to the next call of `method` until the function returned is called; the
+// gadget does what was asked at once.
+function holdNext(gadget: GadgetStub, method: "applyOps"): () => void {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const real = gadget[method].bind(gadget);
+  vi.spyOn(gadget, method).mockImplementationOnce(async (...args: Parameters<GadgetStub["applyOps"]>) => {
+    const result = await real(...args);
+    await held;
+    return result;
+  });
+  return release;
+}
+
+// What another editor does to rename step `from` to `to` and put another step under its old name.
+const renamedAndReplaced = (from: string, to: string): GraphOp[] => [
+  { op: "updateNode", id: from, patch: { id: to } },
+  { op: "addNode", node: { id: from, kind: "set", title: "Theirs" } },
+];
+
+// A workflow whose `post` step reads `recipient`, open with a change to that text saved by the
+// gadget and the answer to the save held back.
+async function openWithHeldSave() {
+  const fake = fakeGadget();
+  fake.commit([
+    { op: "addNode", node: { id: "recipient", kind: "set" } },
+    { op: "addNode", node: { id: "post", kind: "call", config: { args: '["{{recipient.name}}"]' } } },
+    { op: "addEdge", from: "start", to: "recipient" },
+    { op: "addEdge", from: "recipient", to: "post" },
+  ]);
+  const opened = await open(fake);
+  const release = holdNext(opened.gadget, "applyOps");
+  tap("post");
+  $<HTMLTextAreaElement>("#f-args")!.focus();
+  typeInto("#f-args", '["{{recipient.name}}", 1]');
+  await tick(1_000);
+  const saved = () => opened.workflow().nodes.find((node) => node.id === "post")!.config.args;
+  expect(saved()).toBe('["{{recipient.name}}", 1]');
+  return { ...opened, saved, release };
+}
+
 // The list a step is connected to another from, in its panel.
 const connectList = () => $<HTMLSelectElement>('select[aria-label="Connect to"]')!;
 
@@ -1353,6 +1394,220 @@ describe("the step an action is for", () => {
     await tick();
     expect($(".banner")!.hidden).toBe(false);
     expect($(".banner .pill")!.textContent).toBe("Done");
+  });
+
+  // The trigger selected when a run was opened is the one Run starts, also before the run's graph
+  // has arrived to find it in: not the trigger the run started from.
+  it("starts the selected trigger of a viewed run while the run's graph is on its way", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "nightly", kind: "event" } }]);
+    const { gadget, commit, emit, addRun, workflow } = await open(fake);
+    const earlier = workflow();
+    addRun(earlierRun(earlier, { trigger: "nightly" }), earlier);
+    emit({ type: "workflow", workflow: commit([{ op: "addNode", node: { id: "later", kind: "set" } }]).workflow });
+    vi.spyOn(gadget, "getRun").mockImplementationOnce(() => new Promise(() => {}));
+    const ran = vi.spyOn(gadget, "run");
+    tap("start");
+    await viewTheRun();
+    expect(nodeIds()).toEqual([]);
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    expect(ran).toHaveBeenCalledWith({ trigger: "start", born: 1, sender: expect.any(String) });
+  });
+
+  // A save on its way holds text as it was typed. Once a step it reads is renamed and another
+  // put under the name, that text is no longer shown: editing it would save the old name over
+  // what the rename wrote, to read the other step.
+  it("shows what a rename left of a setting, not the text of a save still on its way", async () => {
+    const { gadget, commit, emit, saved, release } = await openWithHeldSave();
+    emit({ type: "workflow", workflow: commit(renamedAndReplaced("recipient", "person")).workflow });
+    expect($<HTMLTextAreaElement>("#f-args")!.value).toBe('["{{person.name}}", 1]');
+    release();
+    await tick();
+    expect($<HTMLTextAreaElement>("#f-args")!.value).toBe('["{{person.name}}", 1]');
+    expect(toastText()).toBeNull();
+
+    // What is typed into it now reads the steps as they now are, and is saved.
+    typeInto("#f-args", '["{{person.name}}", 2]');
+    await tick(1_000);
+    expect(saved()).toBe('["{{person.name}}", 2]');
+    expect(gadget.applyOps).toHaveBeenCalledTimes(2);
+  });
+
+  // Run saves what was typed first. When some of that is let go while Run waits, what is saved is
+  // not what the person typed, and no run of it is started.
+  it("starts no run when what was typed is let go while Run waits for it to be saved", async () => {
+    const { gadget, commit, emit, saved, release } = await openWithHeldSave();
+    const ran = vi.spyOn(gadget, "run");
+    typeInto("#f-args", '["{{recipient.name}}", 1, 2]');
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    emit({ type: "workflow", workflow: commit(renamedAndReplaced("recipient", "person")).workflow });
+    release();
+    await tick(1_000);
+    expect(saved()).toBe('["{{person.name}}", 1]');
+    expect(toastText()).toMatch(/the change to Arguments was not saved/);
+    expect(ran).not.toHaveBeenCalled();
+  });
+
+  // Half typed, an expression cannot be read for the steps it names. The step it spells out is
+  // still the one meant: finished after another took the name, the text would read that one.
+  it("lets go of a half-typed reference when the step it spells out is replaced", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "person", kind: "set" } },
+      { op: "addNode", node: { id: "check", kind: "condition", config: { expression: "true" } } },
+      { op: "addEdge", from: "start", to: "person" },
+      { op: "addEdge", from: "person", to: "check" },
+    ]);
+    const { commit, emit, workflow } = await open(fake);
+    tap("check");
+    $<HTMLTextAreaElement>("#f-expression")!.focus();
+    typeInto("#f-expression", 'person["');
+    emit({ type: "workflow", workflow: commit(renamedAndReplaced("person", "human")).workflow });
+    expect(toastText()).toMatch(/the change to Is true when was not saved/);
+    expect($<HTMLTextAreaElement>("#f-expression")!.value).toBe("true");
+    await tick(1_000);
+    expect(workflow().nodes.find((node) => node.id === "check")!.config.expression).toBe("true");
+  });
+
+  // Tidy lays out the workflow as shown when it is pressed, and nothing while a run is shown.
+  it("tidies the steps shown at the press, not ones that took their names while a save was awaited", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "a", kind: "set", title: "Mine", x: 300, y: 100 } }]);
+    const { gadget, commit, emit, addRun, workflow } = await open(fake);
+    tap("a");
+    typeInto("#f-title", "Mine, retitled");
+    const release = holdNext(gadget, "applyOps");
+    const tidy = $<HTMLButtonElement>('button[title="Tidy the layout"]')!;
+    tidy.click();
+    await tick();
+    emit({ type: "workflow", workflow: commit(theirs("a", "set", { x: 300, y: 100 })).workflow });
+    release();
+    await tick();
+    expect(placeOf(workflow(), "a")).toEqual([300, 100]);
+    expect(toastText()).toMatch(/"a" is no longer the step this change was made to/);
+
+    addRun(earlierRun(workflow()));
+    await viewTheRun();
+    expect(tidy.disabled).toBe(true);
+    $<HTMLElement>('.banner button[title="Back to editing"]')!.click();
+    expect(tidy.disabled).toBe(false);
+  });
+
+  // Each press of Run is for its own run. An earlier press's answer does not end the wait for a
+  // later one's run, which would leave the earlier run in view, with whatever it asks.
+  it("shows the run of the latest press of Run when an earlier press is answered meanwhile", async () => {
+    const { gadget } = await open();
+    const real = gadget.run.bind(gadget);
+    let answerFirst!: () => void;
+    let startSecond!: () => void;
+    vi.spyOn(gadget, "run")
+      .mockImplementationOnce(async (options) => {
+        const run = await real(options);
+        await new Promise<void>((resolve) => { answerFirst = resolve; });
+        return run;
+      })
+      .mockImplementationOnce(async (options) => {
+        await new Promise<void>((resolve) => { startSecond = resolve; });
+        return real(options);
+      });
+    const viewed = vi.spyOn(gadget, "getRun");
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    expect(viewed).toHaveBeenLastCalledWith("r1");
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    answerFirst();
+    await tick();
+    startSecond();
+    await tick();
+    expect(viewed).toHaveBeenLastCalledWith("r2");
+  });
+
+  // The run asked for may first be heard of in the snapshot of a reconnection.
+  it("shows the run it asked for when a snapshot tells of it first", async () => {
+    const { gadget, state } = await open();
+    const real = gadget.run.bind(gadget);
+    vi.spyOn(gadget, "run").mockImplementationOnce(async (options) => {
+      // The run's event is lost on its way, and the answer is long in coming.
+      state.subscriber = undefined;
+      await real(options);
+      return new Promise(() => {});
+    });
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    expect($(".banner")!.hidden).toBe(true);
+    state.pulse = { subscribed: false };
+    await tick(25_000);
+    expect($(".banner")!.hidden).toBe(false);
+    expect($(".banner .pill")!.textContent).toBe("Done");
+  });
+
+  // A retry runs the failed step again. One that acts on a connection may have acted before it
+  // failed, so the first press says so and the second goes ahead.
+  it("asks before retrying a run whose failed step may already have acted", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "post", kind: "call", title: "Post it" } },
+      { op: "addNode", node: { id: "note", kind: "set", title: "Note it" } },
+    ]);
+    const { gadget, addRun, workflow } = await open(fake);
+    const failedAt = (id: string, step: string) => earlierRun(workflow(), { id, status: "failed", steps: { start: { status: "succeeded" }, [step]: { status: "failed", error: "It failed." } } });
+    const retried = vi.spyOn(gadget, "retryRun").mockImplementation(async (id) => failedAt(id, "post"));
+    addRun(failedAt("r1", "post"));
+    await viewTheRun();
+    buttonSaying("Retry").click();
+    await tick();
+    expect(retried).not.toHaveBeenCalled();
+    expect(toastText()).toMatch(/“Post it” may have done what it does before the run stopped, and a retry runs it again/);
+    buttonSaying("Retry anyway").click();
+    await tick();
+    expect(retried).toHaveBeenCalledWith("r1");
+
+    // A step that only works out a value is retried at once.
+    addRun(failedAt("r2", "note"));
+    await viewTheRun();
+    buttonSaying("Retry").click();
+    await tick();
+    expect(retried).toHaveBeenLastCalledWith("r2");
+
+    // A run stopped while such a step was under way is asked about as well.
+    addRun(earlierRun(workflow(), { id: "r3", status: "cancelled", steps: { start: { status: "succeeded" }, post: { status: "skipped", finishedAt: 5 } } }));
+    await viewTheRun();
+    buttonSaying("Retry").click();
+    await tick();
+    expect(retried).toHaveBeenCalledTimes(2);
+    expect(buttonSaying("Retry anyway")).toBeTruthy();
+  });
+
+  // A hook made for the schedule as it was is not one to turn on.
+  it("does not say to turn on a hook made for a schedule that was changed meanwhile", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "nightly", kind: "schedule" } }]);
+    const { gadget } = await open(fake);
+    const registered = vi.spyOn(gadget, "registerSchedule").mockResolvedValueOnce({ scheduleId: "s1", current: false, registeredAt: 1 });
+    tap("nightly");
+    buttonSaying("Register schedule").click();
+    await tick();
+    expect(toastText()).toMatch(/Do not turn that hook on: register again/);
+    registered.mockResolvedValueOnce({ scheduleId: "s2", current: true, registeredAt: 2 });
+    buttonSaying("Register schedule").click();
+    await tick();
+    expect(toastText()).toMatch(/^Registered\. Turn the hook on/);
+  });
+
+  // A run whose graph could not be fetched is asked for again when the workflow next changes,
+  // which is when the workflow stops standing in for it.
+  it("fetches a run's graph again after a failed try, when the workflow changes", async () => {
+    const { gadget, commit, emit, addRun, workflow } = await open();
+    addRun(earlierRun(workflow()));
+    vi.spyOn(gadget, "getRun").mockRejectedValueOnce(new Error("The connection dropped."));
+    await viewTheRun();
+    expect(nodeIds()).toEqual(["start"]);
+    emit({ type: "workflow", workflow: commit([{ op: "addNode", node: { id: "later", kind: "set" } }]).workflow });
+    await tick();
+    expect(nodeIds()).toEqual(["start"]);
   });
 
   it("does not offer Run before the workflow has arrived", async () => {

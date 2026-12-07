@@ -109,7 +109,7 @@ const MAX_WORKFLOW_CHARS = 1_000_000;
 // The storage API reads and deletes at most 128 keys in one call.
 const KEY_BATCH = 100;
 
-const INTERRUPTED = "The run was interrupted before this step finished. Retry the run to carry on from here.";
+const INTERRUPTED = "The run was interrupted before this step finished. The step may have done what it does all the same: check before you retry the run, which runs the step again.";
 
 /**
  * What a trigger's persistent stubs are bound to, as stored by the trigger's node id. A stub
@@ -177,7 +177,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 function withTimeout<T>(work: T | Promise<T>, what: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${what} did not answer within ${STEP_TIMEOUT_MS / 60_000} minutes.`)), STEP_TIMEOUT_MS);
+    timer = setTimeout(() => reject(new Error(`${what} did not answer within ${STEP_TIMEOUT_MS / 60_000} minutes. It may have done what it was asked all the same: check before you retry.`)), STEP_TIMEOUT_MS);
   });
   return Promise.race([Promise.resolve(work), timeout]).finally(() => {
     if (timer !== null) clearTimeout(timer);
@@ -738,8 +738,12 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       throw new Error("That run is not waiting for an approval at that step.");
     }
     // A run stopped and retried asks again, and the message may say something else by then: an
-    // answer to the earlier asking is not an answer to this one.
-    if (decision?.attempt !== undefined && decision.attempt !== step.wait.attempt) {
+    // answer to the earlier asking is not an answer to this one. Nor is one that does not say
+    // which asking it answers, which may have read the earlier.
+    if (decision?.attempt === undefined) {
+      throw new Error("Say which asking this answers: pass the `attempt` of the step's wait, as read with what it asks (the run's steps[nodeId].wait).");
+    }
+    if (decision.attempt !== step.wait.attempt) {
       throw new Error("That approval has been asked again since: the run was stopped and retried. Look at what it asks now before answering.");
     }
     const approved = decision?.approved === true;
@@ -808,7 +812,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       return toJson(value, MAX_OUTPUT_CHARS);
     } catch (error) {
       if (!(error instanceof TooLarge)) throw error;
-      throw new Error(`The answer is too large to pass on: a step may hand on ${MAX_OUTPUT_CHARS / 1000} KB. Ask the connection for less.`);
+      throw new Error(`The answer is too large to pass on: a step may hand on ${MAX_OUTPUT_CHARS / 1000} KB. Ask the connection for less. The call itself was made, and a retry makes it again.`);
     }
   }
 

@@ -72,6 +72,17 @@ function problemIn(field: FieldSpec, text: string, known: Set<string>): string |
   return unknown.length ? `There is no step named ${unknown.map((name) => `"${name}"`).join(" or ")}.` : null;
 }
 
+/**
+ * The words in `text` that may name a step, where an expression goes: all of an expression, and
+ * in a template or a `json` setting what follows each `{{` up to its `}}`, or to the end when it
+ * has none yet. Read by spelling alone, so that text which cannot be read as an expression yet
+ * (half typed, or pasted in part) still says which steps it speaks of.
+ */
+function wordsIn(text: string, bare: boolean): string[] {
+  const parts = bare ? [text] : Array.from(text.matchAll(/\{\{([\s\S]*?)(?:\}\}|$)/g), (match) => match[1]);
+  return parts.flatMap((part) => part.match(/(?<![\w$.])[a-z][a-z0-9_]*(?![\w$])/g) ?? []);
+}
+
 function fitRows(area: HTMLTextAreaElement): void {
   area.rows = Math.max(2, Math.min(12, area.value.split("\n").length));
 }
@@ -99,6 +110,9 @@ export function createStepPanel(app: App): StepPanel {
   // flush or a reconnect, not on every redraw, so a refusal is shown once rather than on each event.
   let failed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // How many times a change has been let go unsaved (see `letGo`): an action that waits for what
+  // was typed to be saved does not go ahead when that happened while it waited.
+  let lost = 0;
 
   // Which step is named `id` now, if any (see `Workflow.born`).
   const bornOf = (id: string): number | undefined => bornIn(app.state.workflow, id);
@@ -133,7 +147,8 @@ export function createStepPanel(app: App): StepPanel {
       for (const reads of Object.values(draft.reads)) {
         for (const [name, born] of reads) ops.push({ op: "updateNode", id: name, born, patch: {} });
       }
-      const patch = { ...(draft.title !== undefined && { title: draft.title }), ...(Object.keys(draft.config).length > 0 && { config: draft.config }) };
+      // (A copy: the draft may yet be pruned while this is on its way.)
+      const patch = { ...(draft.title !== undefined && { title: draft.title }), ...(Object.keys(draft.config).length > 0 && { config: { ...draft.config } }) };
       ops.push({ op: "updateNode", id, born: draft.born, patch });
     }
     // One batch: the server takes every step's changes or none of them.
@@ -141,21 +156,30 @@ export function createStepPanel(app: App): StepPanel {
     if (!saved) for (const [id, draft] of sending) drafts.set(id, overlay(draft, drafts.get(id))!);
     sending = new Map();
     failed = !saved;
-    // What the refusal was about may be known here by now: the form then lets that change go.
-    if (!saved) render();
+    // The form shows what is saved now, no longer what was on its way. And what a refusal was
+    // about may be known here by now: the form then lets that change go.
+    render();
     return saved;
   }
 
   // Drops from `draft` the settings whose text reads a step that has since been removed, renamed
-  // or replaced by another of its name: saved, the text would read whatever has the name now, and
-  // would undo what a rename wrote into the setting. Says so, and answers which were dropped.
-  function letGo(id: string, draft: Draft): string[] {
+  // or replaced by another of its name, and answers which: saved, the text would read whatever
+  // has the name now, and would undo what a rename wrote into the setting.
+  function prune(draft: Draft): string[] {
     const dropped = Object.keys(draft.reads).filter((key) => Array.from(draft.reads[key]).some(([name, born]) => bornOf(name) !== born));
-    if (!dropped.length) return dropped;
     for (const key of dropped) {
       delete draft.config[key];
       delete draft.reads[key];
     }
+    return dropped;
+  }
+
+  // The same of a change not yet sent, which is then lost: says so, to the person and to
+  // whatever waits for the change to be saved.
+  function letGo(id: string, draft: Draft): string[] {
+    const dropped = prune(draft);
+    if (!dropped.length) return dropped;
+    lost++;
     const node = app.state.workflow.nodes.find((each) => each.id === id);
     const fields = node ? kindSpec(node.kind).fields.filter((field) => dropped.includes(field.key)).map((field) => field.label) : [];
     app.toast(`“${node?.title ?? id}”: the change to ${fields.join(" and ") || "its settings"} was not saved, because a step it reads was renamed, removed or replaced meanwhile. Look at what it says now.`);
@@ -165,6 +189,7 @@ export function createStepPanel(app: App): StepPanel {
   async function flush(): Promise<boolean> {
     clearTimeout(timer);
     timer = undefined;
+    const before = lost;
     for (;;) {
       // One save at a time, so the server takes changes in the order they were made. A save that
       // fails has put back what this flush would send, and has said why.
@@ -172,7 +197,8 @@ export function createStepPanel(app: App): StepPanel {
         if (!(await saving)) return false;
         continue;
       }
-      if (!drafts.size) return true;
+      // Saved, unless some of it was let go meanwhile: then what is saved is not what was typed.
+      if (!drafts.size) return lost === before;
       saving = send().finally(() => { saving = null; });
     }
   }
@@ -182,9 +208,13 @@ export function createStepPanel(app: App): StepPanel {
     if (!failed) void flush();
   }
 
-  // Adds to `reads` the steps `text` names that it did not hold yet, as they are now.
+  // Adds to `reads` the steps `text` names that it did not hold yet, as they are now: those it
+  // reads, and any other it spells out where an expression goes. (A reference half typed, such as
+  // a pasted `person["`, reads nothing yet; the step it means is the one named so now, not one
+  // that has the name by the time it is finished.)
   function noteReads(reads: Map<string, number>, text: string, field: FieldSpec): void {
-    for (const name of referencedNames(text, field.type === "expression", field.type === "json")) {
+    const bare = field.type === "expression";
+    for (const name of new Set([...referencedNames(text, bare, field.type === "json"), ...wordsIn(text, bare)])) {
       const born = reads.has(name) ? undefined : bornOf(name);
       if (born !== undefined) reads.set(name, born);
     }
@@ -500,7 +530,13 @@ export function createStepPanel(app: App): StepPanel {
         const born = bornOf(node.id);
         const done = await flush() && await app.attempt(() => app.gadget.registerSchedule(node.id, born));
         button.disabled = false;
-        if (done) app.toast("Registered. Turn the hook on in the Connections tab, under Hooks.");
+        // The schedule may have been changed while the connection answered: the hook made is
+        // then for the schedule as it was, and is not one to turn on.
+        if (done) {
+          app.toast(done.current
+            ? "Registered. Turn the hook on in the Connections tab, under Hooks."
+            : "The schedule was changed while it was being registered, so the hook just made is for the schedule as it was. Do not turn that hook on: register again, then delete it in the Connections tab.");
+        }
       });
       parts.push(el("div", { class: `note${registered?.current ? "" : " warn"}`, text }), el("div", { class: "row" }, [button]));
     }
@@ -559,8 +595,14 @@ export function createStepPanel(app: App): StepPanel {
     // A setting changed here and not yet saved is newer than what the server last sent.
     // One whose text reads a step that is no longer the one it named is let go, and the control
     // shows what is saved, even while it is being typed in.
+    // The same of one being saved: saved, it is in what the server sent, as a rename left it;
+    // refused, the refusal says so.
     const unsaved = drafts.get(node.id);
-    const dropped = unsaved && meantFor(node.id, unsaved) ? letGo(node.id, unsaved) : [];
+    const onItsWay = sending.get(node.id);
+    const dropped = [
+      ...(unsaved && meantFor(node.id, unsaved) ? letGo(node.id, unsaved) : []),
+      ...(onItsWay && meantFor(node.id, onItsWay) ? prune(onItsWay) : []),
+    ];
     const draft = draftOf(node.id);
     controls.get("#title")?.show(draft?.title ?? node.title);
     controls.get("#name")?.show(node.id);

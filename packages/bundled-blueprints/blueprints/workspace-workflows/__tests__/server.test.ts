@@ -3,7 +3,7 @@ import { restore } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 import { ExportHandler, Gadget } from "../files/server.ts";
 import { nodeBox } from "../files/lib/geometry.ts";
-import type { EdgeInput, NodeInput, Run, WorkflowEvent, WorkflowNode } from "../files/lib/protocol.ts";
+import type { ApprovalDecision, EdgeInput, NodeInput, Run, WorkflowEvent, WorkflowNode } from "../files/lib/protocol.ts";
 
 /* ── Harness ────────────────────────────────────────────────────────────── */
 
@@ -223,9 +223,9 @@ async function startRuns(gadget: Gadget, count: number, trigger: string): Promis
 }
 
 // Which asking the approval step `gate` of `run` waits on.
-function attemptOf(run: Run): string | undefined {
+function attemptOf(run: Run): string {
   const wait = run.steps.gate?.wait;
-  return wait?.kind === "approval" ? wait.attempt : undefined;
+  return wait?.kind === "approval" ? wait.attempt : "none";
 }
 
 const handler = () => new ExportHandler({} as ExecutionContext, {});
@@ -828,7 +828,7 @@ describe("running", () => {
     const waiting = await gadget.run();
     await gadget.updateNode("after", { config: { value: '"new"' } });
 
-    await gadget.decide(waiting.id, "gate", { approved: true });
+    await gadget.decide(waiting.id, "gate", { approved: true, attempt: attemptOf(waiting) });
     const detail = await gadget.getRun(waiting.id);
     expect(detail.outputs.after).toBe("old");
     expect(byId(detail.graph.nodes, "after").config.value).toBe('"old"');
@@ -871,7 +871,7 @@ describe("waiting for approval", () => {
     await gadget.setWorkflow(approvalFlow());
     const waiting = await gadget.run();
 
-    const run = await gadget.decide(waiting.id, "gate", { approved: true, comment: "go" });
+    const run = await gadget.decide(waiting.id, "gate", { approved: true, comment: "go", attempt: attemptOf(waiting) });
     expect(run.status).toBe("succeeded");
     expect(run.steps).toMatchObject({ gate: { status: "succeeded", port: "approved" }, ship: { status: "succeeded" }, drop: { status: "skipped" } });
     expect((await gadget.getRun(run.id)).outputs.gate).toEqual({ approved: true, comment: "go" });
@@ -882,7 +882,7 @@ describe("waiting for approval", () => {
     await gadget.setWorkflow(approvalFlow());
     const waiting = await gadget.run();
 
-    const run = await gadget.decide(waiting.id, "gate", { approved: false });
+    const run = await gadget.decide(waiting.id, "gate", { approved: false, attempt: attemptOf(waiting) });
     expect(run.status).toBe("succeeded");
     expect(run.steps).toMatchObject({ gate: { port: "rejected" }, ship: { status: "skipped" }, drop: { status: "succeeded" } });
   });
@@ -893,9 +893,9 @@ describe("waiting for approval", () => {
     await gadget.setWorkflow(approvalFlow());
     const waiting = await gadget.run();
 
-    await expect(gadget.decide(waiting.id, "ship", { approved: true })).rejects.toThrow(/not waiting for an approval at that step/);
-    await gadget.decide(waiting.id, "gate", { approved: true });
-    await expect(gadget.decide(waiting.id, "gate", { approved: true })).rejects.toThrow(/not waiting for an approval at that step/);
+    await expect(gadget.decide(waiting.id, "ship", { approved: true, attempt: attemptOf(waiting) })).rejects.toThrow(/not waiting for an approval at that step/);
+    await gadget.decide(waiting.id, "gate", { approved: true, attempt: attemptOf(waiting) });
+    await expect(gadget.decide(waiting.id, "gate", { approved: true, attempt: attemptOf(waiting) })).rejects.toThrow(/not waiting for an approval at that step/);
   });
 
   // A run stopped and retried asks its approval again, and may ask something else by then. An
@@ -913,6 +913,8 @@ describe("waiting for approval", () => {
     expect(askedAgain).not.toBe(asked);
 
     await expect(gadget.decide(run.id, "gate", { approved: true, attempt: asked })).rejects.toThrow(/asked again since/);
+    // Nor is an answer that does not say which asking it is to: it may have read the earlier.
+    await expect(gadget.decide(run.id, "gate", { approved: true } as ApprovalDecision)).rejects.toThrow(/Say which asking this answers/);
     expect((await gadget.listRuns())[0].status).toBe("waiting");
     expect((await gadget.decide(run.id, "gate", { approved: true, attempt: askedAgain })).status).toBe("succeeded");
   });
@@ -1050,7 +1052,7 @@ describe("cancelling and retrying", () => {
     expect(run.status).toBe("cancelled");
     expect(run.steps.gate.status).toBe("skipped");
     expect(run.steps.gate.wait).toBeUndefined();
-    await expect(gadget.decide(waiting.id, "gate", { approved: true })).rejects.toThrow(/not waiting for an approval/);
+    await expect(gadget.decide(waiting.id, "gate", { approved: true, attempt: attemptOf(waiting) })).rejects.toThrow(/not waiting for an approval/);
   });
 
   // A retry carries the run on from the step it failed at: the earlier steps are not called again,
@@ -1099,7 +1101,7 @@ describe("cancelling and retrying", () => {
     ));
     const waiting = await gadget.run();
 
-    const decided = gadget.decide(waiting.id, "gate", { approved: true });
+    const decided = gadget.decide(waiting.id, "gate", { approved: true, attempt: attemptOf(waiting) });
     await gadget.cancelRun(waiting.id);
     const run = await decided;
     expect(run.status).toBe("cancelled");
@@ -1193,7 +1195,7 @@ describe("after a restart", () => {
     first.storage.afterPut = () => snapshots.push(structuredClone(first.stored));
     await first.gadget.setWorkflow(approvalFlow());
     const run = await first.gadget.run();
-    await first.gadget.decide(run.id, "gate", { approved: true });
+    await first.gadget.decide(run.id, "gate", { approved: true, attempt: attemptOf(run) });
     expect((await first.gadget.listRuns())[0].status).toBe("succeeded");
 
     let sawWaiting = false, sawAnswered = false;
@@ -1210,12 +1212,12 @@ describe("after a restart", () => {
         // Still to be answered, and answerable: once.
         sawWaiting = true;
         expect(found.steps.gate.status).toBe("waiting");
-        expect((await gadget.decide(run.id, "gate", { approved: false })).steps.drop.status).toBe("succeeded");
+        expect((await gadget.decide(run.id, "gate", { approved: false, attempt: attemptOf(found) })).steps.drop.status).toBe("succeeded");
       } else if (kept.steps.gate?.status === "succeeded") {
         // Answered: the answer is there to read, and cannot be given again.
         sawAnswered = true;
         expect((await gadget.getRun(run.id)).outputs.gate).toEqual({ approved: true, comment: "" });
-        await expect(gadget.decide(run.id, "gate", { approved: false })).rejects.toThrow(/not waiting for an approval/);
+        await expect(gadget.decide(run.id, "gate", { approved: false, attempt: attemptOf(run) })).rejects.toThrow(/not waiting for an approval/);
       }
     }
     expect(sawWaiting && sawAnswered).toBe(true);
@@ -1228,7 +1230,7 @@ describe("after a restart", () => {
 
     const second = await open({ stored: first.stored });
     expect((await second.gadget.listRuns())[0]).toMatchObject({ id: waiting.id, status: "waiting" });
-    const run = await second.gadget.decide(waiting.id, "gate", { approved: true });
+    const run = await second.gadget.decide(waiting.id, "gate", { approved: true, attempt: attemptOf(waiting) });
     expect(run.status).toBe("succeeded");
     expect((await second.gadget.getRun(run.id)).outputs.after).toBe("done");
   });
@@ -1337,7 +1339,7 @@ describe("clearing the history", () => {
     expect((await third.gadget.listRuns()).map((run) => run.id)).toEqual([next.id, waiting.id]);
     expect(Array.from(stored.keys()).filter((key) => key.includes(finished.id))).toEqual([]);
     expect(stored.has("purge")).toBe(false);
-    const decided = await third.gadget.decide(waiting.id, "gate", { approved: true });
+    const decided = await third.gadget.decide(waiting.id, "gate", { approved: true, attempt: attemptOf(waiting) });
     expect(decided.status).toBe("succeeded");
     expect((await third.gadget.getRun(waiting.id)).outputs.after).toBe("approved");
   });

@@ -128,7 +128,7 @@ export type StepStatus = "pending" | "running" | "waiting" | "succeeded" | "fail
 /** What a waiting step waits for. */
 export type StepWait =
   /** `attempt` names this asking: a run cancelled and retried asks again, under another. */
-  | { kind: "approval"; message: string; attempt?: string }
+  | { kind: "approval"; message: string; attempt: string }
   | { kind: "agent"; chatToken?: string; attempt: string };
 
 /** One node's part in a run. */
@@ -243,7 +243,7 @@ export interface ApprovalDecision {
   approved: boolean;
   comment?: string;
   /** The asking this answers (the wait's `attempt`): refused when the step has been asked again since. */
-  attempt?: string;
+  attempt: string;
 }
 
 /** What `heartbeat` answers: enough for an editor to tell it has fallen behind. */

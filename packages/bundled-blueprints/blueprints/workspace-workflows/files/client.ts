@@ -11,7 +11,7 @@ import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { EditResult, GadgetHost, GadgetStub, GraphOp, NodeKind, Run, Snapshot, Workflow, WorkflowEvent } from "./lib/protocol.ts";
 import { type App, type AppState, type ConnectFrom, type Selection, bornOf, inRun, selectedNode, selectedNow, shownGraph, viewedRun } from "./lib/app.ts";
 import { createCanvas } from "./lib/canvas.ts";
-import { KINDS, isTrigger, kindSpec, pickTrigger } from "./lib/graph.ts";
+import { KINDS, isTrigger, kindSpec, pickTrigger, rerunOnRetry } from "./lib/graph.ts";
 import { type Point, autoLayout, nodeBox, placeNear, toScreen } from "./lib/geometry.ts";
 import { KIND_ICONS, UI_ICONS } from "./lib/icons.ts";
 import { createRunsPanel, describeRun } from "./lib/runs-panel.ts";
@@ -50,8 +50,12 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     panel: "none",
   };
   let stopped = false;
-  // Set while a run started here has not been heard of yet: the first new run is then shown.
-  let followNextRun = false;
+  // The name the latest Run pressed here gave its request, until that request's run has been
+  // shown or has failed to start: a name of its own, so that this run and no other is the one shown.
+  let awaited: string | null = null;
+  let asked = 0;
+  // The failed run a first press of Retry was for, when retrying may repeat what a step did.
+  let retryAsked: string | null = null;
   let menu: HTMLElement | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -132,8 +136,25 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     banner.hidden = !run;
     if (run) {
       const stale = run.revision !== state.workflow.revision;
-      const retry = (run.status === "failed" || run.status === "cancelled") && button("tb labeled", "Carry on from the step it stopped at", UI_ICONS.retry, "Retry");
-      if (retry) retry.addEventListener("click", () => void attempt(() => gadget.retryRun(run.id)));
+      const retriable = run.status === "failed" || run.status === "cancelled";
+      if (!retriable && retryAsked === run.id) retryAsked = null;
+      const retry = retriable && button("tb labeled", "Carry on from the step it stopped at", UI_ICONS.retry, retryAsked === run.id ? "Retry anyway" : "Retry");
+      if (retry) {
+        retry.addEventListener("click", () => {
+          // A retry runs again the step the run stopped at. A step that acts on a connection may
+          // have acted before that (its answer too large, or too late, or the run interrupted or
+          // stopped under it), and would then act twice: that takes a second press, made knowing it.
+          const again = repeatedByRetry(run);
+          if (again !== null && retryAsked !== run.id) {
+            retryAsked = run.id;
+            toast(`${again ? `“${again}”` : "The step this run stopped at"} may have done what it does before the run stopped, and a retry runs it again. Press Retry anyway to go ahead.`);
+            refresh();
+            return;
+          }
+          retryAsked = null;
+          void attempt(() => gadget.retryRun(run.id));
+        });
+      }
       const cancel = (run.status === "running" || run.status === "waiting") && button("tb labeled", "Stop this run", UI_ICONS.stop, "Stop");
       if (cancel) cancel.addEventListener("click", () => void attempt(() => gadget.cancelRun(run.id)));
       const close = button("tb", "Back to editing", UI_ICONS.close);
@@ -147,11 +168,26 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
 
     // Nothing is known of the workflow until its first snapshot.
     runButton.disabled = state.workflow.revision === 0;
+    tidyButton.disabled = state.viewingRun !== null;
     const onlyTriggers = state.workflow.nodes.every((node) => isTrigger(node.kind));
     hint.hidden = !!run || !onlyTriggers || state.workflow.revision === 0;
     hint.textContent = state.workflow.nodes.length
       ? "Click the dot on the trigger's right edge to add the first step. Or ask the agent: “When this runs, summarize my unread email and post it to Slack.”"
       : "Add a trigger to start: press Add step.";
+  }
+
+  // The title of a step that a retry of the viewed `run` would run again, and that may already
+  // have acted outside the workflow (on a connection, through an agent, in custom code): "" when
+  // the run's graph is not here to tell what its steps are, null when there is no such step.
+  function repeatedByRetry(run: Run): string | null {
+    const { nodes } = shownGraph(state);
+    let unknown = false;
+    for (const id of rerunOnRetry(run)) {
+      const node = nodes.find((each) => each.id === id);
+      if (!node) unknown = true;
+      else if (node.kind === "call" || node.kind === "agent" || node.kind === "code") return node.title;
+    }
+    return unknown ? "" : null;
   }
 
   function setView(view: AppState["view"]): void {
@@ -194,13 +230,18 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     if (!always && workflow.revision < state.workflow.revision) return;
     const before = state.workflow;
     state.workflow = workflow;
+    // A viewed run whose graph is not here is asked for it again: an earlier asking may have
+    // failed while the workflow, then the same as the run's, was shown in its place. It shows
+    // nothing yet to look for the selection in.
+    if (state.viewingRun !== null && state.runDetail?.id !== state.viewingRun) {
+      void loadRunDetail(state.viewingRun);
+      return;
+    }
     const { selection } = state;
     if (!selection) return;
     // While a run is viewed, what is selected is a step of the run's graph, which an edit leaves be.
     // Otherwise it is a step of the workflow, and stays selected while it is that step: not when
     // another has been put under its name, which would be handed whatever is done next.
-    // (A run whose graph is still on its way shows nothing yet to look for the selection in.)
-    if (state.viewingRun !== null && state.runDetail?.id !== state.viewingRun) return;
     const shown = shownGraph(state);
     const stillThere = selection.type === "edge"
       ? shown.edges.some((edge) => edge.id === selection.id)
@@ -218,9 +259,10 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     const at = state.runs.findIndex((each) => each.id === run.id);
     if (at >= 0) state.runs[at] = run;
     else state.runs.unshift(run);
-    // The run this page asked for, which says so: not one another editor or a schedule started meanwhile.
-    if (at < 0 && followNextRun && run.sender === clientId) {
-      followNextRun = false;
+    // The run Run was last pressed for, which says so: not one another editor or a schedule
+    // started meanwhile, nor one of an earlier press.
+    if (awaited !== null && run.sender === awaited) {
+      awaited = null;
       viewRun(run.id);
     } else if (state.viewingRun === run.id) {
       void loadRunDetail(run.id);
@@ -339,6 +381,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     if (selection && id !== state.viewingRun && !(selection.type === "node" && bornOf(state.workflow, selection.id) !== undefined && runs.every((run) => run && inRun(state, run, selection.id)))) deselect();
     state.viewingRun = id;
     state.runDetail = null;
+    retryAsked = null;
     refresh();
     if (id !== null) void loadRunDetail(id);
   }
@@ -390,7 +433,9 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
       // else the one the run started from. That trigger is started when the workflow still has
       // it, and none is when it does not: the workflow's trigger of its name, or its only
       // trigger, is another.
-      const shown = selectedNode(state);
+      // (Until the run's graph has arrived, what is selected was carried over from the workflow
+      // or another run because it is the same step there.)
+      const shown = selectedNode(state) ?? selectedNow(state);
       const meant = shown && isTrigger(shown.kind) ? shown.id : run.trigger;
       if (!inRun(state, run, meant)) {
         toast(`The workflow no longer has this run's trigger “${meant}”. Go back to editing to start a run of the workflow as it is now.`);
@@ -409,17 +454,19 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
       return;
     }
     const born = Object.hasOwn(state.workflow.born, from) ? state.workflow.born[from] : undefined;
-    followNextRun = true;
+    const sender = `${clientId}:${++asked}`;
+    awaited = sender;
     // A run reads the settings as saved: one that could not be saved stops it, and its toast says why.
     void stepPanel.flush()
-      .then((saved) => saved ? attempt(() => gadget.run({ trigger: from, born, sender: clientId })) : null)
+      .then((saved) => saved ? attempt(() => gadget.run({ trigger: from, born, sender })) : null)
       .then((run) => {
-        followNextRun = false;
-        // A run that failed to start was never announced; one that ran was, step by step.
-        if (run && !state.runs.some((each) => each.id === run.id)) {
-          takeRun(run);
-          viewRun(run.id);
-        }
+        // Shown already when an event or a snapshot told of it first; and not shown at all when
+        // Run has been pressed again since, which is for that press's run.
+        if (awaited !== sender) return;
+        awaited = null;
+        if (!run) return;
+        if (!state.runs.some((each) => each.id === run.id)) state.runs.unshift(run);
+        viewRun(run.id);
       });
   }
 
@@ -485,10 +532,13 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     offerSteps({ x: box.left, y: box.bottom + 6 }, picked ? { from: picked.id, port: kindSpec(picked.kind).ports[0].id } : undefined);
   });
   tidyButton.addEventListener("click", async () => {
-    if (!(await stepPanel.flush())) return;
-    // Laid out as shown, and for the steps shown: none that has taken one's name meanwhile.
+    // Tidying is of the workflow, as shown when the button is pressed: not of a viewed run's
+    // graph, and not of steps that take the shown ones' names while what was typed is saved.
+    if (state.viewingRun !== null) return;
     const { workflow } = state;
-    if (await edit([...only(...workflow.nodes.map((node) => node.id)), { op: "moveNodes", positions: autoLayout(workflow) }])) canvas.fit();
+    const ops: GraphOp[] = [...only(...workflow.nodes.map((node) => node.id)), { op: "moveNodes", positions: autoLayout(workflow) }];
+    if (!(await stepPanel.flush())) return;
+    if (await edit(ops)) canvas.fit();
   });
   zoomOut.addEventListener("click", () => canvas.zoom(-1));
   zoomIn.addEventListener("click", () => canvas.zoom(1));
@@ -511,6 +561,12 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     state.runs = snapshot.runs;
     state.surroundings = { bindings: snapshot.bindings, customSteps: snapshot.customSteps, schedules: snapshot.schedules };
     if (state.viewingRun !== null && !viewedRun(state)) leaveLostRun();
+    // The run Run was pressed for may be told of here first.
+    const mine = awaited === null ? undefined : state.runs.find((run) => run.sender === awaited);
+    if (mine) {
+      awaited = null;
+      viewRun(mine.id);
+    }
     // A new snapshot may come from a restarted object, whose count starts again.
     seq = snapshot.seq;
     for (const event of later) takeEvent(event);

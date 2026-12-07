@@ -9,7 +9,7 @@
 // that has to wait (for a person, for an agent) parks the run until `resume`.
 
 import type { Graph, JsonValue, Run, StepState, StepWait, WorkflowNode } from "./protocol.ts";
-import { kindSpec, runOrder } from "./graph.ts";
+import { kindSpec, passed, rerunOnRetry, runOrder } from "./graph.ts";
 import type { Scope } from "./expr.ts";
 
 /** The longest output a step may hand on, as JSON text. */
@@ -192,11 +192,6 @@ export function scopeFor(state: RunState): Scope {
   return scope;
 }
 
-/** Whether `step` finished in a way the run carries on from. */
-function passed(step: StepState | undefined): step is StepState {
-  return !!step && (step.status === "succeeded" || (step.status === "failed" && step.continued === true));
-}
-
 /** Whether a connection into `node` is live, so the node runs rather than being skipped. */
 function isLive(state: RunState, node: WorkflowNode): boolean {
   if (node.id === state.run.trigger) return true;
@@ -241,7 +236,7 @@ function hasRoom(state: RunState): boolean {
 function succeed(state: RunState, host: EngineHost, node: WorkflowNode, value: unknown, port: string | undefined): void {
   const kept = handOn(value);
   if (!kept) {
-    throw new Error(`Its output is too large to pass on: a step may hand on ${MAX_OUTPUT_CHARS / 1000} KB. Narrow it down in the step itself, or in a custom step.`);
+    throw new Error(`Its output is too large to pass on: a step may hand on ${MAX_OUTPUT_CHARS / 1000} KB. Narrow it down in the step itself, or in a custom step. The step itself ran, and a retry runs it again.`);
   }
   keep(state, node, kept.output, kept.size);
   const step = state.run.steps[node.id];
@@ -383,11 +378,7 @@ export async function resume(state: RunState, host: EngineHost, nodeId: string, 
 export function prepareRetry(state: RunState): void {
   const { run } = state;
   if (run.status !== "failed" && run.status !== "cancelled") throw new Error("Only a failed or cancelled run can be retried.");
-  for (const [id, step] of Object.entries(run.steps)) {
-    // A step the cancellation skipped was waiting, and is asked again; one a branch skipped stays skipped.
-    const forget = step.status === "skipped" ? step.finishedAt !== undefined : !passed(step);
-    if (forget) delete run.steps[id];
-  }
+  for (const id of rerunOnRetry(run)) delete run.steps[id];
   run.status = "running";
   delete run.finishedAt;
   delete run.error;

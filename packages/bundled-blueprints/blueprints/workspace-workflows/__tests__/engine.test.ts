@@ -498,12 +498,12 @@ describe("advance", () => {
 
   it("parks the run when a step has to wait, keeping what it waits for", async () => {
     const state = begin(linear());
-    const host = new FakeHost({ a: () => ({ wait: { kind: "approval", message: "Ship it?" }, input: { message: "Ship it?" } }) });
+    const host = new FakeHost({ a: () => ({ wait: { kind: "approval", message: "Ship it?", attempt: "a1" }, input: { message: "Ship it?" } }) });
     await advance(state, host);
     expect(host.executed).toEqual(["a"]);
     expect(state.run.status).toBe("waiting");
     expect(state.run.finishedAt).toBeUndefined();
-    expect(state.run.steps.a).toEqual({ status: "waiting", startedAt: 2_000, wait: { kind: "approval", message: "Ship it?" }, input: preview({ message: "Ship it?" }) });
+    expect(state.run.steps.a).toEqual({ status: "waiting", startedAt: 2_000, wait: { kind: "approval", message: "Ship it?", attempt: "a1" }, input: preview({ message: "Ship it?" }) });
     expect(state.run.steps).not.toHaveProperty("b");
     expect(host.last).toEqual(state.run);
   });
@@ -564,7 +564,7 @@ describe("advance", () => {
       const host = new FakeHost({
         a: () => {
           host.stopped = true;
-          return { wait: { kind: "approval", message: "OK?" } };
+          return { wait: { kind: "approval", message: "OK?", attempt: "a1" } };
         },
       });
       await advance(state, host);
@@ -584,7 +584,7 @@ const approval = (continueOnError = false) =>
 
 async function waiting(graph: Graph) {
   const state = begin(graph);
-  const host = new FakeHost({ ok: () => ({ wait: { kind: "approval", message: "Approve?" } }) });
+  const host = new FakeHost({ ok: () => ({ wait: { kind: "approval", message: "Approve?", attempt: "a1" } }) });
   await advance(state, host);
   expect(state.run.status).toBe("waiting");
   return { state, host };
@@ -683,7 +683,7 @@ describe("prepareRetry", () => {
       yes: () => {
         // Asked to stop while it starts to wait, the first time only.
         host.stopped = ++runs === 1;
-        return host.stopped ? { wait: { kind: "approval", message: "OK?" } } : { output: "yes done" };
+        return host.stopped ? { wait: { kind: "approval", message: "OK?", attempt: "a1" } } : { output: "yes done" };
       },
     });
     await advance(state, host);
