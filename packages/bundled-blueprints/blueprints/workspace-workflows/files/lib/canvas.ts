@@ -12,11 +12,13 @@ import {
   NODE_W,
   type Point,
   type Size,
+  edgeLanes,
   edgeMidpoint,
   edgePath,
   fitView,
   graphBounds,
   inputAnchor,
+  nodeBox,
   nodeSize,
   outputAnchor,
   snap,
@@ -244,9 +246,18 @@ export function createCanvas(app: App): Canvas {
     const run = viewedRun(state);
     const seen = new Set<string>();
     let selectedMiddle: Point | null = null;
-    for (const edge of shownGraph(state).edges) {
+    const graph = shownGraph(state);
+    const drawn = graph.edges.flatMap((edge) => {
       const points = ends(edge);
-      if (!points) continue;
+      return points ? [{ edge, points }] : [];
+    });
+    // An edge with a clear strip across the graph between its ends is routed through it.
+    const lanes = edgeLanes(
+      drawn.map(({ edge, points }) => ({ id: edge.id, from: points[0], to: points[1] })),
+      graph.nodes.map((node) => nodeBox(placed(node))),
+    );
+    for (const { edge, points } of drawn) {
+      const lane = lanes.get(edge.id);
       seen.add(edge.id);
       let view = edgeViews.get(edge.id);
       if (!view) {
@@ -258,7 +269,7 @@ export function createCanvas(app: App): Canvas {
         view = { group, hit, line };
         edgeViews.set(edge.id, view);
       }
-      const path = edgePath(points[0], points[1]);
+      const path = edgePath(points[0], points[1], lane);
       view.hit.setAttribute("d", path);
       view.line.setAttribute("d", path);
       const selected = state.selection?.type === "edge" && state.selection.id === edge.id;
@@ -269,7 +280,7 @@ export function createCanvas(app: App): Canvas {
       const mark = selected ? "selected" : taken ? "taken" : "";
       view.group.setAttribute("class", `edge ${mark}${run && !taken ? " dim" : ""}`.trim());
       view.line.setAttribute("marker-end", `url(#wf-arrow${mark && "-" + mark})`);
-      if (selected) selectedMiddle = edgeMidpoint(points[0], points[1]);
+      if (selected) selectedMiddle = edgeMidpoint(points[0], points[1], lane);
     }
     for (const [id, view] of edgeViews) {
       if (seen.has(id)) continue;

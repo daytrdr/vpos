@@ -2,11 +2,13 @@
 import { describe, expect, it } from "vitest";
 import {
   autoLayout,
+  edgeLanes,
   edgeMidpoint,
   edgePath,
   fitView,
   graphBounds,
   GRID,
+  gutters,
   inputAnchor,
   MAX_ZOOM,
   MIN_ZOOM,
@@ -423,7 +425,181 @@ describe("tidying", () => {
   });
 });
 
+// A chain of `count` steps after a manual trigger: start, s1, s2, ...
+function chain(count: number): Graph {
+  const ids = ["start", ...Array.from({ length: count }, (_, i) => `s${i + 1}`)];
+  return {
+    nodes: ids.map((id, i) => node(id, i ? "call" : "manual", i * 10, 0)),
+    edges: ids.slice(1).map((id, i) => edge(ids[i], id)),
+  };
+}
+
+// The ad campaign of the report: a review unrolled into three rounds, each approval leading to one
+// finishing step and its rejection to the next round's revising, checking and rebuilding.
+function reviewRounds(): Graph {
+  const nodes = [node("brief", "manual"), node("kit", "set"), node("copy", "ai"), node("check", "code"), node("build", "code")];
+  const edges = [edge("brief", "kit"), edge("kit", "copy"), edge("copy", "check"), edge("check", "build")];
+  nodes.push(node("final", "set"));
+  let last = "build";
+  for (let round = 1; round <= 3; round++) {
+    const review = `review${round}`;
+    nodes.push(node(review, "approval"));
+    edges.push(edge(last, review), edge(review, "final", "approved"));
+    if (round === 3) break;
+    for (const step of ["revise", "recheck", "rebuild"]) nodes.push(node(`${step}${round}`, "code"));
+    edges.push(edge(review, `revise${round}`, "rejected"), edge(`revise${round}`, `recheck${round}`), edge(`recheck${round}`, `rebuild${round}`));
+    last = `rebuild${round}`;
+  }
+  return { nodes, edges };
+}
+
+// A route's corners, read back from its path: every point the path names but the rounding's.
+function routePoints(d: string): Point[] {
+  const numbers = d.match(/-?\d+(\.\d+)?/g)?.map(Number) ?? [];
+  const points: Point[] = [];
+  for (let i = 0; i < numbers.length; i += 2) points.push({ x: numbers[i], y: numbers[i + 1] });
+  return points;
+}
+
+// Whether the straight segment from `a` to `b` (level or upright) passes through `box`.
+function crosses(a: Point, b: Point, box: Box): boolean {
+  const left = Math.min(a.x, b.x), right = Math.max(a.x, b.x), top = Math.min(a.y, b.y), bottom = Math.max(a.y, b.y);
+  return left < box.x + box.w && box.x < right + (a.x === b.x ? 1 : 0) && top < box.y + box.h && box.y < bottom + (a.y === b.y ? 1 : 0);
+}
+
+describe("wrapping a long workflow", () => {
+  it("keeps a workflow of six columns or fewer on one row", () => {
+    const at = autoLayout(chain(5));
+    expect(new Set(Object.values(at).map((p) => p.y))).toEqual(new Set([48]));
+    expect(at.s5.x).toBe(48 + 5 * 336);
+  });
+
+  it("wraps a long chain into bands of balanced widths, no wider than six columns", () => {
+    const graph = chain(19);
+    const at = autoLayout(graph);
+    const rows = Map.groupBy(Object.values(at), (p) => p.y);
+    expect([...rows.keys()].length).toBe(4);
+    expect([...rows.values()].map((row) => row.length)).toEqual([5, 5, 5, 5]);
+    for (const row of rows.values()) expect(Math.min(...row.map((p) => p.x))).toBe(48);
+    // Reading order: each band below the one before, a gap of at least 96 between them.
+    const ys = [...rows.keys()];
+    for (let i = 1; i < ys.length; i++) expect(ys[i] - (ys[i - 1] + 64)).toBeGreaterThanOrEqual(96);
+    expect(at.s5.y).toBeGreaterThan(at.s4.y);
+    expect(at.s5.x).toBe(48);
+  });
+
+  it("fits the unrolled review at a readable zoom, where one row would not", () => {
+    const graph = reviewRounds();
+    const view = fitView(graphBounds(laidOut(graph).nodes), { w: 1200, h: 700 });
+    expect(view.scale).toBeGreaterThanOrEqual(0.5);
+    const bounds = graphBounds(laidOut(graph).nodes)!;
+    expect(bounds.w).toBeLessThanOrEqual(48 + 6 * 336);
+  });
+
+  it("lays out a wrapped graph on the grid, with no overlaps, the same whatever its order, and idempotently", () => {
+    for (const graph of [chain(19), reviewRounds()]) {
+      const once = laidOut(graph);
+      for (const n of once.nodes) {
+        expect(n.x % GRID).toBe(0);
+        expect(n.y % GRID).toBe(0);
+      }
+      for (const a of once.nodes) for (const b of once.nodes) if (a !== b) expect(overlaps(nodeBox(a), nodeBox(b))).toBe(false);
+      expect(autoLayout(once)).toEqual(autoLayout(graph));
+      const shuffled = { nodes: graph.nodes.toReversed(), edges: graph.edges.toReversed() };
+      expect(autoLayout(shuffled)).toEqual(autoLayout(graph));
+    }
+  });
+
+  it("cuts where fewer edges cross, one column from the balanced place", () => {
+    // Seven columns, so two bands. The balanced cut, before column 4 (e), would cross d → e and
+    // d → f; the one before column 3 (d) crosses only c → d, and so is taken.
+    const ids = ["a", "b", "c", "d", "e", "f", "g"];
+    const graph: Graph = {
+      nodes: ids.map((id, i) => node(id, i ? "call" : "manual")),
+      edges: [...ids.slice(1).map((id, i) => edge(ids[i], id)), edge("d", "f")],
+    };
+    const at = autoLayout(graph);
+    expect(at.c).toEqual({ x: 48 + 2 * 336, y: 48 });
+    expect(at.d.x).toBe(48);
+    expect(at.d.y).toBeGreaterThan(at.c.y + 64);
+    expect(at.g.x).toBe(48 + 3 * 336);
+  });
+
+  it("finds the gutters between bands, and none inside one", () => {
+    const boxes = laidOut(chain(19)).nodes.map(nodeBox);
+    expect(gutters(boxes)).toHaveLength(3);
+    expect(gutters(laidOut(chain(5)).nodes.map(nodeBox))).toEqual([]);
+  });
+
+  it("routes each edge between bands through the gutter without crossing a node", () => {
+    for (const graph of [chain(19), reviewRounds()]) {
+      const tidy = laidOut(graph);
+      const byId = new Map(tidy.nodes.map((n) => [n.id, n]));
+      const boxes = tidy.nodes.map(nodeBox);
+      const ends = tidy.edges.map((e) => {
+        const target = inputAnchor(byId.get(e.to)!);
+        return { id: e.id, from: outputAnchor(byId.get(e.from)!, e.port), to: { x: target.x - 9, y: target.y } };
+      });
+      const lanes = edgeLanes(ends, boxes);
+      expect(lanes.size).toBeGreaterThan(0);
+      for (const end of ends) {
+        const lane = lanes.get(end.id);
+        if (lane === undefined) continue;
+        const d = edgePath(end.from, end.to, lane);
+        expect(d.startsWith(`M ${end.from.x} ${end.from.y}`)).toBe(true);
+        expect(d.endsWith(`L ${end.to.x} ${end.to.y}`)).toBe(true);
+        // The route's straight legs, between the corners it rounds, cross no node but its ends'.
+        const corners = [end.from, { x: end.from.x + 24, y: end.from.y }, { x: end.from.x + 24, y: lane }, { x: end.to.x - 24, y: lane }, { x: end.to.x - 24, y: end.to.y }, end.to];
+        for (let i = 1; i < corners.length; i++) {
+          for (const box of boxes) {
+            const own = box.x <= end.from.x && end.from.x <= box.x + box.w && box.y <= end.from.y && end.from.y <= box.y + box.h;
+            if (!own && i > 1 && i < corners.length - 1) expect(crosses(corners[i - 1], corners[i], box)).toBe(false);
+          }
+        }
+        const mid = edgeMidpoint(end.from, end.to, lane);
+        expect(mid.y).toBe(lane);
+        expect(routePoints(d).some((p) => Math.abs(p.y - lane) < 0.1)).toBe(true);
+      }
+    }
+  });
+
+  it("stacks the lanes in one gutter apart, the leftmost target's on top", () => {
+    const boxes: Box[] = [{ x: 0, y: 0, w: 1000, h: 64 }, { x: 0, y: 200, w: 1000, h: 64 }];
+    const lanes = edgeLanes(
+      [
+        { id: "b", from: { x: 900, y: 32 }, to: { x: 400, y: 232 } },
+        { id: "a", from: { x: 600, y: 32 }, to: { x: 100, y: 232 } },
+        { id: "level", from: { x: 100, y: 32 }, to: { x: 500, y: 40 } },
+      ],
+      boxes,
+    );
+    expect(lanes.has("level")).toBe(false);
+    expect(lanes.get("a")! + 12).toBe(lanes.get("b"));
+    expect((lanes.get("a")! + lanes.get("b")!) / 2).toBe(132);
+  });
+
+  it("draws an edge without a lane as the curve it always was", () => {
+    const from = { x: 600, y: 100 }, to = { x: 48, y: 300 };
+    expect(edgePath(from, to, undefined)).toBe(edgePath(from, to));
+    expect(edgeMidpoint(from, to, undefined)).toEqual(edgeMidpoint(from, to));
+  });
+});
+
 describe("placing a new node", () => {
+  it("wraps a chain built a step at a time back to the left edge, below, past the fifth column", () => {
+    let graph: Graph = { nodes: [node("s0", "manual", 48, 48)], edges: [] };
+    for (let i = 1; i <= 12; i++) {
+      const at = placeAfter(graph, `s${i - 1}`, "out", "call");
+      graph = { nodes: [...graph.nodes, node(`s${i}`, "call", at.x, at.y)], edges: [...graph.edges, edge(`s${i - 1}`, `s${i}`)] };
+    }
+    const bounds = graphBounds(graph.nodes)!;
+    expect(bounds.w).toBe(5 * 336 - 96);
+    const s5 = graph.nodes.find((n) => n.id === "s5")!;
+    expect(s5.x).toBe(48);
+    expect(s5.y).toBe(48 + 64 + 96);
+    for (const a of graph.nodes) for (const b of graph.nodes) if (a !== b) expect(overlaps(nodeBox(a), nodeBox(b))).toBe(false);
+  });
+
   it("puts a node added after an output to its right, level with that output", () => {
     const start = node("start", "manual", 48, 48);
     const at = placeAfter({ nodes: [start], edges: [] }, "start", "out", "set");
