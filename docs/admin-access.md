@@ -228,11 +228,14 @@ the formats, the ranking, and the listed people's counts by kind.
 Analytics name an account by its user Durable Object's id (64 hex characters), which every sign-in
 path derives the same way (`idFromName()` of the canonical user id). The directory lists users by
 canonical id. Rather than derive one from the other, each user DO reports its own id with every
-directory sync (`UserDirectoryActivity.account`), which the directory keeps in `user_accounts`, so
-naming wakes no account. Once the store has ranked the people, the admin API passes their accounts
-to the directory's one read for this, `usersOfAccounts()`: at most `ADMIN_LIST_MAX_LIMIT` of them
-(it refuses more), each looked up by its primary key, answered in order with the user or null. An account reports it when it next tells the
-directory of a session start (at most hourly) or of a profile change.
+directory sync (`UserDirectoryActivity.account`), which the directory keeps in `account_users`
+with the user's id and the name it has for them once the sync is applied, so naming wakes no
+account. Once the store has ranked the people, the admin API passes their accounts to the
+directory's one read for this, `usersOfAccounts()`: at most `ADMIN_LIST_MAX_LIMIT` of them (it
+refuses more), each looked up by its primary key in that table alone, answered in order with the
+user or null. An account reports it when it next tells the directory of a session start (at most
+hourly) or of a profile change, and every sync carries it, so the name kept there follows the
+profile.
 
 A person active before their account has reported is listed by that id alone, with no `user`, and
 the Activity tab shows them as an unnamed account. Their counts are theirs all along, and they are
@@ -245,7 +248,13 @@ people would have it read every one of those ids while search and syncs wait. `s
 therefore records no account for an id over the bound, and `usersOfAccounts()` never has a long id
 to read: every id and name it returns is at most `MAX_DIRECTORY_TEXT_LENGTH` characters, and there
 are at most `ADMIN_LIST_MAX_LIMIT` of them, so the answer needs no budget of its own. Such a person
-is still listed by `listUsers()`, whose pages are bounded by their text. The tab says, under the
+is still listed by `listUsers()`, whose pages are bounded by their text.
+
+That is also why the name is copied into `account_users` rather than joined from `users`: `users`
+is keyed by ids kept whole, and a lookup in its index for an ordinary id can read a neighbouring
+key of hundreds of thousands of characters, whoever's it is and whether or not they were active.
+In `account_users` the key is 64 characters and the id and name at most
+`MAX_DIRECTORY_TEXT_LENGTH` each, so naming reads bounded text whatever the directory holds. The tab says, under the
 table, why an account may be unnamed whenever one is.
 
 ### The write path
@@ -259,7 +268,7 @@ Counting is invisible to the person counted:
   retried.
 - Each event is one small upsert, of the row of its day, account, kind and format. Chatty kinds
   (`session`, `workspaceOpened`, `gadgetUiOpened`) are not coalesced: each follows at least one
-  round trip of its own to another Durable Object and a person's action, so the directory's write
+  round trip of its own to another Durable Object and a person's action, so the store's write
   rate is a small multiple of the deployment's own request rate, and coalescing would have to keep
   counts in an isolate's memory and lose them with it. The writes land on the store alone, so they
   add nothing to the directory's load. This is the write side's limit: a deployment busy enough to
@@ -1035,8 +1044,9 @@ Unit suites, in `packages/workshop-backend/__tests__/`:
 - `user-directory.test.ts` also covers `usersOfAccounts()`: accounts named by the user whose object
   reported them (a stale sync's included), in order, with null for one not reported; an account
   that is not an object id refused at a sync, writing nothing; more than `ADMIN_LIST_MAX_LIMIT`
-  refused; and names clamped, with no account recorded for an id one character over the bound,
-  which is left unnamed while the rest are named.
+  refused; names clamped, with no account recorded for an id one character over the bound, which
+  is left unnamed while the rest are named; and accounts named from their own table with the
+  users' table emptied, a rename included.
 - `admin-activity.test.ts`: the activity report's store: counts per kind and UTC day with every day
   listed, the split at UTC midnight, each person counted once over a window, an event dated after
   today, the retention (an event dropped on arrival, stored rows pruned in batches and never
