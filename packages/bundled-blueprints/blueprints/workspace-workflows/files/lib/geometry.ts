@@ -186,12 +186,20 @@ export interface EdgeEnds {
   to: Point;
 }
 
+// Whether the upright line at `x` from `y1` to `y2` passes through any of `boxes`.
+function blocked(x: number, y1: number, y2: number, boxes: Box[]): boolean {
+  const top = Math.min(y1, y2), bottom = Math.max(y1, y2);
+  return boxes.some((box) => box.x < x && x < box.x + box.w && box.y < bottom && top < box.y + box.h);
+}
+
 /**
  * The lane (a canvas y) of each edge that has a gutter between its ends, by the edge's id: the
  * edge is routed along it rather than curved across the nodes between. An edge takes the gutter
- * nearest its target; the edges in one gutter share it out `LANE_GAP` apart (closer when they
- * would not fit) about its middle, the one whose target is furthest left on top, so that where
- * they come down to their targets they cross none of the others.
+ * nearest its target whose route's upright legs, beside its source and its target, pass through
+ * no node (in a tidied graph they run down the gaps between columns), and is curved as before when
+ * there is none. The edges in one gutter share it out `LANE_GAP` apart (closer when they would
+ * not fit) about its middle, the one whose target is furthest left on top, so that where they come
+ * down to their targets they cross none of the others.
  */
 export function edgeLanes(edges: EdgeEnds[], boxes: Box[]): Map<string, number> {
   const strips = gutters(boxes);
@@ -199,8 +207,12 @@ export function edgeLanes(edges: EdgeEnds[], boxes: Box[]): Map<string, number> 
   for (const edge of edges) {
     const high = Math.min(edge.from.y, edge.to.y), low = Math.max(edge.from.y, edge.to.y);
     const between = strips.filter((gutter) => high < gutter.top && gutter.bottom < low);
-    if (!between.length) continue;
-    const gutter = edge.to.y > edge.from.y ? between[between.length - 1] : between[0];
+    if (edge.to.y > edge.from.y) between.reverse();
+    const gutter = between.find((strip) => {
+      const middle = (strip.top + strip.bottom) / 2;
+      return !blocked(edge.from.x + STUB, edge.from.y, middle, boxes) && !blocked(edge.to.x - STUB, middle, edge.to.y, boxes);
+    });
+    if (!gutter) continue;
     const list = using.get(gutter);
     if (list) list.push(edge);
     else using.set(gutter, [edge]);

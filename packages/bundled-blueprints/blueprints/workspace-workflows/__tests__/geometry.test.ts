@@ -564,7 +564,8 @@ describe("wrapping a long workflow", () => {
   });
 
   it("stacks the lanes in one gutter apart, the leftmost target's on top", () => {
-    const boxes: Box[] = [{ x: 0, y: 0, w: 1000, h: 64 }, { x: 0, y: 200, w: 1000, h: 64 }];
+    // Two rows, a card at the far end of each, and the gutter between them.
+    const boxes: Box[] = [{ x: 950, y: 0, w: 40, h: 64 }, { x: 950, y: 200, w: 40, h: 64 }];
     const lanes = edgeLanes(
       [
         { id: "b", from: { x: 900, y: 32 }, to: { x: 400, y: 232 } },
@@ -576,6 +577,21 @@ describe("wrapping a long workflow", () => {
     expect(lanes.has("level")).toBe(false);
     expect(lanes.get("a")! + 12).toBe(lanes.get("b"));
     expect((lanes.get("a")! + lanes.get("b")!) / 2).toBe(132);
+  });
+
+  it("routes an edge only through a gutter its legs reach without passing through a node", () => {
+    // A hand-arranged graph: c stands between the two gutters from a to b, where the route from a
+    // to the lower one would come down, so the edge takes the upper one.
+    const a = node("a", "call", 48, 48), c = node("c", "call", 288, 208), b = node("b", "call", 48, 400);
+    const ends = [{ id: "ab", from: outputAnchor(a, "out"), to: inputAnchor(b) }];
+    const boxes = [a, c, b].map(nodeBox);
+    expect(gutters(boxes)).toEqual([{ top: 112, bottom: 208 }, { top: 272, bottom: 400 }]);
+    expect(edgeLanes(ends, boxes).get("ab")).toBe(160);
+    // With c out of the way, the edge takes the gutter nearest its target.
+    expect(edgeLanes(ends, [a, { ...c, x: 640 }, b].map(nodeBox)).get("ab")).toBe(336);
+    // With a card in the way of every gutter's leg, it is curved.
+    const wide = node("w", "call", 288, 120);
+    expect(edgeLanes(ends, [a, { ...wide, y: 132 }, c, b].map(nodeBox)).has("ab")).toBe(false);
   });
 
   it("draws an edge without a lane as the curve it always was", () => {
