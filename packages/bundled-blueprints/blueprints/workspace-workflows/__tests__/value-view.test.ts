@@ -189,22 +189,28 @@ describe("sameValue", () => {
   });
 });
 
+const base64 = (payload: string) => isImageDataUrl(`data:image/png;base64,${payload}`);
+
 describe("telling an image from text", () => {
-  it("takes a data URL as an image only with an image type and a payload, base64 when it says so", () => {
+  it("takes a data URL as an image only with an image type and a payload, base64 that decodes when it says so", () => {
     expect(isImageDataUrl(PNG)).toBe(true);
-    expect(isImageDataUrl("data:image/png;base64,iVBORw0KGgo")).toBe(true);
-    expect(isImageDataUrl("data:image/png;name=a.png;base64,iVBO\nRw0K==")).toBe(true);
+    expect(isImageDataUrl("data:image/png;name=a.png;base64,iVBO\r\nRw0KGg==\n")).toBe(true);
     expect(isImageDataUrl("data:image/svg+xml;charset=utf-8,%3Csvg%3E")).toBe(true);
-    expect(isImageDataUrl(`data:image/png;base64,${"A".repeat(100_000)}==`)).toBe(true);
+    // Padded to a multiple of four, with one or two `=`, or unpadded, which a browser takes too,
+    // unless one character is left over, which holds no whole byte.
+    expect(["AAAA", "AAA=", "AA==", "AA=\n=", "AAA", "AA", "AAAAAA"].map(base64)).toEqual([true, true, true, true, true, true, true]);
+    expect(["AAAA===", "AAAA=", "A===", "AAAAA", "A", "=", "==", "AA=A", ""].map(base64)).toEqual([false, false, false, false, false, false, false, false, false]);
+    // A long one is counted in full, whitespace and all, and read at its head and tail.
+    expect(base64(`${"A".repeat(99_998)}==`)).toBe(true);
+    expect(base64(`${"A".repeat(100_000)}==`)).toBe(false);
+    expect(base64(`${"AAAA\n".repeat(25_000)}AA==`)).toBe(true);
+    expect(base64(`${"AAAA\n".repeat(25_000)}A==`)).toBe(false);
+    expect(base64(`${"A".repeat(100_000)}"}], "next": "`)).toBe(false);
+    expect(base64(`<script>${"A".repeat(100_000)}`)).toBe(false);
     // Nothing after the head, or no head at all.
-    expect(isImageDataUrl("data:image/png;base64,")).toBe(false);
-    expect(isImageDataUrl("data:image/png;base64,==")).toBe(false);
     expect(isImageDataUrl("data:image/png,")).toBe(false);
     expect(isImageDataUrl("data:image/png;")).toBe(false);
     expect(isImageDataUrl("data:image/png")).toBe(false);
-    // Not base64, where it says it is: at its start, or at its end, as text cut short and run on.
-    expect(isImageDataUrl("data:image/png;base64,<script>")).toBe(false);
-    expect(isImageDataUrl(`data:image/png;base64,${"A".repeat(100_000)}"}], "next": "`)).toBe(false);
     // A type a browser does not show as an image.
     expect(isImageDataUrl("data:image/tiff;base64,iVBORw0KGgo=")).toBe(false);
     expect(isImageDataUrl("data:text/html;base64,PGI+")).toBe(false);
