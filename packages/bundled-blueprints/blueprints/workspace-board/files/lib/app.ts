@@ -40,8 +40,6 @@ export interface App {
   edit(ops: BoardOp[], options?: { refused?: (reason: string) => string }): Promise<EditResult | null>;
   /** The board's revision as the server last told this page (without this page's unanswered edits). */
   synced(): number;
-  /** A fresh id for something this page creates. */
-  newId(prefix: string): string;
   openCard(id: string): void;
   /** Redraw what shows the state. */
   refresh(): void;
@@ -118,37 +116,43 @@ export function formatMoment(time: number): string {
 
 const KEPT = "button, input, select, textarea, summary, a[href], [tabindex]";
 
-// What a control is called, to find it again once it has been drawn anew: its `data-keep`, else
-// its kind and its label or text, and which of the controls so called it is.
-function keyOf(element: HTMLElement): string {
-  if (element.dataset.keep !== undefined) return element.dataset.keep;
+// What a control is called, to find it again once it has been drawn anew: its `data-keep` (what it
+// is about and what it does, such as `restore:card-12`), else its kind and its label or text.
+function keyOf(element: Element): string {
+  const keep = element.getAttribute("data-keep");
+  if (keep !== null) return keep;
   const text = element.tagName === "DETAILS" ? element.querySelector("summary")?.textContent : element.getAttribute("aria-label") ?? element.textContent;
   return `${element.tagName}|${(text ?? "").trim().slice(0, 80)}`;
 }
 
-function place(container: HTMLElement, element: HTMLElement, selector: string): [string, number] {
-  const key = keyOf(element);
-  return [key, [...container.querySelectorAll<HTMLElement>(selector)].filter((each) => keyOf(each) === key).indexOf(element)];
-}
-
-function find(container: HTMLElement, [key, nth]: [string, number], selector: string): HTMLElement | undefined {
-  return [...container.querySelectorAll<HTMLElement>(selector)].filter((each) => keyOf(each) === key)[nth];
+// The one element in `container` called `key`; none when there is none or more than one, since
+// then which of them is meant cannot be told.
+function findOne(container: HTMLElement, key: string, selector: string): (Element & HTMLOrSVGElement) | undefined {
+  const found = [...container.querySelectorAll(selector)].filter((each) => keyOf(each) === key);
+  return found.length === 1 ? (found[0] as Element & HTMLOrSVGElement) : undefined;
 }
 
 /**
  * Run `draw`, which draws what is in `container` anew, keeping what the person was using there:
- * the control that had focus, and which disclosures (`<details>`) were open.
+ * the control that had focus, found again by its key (see `keyOf`), and which disclosures
+ * (`<details>`) were open. When the control is gone, or its key no longer says which one it was,
+ * focus goes to `fallback` (default: the container itself), never to another thing's control.
  */
-export function keeping(container: HTMLElement, draw: () => void): void {
+export function keeping(container: HTMLElement, draw: () => void, fallback?: HTMLElement): void {
   const active = document.activeElement;
-  const focused = active instanceof HTMLElement && active !== container && container.contains(active) && active.matches(KEPT) ? place(container, active, KEPT) : null;
-  const open = [...container.querySelectorAll<HTMLDetailsElement>("details")].filter((each) => each.open).map((each) => place(container, each, "details"));
+  const focused = active && active !== container && container.contains(active) && active.matches(KEPT) ? keyOf(active) : null;
+  const open = [...container.querySelectorAll<HTMLDetailsElement>("details")].filter((each) => each.open).map((each) => keyOf(each));
   draw();
-  for (const spot of open) {
-    const details = find(container, spot, "details") as HTMLDetailsElement | undefined;
+  for (const key of open) {
+    const details = findOne(container, key, "details") as HTMLDetailsElement | undefined;
     if (details) details.open = true;
   }
-  if (focused && !(active as HTMLElement).isConnected) find(container, focused, KEPT)?.focus({ preventScroll: true });
+  if (focused === null || active!.isConnected) return;
+  const target = findOne(container, focused, KEPT);
+  if (target) return target.focus({ preventScroll: true });
+  const home = fallback?.isConnected ? fallback : container;
+  if (home === container && !home.hasAttribute("tabindex")) home.tabIndex = -1;
+  home.focus({ preventScroll: true });
 }
 
 /* ── Menus ──────────────────────────────────────────────────────────────── */

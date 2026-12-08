@@ -3,24 +3,35 @@ import { describe, expect, it } from "vitest";
 import { Calendar, DAY_MS, computeMetrics, cumulativeFlow, cycleTime, durationStats, formatDuration, leadTime, percentile, timeInState } from "../files/lib/metrics.ts";
 import { LIMITS, applyOps, parseOps, starterMeta } from "../files/lib/model.ts";
 import type { BoardData, Card, Metrics } from "../files/lib/protocol.ts";
+import { L, S } from "./starter.ts";
 
 const HOUR = 3_600_000;
 /** Monday 2 March 2026, noon UTC. */
 const T0 = Date.UTC(2026, 2, 2, 12);
 const day = (n: number) => T0 + n * DAY_MS;
 
-// A board edited the way the server edits it: each batch applied with the time it lands at.
+// A board edited the way the server edits it: each batch applied with the time it lands at. The
+// tests call a card by its title ("a", "early"), and a starter state or label by a short name
+// ("doing", "bug"); `at` takes ops written so, and `id` is the id the board gave a card.
 function board() {
   let data: BoardData = { meta: starterMeta(), cards: new Map() };
-  let next = 0;
-  const at = (now: number, ops: unknown[]) => {
-    data = applyOps(data, parseOps(ops), { now, newId: (prefix) => `${prefix}${++next}` }).data;
+  const cards = new Map<string, string>();
+  const short: Record<string, string> = { ...S, ...L };
+  const ref = (key: unknown) => (typeof key === "string" ? cards.get(key) ?? short[key] ?? key : key);
+  const at = (now: number, ops: Record<string, unknown>[]) => {
+    const named = ops.map((op) => ({ ...op, ...("id" in op && { id: ref(op.id) }), ...("state" in op && typeof op.state === "string" && { state: ref(op.state) }), ...("moveTo" in op && { moveTo: ref(op.moveTo) }) }));
+    const result = applyOps(data, parseOps(named), { now });
+    data = result.data;
+    return result;
   };
   return {
     at,
-    add: (now: number, id: string, state = "todo", extra: Record<string, unknown> = {}) => at(now, [{ op: "addCard", card: { id, title: id, state, ...extra } }]),
-    move: (now: number, id: string, state: string) => at(now, [{ op: "moveCard", id, state }]),
-    card: (id: string): Card => data.cards.get(id)!,
+    add: (now: number, title: string, state = "todo", extra: Record<string, unknown> = {}) => {
+      cards.set(title, at(now, [{ op: "addCard", card: { title, state: ref(state), ...extra } }]).created[0]);
+    },
+    move: (now: number, title: string, state: string) => at(now, [{ op: "moveCard", id: ref(title), state: ref(state) }]),
+    id: (title: string): string => cards.get(title)!,
+    card: (title: string): Card => data.cards.get(cards.get(title)!)!,
     get data() {
       return data;
     },
@@ -87,7 +98,7 @@ describe("lead and cycle time", () => {
     expect(leadTime(b.card("a"))).toBeNull();
     b.move(day(6), "a", "done");
     const m = b.metrics(day(7));
-    expect(m.shipped.cards).toEqual([expect.objectContaining({ id: "a", shippedAt: day(6), leadMs: 6 * DAY_MS, cycleMs: 5 * DAY_MS })]);
+    expect(m.shipped.cards).toEqual([expect.objectContaining({ id: b.id("a"), shippedAt: day(6), leadMs: 6 * DAY_MS, cycleMs: 5 * DAY_MS })]);
   });
 
   it("keep the shipping time while a card moves between done states", () => {
@@ -132,7 +143,7 @@ describe("lead and cycle time", () => {
     expect(m.shipped.count).toBe(2);
     expect(m.leadTime.count).toBe(2);
     expect(m.cycleTime).toMatchObject({ count: 1, skipped: 1, p50: 2 * DAY_MS });
-    expect(m.shipped.cards.find((card) => card.id === "a")!.cycleMs).toBeNull();
+    expect(m.shipped.cards.find((card) => card.id === b.id("a"))!.cycleMs).toBeNull();
   });
 
   it("start the cycle at the first start of a card that went in and out of progress", () => {
@@ -148,7 +159,7 @@ describe("lead and cycle time", () => {
     expect(cycleTime(b.card("a"))).toBe(7 * DAY_MS);
     // Every visit counts toward the time in its state.
     const rows = timeInState(b.data.meta, [b.card("a")]);
-    expect(Object.fromEntries(rows.map((row) => [row.id, row.meanMs / DAY_MS]))).toEqual({ todo: 3, doing: 4, review: 1 });
+    expect(Object.fromEntries(rows.map((row) => [row.id, row.meanMs / DAY_MS]))).toEqual({ [S.todo]: 3, [S.doing]: 4, [S.review]: 1 });
   });
 });
 
@@ -161,7 +172,7 @@ describe("archived and deleted cards", () => {
     expect(b.card("a")).toMatchObject({ archived: true, shippedAt: day(1) });
     const m = b.metrics(day(5), 7);
     expect(m.shipped.count).toBe(1);
-    const done = m.flow.bands.find((band) => band.id === "done")!;
+    const done = m.flow.bands.find((band) => band.id === S.done)!;
     expect(done.counts.at(-1)).toBe(1);
   });
 
@@ -171,8 +182,8 @@ describe("archived and deleted cards", () => {
     b.at(day(2), [{ op: "archiveCard", id: "a" }]);
     const m = b.metrics(day(4), 7);
     expect(m.aging).toEqual([]);
-    expect(m.wip.find((row) => row.id === "doing")!.count).toBe(0);
-    const doing = m.flow.bands.find((band) => band.id === "doing")!;
+    expect(m.wip.find((row) => row.id === S.doing)!.count).toBe(0);
+    const doing = m.flow.bands.find((band) => band.id === S.doing)!;
     // 7 days ending 6 March: 28 Feb .. 6 March. Made 2 March, archived 4 March.
     expect(doing.counts).toEqual([0, 0, 1, 1, 0, 0, 0]);
     expect(m.shipped.count).toBe(0);
@@ -199,7 +210,7 @@ describe("states that change after cards passed through", () => {
     b.at(day(3), [{ op: "updateState", id: "doing", name: "Building" }]);
     const after = b.metrics(day(3), 7);
     expect(after.cycleTime).toEqual(before.cycleTime);
-    expect(after.timeInState.find((row) => row.id === "doing")!.name).toBe("Building");
+    expect(after.timeInState.find((row) => row.id === S.doing)!.name).toBe("Building");
   });
 
   it("record a category change from now on and leave what cards did before it as it was recorded", () => {
@@ -227,13 +238,13 @@ describe("states that change after cards passed through", () => {
     b.move(day(2), "a", "done");
     b.add(day(1), "b", "review");
     b.at(day(3), [{ op: "deleteState", id: "review", moveTo: "doing" }]);
-    expect(b.card("b").state).toBe("doing");
-    expect(b.card("b").history.at(-1)).toMatchObject({ at: day(3), state: "doing", cat: "doing" });
+    expect(b.card("b").state).toBe(S.doing);
+    expect(b.card("b").history.at(-1)).toMatchObject({ at: day(3), state: S.doing, cat: "doing" });
     const m = b.metrics(day(4), 7);
-    const band = m.flow.bands.find((each) => each.id === "review")!;
+    const band = m.flow.bands.find((each) => each.id === S.review)!;
     expect(band.name).toBe("Review (deleted)");
     expect(band.counts.slice(-5)).toEqual([1, 2, 1, 0, 0]);
-    expect(m.timeInState.find((row) => row.id === "review")).toMatchObject({ name: "Review (deleted)", cards: 1, meanMs: 2 * DAY_MS });
+    expect(m.timeInState.find((row) => row.id === S.review)).toMatchObject({ name: "Review (deleted)", cards: 1, meanMs: 2 * DAY_MS });
   });
 });
 
@@ -247,7 +258,7 @@ describe("ranges and days", () => {
     const m = b.metrics(day(0), 7);
     expect(m.range).toMatchObject({ days: 7, bucket: "day", start: Date.UTC(2026, 1, 24) });
     expect(m.buckets).toHaveLength(7);
-    expect(m.shipped.cards.map((card) => card.id)).toEqual(["new"]);
+    expect(m.shipped.cards.map((card) => card.title)).toEqual(["new"]);
     expect(m.created).toBe(1);
     expect(m.buckets.find((bucket) => bucket.day === "2026-03-01")).toMatchObject({ shipped: 1 });
     expect(m.buckets.find((bucket) => bucket.day === "2026-02-27")).toMatchObject({ created: 1 });
@@ -338,9 +349,9 @@ describe("work in progress", () => {
     b.move(day(1), "c", "doing");
     b.move(day(2), "c", "todo"); // paused: not in progress now
     const m = b.metrics(day(3) + 12 * HOUR);
-    expect(m.wip.find((row) => row.id === "doing")).toMatchObject({ count: 2, total: 2, limit: 1, over: true });
-    expect(m.wip.find((row) => row.id === "todo")).toMatchObject({ count: 1, over: false });
-    expect(m.aging.map((row) => [row.id, row.ageMs / HOUR])).toEqual([["a", 84], ["b", 36]]);
+    expect(m.wip.find((row) => row.id === S.doing)).toMatchObject({ count: 2, total: 2, limit: 1, over: true });
+    expect(m.wip.find((row) => row.id === S.todo)).toMatchObject({ count: 1, over: false });
+    expect(m.aging.map((row) => [row.id, row.ageMs / HOUR])).toEqual([[b.id("a"), 84], [b.id("b"), 36]]);
   });
 });
 
@@ -351,11 +362,11 @@ describe("the label filter", () => {
     b.add(day(0), "bug", "doing", { labels: ["Bug"] });
     b.add(day(0), "feat", "doing", { labels: ["feature"] });
     b.move(day(1), "bug", "done");
-    const m = b.metrics(day(2), 7, { label: "bug" });
-    expect(m.range.label).toBe("bug");
+    const m = b.metrics(day(2), 7, { label: L.bug });
+    expect(m.range.label).toBe(L.bug);
     expect(m.shipped.count).toBe(1);
-    expect(m.wip.find((row) => row.id === "doing")).toMatchObject({ count: 0, total: 1, over: false });
-    expect(b.metrics(day(2), 7, { label: "feature" }).wip.find((row) => row.id === "doing")).toMatchObject({ count: 1, total: 1 });
+    expect(m.wip.find((row) => row.id === S.doing)).toMatchObject({ count: 0, total: 1, over: false });
+    expect(b.metrics(day(2), 7, { label: L.feature }).wip.find((row) => row.id === S.doing)).toMatchObject({ count: 1, total: 1 });
   });
 });
 
@@ -367,9 +378,9 @@ describe("cumulative flow", () => {
     b.move(day(0), "a", "done");
     const m = b.metrics(day(0) + HOUR, 7);
     const row = (id: string) => m.flow.bands.find((band) => band.id === id)!.counts.slice(-3);
-    expect(row("todo")).toEqual([1, 0, 0]);
-    expect(row("doing")).toEqual([0, 1, 0]);
-    expect(row("done")).toEqual([0, 0, 1]);
+    expect(row(S.todo)).toEqual([1, 0, 0]);
+    expect(row(S.doing)).toEqual([0, 1, 0]);
+    expect(row(S.done)).toEqual([0, 0, 1]);
     expect(m.flow.byCategory).toBe(false);
   });
 
@@ -383,6 +394,37 @@ describe("cumulative flow", () => {
   });
 });
 
+describe("cumulative flow's band limit (regression)", () => {
+  it("counts the deleted states it would draw, and then counts by each move's recorded category", () => {
+    const b = board();
+    b.at(day(0), [{ op: "addState", state: { name: "QA", category: "doing" } }, { op: "addState", state: { name: "Staging", category: "doing" } }]);
+    // Ten cards shipped into ten done states, archived there, and the states deleted: the cards stay in the flow.
+    for (let i = 0; i < 10; i++) {
+      b.at(day(0), [{ op: "addState", state: { name: `Released ${i}`, category: "done" } }]);
+      b.add(day(0), `shipped ${i}`, `Released ${i}`);
+      b.at(day(0), [{ op: "archiveCard", id: `shipped ${i}` }]);
+    }
+    for (let i = 0; i < 10; i++) b.at(day(0), [{ op: "deleteState", id: `Released ${i}` }]);
+    // A card in Review while it meant in progress; then Review means done: the flow counts it as it was recorded each day.
+    b.add(day(-1), "reviewed", "review");
+    b.at(day(0), [{ op: "updateState", id: "review", category: "done" }]);
+    const m = b.metrics(day(0) + HOUR, 7);
+    expect(b.data.meta.states).toHaveLength(7);
+    expect(m.flow.byCategory).toBe(true);
+    expect(m.flow.bands.map((band) => [band.id, band.counts.slice(-2)])).toEqual([["todo", [0, 0]], ["doing", [1, 0]], ["done", [0, 11]]]);
+  });
+
+  it("draws a band each for up to eight, deleted states included", () => {
+    const b = board();
+    b.at(day(0), [{ op: "addState", state: { name: "QA", category: "doing" } }, { op: "addState", state: { name: "Staging", category: "doing" } }, { op: "addState", state: { name: "Gone", category: "done" } }]);
+    b.add(day(0), "a", "Gone");
+    b.at(day(0), [{ op: "archiveCard", id: "a" }, { op: "deleteState", id: "Gone" }]);
+    const m = b.metrics(day(0) + HOUR, 7);
+    expect(m.flow.byCategory).toBe(false);
+    expect(m.flow.bands.map((band) => band.name)).toEqual(["Backlog", "To do", "In progress", "Review", "Done", "QA", "Staging", "Gone (deleted)"]);
+  });
+});
+
 describe("a card's history at its bound", () => {
   it("drops the oldest moves after the creation and keeps the card's times exact", () => {
     const b = board();
@@ -392,14 +434,14 @@ describe("a card's history at its bound", () => {
     b.move(day(1), "a", "done");
     const card = b.card("a");
     expect(card.history).toHaveLength(LIMITS.history);
-    expect(card.history[0]).toMatchObject({ at: day(0), state: "todo" });
+    expect(card.history[0]).toMatchObject({ at: day(0), state: S.todo });
     expect(card.trimmedUntil).toBe(card.history[1].at);
     expect(card).toMatchObject({ createdAt: day(0), startedAt: day(0) + 1000, shippedAt: day(1) });
     expect(cycleTime(card)).toBe(DAY_MS - 1000);
     // Before the kept moves the card's whereabouts are unknown: it is in no band then.
     const flow = cumulativeFlow(b.data.meta, [card], [card.trimmedUntil! - 1, day(1)]);
     expect(flow.bands.map((band) => band.counts[0]).reduce((sum, n) => sum + n, 0)).toBe(0);
-    expect(flow.bands.find((band) => band.id === "done")!.counts[1]).toBe(1);
+    expect(flow.bands.find((band) => band.id === S.done)!.counts[1]).toBe(1);
   });
 });
 
@@ -418,9 +460,9 @@ describe("time in state past the history's bound", () => {
     const card = b.card("a");
     expect(card.trimmedUntil).toBeDefined();
     const rows = timeInState(b.data.meta, [card]);
-    expect(meanOf(rows, "backlog")).toBe(10 * HOUR);
-    expect(meanOf(rows, "review")).toBe(60 * MIN);
-    expect(meanOf(rows, "doing")).toBe(100 * HOUR - 60 * MIN);
+    expect(meanOf(rows, S.backlog)).toBe(10 * HOUR);
+    expect(meanOf(rows, S.review)).toBe(60 * MIN);
+    expect(meanOf(rows, S.doing)).toBe(100 * HOUR - 60 * MIN);
     expect(total(rows)).toBe(leadTime(card));
   });
 
@@ -434,12 +476,12 @@ describe("time in state past the history's bound", () => {
     for (let n = 0; n < LIMITS.history + 10; n++) b.move(day(0) + 2 * HOUR + (n + 1) * MIN, "a", n % 2 ? "done" : "Released");
     let rows = timeInState(b.data.meta, [b.card("a")]);
     expect(b.card("a").trimmedUntil).toBeDefined();
-    expect([meanOf(rows, "todo"), meanOf(rows, "doing"), total(rows)]).toEqual([HOUR, HOUR, 2 * HOUR]);
+    expect([meanOf(rows, S.todo), meanOf(rows, S.doing), total(rows)]).toEqual([HOUR, HOUR, 2 * HOUR]);
     // Reopened and shipped again: everything before the new shipping counts.
     b.move(day(0) + 5 * HOUR, "a", "doing");
     b.move(day(0) + 6 * HOUR, "a", "done");
     rows = timeInState(b.data.meta, [b.card("a")]);
-    expect([meanOf(rows, "todo"), meanOf(rows, "doing"), total(rows)]).toEqual([HOUR, 2 * HOUR, 6 * HOUR]);
+    expect([meanOf(rows, S.todo), meanOf(rows, S.doing), total(rows)]).toEqual([HOUR, 2 * HOUR, 6 * HOUR]);
     expect(total(rows)).toBe(leadTime(b.card("a")));
   });
 });

@@ -7,9 +7,10 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { MutationQueue, SubscriberRegistry, normalizeCollaborator } from "@gadgets/bundled-blueprints/libraries/sync/server";
 import { boardCsv } from "./lib/csv.ts";
 import { RANGES, calendarFor, computeMetrics } from "./lib/metrics.ts";
-import { BoardError, LIMITS, applyOps, columnOf, isId, matches, parseOps, starterMeta, summarize } from "./lib/model.ts";
+import { BoardError, LIMITS, applyOps, columnOf, isId, matches, parseOps, record, starterMeta, summarize } from "./lib/model.ts";
 import type {
   BoardData,
+  Kind,
   BoardMeta,
   BoardOp,
   BoardState,
@@ -30,7 +31,6 @@ import type {
   Position,
   Pulse,
   Snapshot,
-  StateRef,
   Subscriber,
 } from "./lib/protocol.ts";
 
@@ -55,11 +55,6 @@ interface Present {
 
 type Env = Record<string, unknown>;
 
-function newId(prefix: string): string {
-  const letters = "abcdefghijkmnpqrstuvwxyz23456789";
-  return prefix + Array.from(crypto.getRandomValues(new Uint8Array(8)), (byte) => letters[byte % letters.length]).join("");
-}
-
 function chunks<T>(items: T[], size: number): T[][] {
   const out: T[][] = [];
   for (let at = 0; at < items.length; at += size) out.push(items.slice(at, at + size));
@@ -69,25 +64,46 @@ function chunks<T>(items: T[], size: number): T[][] {
 const charsOf = (value: unknown) => JSON.stringify(value).length;
 
 /**
- * Makes a stored board whole again where a write it never finished could have left it inconsistent
- * (a column naming a card that is not stored, or a card on the board that no column holds), and
- * where a board stored by an earlier version lacks what this one keeps: the count state ids are
- * minted from, and ids that are safe to key an object by (anything else is dropped). `cards` is
- * the stored cards, from which any with an id that is not safe are dropped too.
+ * The board as storage held it, made consistent again in case storage was damaged (a value changed
+ * by hand, a write that never finished): each card not archived in exactly one column, its own
+ * state's, which is a state the board has (a card whose state is gone is moved, with a history
+ * entry, to the first state); no column naming a card that is not there; cards carrying only labels
+ * and people the board has; and each kind's count past every id in use, so that no id is given
+ * twice. Changes `cards` in place; answers the board's meta, whether it changed, and the ids of the
+ * cards it changed, to be written back.
  */
-export function repair(meta: BoardMeta, cards: Map<string, Card>): BoardMeta {
+export function repair(meta: BoardMeta, cards: Map<string, Card>, now: number): { meta: BoardMeta; metaChanged: boolean; changed: string[] } {
   const fixed = structuredClone(meta);
-  for (const id of [...cards.keys()]) if (!isId(id)) cards.delete(id);
-  fixed.states = fixed.states.filter((state) => isId(state.id));
-  if (!fixed.states.length) fixed.states = starterMeta().states;
-  fixed.labels = fixed.labels.filter((label) => isId(label.id));
-  fixed.people = fixed.people.filter((person) => isId(person.id));
-  fixed.retired ??= [];
-  if (!Number.isInteger(fixed.nextState) || fixed.nextState < 1) {
-    const minted = [...fixed.states, ...fixed.retired].map((state) => /^s([1-9]\d{0,8})$/.exec(state.id)?.[1]).filter((n) => n !== undefined).map(Number);
-    fixed.nextState = Math.max(0, ...minted) + 1;
+  const changed = new Set<string>();
+  const inUse: Record<Kind, string[]> = {
+    card: [...cards.keys()],
+    state: [...fixed.states, ...fixed.retired].map((state) => state.id),
+    label: fixed.labels.map((label) => label.id),
+    person: fixed.people.map((person) => person.id),
+  };
+  for (const kind of Object.keys(inUse) as Kind[]) {
+    const numbers = inUse[kind].filter((id) => isId(id, kind)).map((id) => Number(id.slice(kind.length + 1)));
+    fixed.next[kind] = Math.max(fixed.next[kind], ...numbers.map((n) => n + 1));
   }
-  const stored = fixed.order ?? {};
+  if (!fixed.states.length) fixed.states.push({ id: `state-${fixed.next.state++}`, name: "Backlog", category: "todo", wipLimit: null });
+  const labels = new Set(fixed.labels.map((label) => label.id));
+  const people = new Set(fixed.people.map((person) => person.id));
+  for (const [id, stored] of cards) {
+    let card = stored;
+    const edit = () => {
+      if (card === stored) cards.set(id, (card = structuredClone(stored)));
+      changed.add(id);
+      return card;
+    };
+    if (!card.archived && !fixed.states.some((state) => state.id === card.state)) {
+      const to = fixed.states[0];
+      record(edit(), to.id, to.category, false, now);
+      card.state = to.id;
+    }
+    if (card.labels.some((each) => !labels.has(each))) edit().labels = card.labels.filter((each) => labels.has(each));
+    if (card.assignees.some((each) => !people.has(each))) edit().assignees = card.assignees.filter((each) => people.has(each));
+  }
+  const stored = fixed.order;
   const placed = new Set<string>();
   fixed.order = Object.fromEntries(fixed.states.map((state) => [
     state.id,
@@ -99,11 +115,13 @@ export function repair(meta: BoardMeta, cards: Map<string, Card>): BoardMeta {
     }),
   ]));
   for (const card of cards.values()) {
-    if (card.archived || placed.has(card.id)) continue;
-    const state = fixed.states.find((each) => each.id === card.state) ?? fixed.states[0];
-    fixed.order[state.id].push(card.id);
+    if (!card.archived && !placed.has(card.id)) fixed.order[card.state].push(card.id);
   }
-  return fixed;
+  const metaChanged = JSON.stringify(fixed.next) !== JSON.stringify(meta.next)
+    || fixed.states.length !== meta.states.length
+    || Object.keys(meta.order).length !== fixed.states.length
+    || fixed.states.some((state) => !Object.hasOwn(meta.order, state.id) || meta.order[state.id].join() !== fixed.order[state.id].join());
+  return { meta: fixed, metaChanged, changed: [...changed] };
 }
 
 /* ── The Durable Object ─────────────────────────────────────────────────── */
@@ -142,7 +160,12 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       }
       if (page.size < LIST_PAGE) break;
     }
-    this.#data = { meta: repair(meta, cards), cards };
+    const repaired = repair(meta, cards, Date.now());
+    if (repaired.metaChanged || repaired.changed.length) {
+      const writes = [[META_KEY, repaired.meta] as const, ...repaired.changed.map((id) => [cardKey(id), cards.get(id)] as const)];
+      await Promise.all(chunks(writes, KEY_BATCH).map((batch) => this.ctx.storage.put(Object.fromEntries(batch))));
+    }
+    this.#data = { meta: repaired.meta, cards };
     this.#sizes = new Map([...cards].map(([id, card]) => [id, charsOf(card)]));
     this.#chars = charsOf(this.#data.meta) + [...this.#sizes.values()].reduce((sum, each) => sum + each, 0);
   }
@@ -161,7 +184,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const ops = parseOps(input);
     const sender = typeof senderId === "string" ? senderId.slice(0, 100) : undefined;
     return this.mutations.run(async () => {
-      const result = applyOps(this.#data, ops, { now: Date.now(), newId });
+      const result = applyOps(this.#data, ops, { now: Date.now() });
       const revision = result.data.meta.revision;
       if (result.conflicts.length) return { revision, created: [], conflicts: result.conflicts, change: null };
       if (result.data === this.#data) return { revision, created: result.created, conflicts: [], change: null };
@@ -214,7 +237,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   }
 
   /** Move a card to `state` (default: its own column), where `position` says (default: the bottom). */
-  moveCard(id: string, state?: StateRef, position?: Position): Promise<EditResult> {
+  moveCard(id: string, state?: string, position?: Position): Promise<EditResult> {
     return this.#edit([{ op: "moveCard", id, ...(state !== undefined && { state }), ...(position ?? {}) }]);
   }
 
@@ -222,7 +245,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     return this.#edit([{ op: "archiveCard", id }]);
   }
 
-  restoreCard(id: string, state?: StateRef): Promise<EditResult> {
+  restoreCard(id: string, state?: string): Promise<EditResult> {
     return this.#edit([{ op: "restoreCard", id, ...(state !== undefined && { state }) }]);
   }
 
@@ -234,15 +257,15 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     return this.#edit([{ op: "addState", state, ...(index !== undefined && { index }) }]);
   }
 
-  updateState(id: StateRef, patch: { name?: string; category?: Category; wipLimit?: number | null }): Promise<EditResult> {
+  updateState(id: string, patch: { name?: string; category?: Category; wipLimit?: number | null }): Promise<EditResult> {
     return this.#edit([{ op: "updateState", ...(patch ?? {}), id }]);
   }
 
-  moveState(id: StateRef, index: number): Promise<EditResult> {
+  moveState(id: string, index: number): Promise<EditResult> {
     return this.#edit([{ op: "moveState", id, index }]);
   }
 
-  deleteState(id: StateRef, moveTo?: StateRef): Promise<EditResult> {
+  deleteState(id: string, moveTo?: string): Promise<EditResult> {
     return this.#edit([{ op: "deleteState", id, ...(moveTo !== undefined && { moveTo }) }]);
   }
 
@@ -409,7 +432,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const cardId = presence?.cardId;
     present.name = who.name;
     present.color = who.color;
-    present.cardId = typeof cardId === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(cardId) ? cardId : null;
+    present.cardId = isId(cardId, "card") ? cardId : null;
     this.subscribers.broadcast((send) => send({ type: "presence", presence: { type: "cursor", ...present, at: Date.now() } }));
   }
 

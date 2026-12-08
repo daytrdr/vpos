@@ -28,7 +28,7 @@ export const DAILY_UP_TO = 31;
 /** The most periods a series holds: an all-time range longer than this many weeks starts later. */
 export const MAX_BUCKETS = 520;
 
-/** The most states the flow diagram draws one band each for; with more, it draws one per category. */
+/** The most bands (states, deleted ones included) the flow diagram draws one each for; with more, it draws one per category. */
 export const MAX_FLOW_BANDS = 8;
 
 /* ── Calendar ───────────────────────────────────────────────────────────── */
@@ -301,41 +301,35 @@ export function computeMetrics(input: MetricsInput): Metrics {
 /**
  * How many cards were in each state at each of `ends`. An archived card stays in its band while
  * it is shipped and leaves the diagram while it is not; a card whose history was trimmed is left
- * out where its whereabouts are unknown. With more than `MAX_FLOW_BANDS` states the bands are the
- * three categories instead, by the category each card's history recorded.
+ * out where its whereabouts are unknown. A band is drawn for each state on the board and each
+ * deleted state cards were in during the range; when that is more than `MAX_FLOW_BANDS`, the bands
+ * are the three categories instead, each card counted by the category its history recorded.
  */
 export function cumulativeFlow(meta: BoardMeta, cards: readonly Card[], ends: readonly number[]): Metrics["flow"] {
-  const counts = new Map<string, number[]>();
-  const seen = new Set<string>();
-  const byCategory = meta.states.length > MAX_FLOW_BANDS;
+  const zeros = () => ends.map(() => 0);
+  const byState = new Map<string, { cat: Category; counts: number[] }>();
+  const byCat = new Map<Category, number[]>((["todo", "doing", "done"] as const).map((cat) => [cat, zeros()]));
   for (const card of cards) {
     ends.forEach((end, index) => {
       if (card.trimmedUntil !== undefined && end < card.trimmedUntil) return;
       const entry = entryAt(card.history, end);
       if (!entry || (entry.archived && entry.cat !== "done")) return;
-      const key = byCategory ? entry.cat : entry.state;
-      seen.add(key);
-      let row = counts.get(key);
-      if (!row) counts.set(key, (row = ends.map(() => 0)));
-      row[index]++;
+      let row = byState.get(entry.state);
+      if (!row) byState.set(entry.state, (row = { cat: entry.cat, counts: zeros() }));
+      row.counts[index]++;
+      byCat.get(entry.cat)![index]++;
     });
   }
-  const zeros = () => ends.map(() => 0);
-  let bands: FlowBand[];
-  if (byCategory) {
-    const names: Record<Category, string> = { todo: "Not started", doing: "In progress", done: "Done" };
-    bands = (["todo", "doing", "done"] as const).map((cat) => ({ id: cat, name: names[cat], category: cat, counts: counts.get(cat) ?? zeros() }));
-  } else {
-    bands = meta.states.map((state) => ({ id: state.id, name: state.name, category: state.category, counts: counts.get(state.id) ?? zeros() }));
-    for (const retired of meta.retired) {
-      if (seen.has(retired.id)) bands.push({ id: retired.id, name: `${retired.name} (deleted)`, category: retired.category, counts: counts.get(retired.id)! });
-    }
-    // A state neither on the board nor remembered (forgotten past LIMITS.retired).
-    for (const key of seen) {
-      if (!bands.some((band) => band.id === key)) bands.push({ id: key, name: "Deleted state", category: "todo", counts: counts.get(key)! });
-    }
+  const bands: FlowBand[] = meta.states.map((state) => ({ id: state.id, name: state.name, category: state.category, counts: byState.get(state.id)?.counts ?? zeros() }));
+  for (const [id, row] of byState) {
+    if (meta.states.some((state) => state.id === id)) continue;
+    const retired = meta.retired.find((state) => state.id === id);
+    // A deleted state is named while the board remembers it (see LIMITS.retired).
+    bands.push({ id, name: retired ? `${retired.name} (deleted)` : "Deleted state", category: retired?.category ?? row.cat, counts: row.counts });
   }
-  return { ends: [...ends], bands, byCategory };
+  if (bands.length <= MAX_FLOW_BANDS) return { ends: [...ends], bands, byCategory: false };
+  const names: Record<Category, string> = { todo: "Not started", doing: "In progress", done: "Done" };
+  return { ends: [...ends], bands: (["todo", "doing", "done"] as const).map((cat) => ({ id: cat, name: names[cat], category: cat, counts: byCat.get(cat)! })), byCategory: true };
 }
 
 /**

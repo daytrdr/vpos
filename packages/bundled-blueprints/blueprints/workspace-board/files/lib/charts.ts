@@ -116,10 +116,14 @@ export function chartFigure(spec: ChartSpec): HTMLElement {
   return figure;
 }
 
-/** A focusable group whose tooltip is `tip`, and whose accessible name is the same text. */
-export function tipped(tip: string, inner: string): string {
+/**
+ * A focusable group whose tooltip is `tip`, and whose accessible name is the same text. `key` names
+ * what it shows (`cycle:card-3`, `throughput:2026-03-02`), unique in the view, so that focus finds
+ * it again when the view is redrawn (see `keeping`).
+ */
+export function tipped(key: string, tip: string, inner: string): string {
   const text = esc(tip);
-  return `<g tabindex="0" role="img" aria-label="${text.replace(/\n/g, ", ")}" data-tip="${text}">${inner}</g>`;
+  return `<g tabindex="0" role="img" aria-label="${text.replace(/\n/g, ", ")}" data-tip="${text}" data-keep="${esc(key)}">${inner}</g>`;
 }
 
 /** A bar growing up from `baseY` to `topY`, 4px-rounded at its data end and square at the baseline. */

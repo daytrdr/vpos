@@ -15,7 +15,7 @@ import { type App, type AppState, type Here, type MenuEntry, avatar, closeMenu, 
 import { type BoardView, createBoardView } from "./lib/board-view.ts";
 import { type CardPanel, openCardPanel } from "./lib/card-panel.ts";
 import { ICONS } from "./lib/icons.ts";
-import { BoardError, applyOps, parseOps, starterMeta } from "./lib/model.ts";
+import { BoardError, applyOps, isUnsaved, parseOps, starterMeta } from "./lib/model.ts";
 import { type SidePanel, openArchive, openSettings } from "./lib/panels.ts";
 import type { BoardData, BoardEvent, BoardOp, ChangeEvent, EditResult, GadgetHost, GadgetStub, PresenceMessage, Snapshot, Viewing } from "./lib/protocol.ts";
 import { type ReportsView, createReportsView } from "./lib/reports-view.ts";
@@ -34,25 +34,37 @@ export interface Editor {
   stop(): void;
 }
 
-function newId(prefix: string): string {
+function randomId(): string {
   const letters = "abcdefghijkmnpqrstuvwxyz23456789";
-  return prefix + Array.from(crypto.getRandomValues(new Uint8Array(8)), (byte) => letters[byte % letters.length]).join("");
+  return Array.from(crypto.getRandomValues(new Uint8Array(10)), (byte) => letters[byte % letters.length]).join("");
 }
 
-/** The ids of the states `ops` name, as the editor names them (`{ id }`). */
-function stateIdsIn(ops: BoardOp[]): string[] {
-  const refs = ops.flatMap((op) => {
+/** What `ops` refer to: the ids (or names) of the cards, states, labels and people they name. */
+function referencesIn(ops: BoardOp[]): unknown[] {
+  return ops.flatMap((op): unknown[] => {
+    const position = "before" in op || "after" in op ? [(op as { before?: unknown }).before, (op as { after?: unknown }).after] : [];
     switch (op.op) {
-      case "addCard": return [op.card.state];
+      case "addCard": return [op.card.state, ...(op.card.labels ?? []), ...(op.card.assignees ?? []), ...position];
+      case "updateCard": return [op.id, ...[op.labels, op.addLabels, op.removeLabels, op.assignees, op.addAssignees, op.removeAssignees].flatMap((list) => list ?? [])];
       case "moveCard":
-      case "restoreCard": return [op.state];
-      case "updateState":
-      case "moveState": return [op.id];
+      case "restoreCard": return [op.id, op.state, ...position];
       case "deleteState": return [op.id, op.moveTo];
-      default: return [];
+      case "addState":
+      case "addLabel":
+      case "addPerson": return [];
+      default: return [op.id];
     }
   });
-  return refs.flatMap((ref) => (typeof ref === "object" ? [ref.id] : []));
+}
+
+/**
+ * An `ApplyContext.mint` for this page's guess at an edit not yet answered: stand-ins (`~` and a
+ * number per edit and per thing it adds) that never look like an id the board gives, so nothing
+ * the page sends can name a thing before the server has said what it is.
+ */
+function standIns(edit: number): (kind: string) => string {
+  let added = 0;
+  return () => `~${edit}.${++added}`;
 }
 
 /** Whether the page is being rendered for a browser export (PDF), which is read-only. */
@@ -62,7 +74,7 @@ function exportFormat(): string | null {
 }
 
 async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
-  const clientId = "c" + newId("").slice(0, 10);
+  const clientId = "c" + randomId();
   const guest = collaboratorFor(clientId);
   const readOnly = exportFormat() !== null;
   const state: AppState = {
@@ -75,7 +87,8 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
   };
   // What the server last said, and this page's edits it has not answered yet.
   let server: BoardData = { meta: state.meta, cards: state.cards };
-  const pending: { ops: BoardOp[] }[] = [];
+  const pending: { ops: BoardOp[]; n: number }[] = [];
+  let edits = 0;
   let stopped = false;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   let cardPanel: CardPanel | null = null;
@@ -166,11 +179,13 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     const join = () => {
       const value = name.value.trim();
       if (!value) return;
-      const existing = state.meta.people.find((person) => person.name.toLowerCase() === value.toLowerCase());
-      const personId = existing?.id ?? newId("p");
-      if (!existing) void edit([{ op: "addPerson", person: { id: personId, name: value.slice(0, 60) } }]);
       closeMenu();
-      becomeMe(personId);
+      const existing = state.meta.people.find((person) => !isUnsaved(person.id) && person.name.toLowerCase() === value.toLowerCase());
+      if (existing) return becomeMe(existing.id);
+      // Who this is becomes known once the server has said which id it gave.
+      void edit([{ op: "addPerson", person: { name: value.slice(0, 60) } }]).then((result) => {
+        if (result?.created[0]) becomeMe(result.created[0]);
+      });
     };
     name.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
@@ -181,7 +196,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     const entries: MenuEntry[] = [
       { title: "Who are you?" },
       { element: el("p", { class: "empty-note", style: { margin: "0 9px 4px", maxWidth: "260px" } }, ["The board does not know who is viewing it. Pick your name so others see it beside you, and so you can filter to your cards. It is kept while this page is open."]) },
-      ...state.meta.people.map((person): MenuEntry => ({ label: person.name, checked: state.me === person.id, onSelect: () => { closeMenu(); becomeMe(person.id); } })),
+      ...state.meta.people.filter((person) => !isUnsaved(person.id)).map((person): MenuEntry => ({ label: person.name, checked: state.me === person.id, onSelect: () => { closeMenu(); becomeMe(person.id); } })),
       { element: el("div", { style: { padding: "4px 6px" } }, [name]) },
       { label: "Add me with this name", icon: ICONS.plus, onSelect: join },
       { separator: true },
@@ -205,7 +220,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
       filterMenu(kind, anchor);
     };
     const entries: MenuEntry[] = kind === "labels"
-      ? state.meta.labels.map((label): MenuEntry => ({
+      ? state.meta.labels.filter((label) => !isUnsaved(label.id)).map((label): MenuEntry => ({
         label: label.name,
         checked: chosen.has(label.id),
         swatch: el("span", { class: "swatch", "aria-hidden": "true", style: { background: `var(--lbl-${label.color}-dot)`, width: "10px", height: "10px" } }),
@@ -213,7 +228,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
       }))
       : [
         ...(state.me !== null ? [{ label: "Assigned to me", checked: chosen.size === 1 && chosen.has(state.me), onSelect: () => { chosen.clear(); chosen.add(state.me!); refresh(); filterMenu(kind, anchor); } } as MenuEntry, { separator: true } as MenuEntry] : []),
-        ...state.meta.people.map((person): MenuEntry => ({ label: person.name, checked: chosen.has(person.id), onSelect: toggle(person.id) })),
+        ...state.meta.people.filter((person) => !isUnsaved(person.id)).map((person): MenuEntry => ({ label: person.name, checked: chosen.has(person.id), onSelect: toggle(person.id) })),
       ];
     if (!entries.length) entries.push({ title: kind === "labels" ? "No labels yet" : "Nobody on the board yet" });
     if (chosen.size) entries.push({ separator: true }, { label: "Clear", onSelect: () => { chosen.clear(); refresh(); } });
@@ -228,7 +243,6 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     clientId,
     edit,
     synced: () => server.meta.revision,
-    newId,
     openCard,
     refresh,
     toast,
@@ -285,7 +299,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
   }
 
   function openCard(id: string): void {
-    if (state.readOnly || !state.cards.has(id)) return;
+    if (state.readOnly || isUnsaved(id) || !state.cards.has(id)) return;
     sidePanel?.close();
     cardPanel?.close();
     cardPanel = openCardPanel(app, id, () => {
@@ -323,7 +337,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     let data = server;
     for (const each of pending) {
       try {
-        const result = applyOps(data, each.ops, { now: Date.now(), newId });
+        const result = applyOps(data, each.ops, { now: Date.now(), mint: standIns(each.n) });
         if (!result.conflicts.length) data = result.data;
       } catch {
         // Shown as refused when the server says so.
@@ -339,24 +353,25 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
       toast(options.refused?.(reason) ?? reason);
       return null;
     };
+    // Something this page added has no id until the server answers, so nothing may name it yet.
+    if (referencesIn(ops).some((each) => typeof each === "string" && isUnsaved(each))) {
+      return refuse("That is still being saved. Try again in a moment.");
+    }
+    const n = ++edits;
     let parsed: BoardOp[];
     try {
       parsed = parseOps(ops);
-      applyOps(state, parsed, { now: Date.now(), newId });
+      applyOps(state, parsed, { now: Date.now(), mint: standIns(n) });
     } catch (error) {
       return refuse(error instanceof BoardError ? error.message.replace(/^ops\[\d+\] \(\w+\): /, "") : String(error));
     }
-    // A state this page added is named by the id it guessed until the server says which it gave.
-    const known = (meta: BoardData["meta"], id: string) => meta.states.some((each) => each.id === id);
-    if (stateIdsIn(parsed).some((id) => known(state.meta, id) && !known(server.meta, id))) {
-      return refuse("That column is still being saved. Try again in a moment.");
-    }
-    const entry = { ops: parsed };
+    const entry = { ops: parsed, n };
     pending.push(entry);
     recompute();
     refresh();
     try {
-      const result = await gadget.applyOps(parsed, clientId);
+      // Tagged with the edit, so that its change event, which may come before this answer, takes its place.
+      const result = await gadget.applyOps(parsed, `${clientId}:${n}`);
       if (result.change) takeChange(result.change);
       // A conflict reports the board at a revision this page has not seen: it missed an event.
       else if (result.conflicts.length && result.revision > server.meta.revision) void connect();
@@ -365,9 +380,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
       const message = error instanceof Error ? error.message : String(error);
       return refuse(message.replace(/^(BoardError|Error): /, "").replace(/^ops\[\d+\] \(\w+\): /, ""));
     } finally {
-      pending.splice(pending.indexOf(entry), 1);
-      recompute();
-      refresh();
+      settle(entry);
     }
   }
 
@@ -426,6 +439,17 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     for (const card of event.cards) cards.set(card.id, card);
     for (const id of event.removed) cards.delete(id);
     server = { meta: event.meta ?? { ...server.meta, revision: event.revision }, cards };
+    // This page's own edit is now in the server's board: its guess (and its stand-ins) must not show twice.
+    const own = pending.find((each) => event.senderId === `${clientId}:${each.n}`);
+    if (own) pending.splice(pending.indexOf(own), 1);
+  }
+
+  // An edit answered: its guess goes, if its change event has not already taken it away.
+  function settle(entry: { ops: BoardOp[]; n: number }): void {
+    const at = pending.indexOf(entry);
+    if (at >= 0) pending.splice(at, 1);
+    recompute();
+    refresh();
   }
 
   function takeSnapshot(snapshot: Snapshot): void {

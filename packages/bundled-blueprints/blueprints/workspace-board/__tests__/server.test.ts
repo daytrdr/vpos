@@ -1,8 +1,10 @@
 // @vitest-environment node
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExportHandler, Gadget, repair } from "../files/server.ts";
 import { starterMeta } from "../files/lib/model.ts";
 import type { BoardEvent, Card, ChangeEvent, GadgetStub, Subscriber } from "../files/lib/protocol.ts";
+import { L, S } from "./starter.ts";
 
 /* ── Harness ────────────────────────────────────────────────────────────── */
 
@@ -54,7 +56,7 @@ function subscriber() {
   return { fn: fn as unknown as Subscriber, events, changes: () => events.filter((e): e is ChangeEvent => e.type === "change"), breakIt: () => broken?.(new Error("gone")) };
 }
 
-// A stored card, as an older or damaged board might hold it.
+// A stored card, as a damaged board might hold it.
 const storedCard = (id: string, state: string, archived = false): Card => ({
   id, title: id, description: "", labels: [], assignees: [], due: null, state, archived, createdAt: T, updatedAt: T, startedAt: null, shippedAt: null,
   history: [{ at: T, state, cat: "todo" }],
@@ -95,8 +97,9 @@ describe("editing", () => {
     expect(puts).toEqual([["meta", `card:${created[0]}`], ["meta", `card:${created[0]}`]]);
     const again = await open(stored);
     const card = await again.gadget.getCard(created[0]);
-    expect(card).toMatchObject({ title: "Write the spec", state: "doing", labels: ["feature"], startedAt: T });
-    expect((await again.gadget.getBoard()).columns.find((c) => c.state === "doing")!.cards.map((c) => c.id)).toEqual(created);
+    expect(created).toEqual(["card-1"]);
+    expect(card).toMatchObject({ title: "Write the spec", state: S.doing, labels: [L.feature], startedAt: T });
+    expect((await again.gadget.getBoard()).columns.find((c) => c.state === S.doing)!.cards.map((c) => c.id)).toEqual(created);
   });
 
   it("takes every time from the server's clock when the edit is applied", async () => {
@@ -106,7 +109,7 @@ describe("editing", () => {
     await gadget.moveCard(id, "done");
     expect(await gadget.getCard(id)).toMatchObject({ createdAt: T, shippedAt: T + 3_600_000 });
     // A client cannot say when something happened: no op takes a time.
-    await expect(gadget.applyOps([{ op: "moveCard", id, state: "doing", at: "top", shippedAt: 0 } as never])).rejects.toThrow(/unknown field "shippedAt"/);
+    await expect(gadget.applyOps([{ op: "moveCard", id, state: S.doing, at: "top", shippedAt: 0 } as never])).rejects.toThrow(/unknown field "shippedAt"/);
   });
 
   it("refuses a malformed or unknown op and changes nothing, storing and telling nothing", async () => {
@@ -115,7 +118,7 @@ describe("editing", () => {
     await gadget.subscribe(sub.fn, { clientId: "a" });
     await expect(gadget.applyOps([{ op: "addCard", card: { title: "ok" } }, { op: "teleport" }] as never)).rejects.toThrow(/ops\[1\]: unknown op "teleport"/);
     await expect(gadget.applyOps("addCard" as never)).rejects.toThrow(/Expected a list/);
-    await expect(gadget.applyOps([{ op: "addCard", card: { title: "ok" } }, { op: "moveCard", id: "missing" }])).rejects.toThrow(/no card "missing"/);
+    await expect(gadget.applyOps([{ op: "addCard", card: { title: "ok" } }, { op: "moveCard", id: "card-9" }])).rejects.toThrow(/no card "card-9"/);
     expect(puts).toEqual([]);
     expect(sub.changes()).toEqual([]);
     expect((await gadget.snapshot()).cards).toEqual([]);
@@ -135,7 +138,7 @@ describe("editing", () => {
     const { gadget } = await open();
     const { created: [id] } = await gadget.addCard({ title: "x" });
     await Promise.all([gadget.updateCard(id, { title: "Renamed" }), gadget.moveCard(id, "review"), gadget.updateCard(id, { addLabels: ["bug"] }), gadget.updateCard(id, { addLabels: ["chore"] })]);
-    expect(await gadget.getCard(id)).toMatchObject({ title: "Renamed", state: "review", labels: ["bug", "chore"] });
+    expect(await gadget.getCard(id)).toMatchObject({ title: "Renamed", state: S.review, labels: [L.bug, L.chore] });
   });
 
   it("writes a large edit in batches the storage API accepts, and deletes removed cards", async () => {
@@ -155,7 +158,7 @@ describe("editing", () => {
       throw new Error("disk full");
     };
     await expect(gadget.moveCard(id, "done")).rejects.toThrow(/disk full/);
-    expect((await gadget.getCard(id)).state).toBe("backlog");
+    expect((await gadget.getCard(id)).state).toBe(S.backlog);
   });
 
   it("bounds what the board stores", async () => {
@@ -185,7 +188,7 @@ describe("editing", () => {
     expect(await gadget.listCards()).toEqual([]);
     expect((await gadget.listCards({ archived: true })).map((c) => c.id)).toEqual([id]);
     await gadget.restoreCard(id, "Done");
-    expect(await gadget.getCard(id)).toMatchObject({ state: "done", assignees: [ann], due: "2026-06-03" });
+    expect(await gadget.getCard(id)).toMatchObject({ state: S.done, assignees: [ann], due: "2026-06-03" });
     await gadget.deleteState(stateId);
     await gadget.removePerson(ann);
     await gadget.deleteLabel("bug");
@@ -193,7 +196,7 @@ describe("editing", () => {
     expect(board.states.map((s) => s.name)).toEqual(["Backlog", "To do", "In progress", "Review", "Done"]);
     expect(board.labels.map((l) => l.name)).toEqual(["Feature", "Chore", "Urgent"]);
     expect(board.people).toEqual([]);
-    expect(board.columns.find((c) => c.state === "done")!.cards[0]).not.toHaveProperty("history");
+    expect(board.columns.find((c) => c.state === S.done)!.cards[0]).not.toHaveProperty("history");
   });
 
   it("filters cards for an agent, refusing an unknown filter", async () => {
@@ -205,7 +208,37 @@ describe("editing", () => {
     expect((await gadget.listCards({ state: "Done" })).map((c) => c.title)).toEqual(["Docs"]);
     await expect(gadget.listCards({ colour: "red" } as never)).rejects.toThrow(/unknown filter "colour"/);
     await expect(gadget.listCards({ text: 5 } as never)).rejects.toThrow(/text must be text/);
-    await expect(gadget.getCard("nope")).rejects.toThrow(/no card "nope"/);
+    await expect(gadget.getCard("card-7")).rejects.toThrow(/no card "card-7"/);
+  });
+});
+
+describe("listing a deleted state's cards (regression)", () => {
+  it("finds the archived cards that still carry a deleted state's id", async () => {
+    const { gadget } = await open();
+    const { created: [id] } = await gadget.addCard({ title: "Reviewed", state: "Review" });
+    await gadget.addCard({ title: "Still here" });
+    await gadget.archiveCard(id);
+    await gadget.deleteState(S.review);
+    const listed = await gadget.listCards({ state: S.review, archived: true });
+    expect(listed.map((card) => [card.id, card.state])).toEqual([[id, S.review]]);
+    // By name a deleted state names nothing.
+    expect(await gadget.listCards({ state: "Review", archived: "all" })).toEqual([]);
+  });
+});
+
+describe("the README's examples (regression)", () => {
+  // Every ```js block of files/README.md, run as written against a new board.
+  const readme = readFileSync(decodeURIComponent(new URL("../files/README.md", import.meta.url).pathname), "utf8");
+  const examples = [...readme.matchAll(/```js\n([\s\S]*?)```/g)].map((match) => match[1]);
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor as new (...args: string[]) => (env: unknown) => Promise<unknown>;
+
+  it("has examples", () => {
+    expect(examples.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it.each(examples.map((code, index) => [index + 1, code]))("runs example %i on a new board", async (_n, code) => {
+    const { gadget } = await open();
+    await expect(new AsyncFunction("env", code as string)({ MY_BOARD: { rpc: gadget } })).resolves.not.toThrow();
   });
 });
 
@@ -214,14 +247,14 @@ describe("reports for an agent", () => {
     const { gadget } = await open();
     const { created: [id] } = await gadget.addCard({ title: "x", labels: ["bug"] });
     vi.setSystemTime(T + 86_400_000);
-    await gadget.moveCard(id, "doing");
+    await gadget.moveCard(id, "In progress");
     vi.setSystemTime(T + 3 * 86_400_000);
     await gadget.moveCard(id, "done");
     const metrics = await gadget.getMetrics({ days: 7, label: "Bug", timeZone: "Europe/Berlin" });
     expect(metrics.shipped.count).toBe(1);
     expect(metrics.leadTime.days).toMatchObject({ p50: 3, p85: 3 });
     expect(metrics.cycleTime.days).toMatchObject({ p50: 2, p85: 2 });
-    expect(metrics.range).toMatchObject({ timeZone: "Europe/Berlin", label: "bug", bucket: "day" });
+    expect(metrics.range).toMatchObject({ timeZone: "Europe/Berlin", label: L.bug, bucket: "day" });
     expect((await gadget.getMetrics()).range).toMatchObject({ days: null, timeZone: "UTC" });
   });
 
@@ -250,12 +283,12 @@ describe("open editors", () => {
     const snapshot = await gadget.subscribe(a.fn, { clientId: "ca", name: "Ann" });
     await gadget.subscribe(b.fn, { clientId: "cb", name: "Bo" });
     expect(snapshot.meta.revision).toBe(0);
-    const result = await gadget.applyOps([{ op: "addCard", card: { id: "k1", title: "Hello" } }], "ca");
+    const result = await gadget.applyOps([{ op: "addCard", card: { title: "Hello" } }], "ca");
     await gadget.updateLabel("bug", { name: "Defect" });
     for (const sub of [a, b]) {
       const [first, second] = sub.changes();
-      expect(first).toMatchObject({ revision: 1, senderId: "ca", removed: [], cards: [expect.objectContaining({ id: "k1", title: "Hello" })] });
-      expect(first.meta?.order.backlog).toEqual(["k1"]);
+      expect(first).toMatchObject({ revision: 1, senderId: "ca", removed: [], cards: [expect.objectContaining({ id: "card-1", title: "Hello" })] });
+      expect(first.meta?.order[S.backlog]).toEqual(["card-1"]);
       expect(second).toMatchObject({ revision: 2, cards: [] });
       expect(second.meta?.labels[0].name).toBe("Defect");
     }
@@ -272,8 +305,8 @@ describe("open editors", () => {
     await flush();
     expect(b.events).toContainEqual({ type: "presence", presence: { type: "cursor", clientId: "ca", name: "Ann", color: "#123456", cardId: null } });
     expect(a.events).toContainEqual({ type: "presence", presence: { type: "cursor", clientId: "cb", name: "Bo", color: expect.any(String), cardId: null } });
-    await gadget.setPresence("ca", { name: "Ann Lee", cardId: "k1" });
-    expect(b.events.at(-1)).toMatchObject({ type: "presence", presence: { type: "cursor", clientId: "ca", name: "Ann Lee", cardId: "k1" } });
+    await gadget.setPresence("ca", { name: "Ann Lee", cardId: "card-1" });
+    expect(b.events.at(-1)).toMatchObject({ type: "presence", presence: { type: "cursor", clientId: "ca", name: "Ann Lee", cardId: "card-1" } });
     // What a client says about itself is bounded before it is repeated.
     await gadget.setPresence("ca", { name: "x".repeat(500), color: "url(javascript:x)", cardId: "<script>" });
     expect(b.events.at(-1)).toMatchObject({ presence: { name: "x".repeat(40), color: "#e1632e", cardId: null } });
@@ -305,36 +338,15 @@ describe("open editors", () => {
 });
 
 describe("identity in storage", () => {
-  it("stores a card deleted and added again under the same id in one batch, and tells editors it changed", async () => {
+  it("gives a card's id once, after a restart too, and takes none from a caller", async () => {
     const { gadget, stored } = await open();
-    await gadget.addCard({ id: "k1", title: "First" });
-    const sub = subscriber();
-    await gadget.subscribe(sub.fn, { clientId: "a" });
-    const { change } = await gadget.applyOps([{ op: "deleteCard", id: "k1" }, { op: "addCard", card: { id: "k1", title: "Second" } }]);
-    expect(change?.removed).toEqual([]);
-    expect(change?.cards.map((card) => card.title)).toEqual(["Second"]);
-    expect(sub.changes().at(-1)?.removed).toEqual([]);
+    const { created: [first] } = await gadget.addCard({ title: "First" });
+    await gadget.deleteCard(first);
+    await expect(gadget.applyOps([{ op: "addCard", card: { id: first, title: "Again" } } as never])).rejects.toThrow(/ids are given by the board/);
     const again = await open(stored);
-    expect((await again.gadget.getCard("k1")).title).toBe("Second");
-    expect((await again.gadget.getBoard()).columns[0].cards.map((card) => card.id)).toEqual(["k1"]);
-  });
-
-  it("refuses an id an object already has as a property, and loads what it stored", async () => {
-    const { gadget, stored } = await open();
-    for (const ops of [
-      [{ op: "addState", state: { id: "__proto__", name: "Proto", category: "doing" } }],
-      [{ op: "addCard", card: { id: "__proto__", title: "x" } }],
-      [{ op: "addLabel", label: { id: "constructor", name: "x", color: "red" } }],
-      [{ op: "addPerson", person: { id: "__proto__", name: "x" } }],
-    ]) {
-      await expect(gadget.applyOps(ops as never)).rejects.toThrow(/reserved|state ids are chosen by the board/);
-    }
-    await gadget.addCard({ title: "still fine" });
-    const again = await open(stored);
-    const snapshot = await again.gadget.snapshot();
-    expect(snapshot.meta.states.map((state) => state.id)).toEqual(["backlog", "todo", "doing", "review", "done"]);
-    expect(Object.getPrototypeOf(snapshot.meta.order)).toBe(Object.prototype);
-    expect(snapshot.cards.map((card) => card.title)).toEqual(["still fine"]);
+    const { created: [second] } = await again.gadget.addCard({ title: "Second" });
+    expect([first, second]).toEqual(["card-1", "card-2"]);
+    await expect(again.gadget.getCard(first)).rejects.toThrow(/no card "card-1"/);
   });
 
   it("numbers its events by the board's revision, which a restart keeps", async () => {
@@ -352,33 +364,51 @@ describe("identity in storage", () => {
 });
 
 describe("loading a stored board", () => {
-  it("repairs a column naming a card that is not stored and a card no column holds", () => {
+  it("repairs a column naming a card that is not stored, a card no column holds, and a card whose state is gone, and writes it back", async () => {
     const meta = starterMeta();
-    meta.order.todo = ["ghost", "a"];
-    const cards = new Map([["a", storedCard("a", "todo")], ["b", storedCard("b", "doing")], ["c", storedCard("c", "gone")], ["z", storedCard("z", "todo", true)]]);
-    const fixed = repair(meta, cards);
-    expect(fixed.order.todo).toEqual(["a"]);
-    expect(fixed.order.doing).toEqual(["b"]);
-    expect(fixed.order.backlog).toEqual(["c"]);
-    expect(Object.values(fixed.order).flat()).not.toContain("z");
+    meta.order[S.todo] = ["card-9", "card-1"];
+    meta.next.card = 5;
+    const stored = new Map<string, unknown>([
+      ["meta", meta],
+      ["card:card-1", storedCard("card-1", S.todo)],
+      ["card:card-2", storedCard("card-2", S.doing)],
+      ["card:card-3", storedCard("card-3", "state-40")],
+      ["card:card-4", storedCard("card-4", S.todo, true)],
+    ]);
+    const { gadget } = await open(stored);
+    const { meta: fixed, cards } = await gadget.snapshot();
+    expect(fixed.order[S.todo]).toEqual(["card-1"]);
+    expect(fixed.order[S.doing]).toEqual(["card-2"]);
+    expect(fixed.order[S.backlog]).toEqual(["card-3"]);
+    expect(Object.values(fixed.order).flat()).not.toContain("card-4");
+    // The card is in the state its column says, with the move recorded, and stored so.
+    const moved = cards.find((card) => card.id === "card-3")!;
+    expect(moved).toMatchObject({ state: S.backlog });
+    expect(moved.history.at(-1)).toMatchObject({ state: S.backlog, cat: "todo" });
+    expect(stored.get("card:card-3")).toMatchObject({ state: S.backlog });
+    expect((stored.get("meta") as typeof meta).order[S.todo]).toEqual(["card-1"]);
   });
 
-  it("gives a board stored without a state count one past the ids it used, and drops ids that are not safe", () => {
-    const meta = starterMeta() as Partial<ReturnType<typeof starterMeta>>;
-    delete meta.nextState;
-    const full = meta as ReturnType<typeof starterMeta>;
-    full.states.push({ id: "s7", name: "QA", category: "doing", wipLimit: null });
-    full.retired.push({ id: "s9", name: "Old", category: "doing" });
-    full.labels.push(JSON.parse('{"id":"__proto__","name":"Bad","color":"red"}'));
-    full.order = JSON.parse('{"todo":["a"],"__proto__":["a"]}');
-    const cards = new Map([["a", storedCard("a", "todo")], ["constructor", storedCard("constructor", "todo")]]);
-    const fixed = repair(full, cards);
-    expect(fixed.nextState).toBe(10);
-    expect(fixed.labels.map((label) => label.id)).toEqual(["bug", "feature", "chore"]);
-    expect(Object.getPrototypeOf(fixed.order)).toBe(Object.prototype);
-    expect(Object.keys(fixed.order)).toEqual(["backlog", "todo", "doing", "review", "done", "s7"]);
-    expect(fixed.order.todo).toEqual(["a"]);
-    expect([...cards.keys()]).toEqual(["a"]);
+  it("keeps each count past the ids in use, and cards to the labels and people the board has", () => {
+    const meta = starterMeta();
+    meta.next = { card: 1, state: 1, label: 1, person: 1 };
+    meta.retired.push({ id: "state-8", name: "Old", category: "doing" });
+    meta.people.push({ id: "person-2", name: "Ann" });
+    const card = { ...storedCard("card-7", S.todo), labels: [L.bug, "label-30"], assignees: ["person-2", "person-5"] };
+    const cards = new Map([["card-7", card]]);
+    const { meta: fixed, metaChanged, changed } = repair(meta, cards, T);
+    expect(fixed.next).toEqual({ card: 8, state: 9, label: 4, person: 3 });
+    expect(metaChanged).toBe(true);
+    expect(changed).toEqual(["card-7"]);
+    expect(cards.get("card-7")).toMatchObject({ labels: [L.bug], assignees: ["person-2"] });
+  });
+
+  it("changes nothing on a board that is whole", () => {
+    const meta = starterMeta();
+    const cards = new Map([["card-1", storedCard("card-1", S.backlog)]]);
+    meta.order[S.backlog] = ["card-1"];
+    meta.next.card = 2;
+    expect(repair(meta, cards, T)).toMatchObject({ metaChanged: false, changed: [] });
   });
 
   it("reads more cards than one page of the storage list", async () => {
@@ -400,7 +430,7 @@ describe("export", () => {
     await gadget.addPerson("Ann");
     const { created: [id] } = await gadget.addCard({ title: '=HYPERLINK("x"), "quoted"', labels: ["bug"], assignees: ["Ann"], description: "line one\nline two" });
     vi.setSystemTime(T + 86_400_000);
-    await gadget.moveCard(id, "doing");
+    await gadget.moveCard(id, "In progress");
     vi.setSystemTime(T + 2 * 86_400_000);
     await gadget.moveCard(id, "done");
     await gadget.addCard({ title: "Later" });

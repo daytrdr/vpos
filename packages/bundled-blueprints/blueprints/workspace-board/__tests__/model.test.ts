@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { BoardError, LIMITS, applyOps, entryAt, matches, parseOps, place, starterMeta } from "../files/lib/model.ts";
 import type { BoardData, BoardOp } from "../files/lib/protocol.ts";
+import { L, S } from "./starter.ts";
 
 const T = Date.UTC(2026, 5, 1, 9);
 
@@ -9,16 +10,14 @@ function fresh(): BoardData {
   return { meta: starterMeta(), cards: new Map() };
 }
 
-let counter = 0;
-const context = (now = T) => ({ now, newId: (prefix: string) => `${prefix}${++counter}` });
-
 /** Apply `ops` as the server would: checked, then applied. */
 function run(data: BoardData, ops: unknown[], now = T) {
-  return applyOps(data, parseOps(ops), context(now));
+  return applyOps(data, parseOps(ops), { now });
 }
 
-function withCards(...ids: string[]): BoardData {
-  return run(fresh(), ids.map((id) => ({ op: "addCard", card: { id, title: `Card ${id}` } }))).data;
+/** A new board with `count` cards in Backlog: `card-1`, `card-2` and so on, titled "Card 1", "Card 2". */
+function withCards(count: number): BoardData {
+  return run(fresh(), Array.from({ length: count }, (_, i) => ({ op: "addCard", card: { title: `Card ${i + 1}` } }))).data;
 }
 
 const column = (data: BoardData, state: string) => data.meta.order[state];
@@ -27,37 +26,40 @@ describe("parseOps", () => {
   it.each<[string, unknown, RegExp]>([
     ["a batch that is not a list", { op: "addCard" }, /Expected a list/],
     ["an unknown op", [{ op: "explode" }], /ops\[0\]: unknown op "explode"/],
-    ["an op without a name", [{ id: "a" }], /expected an object with an "op"/],
-    ["a field the op does not take", [{ op: "archiveCard", id: "a", force: true }], /unknown field "force"/],
+    ["an op without a name", [{ id: "card-1" }], /expected an object with an "op"/],
+    ["a field the op does not take", [{ op: "archiveCard", id: "card-1", force: true }], /unknown field "force"/],
     ["a misspelt card field", [{ op: "addCard", card: { titel: "x" } }], /unknown field "titel"/],
     ["an empty title", [{ op: "addCard", card: { title: "   " } }], /title: must not be empty/],
     ["a title that is too long", [{ op: "addCard", card: { title: "x".repeat(301) } }], /longer than 300/],
-    ["a description that is too long", [{ op: "updateCard", id: "a", description: "x".repeat(10_001) }], /longer than 10,000/],
-    ["a malformed id", [{ op: "deleteCard", id: "../meta" }], /expected an id/],
-    ["a numeric id", [{ op: "deleteCard", id: 7 }], /expected an id/],
-    ["an impossible date", [{ op: "updateCard", id: "a", due: "2026-02-30" }], /YYYY-MM-DD/],
-    ["a date with a time", [{ op: "updateCard", id: "a", due: "2026-02-03T10:00" }], /YYYY-MM-DD/],
+    ["a description that is too long", [{ op: "updateCard", id: "card-1", description: "x".repeat(10_001) }], /longer than 10,000/],
+    ["a card named by anything but its id", [{ op: "deleteCard", id: "../meta" }], /expected a card id such as "card-12"/],
+    ["a card named by a title", [{ op: "moveCard", id: "Fix the login", state: "Done" }], /expected a card id/],
+    ["a card named by another kind's id", [{ op: "archiveCard", id: "state-1" }], /expected a card id/],
+    ["a numeric id", [{ op: "deleteCard", id: 7 }], /expected a card id/],
+    ["an impossible date", [{ op: "updateCard", id: "card-1", due: "2026-02-30" }], /YYYY-MM-DD/],
+    ["a date with a time", [{ op: "updateCard", id: "card-1", due: "2026-02-03T10:00" }], /YYYY-MM-DD/],
     ["a colour off the palette", [{ op: "addLabel", label: { name: "x", color: "#ff0000" } }], /palette's colours/],
-    ["a CSS injection as a colour", [{ op: "updateLabel", id: "bug", color: "red;background:url(x)" }], /palette's colours/],
-    ["a WIP limit of zero", [{ op: "updateState", id: "doing", wipLimit: 0 }], /from 1 to 999/],
-    ["a fractional WIP limit", [{ op: "updateState", id: "doing", wipLimit: 2.5 }], /from 1 to 999/],
-    ["an unknown category", [{ op: "updateState", id: "doing", category: "blocked" }], /"todo", "doing" or "done"/],
-    ["a negative index", [{ op: "moveState", id: "doing", index: -1 }], /whole number from 0/],
-    ["a bad position", [{ op: "moveCard", id: "a", at: "middle" }], /"top" or "bottom"/],
-    ["too many labels on a card", [{ op: "addCard", card: { title: "x", labels: Array(21).fill("bug") } }], /at most 20/],
-    ["a name used as a reference that is too long", [{ op: "moveCard", id: "a", state: "x".repeat(61) }], /at most 60/],
+    ["a CSS injection as a colour", [{ op: "updateLabel", id: L.bug, color: "red;background:url(x)" }], /palette's colours/],
+    ["a WIP limit of zero", [{ op: "updateState", id: S.doing, wipLimit: 0 }], /from 1 to 999/],
+    ["a fractional WIP limit", [{ op: "updateState", id: S.doing, wipLimit: 2.5 }], /from 1 to 999/],
+    ["an unknown category", [{ op: "updateState", id: S.doing, category: "blocked" }], /"todo", "doing" or "done"/],
+    ["a negative index", [{ op: "moveState", id: S.doing, index: -1 }], /whole number from 0/],
+    ["a bad position", [{ op: "moveCard", id: "card-1", at: "middle" }], /"top" or "bottom"/],
+    ["too many labels on a card", [{ op: "addCard", card: { title: "x", labels: Array(21).fill("Bug") } }], /at most 20/],
+    ["a name used as a reference that is too long", [{ op: "moveCard", id: "card-1", state: "x".repeat(61) }], /at most 60/],
     ["an op that is not an object", ["addCard"], /expected an object/],
+    ["an as name that is not a word", [{ op: "addCard", card: { title: "x" }, as: "a b" }], /\.as: expected 1 to 40 letters/],
   ])("refuses %s", (_name, input, message) => {
     expect(() => parseOps(input)).toThrow(BoardError);
     expect(() => parseOps(input)).toThrow(message);
   });
 
   it("refuses a batch longer than the limit", () => {
-    expect(() => parseOps(Array.from({ length: LIMITS.ops + 1 }, () => ({ op: "deleteCard", id: "a" })))).toThrow(/at most 200/);
+    expect(() => parseOps(Array.from({ length: LIMITS.ops + 1 }, () => ({ op: "deleteCard", id: "card-1" })))).toThrow(/at most 200/);
   });
 
   it("names the op that is wrong, and refuses the whole batch for it", () => {
-    expect(() => parseOps([{ op: "deleteCard", id: "a" }, { op: "deleteCard", id: "b" }, { op: "nope" }])).toThrow(/^ops\[2\]/);
+    expect(() => parseOps([{ op: "deleteCard", id: "card-1" }, { op: "deleteCard", id: "card-2" }, { op: "nope" }])).toThrow(/^ops\[2\]/);
   });
 
   it("trims names and keeps only the fields it knows", () => {
@@ -67,46 +69,47 @@ describe("parseOps", () => {
 
 describe("applyOps", () => {
   it("never changes the board it is given", () => {
-    const data = withCards("a");
+    const data = withCards(1);
     const frozen = JSON.stringify([data.meta, [...data.cards]]);
-    run(data, [{ op: "moveCard", id: "a", state: "done" }, { op: "updateCard", id: "a", title: "New" }, { op: "deleteLabel", id: "bug" }]);
+    run(data, [{ op: "moveCard", id: "card-1", state: S.done }, { op: "updateCard", id: "card-1", title: "New" }, { op: "deleteLabel", id: L.bug }]);
     expect(JSON.stringify([data.meta, [...data.cards]])).toBe(frozen);
   });
 
   it("applies a batch all or none: one op it cannot do refuses the rest", () => {
-    const data = withCards("a");
-    expect(() => run(data, [{ op: "updateCard", id: "a", title: "Changed" }, { op: "moveCard", id: "missing", state: "done" }])).toThrow(/ops\[1\] \(moveCard\): there is no card "missing"/);
-    expect(data.cards.get("a")!.title).toBe("Card a");
+    const data = withCards(1);
+    expect(() => run(data, [{ op: "updateCard", id: "card-1", title: "Changed" }, { op: "moveCard", id: "card-9", state: S.done }])).toThrow(/ops\[1\] \(moveCard\): there is no card "card-9"/);
+    expect(data.cards.get("card-1")!.title).toBe("Card 1");
   });
 
   it("answers with the same board, and no new revision, when nothing changed", () => {
-    const data = withCards("a");
-    const result = run(data, [{ op: "moveCard", id: "a", state: "backlog", at: "bottom" }, { op: "updateCard", id: "a", title: "Card a" }]);
+    const data = withCards(1);
+    const result = run(data, [{ op: "moveCard", id: "card-1", state: S.backlog, at: "bottom" }, { op: "updateCard", id: "card-1", title: "Card 1" }]);
     expect(result.data).toBe(data);
     expect(result.changed).toEqual([]);
   });
 
   it("counts revisions and stamps a changed card with the time it changed", () => {
-    const data = withCards("a");
-    const result = run(data, [{ op: "updateCard", id: "a", description: "More" }], T + 5000);
+    const data = withCards(1);
+    const result = run(data, [{ op: "updateCard", id: "card-1", description: "More" }], T + 5000);
     expect(result.data.meta.revision).toBe(data.meta.revision + 1);
-    expect(result.data.cards.get("a")!.updatedAt).toBe(T + 5000);
-    expect(result.changed).toEqual(["a"]);
+    expect(result.data.cards.get("card-1")!.updatedAt).toBe(T + 5000);
+    expect(result.changed).toEqual(["card-1"]);
     expect(result.metaChanged).toBe(false);
   });
 
   describe("cards", () => {
     it("adds to the first not-started state, with labels, people and a state named by id or name", () => {
-      let data = run(fresh(), [{ op: "addPerson", person: { id: "ann", name: "Ann Lee" } }]).data;
+      let data = run(fresh(), [{ op: "addPerson", person: { name: "Ann Lee" } }]).data;
       const result = run(data, [
         { op: "addCard", card: { title: "One" } },
-        { op: "addCard", card: { title: "Two", state: "in progress", labels: ["BUG", "feature"], assignees: ["ann lee"], due: "2026-06-10" } },
+        { op: "addCard", card: { title: "Two", state: "in progress", labels: ["BUG", L.feature], assignees: ["ann lee"], due: "2026-06-10" } },
       ]);
       data = result.data;
+      expect(result.created).toEqual(["card-1", "card-2"]);
       const [one, two] = result.created.map((id) => data.cards.get(id)!);
-      expect(one.state).toBe("backlog");
-      expect(two).toMatchObject({ state: "doing", labels: ["bug", "feature"], assignees: ["ann"], due: "2026-06-10", startedAt: T, shippedAt: null });
-      expect(column(data, "doing")).toEqual([two.id]);
+      expect(one.state).toBe(S.backlog);
+      expect(two).toMatchObject({ state: S.doing, labels: [L.bug, L.feature], assignees: ["person-1"], due: "2026-06-10", startedAt: T, shippedAt: null });
+      expect(column(data, S.doing)).toEqual([two.id]);
     });
 
     it("refuses a label, person or state that does not exist", () => {
@@ -115,39 +118,35 @@ describe("applyOps", () => {
       expect(() => run(fresh(), [{ op: "addCard", card: { title: "x", state: "Limbo" } }])).toThrow(/no state "Limbo"/);
     });
 
-    it("refuses an id that is taken", () => {
-      expect(() => run(withCards("a"), [{ op: "addCard", card: { id: "a", title: "again" } }])).toThrow(/already a card "a"/);
-    });
-
     it("lets two people change different things about one card: both land", () => {
-      const base = withCards("a");
+      const base = withCards(1);
       // Each made against the same board, applied in the order they arrive.
-      const rename: BoardOp[] = [{ op: "updateCard", id: "a", title: "Renamed" }];
-      const move: BoardOp[] = [{ op: "moveCard", id: "a", state: "doing" }];
-      const labels: BoardOp[] = [{ op: "updateCard", id: "a", addLabels: ["bug"] }];
-      const labels2: BoardOp[] = [{ op: "updateCard", id: "a", addLabels: ["chore"] }];
+      const rename: BoardOp[] = [{ op: "updateCard", id: "card-1", title: "Renamed" }];
+      const move: BoardOp[] = [{ op: "moveCard", id: "card-1", state: S.doing }];
+      const labels: BoardOp[] = [{ op: "updateCard", id: "card-1", addLabels: [L.bug] }];
+      const labels2: BoardOp[] = [{ op: "updateCard", id: "card-1", addLabels: [L.chore] }];
       let data = base;
-      for (const ops of [rename, move, labels, labels2]) data = applyOps(data, ops, context()).data;
-      expect(data.cards.get("a")).toMatchObject({ title: "Renamed", state: "doing", labels: ["bug", "chore"] });
+      for (const ops of [rename, move, labels, labels2]) data = applyOps(data, ops, { now: T }).data;
+      expect(data.cards.get("card-1")).toMatchObject({ title: "Renamed", state: S.doing, labels: [L.bug, L.chore] });
     });
 
     it("refuses an edit of text someone changed since it was read, and changes nothing", () => {
-      let data = withCards("a");
-      data = run(data, [{ op: "updateCard", id: "a", description: "Theirs", was: { description: "" } }]).data;
-      const result = run(data, [{ op: "updateCard", id: "a", description: "Mine", was: { description: "" } }, { op: "moveCard", id: "a", state: "done" }]);
-      expect(result.conflicts).toEqual([{ id: "a", field: "description", current: "Theirs" }]);
+      let data = withCards(1);
+      data = run(data, [{ op: "updateCard", id: "card-1", description: "Theirs", was: { description: "" } }]).data;
+      const result = run(data, [{ op: "updateCard", id: "card-1", description: "Mine", was: { description: "" } }, { op: "moveCard", id: "card-1", state: S.done }]);
+      expect(result.conflicts).toEqual([{ id: "card-1", field: "description", current: "Theirs" }]);
       expect(result.data).toBe(data);
       // Based on what is there now, it lands.
-      expect(run(data, [{ op: "updateCard", id: "a", description: "Mine", was: { description: "Theirs" } }]).data.cards.get("a")!.description).toBe("Mine");
+      expect(run(data, [{ op: "updateCard", id: "card-1", description: "Mine", was: { description: "Theirs" } }]).data.cards.get("card-1")!.description).toBe("Mine");
       // Without a base, the later write wins.
-      expect(run(data, [{ op: "updateCard", id: "a", description: "Agent" }]).data.cards.get("a")!.description).toBe("Agent");
+      expect(run(data, [{ op: "updateCard", id: "card-1", description: "Agent" }]).data.cards.get("card-1")!.description).toBe("Agent");
     });
 
     it("replaces, adds to and takes from labels and assignees", () => {
-      let data = run(withCards("a"), [{ op: "addPerson", person: { id: "p1", name: "Ann" } }, { op: "addPerson", person: { id: "p2", name: "Bo" } }]).data;
-      data = run(data, [{ op: "updateCard", id: "a", labels: ["bug", "feature"], assignees: ["p1", "p2"] }]).data;
-      data = run(data, [{ op: "updateCard", id: "a", removeLabels: ["bug"], addLabels: ["chore", "chore"], removeAssignees: ["Ann"] }]).data;
-      expect(data.cards.get("a")).toMatchObject({ labels: ["feature", "chore"], assignees: ["p2"] });
+      let data = run(withCards(1), [{ op: "addPerson", person: { name: "Ann" } }, { op: "addPerson", person: { name: "Bo" } }]).data;
+      data = run(data, [{ op: "updateCard", id: "card-1", labels: [L.bug, L.feature], assignees: ["person-1", "person-2"] }]).data;
+      data = run(data, [{ op: "updateCard", id: "card-1", removeLabels: [L.bug], addLabels: [L.chore, L.chore], removeAssignees: ["Ann"] }]).data;
+      expect(data.cards.get("card-1")).toMatchObject({ labels: [L.feature, L.chore], assignees: ["person-2"] });
     });
 
     it("places a card before or after another, at an index, at the top or bottom, falling back to the bottom", () => {
@@ -162,47 +161,49 @@ describe("applyOps", () => {
     });
 
     it("moves within and between columns, recording a transition only between", () => {
-      let data = withCards("a", "b", "c");
-      data = run(data, [{ op: "moveCard", id: "c", at: "top" }]).data;
-      expect(column(data, "backlog")).toEqual(["c", "a", "b"]);
-      expect(data.cards.get("c")!.history).toHaveLength(1);
-      data = run(data, [{ op: "moveCard", id: "a", state: "Review", before: "nothing" }], T + 10).data;
-      expect(column(data, "backlog")).toEqual(["c", "b"]);
-      expect(column(data, "review")).toEqual(["a"]);
-      expect(data.cards.get("a")!.history.at(-1)).toEqual({ at: T + 10, state: "review", cat: "doing" });
+      let data = withCards(3);
+      data = run(data, [{ op: "moveCard", id: "card-3", at: "top" }]).data;
+      expect(column(data, S.backlog)).toEqual(["card-3", "card-1", "card-2"]);
+      expect(data.cards.get("card-3")!.history).toHaveLength(1);
+      data = run(data, [{ op: "moveCard", id: "card-1", state: "Review", before: "card-99" }], T + 10).data;
+      expect(column(data, S.backlog)).toEqual(["card-3", "card-2"]);
+      expect(column(data, S.review)).toEqual(["card-1"]);
+      expect(data.cards.get("card-1")!.history.at(-1)).toEqual({ at: T + 10, state: S.review, cat: "doing" });
     });
 
     it("archives off the board, refuses to move an archived card, and restores it", () => {
-      let data = run(withCards("a"), [{ op: "archiveCard", id: "a" }], T + 1).data;
-      expect(column(data, "backlog")).toEqual([]);
-      expect(data.cards.get("a")).toMatchObject({ archived: true });
-      expect(data.cards.get("a")!.history.at(-1)).toMatchObject({ archived: true, state: "backlog" });
-      expect(() => run(data, [{ op: "moveCard", id: "a", state: "done" }])).toThrow(/archived. Restore it first/);
-      expect(run(data, [{ op: "archiveCard", id: "a" }]).data).toBe(data);
-      data = run(data, [{ op: "restoreCard", id: "a", state: "doing" }], T + 2).data;
-      expect(data.cards.get("a")).toMatchObject({ archived: false, state: "doing", startedAt: T + 2 });
-      expect(column(data, "doing")).toEqual(["a"]);
-      expect(() => run(data, [{ op: "restoreCard", id: "a" }])).toThrow(/not archived/);
+      let data = run(withCards(1), [{ op: "archiveCard", id: "card-1" }], T + 1).data;
+      expect(column(data, S.backlog)).toEqual([]);
+      expect(data.cards.get("card-1")).toMatchObject({ archived: true });
+      expect(data.cards.get("card-1")!.history.at(-1)).toMatchObject({ archived: true, state: S.backlog });
+      expect(() => run(data, [{ op: "moveCard", id: "card-1", state: S.done }])).toThrow(/archived. Restore it first/);
+      expect(run(data, [{ op: "archiveCard", id: "card-1" }]).data).toBe(data);
+      data = run(data, [{ op: "restoreCard", id: "card-1", state: S.doing }], T + 2).data;
+      expect(data.cards.get("card-1")).toMatchObject({ archived: false, state: S.doing, startedAt: T + 2 });
+      expect(column(data, S.doing)).toEqual(["card-1"]);
+      expect(() => run(data, [{ op: "restoreCard", id: "card-1" }])).toThrow(/not archived/);
     });
 
     it("restores a card whose state was deleted to the first not-started state", () => {
-      let data = run(withCards("a"), [{ op: "moveCard", id: "a", state: "review" }, { op: "archiveCard", id: "a" }]).data;
-      data = run(data, [{ op: "deleteState", id: "review" }]).data;
-      data = run(data, [{ op: "restoreCard", id: "a" }]).data;
-      expect(data.cards.get("a")!.state).toBe("backlog");
+      let data = run(withCards(1), [{ op: "moveCard", id: "card-1", state: S.review }, { op: "archiveCard", id: "card-1" }]).data;
+      data = run(data, [{ op: "deleteState", id: S.review }]).data;
+      data = run(data, [{ op: "restoreCard", id: "card-1" }]).data;
+      expect(data.cards.get("card-1")!.state).toBe(S.backlog);
     });
 
     it("deletes a card from the board and the store", () => {
-      const result = run(withCards("a", "b"), [{ op: "deleteCard", id: "a" }]);
-      expect(result.removed).toEqual(["a"]);
-      expect(result.data.cards.has("a")).toBe(false);
-      expect(column(result.data, "backlog")).toEqual(["b"]);
+      const result = run(withCards(2), [{ op: "deleteCard", id: "card-1" }]);
+      expect(result.removed).toEqual(["card-1"]);
+      expect(result.data.cards.has("card-1")).toBe(false);
+      expect(column(result.data, S.backlog)).toEqual(["card-2"]);
     });
 
-    it("forgets a card made and deleted in the same batch", () => {
-      const result = run(fresh(), [{ op: "addCard", card: { id: "t", title: "temp" } }, { op: "deleteCard", id: "t" }]);
+    it("forgets a card made and deleted in the same batch, but not the id it gave it", () => {
+      const result = run(fresh(), [{ op: "addCard", card: { title: "temp" }, as: "t" }, { op: "deleteCard", id: "$t" }]);
       expect(result.removed).toEqual([]);
       expect(result.changed).toEqual([]);
+      expect(result.data.cards.size).toBe(0);
+      expect(run(result.data, [{ op: "addCard", card: { title: "next" } }]).created).toEqual(["card-2"]);
     });
 
     it("refuses a card past the limit", () => {
@@ -218,13 +219,13 @@ describe("applyOps", () => {
   describe("states", () => {
     it("adds, renames, limits and reorders states, refusing a name already taken", () => {
       const added = run(fresh(), [{ op: "addState", state: { name: "QA", category: "doing", wipLimit: 3 }, index: 3 }]);
-      expect(added.created).toEqual(["s1"]);
+      expect(added.created).toEqual(["state-6"]);
       let data = added.data;
-      expect(data.meta.states.map((s) => s.id)).toEqual(["backlog", "todo", "doing", "s1", "review", "done"]);
-      expect(data.meta.order.s1).toEqual([]);
-      data = run(data, [{ op: "updateState", id: { id: "s1" }, name: "Testing", wipLimit: null }, { op: "moveState", id: "Testing", index: 0 }]).data;
-      expect(data.meta.states[0]).toEqual({ id: "s1", name: "Testing", category: "doing", wipLimit: null });
-      expect(() => run(data, [{ op: "updateState", id: "s1", name: "done" }])).toThrow(/already a state named "done"/);
+      expect(data.meta.states.map((s) => s.id)).toEqual([S.backlog, S.todo, S.doing, "state-6", S.review, S.done]);
+      expect(data.meta.order["state-6"]).toEqual([]);
+      data = run(data, [{ op: "updateState", id: "state-6", name: "Testing", wipLimit: null }, { op: "moveState", id: "Testing", index: 0 }]).data;
+      expect(data.meta.states[0]).toEqual({ id: "state-6", name: "Testing", category: "doing", wipLimit: null });
+      expect(() => run(data, [{ op: "updateState", id: "state-6", name: "done" }])).toThrow(/already a state named "done"/);
       expect(() => run(data, [{ op: "addState", state: { name: "BACKLOG", category: "todo" } }])).toThrow(/already a state/);
     });
 
@@ -234,38 +235,38 @@ describe("applyOps", () => {
     });
 
     it("asks where a deleted state's cards go, and remembers its name and meaning", () => {
-      const data = run(withCards("a"), [{ op: "moveCard", id: "a", state: "review" }]).data;
-      expect(() => run(data, [{ op: "deleteState", id: "review" }])).toThrow(/holds 1 card; say which state/);
-      expect(() => run(data, [{ op: "deleteState", id: "review", moveTo: "review" }])).toThrow(/state being deleted/);
-      const after = run(data, [{ op: "deleteState", id: "review", moveTo: "Done" }], T + 9).data;
-      expect(after.meta.retired).toEqual([{ id: "review", name: "Review", category: "doing" }]);
-      expect(after.meta.order.review).toBeUndefined();
-      expect(after.cards.get("a")).toMatchObject({ state: "done", shippedAt: T + 9 });
-      // The id is never reused, so old history keeps meaning the old state, and never names another.
-      const again = run(after, [{ op: "addState", state: { name: "review", category: "doing" } }]);
-      expect(again.created).toEqual(["s1"]);
-      expect(() => run(again.data, [{ op: "moveCard", id: "a", state: "review" }])).toThrow(/state "review" was deleted/);
+      const data = run(withCards(1), [{ op: "moveCard", id: "card-1", state: S.review }]).data;
+      expect(() => run(data, [{ op: "deleteState", id: S.review }])).toThrow(/holds 1 card; say which state/);
+      expect(() => run(data, [{ op: "deleteState", id: S.review, moveTo: S.review }])).toThrow(/state being deleted/);
+      const after = run(data, [{ op: "deleteState", id: S.review, moveTo: "Done" }], T + 9).data;
+      expect(after.meta.retired).toEqual([{ id: S.review, name: "Review", category: "doing" }]);
+      expect(after.meta.order[S.review]).toBeUndefined();
+      expect(after.cards.get("card-1")).toMatchObject({ state: S.done, shippedAt: T + 9 });
+      // The id is never given again, so old history keeps meaning the old state, and never names another.
+      const again = run(after, [{ op: "addState", state: { name: "Review", category: "doing" } }]);
+      expect(again.created).toEqual(["state-6"]);
+      expect(() => run(again.data, [{ op: "moveCard", id: "card-1", state: S.review }])).toThrow(/state "state-4" was deleted/);
     });
 
     it("keeps at least one state", () => {
       let data = fresh();
-      for (const id of ["backlog", "todo", "doing", "review"]) data = run(data, [{ op: "deleteState", id }]).data;
-      expect(() => run(data, [{ op: "deleteState", id: "done" }])).toThrow(/at least one state/);
+      for (const id of [S.backlog, S.todo, S.doing, S.review]) data = run(data, [{ op: "deleteState", id }]).data;
+      expect(() => run(data, [{ op: "deleteState", id: S.done }])).toThrow(/at least one state/);
     });
 
     it("records a change of meaning for the cards in the state, and not for archived ones", () => {
-      let data = withCards("a", "b");
-      data = run(data, [{ op: "moveCard", id: "a", state: "review" }, { op: "moveCard", id: "b", state: "review" }, { op: "archiveCard", id: "b" }]).data;
-      const result = run(data, [{ op: "updateState", id: "review", category: "done" }], T + 50);
-      expect(result.changed.toSorted()).toEqual(["a"]);
-      expect(result.data.cards.get("a")!.history.at(-1)).toEqual({ at: T + 50, state: "review", cat: "done" });
-      expect(result.data.cards.get("b")!.shippedAt).toBeNull();
+      let data = withCards(2);
+      data = run(data, [{ op: "moveCard", id: "card-1", state: S.review }, { op: "moveCard", id: "card-2", state: S.review }, { op: "archiveCard", id: "card-2" }]).data;
+      const result = run(data, [{ op: "updateState", id: S.review, category: "done" }], T + 50);
+      expect(result.changed.toSorted()).toEqual(["card-1"]);
+      expect(result.data.cards.get("card-1")!.history.at(-1)).toEqual({ at: T + 50, state: S.review, cat: "done" });
+      expect(result.data.cards.get("card-2")!.shippedAt).toBeNull();
     });
   });
 
   describe("labels and people", () => {
     it("finds the state, label or person an op is about by its name too", () => {
-      let data = run(withCards("a"), [{ op: "addPerson", person: { id: "ann", name: "Ann Lee" } }, { op: "updateCard", id: "a", labels: ["bug"], assignees: ["ann"] }]).data;
+      let data = run(withCards(1), [{ op: "addPerson", person: { name: "Ann Lee" }, as: "ann" }, { op: "updateCard", id: "card-1", labels: [L.bug], assignees: ["$ann"] }]).data;
       data = run(data, [
         { op: "updateState", id: "in progress", wipLimit: 2 },
         { op: "moveState", id: "Review", index: 0 },
@@ -275,34 +276,34 @@ describe("applyOps", () => {
         { op: "updatePerson", id: "ann lee", name: "Ann Li" },
       ]).data;
       expect(data.meta.states.map((s) => [s.name, s.wipLimit])).toEqual([["Review", null], ["Backlog", null], ["In progress", 2], ["Done", null]]);
-      expect(data.meta.labels.find((l) => l.id === "feature")!.color).toBe("green");
-      expect(data.cards.get("a")!.labels).toEqual([]);
+      expect(data.meta.labels.find((l) => l.id === L.feature)!.color).toBe("green");
+      expect(data.cards.get("card-1")!.labels).toEqual([]);
       data = run(data, [{ op: "removePerson", id: "Ann Li" }]).data;
-      expect(data.cards.get("a")!.assignees).toEqual([]);
+      expect(data.cards.get("card-1")!.assignees).toEqual([]);
       expect(() => run(data, [{ op: "deleteLabel", id: "Nope" }])).toThrow(/there is no label "Nope"/);
     });
 
     it("deleting a label takes it off every card", () => {
-      let data = run(withCards("a", "b"), [{ op: "updateCard", id: "a", labels: ["bug", "chore"] }, { op: "updateCard", id: "b", labels: ["bug"] }, { op: "archiveCard", id: "b" }]).data;
-      const result = run(data, [{ op: "deleteLabel", id: "bug" }]);
+      let data = run(withCards(2), [{ op: "updateCard", id: "card-1", labels: [L.bug, L.chore] }, { op: "updateCard", id: "card-2", labels: [L.bug] }, { op: "archiveCard", id: "card-2" }]).data;
+      const result = run(data, [{ op: "deleteLabel", id: L.bug }]);
       data = result.data;
-      expect(data.meta.labels.map((l) => l.id)).toEqual(["feature", "chore"]);
-      expect(data.cards.get("a")!.labels).toEqual(["chore"]);
-      expect(data.cards.get("b")!.labels).toEqual([]);
-      expect(result.changed.toSorted()).toEqual(["a", "b"]);
+      expect(data.meta.labels.map((l) => l.id)).toEqual([L.feature, L.chore]);
+      expect(data.cards.get("card-1")!.labels).toEqual([L.chore]);
+      expect(data.cards.get("card-2")!.labels).toEqual([]);
+      expect(result.changed.toSorted()).toEqual(["card-1", "card-2"]);
     });
 
     it("renames and recolours a label, refusing a name already taken", () => {
-      const data = run(fresh(), [{ op: "updateLabel", id: "bug", name: "Defect", color: "orange" }]).data;
-      expect(data.meta.labels[0]).toEqual({ id: "bug", name: "Defect", color: "orange" });
+      const data = run(fresh(), [{ op: "updateLabel", id: L.bug, name: "Defect", color: "orange" }]).data;
+      expect(data.meta.labels[0]).toEqual({ id: L.bug, name: "Defect", color: "orange" });
       expect(() => run(data, [{ op: "addLabel", label: { name: "defect", color: "red" } }])).toThrow(/already a label/);
     });
 
     it("removing a person unassigns them", () => {
-      let data = run(withCards("a"), [{ op: "addPerson", person: { id: "p", name: "Pat" } }, { op: "updateCard", id: "a", assignees: ["p"] }]).data;
-      data = run(data, [{ op: "removePerson", id: "p" }]).data;
+      let data = run(withCards(1), [{ op: "addPerson", person: { name: "Pat" } }, { op: "updateCard", id: "card-1", assignees: ["Pat"] }]).data;
+      data = run(data, [{ op: "removePerson", id: "person-1" }]).data;
       expect(data.meta.people).toEqual([]);
-      expect(data.cards.get("a")!.assignees).toEqual([]);
+      expect(data.cards.get("card-1")!.assignees).toEqual([]);
     });
 
     it("refuses a second person of the same name, and more labels and people than the limits", () => {
@@ -316,14 +317,15 @@ describe("applyOps", () => {
 
 describe("reading", () => {
   it("filters by state, label, person, text and archive", () => {
-    const data = run(withCards("a", "b"), [
-      { op: "addPerson", person: { id: "p", name: "Pat" } },
-      { op: "updateCard", id: "a", labels: ["bug"], assignees: ["p"], description: "Login fails on Safari" },
-      { op: "archiveCard", id: "b" },
+    const data = run(withCards(2), [
+      { op: "addPerson", person: { name: "Pat" } },
+      { op: "updateCard", id: "card-1", labels: [L.bug], assignees: ["Pat"], description: "Login fails on Safari" },
+      { op: "archiveCard", id: "card-2" },
     ]).data;
-    const a = data.cards.get("a")!;
-    const b = data.cards.get("b")!;
+    const a = data.cards.get("card-1")!;
+    const b = data.cards.get("card-2")!;
     expect(matches(data.meta, a, { label: "Bug", assignee: "pat", text: "safari", state: "Backlog" })).toBe(true);
+    expect(matches(data.meta, a, { label: L.bug, assignee: "person-1", state: S.backlog })).toBe(true);
     expect(matches(data.meta, a, { label: "feature" })).toBe(false);
     expect(matches(data.meta, a, { label: "no such label" })).toBe(false);
     expect(matches(data.meta, b, {})).toBe(false);
@@ -340,54 +342,107 @@ describe("reading", () => {
   });
 });
 
+/* ── Regression tests for the second review (each fails on 1a85349a) ─────── */
+
 describe("identity", () => {
-  it("keeps a card deleted and added again under the same id in one batch, as changed and not removed", () => {
-    const result = run(withCards("a", "b"), [{ op: "deleteCard", id: "a" }, { op: "addCard", card: { id: "a", title: "A again" } }]);
-    expect(result.data.cards.get("a")!.title).toBe("A again");
-    expect(result.changed).toEqual(["a"]);
-    expect(result.removed).toEqual([]);
+  it.each([
+    ["a card", { op: "addCard", card: { id: "a", title: "x" } }, /card\.id: ids are given by the board/],
+    ["a state", { op: "addState", state: { id: "qa", name: "QA", category: "doing" } }, /state\.id: ids are given by the board/],
+    ["a label", { op: "addLabel", label: { id: "urgent", name: "Urgent", color: "red" } }, /label\.id: ids are given by the board/],
+    ["a person", { op: "addPerson", person: { id: "ann", name: "Ann" } }, /person\.id: ids are given by the board/],
+  ])("takes no id for %s from a caller", (_kind, op, message) => {
+    expect(() => parseOps([op])).toThrow(message);
   });
 
-  it("never takes a reference to a state id that was deleted for another state's name", () => {
-    let data = run(withCards("a"), [{ op: "deleteState", id: "doing" }]).data;
-    data = run(data, [{ op: "addState", state: { name: "Doing", category: "done" } }]).data;
-    // "doing" was the built-in In progress state's id: it names that state or nothing, never the new "Doing".
-    expect(() => run(data, [{ op: "moveCard", id: "a", state: "doing" }])).toThrow(/state "doing" was deleted/);
-    expect(data.cards.get("a")!.shippedAt).toBeNull();
-    // A name that never was an id still finds the state it names.
-    expect(run(data, [{ op: "moveCard", id: "a", state: "DOING" }]).data.cards.get("a")!.shippedAt).toBe(T);
+  it("gives every id from a count kept with the board, never twice, even after what had it is deleted", () => {
+    let data = withCards(2);
+    data = run(data, [{ op: "deleteCard", id: "card-2" }]).data;
+    const again = run(data, [{ op: "addCard", card: { title: "Again" } }, { op: "addLabel", label: { name: "Urgent", color: "red" } }, { op: "addPerson", person: { name: "Ann" } }]);
+    expect(again.created).toEqual(["card-3", "label-4", "person-1"]);
+    expect(again.data.meta.next).toEqual({ card: 4, state: 6, label: 5, person: 2 });
+    // Asking about the deleted card says so, rather than finding another.
+    expect(() => run(again.data, [{ op: "moveCard", id: "card-2", state: S.done }])).toThrow(/card "card-2" was deleted/);
   });
 
-  it("takes a reference written { id } as an id only, never as a name", () => {
-    const data = withCards("a");
-    expect(() => run(data, [{ op: "moveCard", id: "a", state: { id: "Review" } }])).toThrow(/no state with the id "Review"/);
-    expect(run(data, [{ op: "moveCard", id: "a", state: { id: "review" } }]).data.cards.get("a")!.state).toBe("review");
-    expect(run(data, [{ op: "moveCard", id: "a", state: "Review" }]).data.cards.get("a")!.state).toBe("review");
+  it("refers to what a batch added earlier by the name it was added as", () => {
+    const result = run(withCards(1), [
+      { op: "addState", state: { name: "QA", category: "doing" }, as: "qa" },
+      { op: "addLabel", label: { name: "Urgent", color: "orange" }, as: "urgent" },
+      { op: "addPerson", person: { name: "Ann" }, as: "ann" },
+      { op: "addCard", card: { title: "Test it", state: "$qa", labels: ["$urgent"], assignees: ["$ann"] }, as: "test" },
+      { op: "addCard", card: { title: "Before it", state: "$qa" }, before: "$test" },
+      { op: "moveCard", id: "card-1", state: "$qa", after: "$test" },
+      { op: "updateCard", id: "$test", description: "In the QA column." },
+    ]);
+    const { data, created } = result;
+    expect(created).toEqual(["state-6", "label-4", "person-1", "card-2", "card-3"]);
+    expect(data.meta.order["state-6"]).toEqual(["card-3", "card-2", "card-1"]);
+    expect(data.cards.get("card-2")).toMatchObject({ labels: ["label-4"], assignees: ["person-1"], description: "In the QA column." });
+    expect(() => run(data, [{ op: "moveCard", id: "$test", state: S.done }])).toThrow(/no card was added as "test" earlier in this batch/);
+    expect(() => run(data, [{ op: "addCard", card: { title: "x" }, as: "x" }, { op: "addLabel", label: { name: "y", color: "red" }, as: "x" }])).toThrow(/"x" already names something added earlier/);
+    expect(() => run(data, [{ op: "addLabel", label: { name: "y", color: "red" }, as: "y" }, { op: "moveCard", id: "card-1", state: "$y" }])).toThrow(/no state was added as "y"/);
   });
 
-  it("takes no state id from a caller, and never gives a state an id another state had", () => {
-    expect(() => parseOps([{ op: "addState", state: { id: "qa", name: "QA", category: "doing" } }])).toThrow(/state ids are chosen by the board/);
-    // Even when the ids it is offered repeat, and after the deleted states it remembers by name are forgotten.
-    let data = fresh();
-    const seen = new Set(data.meta.states.map((state) => state.id));
-    const repeating = { now: T, newId: () => "s1" };
-    for (let n = 0; n < LIMITS.retired + 30; n++) {
-      const added = applyOps(data, parseOps([{ op: "addState", state: { name: `S${n}`, category: "doing" } }]), repeating);
-      const stateId = added.created[0];
-      expect(seen.has(stateId)).toBe(false);
-      seen.add(stateId);
-      data = applyOps(added.data, parseOps([{ op: "deleteState", id: stateId }]), repeating).data;
+  it.each([
+    ["a state", (name: string) => ({ op: "addState", state: { name, category: "doing" } })],
+    ["a renamed state", (name: string) => ({ op: "updateState", id: S.doing, name })],
+    ["a label", (name: string) => ({ op: "addLabel", label: { name, color: "red" } })],
+    ["a renamed label", (name: string) => ({ op: "updateLabel", id: L.bug, name })],
+    ["a person", (name: string) => ({ op: "addPerson", person: { name } })],
+    ["a renamed person", (name: string) => ({ op: "updatePerson", id: "Ann", name })],
+  ])("refuses a name for %s in the shape of an id, or starting with $", (_kind, op) => {
+    for (const name of ["state-2", "State-7", "card-1", "label-03", "person-12", "$qa"]) {
+      expect(() => parseOps([op(name)])).toThrow(/looks like an id or a reference; choose another name/);
     }
-    expect(data.meta.retired).toHaveLength(LIMITS.retired);
+    // Names that merely resemble one are fine.
+    for (const name of ["P1", "s2", "State 2", "card-1a"]) expect(() => parseOps([op(name)])).not.toThrow();
   });
 
-  it.each(["__proto__", "constructor", "toString", "hasOwnProperty"])("refuses %s as the id of a card, label or person", (bad) => {
-    for (const op of [
-      { op: "addCard", card: { id: bad, title: "x" } },
-      { op: "addLabel", label: { id: bad, name: "x", color: "red" } },
-      { op: "addPerson", person: { id: bad, name: "x" } },
-    ]) {
-      expect(() => parseOps([op])).toThrow(/reserved/);
-    }
+  it("never lets one reference change meaning: text in the shape of an id is only ever that id", () => {
+    let data = run(withCards(1), [{ op: "addState", state: { name: "QA", category: "doing" } }]).data;
+    // Adding another state never makes "state-6" mean anything but QA.
+    data = run(data, [{ op: "addState", state: { name: "Shipped", category: "done" } }]).data;
+    expect(run(data, [{ op: "moveCard", id: "card-1", state: "state-6" }]).data.cards.get("card-1")!.state).toBe("state-6");
+    // Deleted, it names nothing; never given, it names nothing either.
+    data = run(data, [{ op: "deleteState", id: "state-6" }]).data;
+    expect(() => run(data, [{ op: "moveCard", id: "card-1", state: "state-6" }])).toThrow(/state "state-6" was deleted/);
+    expect(() => run(data, [{ op: "moveCard", id: "card-1", state: "state-99" }])).toThrow(/there is no state with the id "state-99"/);
+    expect(() => run(data, [{ op: "updateCard", id: "card-1", addLabels: ["State-7"] }])).toThrow(/there is no label with the id "State-7"/);
+  });
+
+  it.each(["__proto__", "constructor", "toString", "hasOwnProperty"])("takes %s as no card, and as a name that matches nothing", (bad) => {
+    expect(() => parseOps([{ op: "moveCard", id: bad }])).toThrow(/expected a card id/);
+    expect(() => run(withCards(1), [{ op: "moveCard", id: "card-1", state: bad }])).toThrow(`there is no state "${bad}"`);
+    expect(() => run(withCards(1), [{ op: "updateCard", id: "card-1", addLabels: [bad] }])).toThrow(`there is no label "${bad}"`);
+  });
+});
+
+describe("compare-and-set within a batch", () => {
+  it("checks `was` against the board as committed, and reports the committed value", () => {
+    const data = run(withCards(1), [{ op: "updateCard", id: "card-1", title: "Stored" }]).data;
+    const refused = run(data, [
+      { op: "updateCard", id: "card-1", title: "Staged" },
+      { op: "updateCard", id: "card-1", title: "Final", was: { title: "Other" } },
+    ]);
+    expect(refused.data).toBe(data);
+    expect(refused.conflicts).toEqual([{ id: "card-1", field: "title", current: "Stored" }]);
+    // A retry based on what it reported lands.
+    const retried = run(data, [
+      { op: "updateCard", id: "card-1", title: "Staged" },
+      { op: "updateCard", id: "card-1", title: "Final", was: { title: refused.conflicts[0].current } },
+    ]);
+    expect(retried.conflicts).toEqual([]);
+    expect(retried.data.cards.get("card-1")!.title).toBe("Final");
+  });
+});
+
+describe("filtering by a deleted state", () => {
+  it("finds the archived cards that still carry its id", () => {
+    let data = run(withCards(2), [{ op: "moveCard", id: "card-1", state: S.review }, { op: "archiveCard", id: "card-1" }]).data;
+    data = run(data, [{ op: "deleteState", id: S.review }]).data;
+    const archived = data.cards.get("card-1")!;
+    expect(archived.state).toBe(S.review);
+    expect(matches(data.meta, archived, { state: S.review, archived: true })).toBe(true);
+    expect(matches(data.meta, data.cards.get("card-2")!, { state: S.review })).toBe(false);
   });
 });

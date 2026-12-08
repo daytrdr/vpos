@@ -14,11 +14,13 @@
 export type Category = "todo" | "doing" | "done";
 
 /**
- * A column of the board. Its id is the board's to give: the five a board starts with are
- * `backlog`, `todo`, `doing`, `review` and `done`, and every state added later is `s1`, `s2` and
- * so on, never given twice while the board lives, so a card's history always means the state it
- * recorded.
+ * What a board gives ids to. Every id is the board's to give, never a caller's: the kind, a dash
+ * and a number counted per kind from 1 (`card-12`, `state-3`, `label-2`, `person-1`), never given
+ * twice while the board lives. No name may have that shape, so a reference in it is only ever an id.
  */
+export type Kind = "card" | "state" | "label" | "person";
+
+/** A column of the board. */
 export interface BoardState {
   id: string;
   name: string;
@@ -122,8 +124,8 @@ export interface BoardMeta {
   order: Record<string, string[]>;
   /** Deleted states, newest last; the oldest are forgotten past `LIMITS.retired`. */
   retired: RetiredState[];
-  /** The number in the next added state's id (`s` and the number): every number below it was given. */
-  nextState: number;
+  /** For each kind, the number the next id of that kind gets: every number below it was given. */
+  next: Record<Kind, number>;
   /** Counts accepted edits. Persisted, so it orders the change events across restarts of the object. */
   revision: number;
 }
@@ -149,23 +151,15 @@ export interface Position {
   index?: number;
 }
 
-/**
- * A state as an op names it. A string is the state's id or, failing that, its name (ignoring case),
- * except that a string that is or ever was a state id is only ever that id. `{ id }` is an id
- * only. The editor always sends `{ id }`.
- */
-export type StateRef = string | { id: string };
-
 /** A card as `addCard` takes it. States, labels and people may be named by id or by name. */
 export interface CardInput {
-  id?: string;
   title: string;
   description?: string;
   labels?: string[];
   assignees?: string[];
   due?: string | null;
   /** Default: the first not-started state, or the first state. */
-  state?: StateRef;
+  state?: string;
 }
 
 /** What `updateCard` may change. */
@@ -182,33 +176,36 @@ export interface CardPatch {
   addAssignees?: string[];
   removeAssignees?: string[];
   /**
-   * The text the edit was based on, for a compare-and-set: when the stored value of a field given
-   * here is no longer this, the batch is refused with a conflict instead of overwriting someone
-   * else's edit.
+   * The text the edit was based on, for a compare-and-set: when a field given here no longer has
+   * this value on the board as it was before the batch, the batch is refused with a conflict
+   * instead of overwriting someone else's edit.
    */
   was?: { title?: string; description?: string; due?: string | null };
 }
 
-/** One edit. A batch of them is applied all or none. */
+/**
+ * One edit. A batch of them is applied all or none. An op that adds something may say `as: "x"`:
+ * later ops of the same batch then name it `"$x"`, wherever its id would go.
+ */
 export type BoardOp =
-  | ({ op: "addCard"; card: CardInput } & Position)
+  | ({ op: "addCard"; card: CardInput; as?: string } & Position)
   | ({ op: "updateCard"; id: string } & CardPatch)
-  | ({ op: "moveCard"; id: string; state?: StateRef } & Position)
+  | ({ op: "moveCard"; id: string; state?: string } & Position)
   | { op: "archiveCard"; id: string }
-  | ({ op: "restoreCard"; id: string; state?: StateRef } & Position)
+  | ({ op: "restoreCard"; id: string; state?: string } & Position)
   | { op: "deleteCard"; id: string }
-  | { op: "addState"; state: { name: string; category: Category; wipLimit?: number | null }; index?: number }
-  | { op: "updateState"; id: StateRef; name?: string; category?: Category; wipLimit?: number | null }
-  | { op: "moveState"; id: StateRef; index: number }
-  | { op: "deleteState"; id: StateRef; moveTo?: StateRef }
-  | { op: "addLabel"; label: { id?: string; name: string; color: LabelColor } }
+  | { op: "addState"; state: { name: string; category: Category; wipLimit?: number | null }; index?: number; as?: string }
+  | { op: "updateState"; id: string; name?: string; category?: Category; wipLimit?: number | null }
+  | { op: "moveState"; id: string; index: number }
+  | { op: "deleteState"; id: string; moveTo?: string }
+  | { op: "addLabel"; label: { name: string; color: LabelColor }; as?: string }
   | { op: "updateLabel"; id: string; name?: string; color?: LabelColor }
   | { op: "deleteLabel"; id: string }
-  | { op: "addPerson"; person: { id?: string; name: string } }
+  | { op: "addPerson"; person: { name: string }; as?: string }
   | { op: "updatePerson"; id: string; name: string }
   | { op: "removePerson"; id: string };
 
-/** A compare-and-set that failed: `field` of card `id` is now `current`, not what the edit was based on. */
+/** A compare-and-set that failed: `field` of card `id` is `current` on the board (as committed), not what the edit was based on. */
 export interface Conflict {
   id: string;
   field: "title" | "description" | "due";
@@ -227,9 +224,9 @@ export interface ChangeEvent {
   meta?: BoardMeta;
   /** Cards created or changed, whole. */
   cards: Card[];
-  /** Cards deleted. Never one of `cards`: a card deleted and made again in one batch is only in `cards`. */
+  /** Cards deleted. */
   removed: string[];
-  /** The client id that made the edit, when it gave one. */
+  /** What the edit's sender gave as `senderId`, if anything: the page sends its client id and the edit's number. */
   senderId?: string;
 }
 
@@ -391,14 +388,14 @@ export interface GadgetStub {
   applyOps(ops: BoardOp[], senderId?: string): Promise<EditResult>;
   addCard(card: CardInput, position?: Position): Promise<EditResult>;
   updateCard(id: string, patch: CardPatch): Promise<EditResult>;
-  moveCard(id: string, state?: StateRef, position?: Position): Promise<EditResult>;
+  moveCard(id: string, state?: string, position?: Position): Promise<EditResult>;
   archiveCard(id: string): Promise<EditResult>;
-  restoreCard(id: string, state?: StateRef): Promise<EditResult>;
+  restoreCard(id: string, state?: string): Promise<EditResult>;
   deleteCard(id: string): Promise<EditResult>;
   addState(state: { name: string; category: Category; wipLimit?: number | null }, index?: number): Promise<EditResult>;
-  updateState(id: StateRef, patch: { name?: string; category?: Category; wipLimit?: number | null }): Promise<EditResult>;
-  moveState(id: StateRef, index: number): Promise<EditResult>;
-  deleteState(id: StateRef, moveTo?: StateRef): Promise<EditResult>;
+  updateState(id: string, patch: { name?: string; category?: Category; wipLimit?: number | null }): Promise<EditResult>;
+  moveState(id: string, index: number): Promise<EditResult>;
+  deleteState(id: string, moveTo?: string): Promise<EditResult>;
   addLabel(label: { name: string; color: LabelColor }): Promise<EditResult>;
   updateLabel(id: string, patch: { name?: string; color?: LabelColor }): Promise<EditResult>;
   deleteLabel(id: string): Promise<EditResult>;

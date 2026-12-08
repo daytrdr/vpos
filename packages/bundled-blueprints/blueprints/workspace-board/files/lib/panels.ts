@@ -5,7 +5,7 @@
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import { type App, type MenuEntry, closeMenu, iconButton, keeping, labelChip, personAvatar, showMenu } from "./app.ts";
 import { ICONS } from "./icons.ts";
-import { columnOf, stateName } from "./model.ts";
+import { columnOf, isUnsaved, stateName } from "./model.ts";
 import { CATEGORY_NAMES, LABEL_COLORS } from "./palette.ts";
 import type { BoardOp, Category, LabelColor } from "./protocol.ts";
 
@@ -14,6 +14,22 @@ export interface SidePanel {
   kind: "settings" | "archive";
   render(): void;
   close(): void;
+}
+
+// `element`, found again after a redraw by `key` (see `keeping`).
+function keyed<T extends HTMLElement>(element: T, key: string): T {
+  element.dataset.keep = key;
+  return element;
+}
+
+// A settings row for something this page added that the server has not yet given an id: shown, not editable.
+function row(id: string, children: HTMLElement[]): HTMLElement {
+  const out = el("div", { class: "row-edit" }, children);
+  if (isUnsaved(id)) {
+    out.setAttribute("aria-busy", "true");
+    for (const control of out.querySelectorAll<HTMLInputElement>("input, select, button")) control.disabled = true;
+  }
+  return out;
 }
 
 function frame(title: string, onClose: () => void): { panel: HTMLElement; body: HTMLElement; close: () => void; head: HTMLElement } {
@@ -108,10 +124,10 @@ export function openSettings(app: App, onClose: () => void, tab: "states" | "lab
     const { meta } = app.state;
     const rows = meta.states.map((state, index) => {
       const holding = columnOf(meta, state.id).length;
-      const category = el("select", { class: "field", "aria-label": `What ${state.name} means` });
+      const category = el("select", { class: "field", "aria-label": `What ${state.name} means`, "data-keep": `state-category:${state.id}` });
       for (const cat of ["todo", "doing", "done"] as const) category.append(el("option", { value: cat, selected: cat === state.category }, [CATEGORY_NAMES[cat]]));
-      category.addEventListener("change", () => void app.edit([{ op: "updateState", id: { id: state.id }, category: category.value as Category }]));
-      const limit = el("input", { class: "field narrow", type: "number", min: "1", max: "999", placeholder: "No limit", value: state.wipLimit === null ? "" : String(state.wipLimit), "aria-label": `WIP limit of ${state.name}` });
+      category.addEventListener("change", () => void app.edit([{ op: "updateState", id: state.id, category: category.value as Category }]));
+      const limit = el("input", { class: "field narrow", type: "number", min: "1", max: "999", placeholder: "No limit", value: state.wipLimit === null ? "" : String(state.wipLimit), "aria-label": `WIP limit of ${state.name}`, "data-keep": `state-limit:${state.id}` });
       limit.addEventListener("change", () => {
         const text = limit.value.trim();
         const value = text === "" ? null : Number(text);
@@ -120,22 +136,22 @@ export function openSettings(app: App, onClose: () => void, tab: "states" | "lab
           limit.value = state.wipLimit === null ? "" : String(state.wipLimit);
           return;
         }
-        if (value !== state.wipLimit) void app.edit([{ op: "updateState", id: { id: state.id }, wipLimit: value }]);
+        if (value !== state.wipLimit) void app.edit([{ op: "updateState", id: state.id, wipLimit: value }]);
       });
-      const remove = iconButton("icon-btn", `Delete ${state.name}`, ICONS.trash, (event) => {
+      const remove = keyed(iconButton("icon-btn", `Delete ${state.name}`, ICONS.trash, (event) => {
         if (meta.states.length === 1) return app.toast("A board needs at least one state.");
-        if (!holding) return void app.edit([{ op: "deleteState", id: { id: state.id } }]);
+        if (!holding) return void app.edit([{ op: "deleteState", id: state.id }]);
         showMenu(event.currentTarget as HTMLElement, [
           { title: `Move its ${holding} card${holding === 1 ? "" : "s"} to` },
-          ...meta.states.filter((each) => each.id !== state.id).map((target): MenuEntry => ({ label: target.name, onSelect: () => void app.edit([{ op: "deleteState", id: { id: state.id }, moveTo: { id: target.id } }]) })),
+          ...meta.states.filter((each) => each.id !== state.id && !isUnsaved(each.id)).map((target): MenuEntry => ({ label: target.name, onSelect: () => void app.edit([{ op: "deleteState", id: state.id, moveTo: target.id }]) })),
         ], `Delete ${state.name}`);
-      });
-      return el("div", { class: "row-edit" }, [
-        committingInput(state.name, `Name of ${state.name}`, 40, (name) => void app.edit([{ op: "updateState", id: { id: state.id }, name }])),
+      }), `state-delete:${state.id}`);
+      return row(state.id, [
+        keyed(committingInput(state.name, `Name of ${state.name}`, 40, (name) => void app.edit([{ op: "updateState", id: state.id, name }])), `state-name:${state.id}`),
         category,
         limit,
-        iconButton("icon-btn", `Move ${state.name} left`, ICONS.left, () => index > 0 && void app.edit([{ op: "moveState", id: { id: state.id }, index: index - 1 }])),
-        iconButton("icon-btn", `Move ${state.name} right`, ICONS.right, () => index < meta.states.length - 1 && void app.edit([{ op: "moveState", id: { id: state.id }, index: index + 1 }])),
+        keyed(iconButton("icon-btn", `Move ${state.name} left`, ICONS.left, () => index > 0 && void app.edit([{ op: "moveState", id: state.id, index: index - 1 }])), `state-left:${state.id}`),
+        keyed(iconButton("icon-btn", `Move ${state.name} right`, ICONS.right, () => index < meta.states.length - 1 && void app.edit([{ op: "moveState", id: state.id, index: index + 1 }])), `state-right:${state.id}`),
         remove,
       ]);
     });
@@ -158,24 +174,24 @@ export function openSettings(app: App, onClose: () => void, tab: "states" | "lab
     const { meta, cards } = app.state;
     const rows = meta.labels.map((label) => {
       const used = [...cards.values()].filter((card) => card.labels.includes(label.id)).length;
-      const swatch = el("button", { class: "swatch", type: "button", title: `Colour: ${label.color}`, "aria-label": `Colour of ${label.name}: ${label.color}`, style: { background: `var(--lbl-${label.color}-dot)` } });
+      const swatch = el("button", { class: "swatch", type: "button", title: `Colour: ${label.color}`, "aria-label": `Colour of ${label.name}: ${label.color}`, "data-keep": `label-color:${label.id}`, style: { background: `var(--lbl-${label.color}-dot)` } });
       swatch.addEventListener("click", () => colorMenu(swatch, label.color, (color) => void app.edit([{ op: "updateLabel", id: label.id, color }])));
-      return el("div", { class: "row-edit" }, [
+      return row(label.id, [
         swatch,
-        committingInput(label.name, `Name of ${label.name}`, 40, (name) => void app.edit([{ op: "updateLabel", id: label.id, name }])),
+        keyed(committingInput(label.name, `Name of ${label.name}`, 40, (name) => void app.edit([{ op: "updateLabel", id: label.id, name }])), `label-name:${label.id}`),
         labelChip(label),
         el("span", { class: "empty-note", style: { flex: "0 0 64px", textAlign: "right" } }, [`${used} card${used === 1 ? "" : "s"}`]),
-        iconButton("icon-btn", `Delete ${label.name}`, ICONS.trash, () => {
+        keyed(iconButton("icon-btn", `Delete ${label.name}`, ICONS.trash, () => {
           void app.edit([{ op: "deleteLabel", id: label.id }]);
           app.announce(`Deleted the label "${label.name}"${used ? ` from ${used} card${used === 1 ? "" : "s"}` : ""}.`);
-        }),
+        }), `label-delete:${label.id}`),
       ]);
     });
     const add = el("button", { class: "btn", type: "button", html: icon(ICONS.plus) }, ["Add label"]);
     add.addEventListener("click", () => {
       const taken = new Set(meta.labels.map((label) => label.color));
       const color = LABEL_COLORS.find((each) => !taken.has(each.id))?.id ?? "gray";
-      void app.edit([{ op: "addLabel", label: { id: app.newId("l"), name: uniqueName("New label", meta.labels.map((label) => label.name)), color } }]);
+      void app.edit([{ op: "addLabel", label: { name: uniqueName("New label", meta.labels.map((label) => label.name)), color } }]);
     });
     return [
       el("p", { class: "empty-note" }, ["Deleting a label takes it off every card. Reports can be narrowed to one label."]),
@@ -188,11 +204,11 @@ export function openSettings(app: App, onClose: () => void, tab: "states" | "lab
     const { meta, cards } = app.state;
     const rows = meta.people.map((person) => {
       const assigned = [...cards.values()].filter((card) => !card.archived && card.assignees.includes(person.id)).length;
-      return el("div", { class: "row-edit" }, [
+      return row(person.id, [
         personAvatar(person, "lg"),
-        committingInput(person.name, `Name of ${person.name}`, 60, (name) => void app.edit([{ op: "updatePerson", id: person.id, name }])),
+        keyed(committingInput(person.name, `Name of ${person.name}`, 60, (name) => void app.edit([{ op: "updatePerson", id: person.id, name }])), `person-name:${person.id}`),
         el("span", { class: "empty-note", style: { flex: "0 0 80px", textAlign: "right" } }, [`${assigned} open card${assigned === 1 ? "" : "s"}`]),
-        iconButton("icon-btn", `Remove ${person.name}`, ICONS.trash, () => void app.edit([{ op: "removePerson", id: person.id }])),
+        keyed(iconButton("icon-btn", `Remove ${person.name}`, ICONS.trash, () => void app.edit([{ op: "removePerson", id: person.id }])), `person-remove:${person.id}`),
       ]);
     });
     const name = el("input", { class: "field", placeholder: "Name", "aria-label": "New person's name", maxlength: "60" });
@@ -201,7 +217,7 @@ export function openSettings(app: App, onClose: () => void, tab: "states" | "lab
       if (!value) return;
       if (meta.people.some((person) => person.name.toLowerCase() === value.toLowerCase())) return app.toast(`${value} is already on the board.`);
       name.value = "";
-      void app.edit([{ op: "addPerson", person: { id: app.newId("p"), name: value } }]);
+      void app.edit([{ op: "addPerson", person: { name: value } }]);
     };
     name.addEventListener("keydown", (event) => event.key === "Enter" && add());
     return [
@@ -266,13 +282,13 @@ export function openArchive(app: App, onClose: () => void): SidePanel {
       const when = card.history[card.history.length - 1]?.at ?? card.updatedAt;
       const actions: HTMLElement[] = confirming === card.id
         ? [
-          el("button", { class: "btn small danger solid", type: "button", onclick: () => { confirming = null; void app.edit([{ op: "deleteCard", id: card.id }] satisfies BoardOp[]); } }, ["Delete"]),
-          el("button", { class: "btn small", type: "button", onclick: () => { confirming = null; draw(); } }, ["Keep"]),
+          el("button", { class: "btn small danger solid", type: "button", "data-keep": `confirm-delete:${card.id}`, onclick: () => { confirming = null; void app.edit([{ op: "deleteCard", id: card.id }] satisfies BoardOp[]); } }, ["Delete"]),
+          el("button", { class: "btn small", type: "button", "data-keep": `keep:${card.id}`, onclick: () => { confirming = null; draw(); } }, ["Keep"]),
         ]
         : [
-          el("button", { class: "btn small", type: "button", onclick: () => app.openCard(card.id) }, ["Open"]),
-          el("button", { class: "btn small", type: "button", onclick: () => void app.edit([{ op: "restoreCard", id: card.id }]) }, ["Restore"]),
-          iconButton("icon-btn", `Delete ${card.title}`, ICONS.trash, () => { confirming = card.id; draw(); }),
+          el("button", { class: "btn small", type: "button", "data-keep": `open:${card.id}`, onclick: () => app.openCard(card.id) }, ["Open"]),
+          el("button", { class: "btn small", type: "button", "data-keep": `restore:${card.id}`, onclick: () => void app.edit([{ op: "restoreCard", id: card.id }]) }, ["Restore"]),
+          keyed(iconButton("icon-btn", `Delete ${card.title}`, ICONS.trash, () => { confirming = card.id; draw(); }), `delete:${card.id}`),
         ];
       return el("div", { class: "archived-row", role: "listitem" }, [
         el("div", { class: "grow" }, [
@@ -285,7 +301,8 @@ export function openArchive(app: App, onClose: () => void): SidePanel {
     if (archived.length > 300) list.append(el("p", { class: "empty-note" }, [`Showing the 300 most recent of ${archived.length}. Search to find older ones.`]));
   }
 
-  const render = redrawer(list, () => keeping(list, draw));
+  // A row gone from the list (restored, deleted, by anyone) leaves focus in the search box.
+  const render = redrawer(list, () => keeping(list, draw, search));
   draw();
   search.focus();
   return { kind: "archive", render, close };

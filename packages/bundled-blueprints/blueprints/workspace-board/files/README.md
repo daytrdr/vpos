@@ -48,23 +48,30 @@ return columns.map((column) => ({
    `updateState("Review", { wipLimit: 3 })`,
    `addCard({ title, labels: ["Bug"], assignees: ["Ann Lee"] })`. Cards are
    always named by id. A name that matches nothing is refused; nothing is
-   created by mentioning it, so add a missing label or person first. One
-   exception keeps old references honest: text that is, or ever was, a
-   state's id only ever means that state, so `"doing"` after In progress was
-   deleted is refused (`state "doing" was deleted.`) even if a new state is
-   called "Doing". To name a state by id only, write `{ id: "s3" }`.
-3. **Batch related edits.** `applyOps([...])` applies several operations
+   created by mentioning it, so add a missing label or person first.
+3. **Ids are the board's.** The board gives every card, state, label and
+   person its id when it is added: the kind, a dash and a number
+   (`card-12`, `state-6`, `label-4`, `person-1`), never given twice, not even
+   after the thing is deleted. Read the new id from the result's `created`.
+   An id cannot be chosen (`id` on an add is refused), and no name may have
+   the shape of an id or start with `$` (`"State-2"`, `"$qa"` are refused as
+   names), so text in the shape of an id is only ever that id: `"state-6"`
+   after that state was deleted is refused (`state "state-6" was deleted.`)
+   and never finds another.
+4. **Batch related edits.** `applyOps([...])` applies several operations
    together, all or none, and the person watching sees them land at once.
    One that is refused (a misspelt state, a card someone deleted) refuses
-   the batch with a message naming it (`ops[2] (moveCard): no state
-   "Doing".`) and changes nothing.
-4. **Do not set times.** Every time on the board is the server's clock when
+   the batch with a message naming it (`ops[2] (moveCard): there is no
+   state "Doing".`) and changes nothing. To use something the same batch
+   adds, give its add op `as: "name"` and write `"$name"` where its id would
+   go in a later op of the batch.
+5. **Do not set times.** Every time on the board is the server's clock when
    the edit was applied. No operation takes a time, so history cannot be
    back-dated; to report on past work, add the cards and move them now.
-5. **Archive rather than delete.** An archived card leaves the board but
+6. **Archive rather than delete.** An archived card leaves the board but
    still counts in the reports and appears in the CSV; a deleted card is
    gone from both. Delete only what should never have existed.
-6. **Use the reports' numbers.** `getMetrics({ days: 30, timeZone })` answers
+7. **Use the reports' numbers.** `getMetrics({ days: 30, timeZone })` answers
    every figure the Reports view draws, so a summary need not recompute them.
    Pass the person's time zone when you know it: days and weeks are counted in it.
 
@@ -73,16 +80,15 @@ return columns.map((column) => ({
 - **States** (`{ id, name, category, wipLimit }`), left to right. `category`
   is `"todo"` (not started), `"doing"` (in progress) or `"done"`. A new board
   has Backlog and To do (not started), In progress and Review (in progress),
-  and Done, with the ids `backlog`, `todo`, `doing`, `review` and `done`. The
-  board gives every state added later its id, `s1`, `s2` and so on (read it
-  from `created`), and never gives an id twice, so a card's history always
-  means the state it recorded. `wipLimit` is a number of cards or `null`; a column holding more
+  and Done, `state-1` to `state-5`; states added later are `state-6` on.
+  Since no id is given twice, a card's history always means the state it
+  recorded. `wipLimit` is a number of cards or `null`; a column holding more
   is shown over its limit (nothing stops a card entering it). Names are
   unique on the board. There is always at least one state.
 - **Labels** (`{ id, name, color }`). `color` is one of `gray`, `red`,
   `orange`, `amber`, `green`, `teal`, `blue`, `indigo`, `purple`, `pink`; the
   page picks shades of it readable in light and dark. A new board has Bug
-  (red), Feature (blue) and Chore (gray).
+  (red), Feature (blue) and Chore (gray), `label-1` to `label-3`.
 - **People** (`{ id, name }`): who cards can be assigned to. The board does
   not know who is viewing it (the platform does not tell gadgets), so each
   viewer picks their name from this list, or adds it, to show it to others
@@ -106,7 +112,7 @@ nothing changed.
 
 Cards:
 
-- `addCard({ title, description?, labels?, assignees?, due?, state?, id? }, position?)`
+- `addCard({ title, description?, labels?, assignees?, due?, state? }, position?)`
   — `state` defaults to the first not-started state; `position` defaults to the bottom.
 - `updateCard(id, { title?, description?, due?, labels?, addLabels?, removeLabels?, assignees?, addAssignees?, removeAssignees?, was? })`
   — `labels`/`assignees` replace the lists; `add…`/`remove…` change them.
@@ -122,6 +128,8 @@ An anchor card no longer in the column falls back to `at`, then the bottom.
 
 ```js
 const board = env.MY_BOARD.rpc;
+const { people } = await board.getBoard();
+if (!people.some((person) => person.name === "Ann Lee")) await board.addPerson("Ann Lee");
 const { created: [id] } = await board.addCard(
   { title: "Fix the login redirect", labels: ["Bug"], assignees: ["Ann Lee"], due: "2026-12-12" },
   { at: "top" },
@@ -145,12 +153,13 @@ Several at once — the ops are the methods above as objects:
 
 ```js
 const board = env.MY_BOARD.rpc;
-await board.applyOps([
-  { op: "addState", state: { name: "QA", category: "doing", wipLimit: 3 }, index: 3 },
+const { created } = await board.applyOps([
+  { op: "addState", state: { name: "QA", category: "doing", wipLimit: 3 }, index: 3, as: "qa" },
   { op: "addLabel", label: { name: "Urgent", color: "orange" } },
-  { op: "addCard", card: { title: "Test the export", state: "QA", labels: ["Urgent"] }, at: "top" },
-  { op: "moveCard", id: "c4f8k2", state: "Done" },
+  { op: "addCard", card: { title: "Test the export", state: "$qa", labels: ["Urgent"] }, at: "top", as: "test" },
+  { op: "addCard", card: { title: "Fix what the test finds", state: "QA" }, after: "$test" },
 ]);
+return created; // ["state-6", "label-4", "card-1", "card-2"] on a new board
 ```
 
 Ops: `addCard` (`card`, plus position fields), `updateCard` (`id` plus the
@@ -158,18 +167,20 @@ patch fields), `moveCard` (`id`, `state?`, position fields), `archiveCard`,
 `restoreCard` (`id`, `state?`, position fields), `deleteCard`, `addState`
 (`state`, `index?`), `updateState` (`id` plus fields), `moveState` (`id`,
 `index`), `deleteState` (`id`, `moveTo?`), `addLabel` (`label`),
-`updateLabel` (`id` plus fields), `deleteLabel`, `addPerson` (`person: { name, id? }`),
+`updateLabel` (`id` plus fields), `deleteLabel`, `addPerson` (`person: { name }`),
 `updatePerson` (`id`, `name`), `removePerson`. An op with a field it does not
-take is refused. Ids you may give (`card.id`, `label.id`, `person.id`) must
-be 1–40 letters, digits, `_` or `-`, new, and not a name every JavaScript
-object already has (`__proto__`, `constructor`, `toString` and the like are
-refused as reserved). A state's id is never given: `state.id` is refused.
+take is refused. The four add ops take `as` (1–40 letters, digits, `_` or
+`-`), which later ops of the same batch refer to as `"$" + as`: as a card's
+`id`, a position's `before` or `after`, or wherever a state, label or person
+goes. A card is named only by its id or such a `$name`.
 
 **Compare-and-set.** `updateCard`'s `was: { title?, description?, due? }`
 says what you read: if the stored value has changed since, the batch is
 refused with `conflicts: [{ id, field, current }]` instead of overwriting
 someone's edit, and `revision` is the board's revision that `current` is
-from. Read `current`, decide, and send again with `was` set to it. The page
+from. `was` is checked against the board as it was before the batch (not as
+earlier ops of the batch left it), and `current` is that stored value. Read
+`current`, decide, and send again with `was` set to it. The page
 saves typed text this way, one save of a field at a time; text refused or in
 conflict stays in the page (with the question) until the person answers,
 even after they close the card.
@@ -179,7 +190,9 @@ Reading:
 - `getBoard()` — `{ revision, states, labels, people, columns: [{ state, cards }] }`, cards without histories.
 - `listCards({ state?, label?, assignee?, text?, archived? })` — the board's
   cards passing the filter, in board order. `archived: true` lists only the
-  archive, `"all"` both. `text` matches title or description.
+  archive, `"all"` both. `text` matches title or description. A state's id
+  finds the cards that carry it even after the state was deleted (the
+  cards archived from it).
 - `getCard(id)` — one card, with its history.
 - `snapshot()` — everything, archived cards and histories included.
 - `describe()` — states, labels, people, ops and limits.
@@ -232,7 +245,10 @@ What it answers:
 - `aging` — cards now in an in-progress state, oldest first, with `ageMs`
   since they first started.
 - `flow` — the cumulative flow diagram: per state, how many cards were in it
-  at the end of each bucket (`ends`). Over eight states, by category instead.
+  at the end of each bucket (`ends`), with a band for each deleted state
+  cards were in during the range. When that would be more than eight bands,
+  it is per category instead (`byCategory`), each card counted by the
+  category its move recorded.
 - `timeInState` — per state, the mean time the range's shipped cards spent
   in it before shipping.
 
@@ -285,9 +301,7 @@ which answers the board as of its `meta.revision`, and receive `change` and
 more than the last; the revision is stored with the board, so it keeps
 counting when the object restarts, and an editor takes changes in that
 order, reads the board again on a gap, and on a heartbeat whose revision is
-not its own. A `change`'s `cards` and `removed` are the batch's end state: a
-card deleted and added again in one batch is only in `cards`.
-`setPresence(clientId,
+not its own. `setPresence(clientId,
 { name?, color?, cardId? })` says which card a viewer has open, and
 `heartbeat(clientId)` whether the server still has the subscription. Agents
 need none of this: their edits reach every open editor by themselves.
@@ -322,12 +336,25 @@ or shorten descriptions to make room.
   and a time zone, tested in `__tests__/metrics.test.ts`; the Reports view
   and `getMetrics` both call `computeMetrics`.
 - Storage: `meta` (states, labels, people, column order, deleted states,
-  the next state number, revision) and `card:<id>` per card. An edit's
-  writes are issued together, in batches of at most 100 keys, so the runtime
-  commits them as one. Loading repairs a column that names a missing card
-  and a card no column holds, drops anything whose id is reserved, and gives
-  a board stored without a state number one past the ids it used (`repair`).
-- Ids key objects (the column order) and maps: anything that takes an id
-  from outside checks it with `isId`, which refuses `Object.prototype`'s
-  names. States are found with `findState`, which never takes an id that was
-  ever a state's for a name.
+  the next number of each kind of id, revision) and `card:<id>` per card.
+  An edit's writes are issued together, in batches of at most 100 keys, so
+  the runtime commits them as one. Loading checks the stored board in case
+  storage was damaged (`repair`): every card not archived ends up in its
+  own state's column, a card whose state is gone is moved (with a history
+  entry) to the first state, cards keep only labels and people the board
+  has, and each kind's count stays past every id in use; anything it fixes
+  is written back.
+- Every id comes from `applyOps`, from the counts in `meta.next`; nothing
+  takes one from outside. `find` resolves a state, label or person
+  reference: text in the shape of an id (`idShaped`) is looked up only as an
+  id, anything else only as a name. The editor shows what it adds before the
+  server answers under a stand-in id (`ApplyContext.mint`, `isUnsaved`) that
+  it never sends: such a column or card is drawn as saving and cannot be
+  used until the server's answer replaces it. Quick add keeps its text, read
+  only, until the server has added the cards. A card field typed into while
+  its save is on the way is sent again after the answer if it still differs,
+  even when it was typed back to what the board had.
+- A redraw gives focus back by `data-keep` (what a control is and the id it
+  acts on, such as `restore:card-3` or `aging:card-3`, chart marks
+  included); when that control is gone, focus goes to the view's fallback
+  (the archive's search box) or its container.

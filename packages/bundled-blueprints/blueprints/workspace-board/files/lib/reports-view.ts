@@ -151,7 +151,7 @@ export function createReportsView(app: App): ReportsView {
     const marks = m.buckets.map((b, i) => {
       const x = LEFT + i * slot;
       const top = BASE - (b.shipped / scale.max) * (BASE - TOP);
-      return tipped(`${bucketName(b, m.range.bucket)}\n${b.shipped} shipped`,
+      return tipped(`throughput:${b.day}`, `${bucketName(b, m.range.bucket)}\n${b.shipped} shipped`,
         `<rect class="hit" x="${x}" y="${TOP}" width="${slot}" height="${BASE - TOP}"/>` +
         `<path class="mark" d="${columnPath(x + (slot - bar) / 2, bar, top, BASE)}" style="fill:var(--s1)"/>` +
         (b.shipped && n <= 14 ? `<text class="ink" x="${x + slot / 2}" y="${top - 4}" text-anchor="middle">${b.shipped}</text>` : "")) +
@@ -179,7 +179,7 @@ export function createReportsView(app: App): ReportsView {
       const y = (value: number) => BASE - (value / scale.max) * (BASE - TOP);
       const created = columnPath(mid - bar - 1, bar, y(b.created), BASE);
       const shipped = columnPath(mid + 1, bar, y(b.shipped), BASE);
-      return tipped(`${bucketName(b, m.range.bucket)}\n${b.created} created · ${b.shipped} shipped`,
+      return tipped(`created:${b.day}`, `${bucketName(b, m.range.bucket)}\n${b.created} created · ${b.shipped} shipped`,
         `<rect class="hit" x="${x}" y="${TOP}" width="${slot}" height="${BASE - TOP}"/>` +
         (created ? `<path class="mark" d="${created}" style="fill:var(--bg);stroke:var(--s2);stroke-width:1.5"/>` : "") +
         (shipped ? `<path class="mark" d="${shipped}" style="fill:var(--s1)"/>` : "")) +
@@ -205,7 +205,7 @@ export function createReportsView(app: App): ReportsView {
     const yOf = (value: number) => BASE - (value / scale.max) * (BASE - TOP);
     const ticks = [0, 1, 2, 3].map((i) => m.range.start + (span * i) / 3);
     const xAxis = ticks.map((time, i) => `<text x="${xOf(time)}" y="${H - 8}" text-anchor="${i === 0 ? "start" : i === 3 ? "end" : "middle"}">${esc(new Date(time).toLocaleDateString(undefined, { month: "short", day: "numeric" }))}</text>`).join("");
-    const dots = points.map((p) => tipped(`${p.title}\nCycle time ${formatDuration(p.cycleMs)} · shipped ${new Date(p.shippedAt).toLocaleDateString()}`,
+    const dots = points.map((p) => tipped(`cycle:${p.id}`, `${p.title}\nCycle time ${formatDuration(p.cycleMs)} · shipped ${new Date(p.shippedAt).toLocaleDateString()}`,
       `<circle class="hit" cx="${xOf(p.shippedAt)}" cy="${yOf(of(p.cycleMs!))}" r="9"/><circle class="mark" cx="${xOf(p.shippedAt)}" cy="${yOf(of(p.cycleMs!))}" r="4.5" style="fill:var(--s1);stroke:var(--bg);stroke-width:2"/>`)).join("");
     return chartFigure({
       title: "Cycle time",
@@ -229,7 +229,7 @@ export function createReportsView(app: App): ReportsView {
       const dots = here.map((a, i) => {
         const x = mid + ((i % 7) - 3) * Math.min(9, slot / 9);
         const y = yOf(of(a.ageMs));
-        return tipped(`${a.title}\nIn progress for ${formatDuration(a.ageMs)} · now in ${state.name}`,
+        return tipped(`aging:${a.id}`, `${a.title}\nIn progress for ${formatDuration(a.ageMs)} · now in ${state.name}`,
           `<circle class="hit" cx="${x}" cy="${y}" r="8"/><circle class="mark" cx="${x}" cy="${y}" r="4.5" style="fill:var(--s1);stroke:var(--bg);stroke-width:2"/>`);
       }).join("");
       return `<line class="grid" x1="${LEFT + c * slot}" x2="${LEFT + c * slot}" y1="${TOP}" y2="${BASE}"/><text x="${mid}" y="${H - 8}" text-anchor="middle">${esc(state.name.length > 18 ? state.name.slice(0, 17) + "…" : state.name)}</text>${dots}`;
@@ -270,7 +270,7 @@ export function createReportsView(app: App): ReportsView {
       const lines = bands.map((band) => `${band.name}: ${band.counts[i]}`).join("\n");
       const day = new Date(end).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
       const x = n === 1 ? LEFT : Math.max(LEFT, xOf(i) - step / 2);
-      return tipped(`${m.range.bucket === "day" ? day : `Week to ${day}`}\n${lines}`, `<rect class="hit" x="${x}" y="${TOP}" width="${n === 1 ? right - LEFT : step}" height="${BASE - TOP}"/>`) +
+      return tipped(`flow:${m.buckets[i].day}`, `${m.range.bucket === "day" ? day : `Week to ${day}`}\n${lines}`, `<rect class="hit" x="${x}" y="${TOP}" width="${n === 1 ? right - LEFT : step}" height="${BASE - TOP}"/>`) +
         (show(i) ? `<text x="${n === 1 ? (LEFT + right) / 2 : xOf(i)}" y="${H - 8}" text-anchor="${n > 1 && i === n - 1 ? "end" : n > 1 && i === 0 ? "start" : "middle"}">${esc(new Date(end).toLocaleDateString(undefined, { month: "short", day: "numeric" }))}</text>` : "");
     }).join("");
     return chartFigure({
@@ -301,7 +301,7 @@ export function createReportsView(app: App): ReportsView {
       const bar = rowPath(y + 5, rowH - 10, labelW, xOf(row.count));
       const limit = row.limit === null ? "" : `<line class="limit" x1="${xOf(row.limit)}" x2="${xOf(row.limit)}" y1="${y + 1}" y2="${y + rowH - 1}"/>`;
       const tip = `${row.name}\n${row.count} card${row.count === 1 ? "" : "s"}${filtered ? ` with the label, ${row.total} in all` : ""}${row.limit === null ? " · no limit" : ` · limit ${row.limit}`}${row.over ? " · over the limit" : ""}`;
-      return tipped(tip,
+      return tipped(`wip:${row.id}`, tip,
         `<rect class="hit" x="0" y="${y}" width="${PLOT_W}" height="${rowH}"/>` +
         `<text class="ink" x="${labelW - 8}" y="${y + rowH / 2 + 4}" text-anchor="end">${esc(row.name.length > 18 ? row.name.slice(0, 17) + "…" : row.name)}</text>` +
         (bar ? `<path class="mark" d="${bar}" style="fill:${row.over ? "var(--bad)" : row.category === "done" ? "var(--s6)" : "var(--s1)"}"/>` : "") +
@@ -331,7 +331,7 @@ export function createReportsView(app: App): ReportsView {
       const y = TOP + r * rowH;
       const end = xOf(of(row.meanMs));
       const bar = rowPath(y + 5, rowH - 10, labelW, Math.max(labelW + 1, end));
-      return tipped(`${row.name}\n${formatDuration(row.meanMs)} on average, over ${row.cards} card${row.cards === 1 ? "" : "s"}`,
+      return tipped(`time:${row.id}`, `${row.name}\n${formatDuration(row.meanMs)} on average, over ${row.cards} card${row.cards === 1 ? "" : "s"}`,
         `<rect class="hit" x="0" y="${y}" width="${PLOT_W}" height="${rowH}"/>` +
         `<text class="ink" x="${labelW - 8}" y="${y + rowH / 2 + 4}" text-anchor="end">${esc(row.name.length > 18 ? row.name.slice(0, 17) + "…" : row.name)}</text>` +
         `<path class="mark" d="${bar}" style="fill:var(--s1)"/>` +

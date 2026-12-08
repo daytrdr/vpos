@@ -4,8 +4,9 @@
 // (title, description) is sent a moment after typing stops, or when the field loses focus, as a
 // compare-and-set against the text it was based on: if someone else changed it meanwhile, nothing
 // is overwritten and the panel asks whether to keep this text or take theirs. A field's saves go
-// one after another, each based on what the one before saved. While a field is not being edited,
-// it follows the board live.
+// one after another, each based on what the one before saved. A field typed in since its last save
+// was sent is edited, whatever its text (typing back the old text is an edit too); one that is not
+// follows the board live.
 //
 // The typed text lives in a draft kept per card for as long as the page is open, not in the panel:
 // text that comes back refused or in conflict after the panel closed is still there, with the
@@ -15,7 +16,7 @@ import { el, icon, promptInline } from "@gadgets/bundled-blueprints/libraries/ui
 import { type App, avatar, formatMoment, iconButton, keeping, personAvatar } from "./app.ts";
 import { ICONS } from "./icons.ts";
 import { cycleTime, formatDuration, leadTime } from "./metrics.ts";
-import { categoryOf, stateName } from "./model.ts";
+import { categoryOf, isUnsaved, stateName } from "./model.ts";
 import { CATEGORY_NAMES } from "./palette.ts";
 import type { Card, Conflict, Transition } from "./protocol.ts";
 
@@ -31,6 +32,9 @@ interface Draft {
   /** The text in each box, and the board's text it was based on. */
   text: Record<TextField, string>;
   base: Record<TextField, string>;
+  /** How many times each box was typed in, and how many of those the board has (saved, or given up for its text). */
+  typed: Record<TextField, number>;
+  settled: Record<TextField, number>;
   /** A save the server answered with a conflict, with the revision whose text it reports. */
   conflicts: (Conflict & { revision: number })[];
   /** Their text, taken from a conflict, shown until the page has the revision it came from. */
@@ -99,6 +103,8 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
   const draft: Draft = draftsOf(app).get(cardId) ?? {
     text: { title: opening?.title ?? "", description: opening?.description ?? "" },
     base: { title: opening?.title ?? "", description: opening?.description ?? "" },
+    typed: { title: 0, description: 0 },
+    settled: { title: 0, description: 0 },
     conflicts: [],
     taken: {},
     saving: { title: Promise.resolve(), description: Promise.resolve() },
@@ -113,10 +119,16 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
   let closed = false;
 
   const card = (): Card | undefined => app.state.cards.get(cardId);
-  const dirty = (field: TextField) => draft.text[field] !== draft.base[field];
+  const dirty = (field: TextField) => draft.typed[field] !== draft.settled[field];
+  // The box follows the board again from `text`, which is what the board has.
+  const follow = (field: TextField, text: string) => {
+    draft.base[field] = draft.text[field] = text;
+    draft.settled[field] = draft.typed[field];
+  };
 
   for (const field of ["title", "description"] as const) {
     fields[field].addEventListener("input", () => {
+      draft.typed[field]++;
       draft.text[field] = fields[field].value;
       if (field === "title") fitTitle();
       clearTimeout(timers[field]);
@@ -155,14 +167,21 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
     if (field === "title") {
       value = value.replace(/\s+/g, " ").trim();
       if (!value) {
-        draft.text.title = draft.base.title;
+        follow("title", draft.base.title);
         draft.panel?.render();
         app.toast("A card needs a title.");
         return;
       }
     }
     const was = against ?? draft.base[field];
-    const sent = draft.text[field];
+    // What has been typed when this save goes: typing after it keeps the field edited.
+    const typed = draft.typed[field];
+    if (value === was) {
+      follow(field, value);
+      draft.conflicts = draft.conflicts.filter((each) => each.field !== field);
+      settle();
+      return;
+    }
     const named = `Your ${FIELD_NAMES[field]} of "${current.title}"`;
     const result = await app.edit([{ op: "updateCard", id: cardId, [field]: value, was: { [field]: was } }], {
       refused: (reason) => (draft.panel ? reason : `${named} did not save: ${reason} It is kept: open the card to try again.`),
@@ -174,8 +193,8 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
     } else if (result) {
       draft.conflicts = draft.conflicts.filter((each) => each.field !== field);
       draft.base[field] = value;
-      // What was typed since this save went stays dirty against what it saved.
-      if (draft.text[field] === sent) draft.text[field] = value;
+      // Typed in since this save went, the field is still edited, and its next save is based on this one.
+      if (draft.typed[field] === typed) follow(field, value);
     }
     settle();
   }
@@ -203,7 +222,7 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
             // The server's text, which this page may not have been told of yet: shown until it has.
             const field = conflict.field as TextField;
             const theirs = conflict.current ?? "";
-            draft.base[field] = draft.text[field] = theirs;
+            follow(field, theirs);
             draft.taken[field] = { value: theirs, revision: conflict.revision };
             draft.conflicts = draft.conflicts.filter((each) => each !== conflict);
             render();
@@ -227,9 +246,7 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
     for (const field of ["title", "description"] as const) {
       const taken = draft.taken[field];
       if (taken && app.synced() >= taken.revision) delete draft.taken[field];
-      if (!dirty(field) && !draft.conflicts.some((each) => each.field === field)) {
-        draft.base[field] = draft.text[field] = draft.taken[field]?.value ?? current[field];
-      }
+      if (!dirty(field) && !draft.conflicts.some((each) => each.field === field)) follow(field, draft.taken[field]?.value ?? current[field]);
       if (fields[field].value !== draft.text[field]) fields[field].value = draft.text[field];
     }
     fitTitle();
@@ -248,22 +265,22 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
 
     // State.
     const stateSelect = el("select", { class: "field", "aria-label": "State", disabled: current.archived });
-    for (const state of meta.states) stateSelect.append(el("option", { value: state.id, selected: state.id === current.state }, [`${state.name} · ${CATEGORY_NAMES[state.category]}`]));
+    for (const state of meta.states.filter((each) => !isUnsaved(each.id))) stateSelect.append(el("option", { value: state.id, selected: state.id === current.state }, [`${state.name} · ${CATEGORY_NAMES[state.category]}`]));
     if (!meta.states.some((state) => state.id === current.state)) stateSelect.append(el("option", { value: current.state, selected: true, disabled: true }, [stateName(meta, current.state)]));
-    stateSelect.addEventListener("change", () => void app.edit([{ op: "moveCard", id: cardId, state: { id: stateSelect.value }, at: "bottom" }]));
+    stateSelect.addEventListener("change", () => void app.edit([{ op: "moveCard", id: cardId, state: stateSelect.value, at: "bottom" }]));
 
     // Labels: every label, pressed when the card carries it.
-    const labelRow = meta.labels.map((label) => {
+    const labelRow = meta.labels.filter((label) => !isUnsaved(label.id)).map((label) => {
       const on = current.labels.includes(label.id);
-      const chip = el("button", { class: "toggle-chip", type: "button", "aria-pressed": String(on), style: { background: `var(--lbl-${label.color}-bg)`, color: `var(--lbl-${label.color}-fg)` } }, [on ? el("span", { html: icon(ICONS.check), style: { width: "12px", display: "inline-flex" } }) : null, label.name]);
+      const chip = el("button", { class: "toggle-chip", type: "button", "aria-pressed": String(on), "data-keep": `label:${label.id}`, style: { background: `var(--lbl-${label.color}-bg)`, color: `var(--lbl-${label.color}-fg)` } }, [on ? el("span", { html: icon(ICONS.check), style: { width: "12px", display: "inline-flex" } }) : null, label.name]);
       chip.addEventListener("click", () => void app.edit([{ op: "updateCard", id: cardId, ...(on ? { removeLabels: [label.id] } : { addLabels: [label.id] }) }]));
       return chip;
     });
 
     // Assignees: every person, pressed when assigned; and adding someone new.
-    const peopleRow = meta.people.map((person) => {
+    const peopleRow = meta.people.filter((person) => !isUnsaved(person.id)).map((person) => {
       const on = current.assignees.includes(person.id);
-      const chip = el("button", { class: "toggle-chip", type: "button", "aria-pressed": String(on), title: on ? `Unassign ${person.name}` : `Assign ${person.name}` }, [personAvatar(person, "sm"), person.name]);
+      const chip = el("button", { class: "toggle-chip", type: "button", "aria-pressed": String(on), "data-keep": `person:${person.id}`, title: on ? `Unassign ${person.name}` : `Assign ${person.name}` }, [personAvatar(person, "sm"), person.name]);
       chip.addEventListener("click", () => void app.edit([{ op: "updateCard", id: cardId, ...(on ? { removeAssignees: [person.id] } : { addAssignees: [person.id] }) }]));
       return chip;
     });
@@ -272,8 +289,9 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
       const name = (await promptInline("Who should this card be assigned to?", "", { placeholder: "Name", okLabel: "Assign" }))?.trim();
       if (!name) return;
       const existing = app.state.meta.people.find((person) => person.name.toLowerCase() === name.toLowerCase());
-      const personId = existing?.id ?? app.newId("p");
-      void app.edit([...(existing ? [] : [{ op: "addPerson" as const, person: { id: personId, name: name.slice(0, 60) } }]), { op: "updateCard", id: cardId, addAssignees: [personId] }]);
+      void app.edit(existing
+        ? [{ op: "updateCard", id: cardId, addAssignees: [existing.id] }]
+        : [{ op: "addPerson", person: { name: name.slice(0, 60) }, as: "new" }, { op: "updateCard", id: cardId, addAssignees: ["$new"] }]);
     });
 
     // Due date.

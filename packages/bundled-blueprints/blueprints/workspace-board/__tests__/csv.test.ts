@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { boardCsv, csvField } from "../files/lib/csv.ts";
 import { applyOps, parseOps, starterMeta } from "../files/lib/model.ts";
 import type { BoardData } from "../files/lib/protocol.ts";
+import { S } from "./starter.ts";
 
 const T = Date.UTC(2026, 5, 1, 9);
 
@@ -40,12 +41,12 @@ describe("csvField", () => {
 describe("boardCsv", () => {
   it("gives an archived card the category of its last move, not what its state means now", () => {
     let data: BoardData = { meta: starterMeta(), cards: new Map() };
-    const step = (ops: unknown[]) => (data = applyOps(data, parseOps(ops), { now: T, newId: (prefix) => `${prefix}1` }).data);
-    step([{ op: "addCard", card: { id: "a", title: "Shipped and put away", state: "done" } }]);
-    step([{ op: "archiveCard", id: "a" }]);
-    step([{ op: "updateState", id: "done", category: "todo" }]);
+    const step = (ops: unknown[]) => (data = applyOps(data, parseOps(ops), { now: T }).data);
+    step([{ op: "addCard", card: { title: "Shipped and put away", state: S.done } }]);
+    step([{ op: "archiveCard", id: "card-1" }]);
+    step([{ op: "updateState", id: S.done, category: "todo" }]);
     const row = boardCsv(data.meta, [...data.cards.values()]).split("\r\n")[1].split(",");
-    expect(row.slice(0, 4)).toEqual(["a", "Shipped and put away", "Done", "done"]);
+    expect(row.slice(0, 4)).toEqual(["card-1", "Shipped and put away", "Done", "done"]);
     expect(row[10]).toBe(new Date(T).toISOString());
   });
 });

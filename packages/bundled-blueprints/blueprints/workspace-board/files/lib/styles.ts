@@ -194,6 +194,8 @@ svg { display: block; }
   transition: box-shadow .12s var(--ease), transform .12s var(--ease);
 }
 .card:hover { box-shadow: var(--shadow-card), 0 2px 8px -2px rgba(0,0,0,0.12); }
+.card.unsaved, .column.unsaved .col-head { opacity: 0.6; cursor: progress; }
+.quick .saving { display: block; color: var(--faint); font-size: 12px; padding: 6px 8px; }
 .card:hover .card-menu, .card:focus-within .card-menu { opacity: 1; }
 .card.lifting { opacity: .35; }
 .card.flash { box-shadow: 0 0 0 2px var(--accent); }
