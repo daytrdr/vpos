@@ -1,4 +1,4 @@
-import { AGENT_SPAWNER_CONNECTION_ID, AiChatMessage, AiChatAuthorInfo, AiToolCall, AiChatMessageBody, AiChatStreamEvent, AlwaysAvailableResource, BlueprintBinding, BlueprintMerge, BlueprintOutput, ChatGadgetPinRecord, MainlineMergeGadget, WorkpieceId, type AiModelConfig, validateBindingName } from '@gadgets/workshop-shared/api';
+import { AGENT_SPAWNER_CONNECTION_ID, AiChatMessage, AiChatAuthorInfo, AiToolCall, AiChatMessageBody, AiChatStreamEvent, AlwaysAvailableResource, BlueprintBinding, BlueprintMerge, BlueprintOutput, ChatGadgetPinRecord, MainlineMergeGadget, ModelKind, WorkpieceId, type AiModelConfig, validateBindingName } from '@gadgets/workshop-shared/api';
 import { applyCodeChange, codeChangeSerializedSize, MAX_CODE_CHANGE_SIZE, replaceSpanChange, validateCodeChangeSchema,
   validateCodeChangeContent, type FileContent, type CodeContent, type CodeChange,
   type FileChange } from '@gadgets/workshop-shared/code-change';
@@ -1069,6 +1069,11 @@ ${types.trim()}
 `.trim();
 }
 
+/** What an agent is told a model of this kind is; with no kind, a language model. */
+export function describeModelKind(kind: ModelKind = "language"): string {
+  return kind === "language" ? "AI model" : `AI ${kind} model`;
+}
+
 /**
  * Tells the agent which bindings a blueprint's code expects that a gadget lacks, and how to wire
  * each one up. `gadget` is what the text calls the gadget, as in "the new gadget". Shared by
@@ -1100,8 +1105,7 @@ export function formatMissingBlueprintBindings(
                 : ``);
         break;
       case "aiModel":
-        details = binding.modelKind === "decision"
-            ? `an AI decision model binding` : `an AI model binding`;
+        details = `an ${describeModelKind(binding.modelKind)} binding`;
         break;
       case "agentSpawner": {
         let env = Object.entries(binding.env).map(([envName, target]) =>

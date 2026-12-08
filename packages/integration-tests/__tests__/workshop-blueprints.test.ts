@@ -32,7 +32,14 @@ const decisionResponses: Response[] = [];
 const decisionHandler: Handler = (url, method) =>
   method === "POST" && url.pathname === `/client/v4/accounts/${DECISION_ACCOUNT}/ai/run`
     ? decisionResponses.shift() ?? null : null;
-const network = new NetworkInterceptor({ handlers: [models.handler, decisionHandler] });
+// OpenAI Images API responses for the image model test's URL, served in order.
+const IMAGE_HOST = "images.example";
+const imageResponses: Response[] = [];
+const imageHandler: Handler = (url, method) =>
+  method === "POST" && url.hostname === IMAGE_HOST && url.pathname === "/v1/images/generations"
+    ? imageResponses.shift() ?? null : null;
+const network =
+    new NetworkInterceptor({ handlers: [models.handler, decisionHandler, imageHandler] });
 
 beforeAll(async () => {
   network.install();
@@ -114,6 +121,12 @@ const DECISION_SERVER =
     `import { DurableObject } from "cloudflare:workers";\n` +
     `export class Gadget extends DurableObject {\n` +
     `  async decide(request) { return await this.env.DECISION_MODEL.decide(request); }\n` +
+    `}\n`;
+
+const IMAGE_SERVER =
+    `import { DurableObject } from "cloudflare:workers";\n` +
+    `export class Gadget extends DurableObject {\n` +
+    `  async generate(request) { return await this.env.IMAGE_MODEL.generate(request); }\n` +
     `}\n`;
 
 const userPrompt = (content: string) =>
@@ -1140,5 +1153,48 @@ it.concurrent("a gadget's decision model binding answers its questions", async (
   const published = await waitFor("the published blueprint", () => publicApi.getBlueprint(blueprint.id));
   expect(published.metadata.bindings.DECISION_MODEL)
       .toMatchObject({ type: "aiModel", modelKind: "decision" });
+  await ws.deleteSelf();
+});
+
+it.concurrent("a gadget's image model binding makes an image", async () => {
+  using publicApi = connect(requireHarness().url);
+  using api = await signUp(publicApi, username("image"));
+  const profile = { type: "agent" as const, id: "my-images", name: "Images" };
+  await api.addModel(profile, {
+    provider: "openai", model: "gpt-image-2.6-sunburst",
+    apiUrl: `https://${IMAGE_HOST}/v1`, apiToken: "test-token",
+  });
+  // An image model can't chat, so only the image models' list has it.
+  expect(await api.listModels("image")).toEqual([profile]);
+  expect(await api.listModels()).not.toContainEqual(profile);
+  using ws = await api.newWorkspace();
+  const workpieces = new WorkpieceRecorder();
+  using workpiecesStub = stubFor(workpieces);
+  using _subscription = await ws.subscribeToWorkpieces(workpiecesStub);
+  await workpieces.loaded;
+  using app = ws.createGadget("Posters", undefined, "APP");
+  const gadgetId = await app.getId();
+  await commitText(ws, workpieces, gadgetId, await headOf(workpieces, gadgetId),
+      "server.js", undefined, IMAGE_SERVER);
+  using imageModel = await ws.newAiModelGatekeeper(profile.id);
+  await app.bind("IMAGE_MODEL", await imageModel.getId());
+  using facet = await app.connectToGadget() as RpcStub<{ generate(request: unknown): unknown }>;
+
+  imageResponses.push(Response.json({ created: 1, data: [{ b64_json: "/9j/4AAQ" }] }));
+  expect(await facet.generate({ prompt: "A red apple", shape: "landscape" }))
+      .toEqual({ type: "image", mimeType: "image/jpeg", data: "/9j/4AAQ" });
+  imageResponses.push(Response.json({
+    error: { code: "moderation_blocked", message: "Your request was rejected by the safety system." },
+  }, { status: 400 }));
+  await expect(facet.generate({ prompt: "Something refused" }))
+      .rejects.toThrow("Your request was rejected by the safety system.");
+  // A request the binding's types don't allow is refused before any is sent: no response is
+  // queued, so one that reached the network would fail the unmocked-calls check.
+  await expect(facet.generate({ prompt: "A red apple", shape: "round" })).rejects.toThrow();
+
+  const blueprint = await app.createBlueprint("Posters", "Makes posters with an image model");
+  const published = await waitFor("the published blueprint", () => publicApi.getBlueprint(blueprint.id));
+  expect(published.metadata.bindings.IMAGE_MODEL)
+      .toMatchObject({ type: "aiModel", modelKind: "image" });
   await ws.deleteSelf();
 });
