@@ -1,6 +1,6 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { MAX_DIRECTORY_TEXT_LENGTH } from "@gadgets/workshop-shared/api";
+import { ADMIN_LIST_MAX_LIMIT, MAX_DIRECTORY_TEXT_LENGTH } from "@gadgets/workshop-shared/api";
 import { describe, expect, it } from "vitest";
 import type { UserDirectoryDurableObject } from "../src/user-directory.js";
 // Load the whole backend (the pool's `main`) up front. Otherwise the pool loads it on the first
@@ -462,4 +462,75 @@ describe("UserDirectoryDurableObject text bounds", () => {
     expect(second.workspaces.map(listed => listed.id)).toEqual(["w3", "w4"]);
     expect(second.nextCursor).toBeUndefined();
   });
+});
+
+// A Durable Object id, as analytics names an account in the activity report.
+function account(seed: string): string {
+  return seed.repeat(64).slice(0, 64);
+}
+
+describe("UserDirectoryDurableObject.usersOfAccounts", () => {
+  it("names each account by the user whose object reported it, in order, and null for others",
+      async () => {
+    const stub = directory("accounts");
+    const [ada, grace, unknown] = [account("a"), account("b"), account("c")];
+    await stub.syncUser(user("ada@example.com", "Ada Lovelace"), 0, { account: ada });
+    // The account is recorded whatever the revision: a stale sync still carries it.
+    await stub.syncUser(user("grace", "Grace Hopper"), 5);
+    await stub.syncUser(user("grace", "Stale"), 1, { account: grace });
+    expect(await stub.usersOfAccounts([unknown, grace, ada])).toEqual([
+      null, user("grace", "Grace Hopper"), user("ada@example.com", "Ada Lovelace"),
+    ]);
+    expect(await stub.usersOfAccounts([])).toEqual([]);
+  });
+
+  it("refuses an account that is not an object id before writing anything", async () => {
+    const stub = directory("account-refusal");
+    await expectRejection(
+        stub.syncUser(user("ada", "Ada"), 0, { account: "ada" }), "Durable Object id");
+    expect(await stub.listUsers({ limit: 10 })).toEqual({ users: [] });
+  });
+
+  it("refuses more accounts than an admin page lists", async () => {
+    const stub = directory("account-limit");
+    const accounts = Array.from({ length: ADMIN_LIST_MAX_LIMIT + 1 },
+        (_, i) => i.toString(16).padStart(64, "0"));
+    expect(await stub.usersOfAccounts(accounts.slice(1))).toHaveLength(ADMIN_LIST_MAX_LIMIT);
+    await expectRejection(stub.usersOfAccounts(accounts), `At most ${ADMIN_LIST_MAX_LIMIT}`);
+  });
+
+  it("clamps names, and leaves unnamed whoever's id and name would pass a million characters, " +
+      "and goes on", async () => {
+    const stub = directory("account-bounds");
+    const longId = "u".repeat(600_000);
+    const [first, second, third] = [account("a"), account("b"), account("c")];
+    await stub.syncUser(user(longId, "n".repeat(MAX_DIRECTORY_TEXT_LENGTH + 50)), 0,
+        { account: first });
+    await stub.syncUser(user(`${longId}2`, "Second"), 0, { account: second });
+    await stub.syncUser(user("third", "Third"), 0, { account: third });
+
+    const users = await stub.usersOfAccounts([first, second, third]);
+    expect(users.map(named => named?.id.length ?? null)).toEqual([600_000, null, 5]);
+    expect(users[0]?.name).toBe("n".repeat(MAX_DIRECTORY_TEXT_LENGTH));
+  });
+
+  // The first account alone at the bound: its id and name exactly fill it, or pass it by one,
+  // which leaves it unnamed and names the rest.
+  for (const over of [0, 1]) {
+    it(`names the first account whose id and name come to the bound${over ? ", plus one," : ""} ` +
+        `${over ? "not at all" : "in full"}, and the rest ${over ? "in full" : "not at all"}`,
+        async () => {
+      const stub = directory(`account-first-${over}`);
+      const [first, second, third] = [account("a"), account("b"), account("c")];
+      await stub.syncUser(user("i".repeat(1_000_000 - 4 + over), "Name"), 0, { account: first });
+      await stub.syncUser(user("second", "Second"), 0, { account: second });
+      await stub.syncUser(user("third", "Third"), 0, { account: third });
+
+      const users = await stub.usersOfAccounts([first, second, third]);
+      expect(users[0] === null).toBe(over === 1);
+      // Nothing is left of the bound for the others once the first is named in full.
+      expect(users.slice(1).map(named => named?.id ?? null))
+          .toEqual(over ? ["second", "third"] : [null, null]);
+    });
+  }
 });

@@ -125,14 +125,14 @@ describe("toActivityCount", () => {
   });
 });
 
-// A context whose directory answers countActivity() with `countActivity`, keeping what it is asked
+// A context whose activity store answers countActivity() with `countActivity`, keeping what it is asked
 // to wait for.
 function context(countActivity: () => Promise<void>) {
   const waited: Promise<unknown>[] = [];
   const getByName = vi.fn(() => ({ countActivity }));
   const ctx = {
     waitUntil: (promise: Promise<unknown>) => { waited.push(promise); },
-    exports: { UserDirectoryDurableObject: { getByName } },
+    exports: { AdminActivityDurableObject: { getByName } },
   } as unknown as ExecutionContext;
   return { ctx, waited, getByName };
 }
@@ -142,7 +142,7 @@ describe("recordAnalytics' activity count", () => {
   const event: ProductAnalyticsInput =
       { event_name: "gadget_interaction", ...workspace, interaction_type: "chat_message_sent" };
 
-  it("sends the count to the deployment's directory without awaiting it", async () => {
+  it("sends the count to the deployment's activity store without awaiting it", async () => {
     let release!: () => void;
     const countActivity = vi.fn(() => new Promise<void>(resolve => { release = resolve; }));
     const { ctx, waited, getByName } = context(countActivity);
@@ -156,7 +156,7 @@ describe("recordAnalytics' activity count", () => {
   });
 
   it("drops a failed count, never throwing into the caller", async () => {
-    const { ctx, waited } = context(() => Promise.reject(new Error("directory overloaded")));
+    const { ctx, waited } = context(() => Promise.reject(new Error("activity store overloaded")));
     expect(() => recordAnalytics(ctx, env, event)).not.toThrow();
     await expect(waited[0]).resolves.toBeUndefined();
   });

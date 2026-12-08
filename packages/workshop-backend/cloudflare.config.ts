@@ -90,4 +90,6 @@ export const migrations: DurableObjectMigration[] = [
   // opencode-harness Worker, bound as OPENCODE_HARNESS; the class stays, empty (server.ts), until a
   // `deleted_classes` migration retires it once the move has proven itself.
   { tag: "v5", new_sqlite_classes: ["OpenCodeHarness"] },
+  // The deployment-wide counts behind the admin activity report (admin-activity.ts).
+  { tag: "v6", new_sqlite_classes: ["AdminActivityDurableObject"] },
 ];

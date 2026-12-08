@@ -1,6 +1,7 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import type { AdminActivityDurableObject } from "../src/admin-activity.js";
 import { makeUserStorage } from "../src/storage-schema/user-storage.js";
 import { DIRECTORY_ACTIVITY_INTERVAL_MS, type UserDirectoryDurableObject } from "../src/user-directory.js";
 import type { UserDurableObject } from "../src/user.js";
@@ -11,6 +12,7 @@ declare module "cloudflare:workers" {
   interface ProvidedEnv {
     TEST_USER: DurableObjectNamespace<UserDurableObject>;
     TEST_USER_DIRECTORY: DurableObjectNamespace<UserDirectoryDurableObject>;
+    TEST_ADMIN_ACTIVITY: DurableObjectNamespace<AdminActivityDurableObject>;
   }
 }
 
@@ -83,13 +85,13 @@ describe("the user DO's directory feed", () => {
     // which account that id is.
     const token = await user.loginOrCreateViaGatekeeper(email, true);
     await user.authenticate(token!);
-    // Others in this file count into the same directory, but fewer than the most it lists.
-    const person = async () => (await deploymentDirectory().activityReport({ days: 1, limit: 200 }))
-        .people.find(entry => entry.account === user.id.toString());
-    await expect.poll(person).toMatchObject({
-      user: { id: email, name: email.split("@")[0] },
-      counts: { accountCreated: 1, signIn: 1 },
-    });
+    // Others in this file count into the same store, but fewer than the most it lists.
+    const account = user.id.toString();
+    const counted = async () => (await env.TEST_ADMIN_ACTIVITY.getByName("")
+        .report({ days: 1, limit: 200 })).people.find(entry => entry.account === account);
+    await expect.poll(counted).toMatchObject({ counts: { accountCreated: 1, signIn: 1 } });
+    await expect.poll(() => deploymentDirectory().usersOfAccounts([account]))
+        .toEqual([{ id: email, name: email.split("@")[0] }]);
   });
 
   it("returns a workspace's stored record, its creation time included", async () => {

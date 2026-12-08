@@ -1699,6 +1699,12 @@
             "OpenCodeHarness"
           ],
           "tag": "v5"
+        },
+        {
+          "new_sqlite_classes": [
+            "AdminActivityDurableObject"
+          ],
+          "tag": "v6"
         }
       ],
       "modules": [

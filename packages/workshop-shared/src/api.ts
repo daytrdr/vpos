@@ -2200,7 +2200,8 @@ export type AdminAuditStats = {
  *   - "workspaceCreated":   created a workspace: blank, from a blueprint (a format in the New menu
  *                           among them) or by sending one an external message.
  *   - "workspaceOpened":    opened a workspace, their own or one shared with them. Creating a
- *                           workspace opens it, so each one created counts here as well.
+ *                           workspace opens it, so each one created counts here as well, even
+ *                           when the workspace's setup then fails.
  *   - "workspaceDeleted":   deleted a workspace.
  *   - "chatStarted":        started a chat.
  *   - "messageSent":        sent a chat message, the one a chat starts with included.

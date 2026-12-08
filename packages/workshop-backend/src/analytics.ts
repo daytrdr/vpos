@@ -2,7 +2,7 @@ import { recordActivity, type ActivityMetricInput } from "@gadgets/observability
 import type { AdminActivityKind } from "@gadgets/workshop-shared/api";
 import { isRandomBlueprintId } from "./blueprint-archive.js";
 import { createWorkshopLogger } from "./observability";
-import type { ActivityCount } from "./user-directory.js";
+import type { ActivityCount } from "./admin-activity.js";
 
 const logger = createWorkshopLogger("workshop.analytics");
 
@@ -145,7 +145,7 @@ export function recordAnalytics(
   countActivity(ctx, event);
 }
 
-// Counts the event toward the admin activity report, in the deployment-wide user directory. Like
+// Counts the event toward the admin activity report, in its deployment-wide store. Like
 // the sends above, it is best-effort: the call is not awaited (the runtime is asked to wait for
 // it), and a failure is logged with the event's name alone and dropped, so that counting never
 // fails, delays or reorders what it counts.
@@ -154,7 +154,7 @@ function countActivity(ctx: ExecutionContext | DurableObjectState, event: Produc
   try {
     let count = toActivityCount(event, new Date());
     if (!count) return;
-    ctx.waitUntil(ctx.exports.UserDirectoryDurableObject.getByName("").countActivity(count)
+    ctx.waitUntil(ctx.exports.AdminActivityDurableObject.getByName("").countActivity(count)
         .catch((error: unknown) => {
           logger.warn("activity count failed", {
             event: "analytics.activity.count.failed", eventName: event.event_name, error,
