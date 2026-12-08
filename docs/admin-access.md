@@ -140,8 +140,8 @@ by `toActivityCount()` in `analytics.ts`:
 | `accountCreated` | `account_created` | Each account created, by any means. |
 | `signIn` | `user_authenticated` from a password or a sign-in provider | Each sign-in. |
 | `session` | `user_authenticated` from a stored session or Cloudflare Access | Each authentication, which a client normally makes once per connection (a page load, a reconnect, each `cf-os api` batch), so a visit rather than a person. Access signs a person in on every connection, so its sign-ins land here. |
-| `workspaceCreated` | `gadget_created` | Blank, from a blueprint (a format in the New menu among them), or by an external message. One from a blueprint is counted once it holds the blueprint's code (`initializeFromBlueprint()`), from which point the person can open it: a binding that then cannot be assigned still counts it, as the workspace stays, while an initialization that fails (the blueprint's code cannot be read, say) counts nothing, as the person never receives the workspace. |
-| `workspaceOpened` | `gadget_opened` | Each open of a workspace, owned or shared. |
+| `workspaceCreated` | `gadget_created` | Blank, from a blueprint (a format in the New menu among them), or by an external message. One from a blueprint is counted once it holds the blueprint's code and the owner's account lists it (`initializeFromBlueprint()`, whose last step is the listing), from which point the person can open it: a binding that then cannot be assigned still counts it, as the workspace stays, while an initialization that fails at any step (the blueprint's code cannot be read, say) counts neither the workspace nor its gadget, as the person never receives them. |
+| `workspaceOpened` | `gadget_opened` | Each open of a workspace, owned or shared. Creating a workspace opens it, so each one created counts an open as well, and so does one whose setup from a blueprint then fails: the open happened, before the setup did. |
 | `workspaceDeleted` | `gadget_deleted` | |
 | `chatStarted` | `gadget_interaction` `chat_started` | A new chat. |
 | `messageSent` | `gadget_interaction` `chat_message_sent` | Each message a person sends, a steer and the one a chat starts with included: a new chat records `chat_started` and then `chat_message_sent`. A chat opened with no message of the person's (a blueprint update proposal) counts none. |
@@ -161,8 +161,8 @@ day they were active (`lastActiveDay`; the counts are kept by day, so no time of
 
 A gadget's output format is the `BlueprintOutput.id` it inherited from its blueprint, carried on
 `workpiece_created` as `output_id`; a gadget with none is a plain app (`output: null`). Blueprint
-instantiation records the event once it has set the gadget's output, which it used to record
-before.
+instantiation records the event as its last step, once it has set the gadget's output and the
+owner's account lists the workspace, which it used to record before both.
 
 The format ids the report repeats are therefore text a blueprint's author published in the
 blueprint's metadata (`BlueprintOutput.id`, or an admin's override of it), bounded to 40 characters
@@ -175,11 +175,10 @@ behalf, and there is one such id:
 A format whose blueprint declares no output of its own, promoted by an admin who then names it, has
 an id made from the blueprint's: `defaultOutputFormatId()` uses the blueprint's id itself, as it is
 40 characters or fewer. A blueprint's id is a link to its code (anyone holding it can fetch the
-blueprint), so it must not reach the counts, the report or the analytics stream. `recordAnalytics()`
-drops any `output_id` with the shape every minted blueprint id has (`isRandomBlueprintId()`, 32
-lowercase hex characters, beside `randomBlueprintId()` in `blueprint-archive.ts`) before either
-sink, and the gadget is counted as `output: null`, shown with the plain apps. Bundled blueprints'
-ids are public names, which pass. The cost is that such a format is not broken out by name; naming
+blueprint), so it must not reach the counts or the report. `toActivityCount()` leaves out any
+`output_id` with the shape every minted blueprint id has (`isRandomBlueprintId()`, 32 lowercase hex
+characters, beside `randomBlueprintId()` in `blueprint-archive.ts`), and the gadget is counted as
+`output: null`, shown with the plain apps. Bundled blueprints' ids are public names, which pass. The cost is that such a format is not broken out by name; naming
 it would need a separate, non-secret id, which formats do not have.
 
 ### Where the counts come from and are kept
@@ -189,14 +188,20 @@ optional Pipelines stream and Analytics Engine dataset, neither of which a deplo
 back. It now also sends each event's count to the directory (`countActivity()`), so the report
 adds no call site.
 
-The events' own payloads are as they were. In particular `gadget_created`, `blueprint_created` and
-`blueprint_imported` carry the blueprint's id to the Pipelines stream, as they always have: that
-stream is the operator's own, and optional, and its payload is not the report's to change. The
-report adds no new way for such an id to leave; the one place it would have (the format id above)
-is withheld. A blueprint instantiation records `gadget_created` once the workspace holds the
-blueprint's code, so one whose initialization fails emits nothing, as before this report; one whose
-binding setup fails after that now emits it, for a workspace that does exist, where it emitted
-nothing before.
+The records sent to the Pipelines stream are as they were: `output_id` is the report's alone, and
+`sendProductAnalytics()` leaves it out of the record. In particular `gadget_created`,
+`blueprint_created` and `blueprint_imported` carry the blueprint's id to the stream, as they always
+have: that stream is the operator's own, and optional, and its payload is not the report's to
+change. The report adds no new way for such an id to leave; the one place it would have (the format
+id above) is withheld.
+
+What changed is when some events are emitted. A new chat with a message emits
+`chat_message_sent` after `chat_started`, where it emitted `chat_started` alone. A blueprint instantiation emits `gadget_created` and
+`workpiece_created` once the workspace holds the blueprint's code and is listed for its owner, so
+one whose initialization fails emits neither (it used to emit `workpiece_created` part-way
+through); one whose binding setup fails after that now emits `gadget_created`, for a workspace
+that does exist, where it emitted nothing before. `gadget_opened` is untouched, and is emitted when
+the new workspace is opened, which is before it is set up.
 
 The counts live in the directory, in a table of their own (`activity`): one row per UTC day,
 account, kind and output format, holding a count and nothing finer than the day. The argument for keeping
@@ -1019,9 +1024,12 @@ Unit suites, in `packages/workshop-backend/__tests__/`:
   do not fit is listed by account alone and the list goes on, the first row included at the bound
   and one past it.
 - `analytics.test.ts`: what every event counts toward the report, sign-ins told from sessions, every
-  interaction, a gadget's format carried, a format named by a blueprint's id reaching neither sink
-  (and `isRandomBlueprintId()` accepting every id `randomBlueprintId()` mints), and the count sent unawaited and dropped, never thrown,
-  when the directory fails or cannot be reached.
+  interaction, a gadget's format carried, a format named by a blueprint's id left uncounted (and
+  `isRandomBlueprintId()` accepting every id `randomBlueprintId()` mints), no format in the
+  Pipelines record, and the count sent unawaited and dropped, never thrown, when the directory
+  fails or cannot be reached.
+- `blueprints.test.ts` also covers an instantiation recording its gadget as created last: nothing
+  when the owner's listing fails, and the one event when it succeeds.
 - `admin-api-impl.test.ts` also covers `getActivityReport()`: only the query's fields forwarded, the
   defaults, nothing recorded, and a window or limit out of range refused before the directory.
 
