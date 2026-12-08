@@ -27,9 +27,9 @@ const RowHeader = ({ className = '', ...props }: Omit<ComponentProps<'th'>, 'sco
 // The kinds the people table gives a column each.
 const TABLE_KINDS = ['signIn', 'workspaceCreated', 'chatStarted', 'messageSent', 'gadgetCreated'] as const
 
-// The answer to one load of the report, for the request it answered (see `request` below).
+// The answer to one load of the report, for the load it answered (see `load` below).
 // `unsupported` is a server that predates the report, which a retry cannot cure.
-type Answer = { request: string } & (
+type Answer = { load: number } & (
   { report: AdminActivityReport } | { failed: 'error' | 'unsupported' })
 
 type AdminActivityPanelProps = {
@@ -227,32 +227,31 @@ const PersonRow = ({ person }: { person: AdminActivityPerson }) => (
 export const AdminActivityPanel = ({ admin, formats }: AdminActivityPanelProps) => {
   const heading = useId()
   const peopleHeading = useId()
-  const [range, setRange] = useState<{ days: ActivityRange; loads: number }>({ days: 30, loads: 0 })
-  // Everything a load depends on, so that an answer to an earlier one is told apart.
-  const request = JSON.stringify([range.days, range.loads])
+  // Every load has a number of its own, a change of range and a Refresh alike, so that the answer
+  // to an earlier one is told apart even when it asked for the same days.
+  const [{ days, load }, setRange] = useState<{ days: ActivityRange; load: number }>({ days: 30, load: 0 })
   const [answer, setAnswer] = useState<Answer | null>(null)
 
-  const { days } = range
   useEffect(() => {
     let current = true
     // The most people the report lists, in one request: it has no next page.
     admin.getActivityReport({ days, limit: ADMIN_LIST_MAX_LIMIT }).then(
-      (report) => { if (current) setAnswer({ request, report }) },
+      (report) => { if (current) setAnswer({ load, report }) },
       (err: unknown) => {
         if (!current) return
         const unsupported = isUnknownMethodError(err, 'getActivityReport')
         if (!unsupported) logRpcFailure('Failed to load the activity report:', err)
-        setAnswer({ request, failed: unsupported ? 'unsupported' : 'error' })
+        setAnswer({ load, failed: unsupported ? 'unsupported' : 'error' })
       },
     )
     return () => { current = false }
-  }, [admin, days, request])
+  }, [admin, days, load])
 
   // A report shown stays, dimmed, until the load that replaces it answers.
   const report = answer !== null && 'report' in answer ? answer.report : null
-  const busy = answer?.request !== request
+  const busy = answer?.load !== load
   const failed = answer !== null && 'failed' in answer && !busy ? answer.failed : null
-  const reload = () => setRange((shown) => ({ ...shown, loads: shown.loads + 1 }))
+  const reload = () => setRange((shown) => ({ ...shown, load: shown.load + 1 }))
 
   return (
     <section className="space-y-6" aria-labelledby={heading}>
@@ -270,7 +269,7 @@ export const AdminActivityPanel = ({ admin, formats }: AdminActivityPanelProps) 
             <Select<ActivityRange>
               label="Range"
               value={days}
-              onValueChange={(value) => { if (value !== null) setRange((shown) => ({ ...shown, days: value })) }}
+              onValueChange={(value) => { if (value !== null) setRange((shown) => ({ days: value, load: shown.load + 1 })) }}
               renderValue={(value) => `Last ${value} days`}
             >
               {ACTIVITY_RANGES.map((option) => (

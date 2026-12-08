@@ -334,4 +334,25 @@ describe('AdminActivityPanel', () => {
     expect(container.querySelector('[aria-busy="true"]')).toBeNull()
     expect(figures()['Active people']).toBe('5')
   })
+
+  it('stays busy on a return to a range already shown, until that load answers', async () => {
+    const admin = await render()
+    const week = deferred<AdminActivityReport>()
+    const month = deferred<AdminActivityReport>()
+    admin.getActivityReport.mockReturnValueOnce(week.promise).mockReturnValueOnce(month.promise)
+    await choose(select('Range'), 'Last 7 days')
+    await choose(select('Range'), 'Last 30 days')
+    expect(admin.getActivityReport).toHaveBeenCalledTimes(3)
+    // The first answer was for 30 days too, and is not this load's.
+    expect(container.querySelector('[aria-busy="true"]')).not.toBeNull()
+    expect(button('Refresh').disabled).toBe(true)
+    // The abandoned load's answer changes nothing.
+    await act(async () => week.resolve(testReport({ days: 7, activeUsers: 9 })))
+    expect(container.querySelector('[aria-busy="true"]')).not.toBeNull()
+    expect(figures()['Active people']).toBe('2')
+    await act(async () => month.resolve(testReport({ activeUsers: 5 })))
+    expect(container.querySelector('[aria-busy="true"]')).toBeNull()
+    expect(button('Refresh').disabled).toBe(false)
+    expect(figures()['Active people']).toBe('5')
+  })
 })
