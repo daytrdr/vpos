@@ -233,8 +233,12 @@ it("counts no workspace from a blueprint whose code cannot be read, and so is ne
   expect(stored.objects.length).toBeGreaterThan(0);
   for (const object of stored.objects) await bucket.delete(object.key);
 
+  // Everything the seeding counts, so that none of it lands after this and is taken for the
+  // failure's: the workspace and its open, the seeding chat and its message, the gadget, the merge.
   const before = await countsOf(name!, "the seeding to be counted",
-      counts => counts.gadgetCreated === 1 && counts.changesMerged === 1);
+      counts => counts.workspaceCreated === 1 && counts.workspaceOpened === 1 &&
+          counts.chatStarted === 1 && counts.messageSent === 1 &&
+          counts.gadgetCreated === 1 && counts.changesMerged === 1);
   const listed = (await user.listWorkspaces()).length;
   await expect(user.newWorkspaceFromBlueprint(blueprintId, {})).rejects.toThrow();
   expect(await user.listWorkspaces()).toHaveLength(listed);
