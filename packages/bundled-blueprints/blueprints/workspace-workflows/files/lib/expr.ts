@@ -485,6 +485,7 @@ type BinaryOperator = "??" | "||" | "&&" | "==" | "!=" | "<" | "<=" | ">" | ">="
 /** A parsed expression. `at` is a 1-based character position, for messages. */
 type AstNode =
   | { type: "literal"; value: JsonValue }
+  | { type: "list"; items: AstNode[]; at: number }
   | { type: "name"; name: string; at: number }
   | { type: "member"; object: AstNode; key: AstNode }
   | { type: "call"; builtIn: BuiltIn; args: AstNode[]; at: number }
@@ -628,7 +629,22 @@ class Parser {
       this.expect(")", `to close the "(" at character ${this.position(token)}`);
       return inner;
     }
+    if (token.kind === "operator" && token.source === "[") return this.list(token);
     this.fail(token.kind === "end" ? "The expression ends where a value was expected" : `Expected a value but found "${token.source}"`, token);
+  }
+
+  /** A list literal, `[a, b]` or `[]`, its `[` already taken. */
+  private list(open: Token): AstNode {
+    const items: AstNode[] = [];
+    if (!this.isOperator("]")) {
+      for (;;) {
+        items.push(this.nested(() => this.conditional()));
+        if (!this.isOperator(",")) break;
+        this.take();
+      }
+    }
+    this.expect("]", `to close the list that starts at character ${this.position(open)}`);
+    return { type: "list", items, at: this.position(open) };
   }
 
   private call(nameToken: Token): AstNode {
@@ -675,6 +691,17 @@ function evaluateNode(node: AstNode, scope: Scope): JsonValue {
   switch (node.type) {
     case "literal":
       return node.value;
+    case "list": {
+      // Its items are taken as they are, not copied, so the same large value may be listed many
+      // times over: the list is measured, and may be as long as one text may.
+      const items = node.items.map((item) => evaluateNode(item, scope));
+      try {
+        spend(items, { left: MAX_TEXT_LENGTH });
+      } catch {
+        failAt(node.at, "The list would be longer than 1,000,000 characters as JSON");
+      }
+      return items;
+    }
     case "name":
       return lookUp(node.name, node.at, scope);
     case "member":
@@ -855,9 +882,17 @@ export function checkTemplate(text: string): string | null {
 
 /* ── JSON settings ──────────────────────────────────────────────────────── */
 
+/**
+ * Whether `text` is exactly one `{{ expression }}` and nothing else: a `json` setting's string that
+ * is takes the expression's value, with its type (see `renderJson`). Never throws.
+ */
+export function isSoleExpression(text: string): boolean {
+  return text.startsWith("{{") && templateEnd(text, 0) === text.length;
+}
+
 /** The expression when `text` is exactly one `{{ expression }}` and nothing else, or null. */
 function soleExpression(text: string, offset: number): AstNode | null {
-  if (!text.startsWith("{{") || templateEnd(text, 0) !== text.length) return null;
+  if (!isSoleExpression(text)) return null;
   return parse(text.slice(2, -2), offset + 2);
 }
 

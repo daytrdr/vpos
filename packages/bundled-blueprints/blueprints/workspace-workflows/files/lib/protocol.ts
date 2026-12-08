@@ -114,10 +114,25 @@ export interface EdgeInput {
   port?: string;
 }
 
-/** The answer to an edit: the workflow it left, and the ids of the nodes it added, in order. */
+/**
+ * Why a step's setting cannot be used as it stands: an expression that cannot be read, a name no
+ * step has, a connection the gadget lacks. `field` is the setting's key (see `KindSpec.fields`).
+ */
+export interface Problem {
+  node: string;
+  field: string;
+  problem: string;
+}
+
+/**
+ * The answer to an edit: the workflow it left, the ids of the nodes it added, in order, and every
+ * problem in the workflow as it now stands -- the edit's own and any that were there before -- so
+ * that whoever edits hears of a setting no run could use before a run is spent finding it.
+ */
 export interface EditResult {
   workflow: Workflow;
   created: string[];
+  problems: Problem[];
 }
 
 /* ── Runs ───────────────────────────────────────────────────────────────── */
@@ -127,7 +142,10 @@ export type StepStatus = "pending" | "running" | "waiting" | "succeeded" | "fail
 
 /** What a waiting step waits for. */
 export type StepWait =
-  /** `attempt` names this asking: a run cancelled and retried asks again, under another. */
+  /**
+   * `attempt` names this asking: a run cancelled and retried asks again, under another. What the
+   * step shows its reviewer beside the message is in `RunDetail.reviews`.
+   */
   | { kind: "approval"; message: string; attempt: string }
   | { kind: "agent"; chatToken?: string; attempt: string };
 
@@ -149,7 +167,10 @@ export interface StepState {
   wait?: StepWait;
 }
 
-/** A run: one pass through the graph as it was when the run started. */
+/**
+ * A run: one pass through the graph as it was when the run started, or, once retried, as it was
+ * at the last retry (see `retryRun`).
+ */
 export interface Run {
   id: string;
   /** The trigger node that started it. */
@@ -157,7 +178,7 @@ export interface Run {
   status: RunStatus;
   startedAt: number;
   finishedAt?: number;
-  /** The workflow revision it executes. */
+  /** The workflow revision it executes: the one it started at, or the one its last retry took up. */
   revision: number;
   /** Who asked for it, when the caller said (see `RunOptions.sender`). */
   sender?: string;
@@ -165,15 +186,61 @@ export interface Run {
   retries?: number;
   /** Why the run failed. */
   error?: string;
+  /**
+   * The steps that had begun to act outside the workflow (on a connection, through an agent, in
+   * custom code) when a retry forgot them, and that no attempt has begun again since: what they
+   * did is done, though `steps` no longer says they ran. The most recent few; absent for none.
+   */
+  acted?: ActedStep[];
   /** By node id. A node the run cannot reach has no entry. */
   steps: Record<string, StepState>;
+}
+
+/** A step a run remembers having begun, by the name and title it had then (see `Run.acted`). */
+export interface ActedStep {
+  id: string;
+  title: string;
 }
 
 /** A run with the graph it executes, as `getRun` returns it. */
 export interface RunDetail extends Run {
   graph: Graph;
-  /** Each finished step's whole output, by node id. */
+  /** Each finished step's whole output, by node id. An image in one is an asset reference (see `getAsset`). */
   outputs: Record<string, JsonValue>;
+  /**
+   * What each approval step that has asked puts before its reviewer, by node id: its "Show the
+   * reviewer" setting as the run's outputs resolve it. Absent for a step that shows nothing.
+   */
+  reviews: Record<string, JsonValue>;
+}
+
+/** How `retryRun` carries a run on. */
+export interface RetryOptions {
+  /**
+   * A step to run again although it finished, with every step after it: to try a changed
+   * workflow's later steps on what the earlier ones already produced.
+   */
+  from?: string;
+  /**
+   * The workflow revision the caller planned the retry against: refused when the workflow has
+   * changed since, so that a retry never runs steps its caller did not see it would.
+   */
+  revision?: number;
+}
+
+/**
+ * What `checkStep` answers: a step's settings as a run's outputs resolve them, by the setting's
+ * key, and the problems met resolving them. Only the steps the workflow as it is now runs before
+ * this one are read, as a run of it would; any other reads as null. Nothing is executed.
+ */
+export interface StepCheck {
+  settings: Record<string, JsonValue>;
+  problems: Problem[];
+  /**
+   * The steps these settings read whose outputs here are the run's own, but which a retry of the
+   * run would run again: what the settings resolve to then may differ.
+   */
+  stale: string[];
 }
 
 /* ── What the editor is told ────────────────────────────────────────────── */
@@ -214,6 +281,8 @@ export interface Surroundings {
   customSteps: CustomStepInfo[];
   /** By schedule node id. */
   schedules: Record<string, ScheduleState>;
+  /** Every problem in the workflow's settings as it stands, with the connections it now has (see `Problem`). */
+  problems: Problem[];
 }
 
 /** What `subscribe` answers with: everything the editor shows. */
@@ -296,7 +365,10 @@ export interface GadgetStub {
   listRuns(): Promise<Run[]>;
   getRun(id: string): Promise<RunDetail>;
   cancelRun(id: string): Promise<Run>;
-  retryRun(id: string, retries: number): Promise<Run>;
+  retryRun(id: string, retries: number, options?: RetryOptions): Promise<Run>;
+  checkStep(nodeId: string, runId: string): Promise<StepCheck>;
+  /** The image an asset reference (`asset:…`, see `lib/images.ts`) stands for, as a `data:` URL. */
+  getAsset(ref: string): Promise<string>;
   decide(runId: string, nodeId: string, decision: ApprovalDecision): Promise<Run>;
   clearRuns(): Promise<void>;
   registerSchedule(nodeId: string, born?: number): Promise<ScheduleState>;

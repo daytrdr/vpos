@@ -8,9 +8,11 @@
 // leads to. A step that fails ends the run, unless the node is set to continue on error. A step
 // that has to wait (for a person, for an agent) parks the run until `resume`.
 
-import type { Graph, JsonValue, Run, StepState, StepWait, WorkflowNode } from "./protocol.ts";
-import { kindSpec, passed, rerunOnRetry, runOrder } from "./graph.ts";
-import type { Scope } from "./expr.ts";
+import type { Graph, JsonValue, Run, StepCheck, StepState, StepWait, Workflow, WorkflowNode } from "./protocol.ts";
+import { type FieldType, fieldApplies, kindSpec, passed, retryPlan, runOrder } from "./graph.ts";
+import { evaluate, referencedNames, renderJson, renderTemplate, type Scope } from "./expr.ts";
+import { isImageBlock, spendImage } from "./assets.ts";
+import { BASE64_SUFFIX, isImageDataUrl } from "./images.ts";
 
 /** The longest output a step may hand on, as JSON text. */
 export const MAX_OUTPUT_CHARS = 256_000;
@@ -28,12 +30,21 @@ export const PREVIEW_CHARS = 2_000;
  */
 export const SUMMARY_CHARS = 50_000;
 
+/** The kinds of step that act outside the workflow: on a connection, through an agent, in custom code. */
+const ACTING_KINDS = new Set(["call", "agent", "code"]);
+
+/** How many forgotten steps that acted a run remembers (`Run.acted`): the most recent. */
+const MAX_ACTED = 20;
+
 /** What running a step came to: its output (and the port it chose), or what it now waits for. */
 export type StepOutcome =
   | { output: unknown; port?: string; input?: unknown }
   | { wait: StepWait; input?: unknown };
 
-/** A run with what driving it needs: the graph it executes and each finished step's output. */
+/**
+ * A run with what driving it needs: the graph it executes (the workflow as it started, or as its
+ * last retry took it up) and each finished step's output.
+ */
 export interface RunState {
   run: Run;
   graph: Graph;
@@ -78,20 +89,30 @@ function own<T>(record: Record<string, T>, key: string): T | undefined {
  * survive storage. A date becomes its ISO text, bytes a note of their length, and what JSON cannot
  * hold at all (a function, a remote object) a short placeholder. With a `limit`, throws `TooLarge`
  * as soon as the value is seen to be longer than that as JSON text, before copying the rest.
+ *
+ * With `images`, an image (see ./assets.ts) is kept as it is and counts against that budget instead,
+ * as the reference the server keeps it under will count against `limit` (see `liftImages`); one too
+ * large, or too many, throws an error saying so.
  */
-export function toJson(value: unknown, limit = Infinity): JsonValue {
-  return convert(value, 0, new Set(), { left: limit });
+export function toJson(value: unknown, limit = Infinity, images?: { left: number }): JsonValue {
+  return convert(value, 0, new Set(), { left: limit }, images);
 }
 
-function convert(value: unknown, depth: number, seen: Set<object>, budget: { left: number }): JsonValue {
+/** What an image's asset reference takes of a budget, as JSON text: the reference and its quotes. */
+const REF_CHARS = 40;
+
+function convert(value: unknown, depth: number, seen: Set<object>, budget: { left: number }, images?: { left: number }): JsonValue {
   // Never more than the value's length as JSON text: escapes only add to it.
   const spend = (chars: number) => {
     budget.left -= chars;
     if (budget.left < 0) throw new TooLarge();
   };
+  // `chars` is the image's length as a data URL, which a block's data is the end of.
+  const image = (text: string, chars = text.length) => (spendImage(chars, images!), spend(REF_CHARS), text);
   if (value === null || value === undefined) return spend(4), null;
   switch (typeof value) {
     case "string":
+      if (images && isImageDataUrl(value)) return image(value);
       return spend(value.length + 2), value;
     case "boolean":
       return spend(4), value;
@@ -113,21 +134,29 @@ function convert(value: unknown, depth: number, seen: Set<object>, budget: { lef
   if (seen.has(object)) return "[repeats an outer value]";
   seen.add(object);
   spend(2);
-  const item = (each: unknown) => (spend(1), convert(each, depth + 1, seen, budget));
+  const item = (each: unknown) => (spend(1), convert(each, depth + 1, seen, budget, images));
   const entry = (key: unknown, each: unknown): [string, JsonValue] => (spend(String(key).length + 3), [String(key), item(each)]);
+  // An image block's data is its image, kept whole beside the rest of the block. Lifted, the block
+  // holds the base64 reference as its `data` and the reference as its `image` (see liftImages).
+  const block = images !== undefined && isImageBlock(object) ? `data:${object.mimeType};base64,`.length : 0;
+  if (block) spend(BASE64_SUFFIX.length + `"image":`.length + 1 + REF_CHARS);
   try {
     if (Array.isArray(object)) return object.map(item);
     if (object instanceof Set) return Array.from(object, item);
     // fromEntries defines own properties, so a "__proto__" key stays a key.
     if (object instanceof Map) return Object.fromEntries(Array.from(object, ([key, each]) => entry(key, each)));
-    return Object.fromEntries(Object.entries(object).filter(([, each]) => each !== undefined).map(([key, each]) => entry(key, each)));
+    return Object.fromEntries(
+      Object.entries(object)
+        .filter(([, each]) => each !== undefined)
+        .map(([key, each]) => (block && key === "data" ? (spend(key.length + 3), [key, image(each as string, block + (each as string).length)]) : entry(key, each))),
+    );
   } finally {
     seen.delete(object);
   }
 }
 
 /** `value` as JSON with its length as JSON text, or null when it is longer than a step may hand on. */
-function handOn(value: unknown): { output: JsonValue; size: number } | null {
+export function handOn(value: unknown): { output: JsonValue; size: number } | null {
   try {
     const output = toJson(value, MAX_OUTPUT_CHARS);
     const size = JSON.stringify(output).length;
@@ -181,15 +210,25 @@ export function startRun(graph: Graph, trigger: string, input: unknown, revision
 }
 
 /**
- * What a step's expressions can read: `trigger` (the trigger's output), `run`, and every step by
- * name -- its output, or null when it has not produced one.
+ * What a step's expressions can read: `trigger` (the trigger's output), `run`, and every step of
+ * `graph` (the run's own unless another is given) by name -- its output, or null when it has not
+ * produced one. With `step`, as that step reads them when it runs: only the steps `graph` runs
+ * from the run's trigger before `step` are read, and every other name reads as null -- all of
+ * them when `graph` does not run `step` from the trigger -- while `trigger` is the run's input.
  */
-export function scopeFor(state: RunState): Scope {
+export function scopeFor(state: RunState, step?: string, graph: Graph = state.graph): Scope {
+  const before = step === undefined ? null : stepsBefore(state, step, graph);
   const scope: Scope = {};
-  for (const node of state.graph.nodes) scope[node.id] = own(state.outputs, node.id) ?? null;
+  for (const node of graph.nodes) scope[node.id] = before && !before.includes(node.id) ? null : own(state.outputs, node.id) ?? null;
   scope.trigger = own(state.outputs, state.run.trigger) ?? null;
   scope.run = { id: state.run.id, startedAt: new Date(state.run.startedAt).toISOString() };
   return scope;
+}
+
+/** The steps `graph` runs from `state`'s trigger before `step`, in order: none when it does not run `step`. */
+function stepsBefore(state: RunState, step: string, graph: Graph): string[] {
+  const order = runOrder(graph, state.run.trigger);
+  return order.slice(0, Math.max(0, order.indexOf(step)));
 }
 
 /** Whether a connection into `node` is live, so the node runs rather than being skipped. */
@@ -300,6 +339,12 @@ export async function advance(state: RunState, host: EngineHost): Promise<void> 
     const room = hasRoom(state);
     const step: StepState = { status: "running", startedAt: host.now() };
     run.steps[nextId] = step;
+    // Its steps say it began now, and say it again of an attempt that forgets it (prepareRetry):
+    // so they do of a step that acts, and of no other kind.
+    if (ACTING_KINDS.has(node.kind) && run.acted?.some((each) => each.id === nextId)) {
+      run.acted = run.acted.filter((each) => each.id !== nextId);
+      if (!run.acted.length) delete run.acted;
+    }
 
     let outcome: StepOutcome | undefined;
     let failure: unknown;
@@ -372,17 +417,107 @@ export async function resume(state: RunState, host: EngineHost, nodeId: string, 
 }
 
 /**
- * Makes a failed or cancelled run ready to carry on: the step it stopped at, and any it left
- * unfinished, are forgotten so `advance` runs them again. Steps that finished keep their outputs.
+ * Makes a finished run ready to carry on in `graph`, the workflow at `revision`, as `retryPlan`
+ * decided: the steps in `keep` keep their state and output, and every other step is forgotten, for
+ * `advance` to run again or skip anew. A forgotten step of a kind that acts outside the workflow,
+ * which had begun (in any state but a branch's skip, as `rerunOnRetry` has it), is remembered in
+ * `Run.acted` (the most recent MAX_ACTED), by the name and title it had in the graph the run was
+ * executing, whose kind is judged there too. Returns the forgotten steps that had kept an output,
+ * which is no longer the run's.
  */
-export function prepareRetry(state: RunState): void {
+export function prepareRetry(state: RunState, keep: Iterable<string>, graph: Graph, revision: number): string[] {
   const { run } = state;
-  if (run.status !== "failed" && run.status !== "cancelled") throw new Error("Only a failed or cancelled run can be retried.");
-  for (const id of rerunOnRetry(run)) delete run.steps[id];
+  if (run.status === "running" || run.status === "waiting") throw new Error("Only a finished run can be retried.");
+  const kept = new Set(keep);
+  const dropped = Object.keys(run.steps).filter((id) => !kept.has(id) && run.steps[id].output !== undefined);
+  const acted = state.graph.nodes.filter((node) => {
+    const step = own(run.steps, node.id);
+    const begun = !!step && step.status !== "pending" && (step.status !== "skipped" || step.finishedAt !== undefined);
+    return ACTING_KINDS.has(node.kind) && begun && !kept.has(node.id);
+  });
+  if (acted.length) {
+    const forgotten = new Set(acted.map((node) => node.id));
+    const remembered = [...(run.acted ?? []).filter((each) => !forgotten.has(each.id)), ...acted.map((node) => ({ id: node.id, title: node.title || node.id }))];
+    run.acted = remembered.slice(-MAX_ACTED);
+  }
+  run.steps = Object.fromEntries(Object.entries(run.steps).filter(([id]) => kept.has(id)));
+  for (const id of Object.keys(state.outputs)) {
+    if (kept.has(id)) continue;
+    delete state.outputs[id];
+    state.unsaved.delete(id);
+  }
+  state.graph = graph;
+  run.revision = revision;
   run.retries = (run.retries ?? 0) + 1;
   run.status = "running";
   delete run.finishedAt;
   delete run.error;
+  return dropped;
+}
+
+/**
+ * Step `node` of `now`, the workflow as it stands, checked against what `state`'s run kept, as
+ * `StepCheck` says, as a retry of the run in `now` (`retryPlan`) would have it read them: of the
+ * steps `now` runs before it, one the retry keeps reads as its output, and one it runs again as
+ * the run's output of it, which may differ by then -- `stale` names those the settings read (a
+ * `code` step, whose code may read any, every one); any other step, one the retry does not reach
+ * or a kept branch is sure to skip, reads as null. When the run cannot be retried so (it is still
+ * going, or its trigger was replaced), every step `now` runs before it reads as its output, and
+ * nothing is stale. Nothing runs.
+ */
+export function checkStepIn(state: RunState, node: WorkflowNode, now: Workflow): StepCheck {
+  const scope = scopeFor(state, node.id, now);
+  const plan = retryPlan(state.run, state.graph, now);
+  if ("refused" in plan) return { ...checkSettings(node, scope), stale: [] };
+  const keep = new Set(plan.keep);
+  const rerun = new Set(plan.rerun);
+  const before = stepsBefore(state, node.id, now);
+  for (const id of before) if (!keep.has(id) && !rerun.has(id)) scope[id] = null;
+  const read = new Set<string>();
+  for (const field of kindSpec(node.kind).fields) {
+    if (!fieldApplies(field, node.config) || (field.type !== "template" && field.type !== "json" && field.type !== "expression")) continue;
+    for (const name of referencedNames(String(node.config[field.key] ?? field.default), field.type === "expression", field.type === "json")) read.add(name);
+  }
+  const stale = before.filter((id) => (node.kind === "code" || read.has(id)) && own(state.outputs, id) !== undefined && rerun.has(id));
+  return { ...checkSettings(node, scope), stale };
+}
+
+/**
+ * `node`'s settings as a step reads them in `scope`, by key, without running anything: a template
+ * as its text, a `json` setting and an expression as their values, plain JSON as its value, and any
+ * other setting as it is. A setting that cannot be worked out is left out, its error a problem.
+ */
+export function checkSettings(node: WorkflowNode, scope: Scope): Omit<StepCheck, "stale"> {
+  const check: Omit<StepCheck, "stale"> = { settings: {}, problems: [] };
+  for (const field of kindSpec(node.kind).fields) {
+    if (!fieldApplies(field, node.config)) continue;
+    // A workflow kept before a setting was added has none: it reads as the setting's default.
+    const value = node.config[field.key] ?? field.default;
+    try {
+      check.settings[field.key] = settingValue(field.type, value, scope);
+    } catch (error) {
+      check.problems.push({ node: node.id, field: field.key, problem: errorMessage(error) });
+    }
+  }
+  return check;
+}
+
+function settingValue(type: FieldType, value: string | number | boolean, scope: Scope): JsonValue {
+  const text = String(value);
+  switch (type) {
+    case "template":
+      return renderTemplate(text, scope);
+    case "json":
+      return renderJson(text, scope);
+    case "expression":
+      if (!text.trim()) throw new Error("The expression is empty.");
+      return evaluate(text, scope);
+    case "data":
+      // As a run started by hand reads a trigger's test input: empty is {}.
+      return text.trim() ? (JSON.parse(text) as JsonValue) : {};
+    default:
+      return value;
+  }
 }
 
 /**

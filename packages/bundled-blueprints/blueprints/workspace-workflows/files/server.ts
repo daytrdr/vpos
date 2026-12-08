@@ -15,12 +15,15 @@ import type {
   JsonValue,
   NodeInput,
   NodePatch,
+  Problem,
   Pulse,
+  RetryOptions,
   Run,
   RunDetail,
   RunOptions,
   ScheduleState,
   Snapshot,
+  StepCheck,
   Subscriber,
   Surroundings,
   TriggerParams,
@@ -28,14 +31,34 @@ import type {
   WorkflowEvent,
   WorkflowNode,
 } from "./lib/protocol.ts";
-import { KINDS, applyOps, bornAfter, fieldApplies, freshNodeId, isTrigger, kindSpec, pickTrigger, starterGraph } from "./lib/graph.ts";
+import {
+  KINDS,
+  applyOps,
+  bornAfter,
+  fieldApplies,
+  freshNodeId,
+  isTrigger,
+  kindSpec,
+  noSuchConnection,
+  noSuchCustomStep,
+  passed,
+  pickTrigger,
+  problemsIn,
+  problemsMessage,
+  retryPlan,
+  starterGraph,
+  stoppingProblems,
+  type Around,
+} from "./lib/graph.ts";
 import { FUNCTIONS, evaluate, renderJson, renderTemplate, type Scope } from "./lib/expr.ts";
 import {
   MAX_OUTPUT_CHARS,
   TooLarge,
   advance,
+  checkStepIn,
   errorMessage,
   halt,
+  handOn,
   prepareRetry,
   resume,
   startRun,
@@ -44,6 +67,8 @@ import {
   type RunState,
   type StepOutcome,
 } from "./lib/engine.ts";
+import { MAX_IMAGES_CHARS, assetsIn, handOutImages, liftImages } from "./lib/assets.ts";
+import { ASSET_REF, isAssetRef } from "./lib/images.ts";
 import { autoLayout, placeAfter, placeNear } from "./lib/geometry.ts";
 
 // The runtime exports the symbol a Durable Object names its restore method by; the published
@@ -98,6 +123,30 @@ const PURGE_KEY = "purge";
 const runKey = (id: string) => `run:${id}`;
 const graphKey = (id: string) => `rungraph:${id}`;
 const outputKey = (id: string, nodeId: string) => `out:${id}:${nodeId}`;
+/** The images a run's kept outputs refer to, by their hashes (see "Images" below). */
+const imagesKey = (id: string) => `images:${id}`;
+/** What an approval step put before its reviewer when it asked, in run `id` (see `getRun`). */
+const reviewKey = (id: string, nodeId: string) => `review:${id}:${nodeId}`;
+/** Before an image's hash: the key its record is kept under (see `StoredImage`). */
+const IMAGE_PREFIX = "image:";
+/** How many parts an image is kept in, and whether they are all written: it is there only once they are. */
+interface StoredImage {
+  parts: number;
+  written: boolean;
+}
+const imagePartKey = (hash: string, part: number) => `imagepart:${hash}:${part}`;
+/** How much of an image's `data:` URL one storage value holds: well under what a value may be. */
+const IMAGE_PART_CHARS = 40_000;
+
+/**
+ * What a retry's first write does besides keeping the run (see `#saveRun`): delete the outputs and
+ * reviews of the steps it dropped, by step id, and count the images of the reviews it kept.
+ */
+interface Retry {
+  outputs: string[];
+  reviews: string[];
+  kept: JsonValue[];
+}
 
 /** How many finished runs are kept. */
 const MAX_RUNS = 50;
@@ -115,8 +164,12 @@ const MAX_FIRING_ID_CHARS = 256;
 const STEP_TIMEOUT_MS = 10 * 60_000;
 /** The largest workflow kept, as JSON text. */
 const MAX_WORKFLOW_CHARS = 1_000_000;
+/** How much `getRun` answers with of what its approval steps show their reviewers, as JSON text between them. */
+const MAX_REVIEWS_CHARS = 1_000_000;
 // The storage API reads and deletes at most 128 keys in one call.
 const KEY_BATCH = 100;
+// How many times a run is read for one answer while writes of it keep landing (see #consistent).
+const READ_ATTEMPTS = 3;
 
 const INTERRUPTED = "The run was interrupted before this step finished. The step may have done what it does all the same: check before you retry the run, which runs the step again.";
 
@@ -189,11 +242,14 @@ function newId(prefix: string): string {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/** `work`, or a rejection once it has taken longer than a step may. */
+/** `work`, or a rejection once it has taken longer than a step may; what it answers after that is released. */
 function withTimeout<T>(work: T | Promise<T>, what: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${what} did not answer within ${STEP_TIMEOUT_MS / 60_000} minutes. It may have done what it was asked all the same: check before you retry.`)), STEP_TIMEOUT_MS);
+    timer = setTimeout(() => {
+      Promise.resolve(work).then(release, () => {});
+      reject(new Error(`${what} did not answer within ${STEP_TIMEOUT_MS / 60_000} minutes. It may have done what it was asked all the same: check before you retry.`));
+    }, STEP_TIMEOUT_MS);
   });
   return Promise.race([Promise.resolve(work), timeout]).finally(() => {
     if (timer !== null) clearTimeout(timer);
@@ -257,6 +313,9 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   // Every kept run, and their ids newest first. Loaded once, then kept in step with storage.
   #runs = new Map<string, Run>();
   #runIds: string[] = [];
+  // Each kept run as the last write of it that landed left it, which nothing changes: a new copy
+  // is put in its place as each write lands (see #consistent).
+  #kept = new Map<string, Run>();
   // The runs being driven by a call in progress, and those among them asked to stop.
   #driving = new Set<string>();
   #cancelling = new Set<string>();
@@ -282,6 +341,24 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   #starting = new Map<string, string>();
   #early = new Map<string, AgentOutcome>();
   #lastSurroundings = "";
+  // What each run's approval steps put before their reviewers as they asked, by run and step,
+  // until the write that has the step wait keeps it (see #saveRun); undefined for nothing.
+  #asking = new Map<string, Map<string, JsonValue | undefined>>();
+  // The images each kept run's outputs and reviews refer to, by hash, as storage has them (see "Images").
+  #images = new Map<string, Set<string>>();
+  // And those a write of a run was to add to its list that has not landed -- in flight, or failed,
+  // when storage may or may not hold it: kept from the sweep, and named by each later write of the
+  // run, until one that names them lands.
+  #naming = new Map<string, Set<string>>();
+  // The images reserved from the sweep by whoever is handing something on that refers to them, or
+  // is writing or looking for them: a run's id, or a key of a start not yet a run. A reservation
+  // says nothing of whether the image is there: of those, `#found` has the images each found
+  // whole, written by it or marked written. And the images being written, with their writes.
+  #held = new Map<string, Set<string>>();
+  #found = new Map<string, Set<string>>();
+  #imageWrites = new Map<string, Promise<void>>();
+  // Whether an image may have been left with nothing referring to it since the last sweep.
+  #sweepDue = true;
 
   #host: EngineHost = {
     execute: (node, scope, run) => this.#execute(node, scope, run),
@@ -311,9 +388,14 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     }
     this.#runIds = runs.map((run) => run.id);
     this.#runs = new Map(runs.map((run) => [run.id, run]));
+    this.#kept = new Map(runs.map((run) => [run.id, structuredClone(run)]));
+    const images = await this.#getMany<string[]>(this.#runIds.map(imagesKey));
+    this.#images = new Map(this.#runIds.map((id) => [id, new Set(images.get(imagesKey(id)) ?? [])]));
     // What an earlier purge left to delete can wait: it stays noted, and the next purge takes it up.
     for (const id of dropped) this.#purging.add(id);
     await this.#purge().catch((error) => console.error("Workflow: could not finish deleting cleared runs", error));
+    // And so can the images a stop left with nothing referring to them.
+    await this.#sweep().catch((error) => console.error("Workflow: could not delete images no run refers to", error));
   }
 
   async #getMany<T>(keys: string[]): Promise<Map<string, T>> {
@@ -327,6 +409,14 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
 
   async #deleteMany(keys: string[]): Promise<void> {
     for (let at = 0; at < keys.length; at += KEY_BATCH) await this.ctx.storage.delete(keys.slice(at, at + KEY_BATCH));
+  }
+
+  // Deletes `keys`, every batch issued at once, before anything is awaited: with the writes issued
+  // just before, the runtime commits them as one.
+  #deleteAll(keys: string[]): Promise<unknown> {
+    const batches: Promise<unknown>[] = [];
+    for (let at = 0; at < keys.length; at += KEY_BATCH) batches.push(this.ctx.storage.delete(keys.slice(at, at + KEY_BATCH)));
+    return Promise.all(batches);
   }
 
   #broadcast(event: Unnumbered): void {
@@ -361,7 +451,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       // An edit that took a step away and put its like back left the same graph, and yet another
       // step: one the hooks and the unsaved changes made for the first are not meant for.
       if (!applied.removed.length && JSON.stringify(graph) === JSON.stringify({ nodes: current.nodes, edges: current.edges })) {
-        return { workflow: current, created: applied.created };
+        return { workflow: current, created: applied.created, problems: this.#problems(current) };
       }
       if (JSON.stringify(graph).length > MAX_WORKFLOW_CHARS) throw new Error("The workflow is too large to save. Shorten its steps' settings.");
       const revision = current.revision + 1;
@@ -371,7 +461,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       await this.#forgetFirings(hooks.ended);
       this.#broadcast({ type: "workflow", workflow, senderId: typeof senderId === "string" ? senderId : undefined });
       await this.#announceSurroundings(workflow);
-      return { workflow, created: applied.created };
+      return { workflow, created: applied.created, problems: this.#problems(workflow) };
     });
   }
 
@@ -508,6 +598,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         "A json setting is JSON whose strings are templates; a string that is exactly one {{ expression }} takes the value with its type, and the whole setting may be one {{ expression }}.",
         "An expression reads `trigger` (the trigger's output) and any step's output by the step's name: {{ fetch_issue.title }}. A step that has not run reads as null.",
         "Operators: ? :  ??  ||  &&  == !=  < <= > >=  + - * / %  ! and parentheses.",
+        "Lists are written in brackets: [], [a, b, 'c']. There are no object literals: build an object in a set step's JSON.",
       ],
       functions: FUNCTIONS.map((fn) => `${fn.signature}: ${fn.description}`),
       connections: this.#bindingNames(),
@@ -515,6 +606,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       steps: workflow.nodes.map((node) => ({ id: node.id, kind: node.kind, title: node.title })),
       // Each schedule trigger's registration that stands, by the trigger's id (see `registerSchedule`).
       schedules: (await this.#surroundings(workflow)).schedules,
+      // What a run would fail on, by step and setting: fix these before running (see `run`).
+      problems: this.#problems(workflow),
     });
   }
 
@@ -559,6 +652,15 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     return Object.entries(CUSTOM_STEPS).map(([name, step]) => ({ name, description: String(step.description ?? "") }));
   }
 
+  #around(): Around {
+    return { bindings: this.#bindingNames(), customSteps: Object.keys(CUSTOM_STEPS) };
+  }
+
+  // Every problem in the workflow's settings, the steps `only` names' when given (see problemsIn).
+  #problems(workflow: Workflow, only?: Iterable<string>): Problem[] {
+    return problemsIn(workflow, this.#around(), only);
+  }
+
   async #surroundings(workflow: Workflow): Promise<Surroundings> {
     const hooks = await this.#hooks();
     const schedules: Record<string, ScheduleState> = {};
@@ -573,7 +675,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         registeredAt: registration.registeredAt,
       };
     }
-    return { bindings: this.#bindingNames(), customSteps: this.#customSteps(), schedules };
+    return { bindings: this.#bindingNames(), customSteps: this.#customSteps(), schedules, problems: this.#problems(workflow) };
   }
 
   // Told only when it changed: most edits leave the surroundings as they were.
@@ -617,35 +719,124 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   }
 
   /**
-   * One run with the graph it executes and every finished step's whole output. A run's steps keep
-   * a bounded amount between them (the engine's MAX_RUN_OUTPUT_CHARS), so this fits one reply; so
-   * does the history, of which each run carries a bounded summary (SUMMARY_CHARS).
+   * One run with the graph it executes, every finished step's whole output, and what each approval
+   * step that asked puts before its reviewer. A run's steps keep a bounded amount between them (the
+   * engine's MAX_RUN_OUTPUT_CHARS), and so do its reviews (MAX_REVIEWS_CHARS), so this fits one
+   * reply; so does the history, of which each run carries a bounded summary (SUMMARY_CHARS).
    */
   async getRun(id: string): Promise<RunDetail> {
-    const state = await this.#loadState(this.#requireRun(id));
-    return { ...state.run, graph: state.graph, outputs: state.outputs };
+    return this.#consistent(id, async (state) => ({ ...state.run, graph: state.graph, outputs: state.outputs, reviews: await this.#reviews(state) }));
+  }
+
+  // What `read` makes of run `id` as its last landed write left it, with its graph and outputs:
+  // read again should a write of the run land meanwhile, so that the answer is one picture of the
+  // run, never a step's state with records read for an earlier one. A run whose first write has
+  // not landed is read as it stands, with nothing kept yet.
+  async #consistent<T>(id: string, read: (state: RunState) => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      const run = this.#requireRun(id);
+      const kept = this.#kept.get(run.id);
+      const answer = await read(await this.#loadState(structuredClone(kept ?? run)));
+      if (this.#kept.get(run.id) === kept) return answer;
+      if (attempt === READ_ATTEMPTS) throw new Error("That run changed each time it was read. Read it again in a moment.");
+    }
+  }
+
+  // What an approval step puts before its reviewer: its "Show the reviewer" setting as `scope`
+  // resolves it, bounded as an output is; undefined when the setting is empty.
+  #review(node: WorkflowNode, scope: Scope): JsonValue | undefined {
+    const text = String(node.config.show ?? "");
+    if (!text.trim()) return undefined;
+    const kept = handOn(renderJson(text, scope));
+    if (!kept) throw new Error(`What it shows the reviewer is too large: it may be ${MAX_OUTPUT_CHARS / 1000} KB. Show a part of it.`);
+    return kept.output;
+  }
+
+  // The reviews of a run's approval steps that are waiting or were decided, as each was kept when
+  // its step asked (see #saveRun): what the reviewer saw, though what it reads may differ now. A
+  // step that showed nothing, or asked before reviews were kept, has none. Those still waiting
+  // come first, and the reviews as many as fit.
+  async #reviews(state: RunState): Promise<Record<string, JsonValue>> {
+    const status = (id: string) => (Object.hasOwn(state.run.steps, id) ? state.run.steps[id].status : undefined);
+    const asked = state.graph.nodes.filter((node) => node.kind === "approval" && (status(node.id) === "waiting" || status(node.id) === "succeeded"));
+    asked.sort((a, b) => Number(status(b.id) === "waiting") - Number(status(a.id) === "waiting"));
+    const kept = await this.#getMany<JsonValue>(asked.map((node) => reviewKey(state.run.id, node.id)));
+    const reviews: Record<string, JsonValue> = {};
+    let left = MAX_REVIEWS_CHARS;
+    for (const node of asked) {
+      const key = reviewKey(state.run.id, node.id);
+      if (!kept.has(key)) continue;
+      const review = kept.get(key)!;
+      const size = JSON.stringify(review).length;
+      if (size > left) continue;
+      left -= size;
+      reviews[node.id] = review;
+    }
+    return reviews;
   }
 
   // One write holds the run and the outputs of the steps that finished since the last, so a
-  // restart finds a step's output exactly when it finds the step finished. A new run's first
-  // write holds its place in the history, its graph and its firing as well, so the run is there
-  // whole or not at all.
-  async #saveRun(state: RunState): Promise<void> {
+  // restart finds a step's output exactly when it finds the step finished, and the images those
+  // outputs refer to, and an approval's review once it waits. A new run's first write holds its
+  // place in the history, its graph and its firing as well, so the run is there whole or not at
+  // all; a retried run's first (`retry`) holds the graph it took up, with the steps it kept, and
+  // deletes what it dropped. The run is the one everyone sees once its write lands.
+  async #saveRun(state: RunState, retry?: Retry): Promise<void> {
     const { run } = state;
     const first = this.#unkept.get(run.id);
-    this.#runs.set(run.id, run);
     const write = async (firings?: Record<string, string[]>) => {
       const outputs = [...state.unsaved];
-      await this.ctx.storage.put({
-        ...(first && { [RUN_IDS_KEY]: this.#runIds, [graphKey(run.id)]: first.graph }),
+      const asking = [...(this.#asking.get(run.id) ?? [])];
+      const asked = asking.filter((entry): entry is [string, JsonValue] => entry[1] !== undefined);
+      const graph = first?.graph ?? (retry && state.graph);
+      // The images now referred to: worked out again from every output and review a retry kept.
+      // A reference counts only once it is known to be to a whole image -- the run's list names it
+      // already, a write of the run that has not landed was to name it, or it was found whole and
+      // is held since (#lift) -- and any other is text. `had` is the list as a landed write left
+      // it: what a failed write was to add is named again, by this write, until one lands.
+      const had = this.#images.get(run.id) ?? new Set<string>();
+      const naming = this.#naming.get(run.id) ?? new Set<string>();
+      const named = retry ? assetsIn([...Object.values(state.outputs), ...retry.kept]) : new Set([...had, ...naming, ...assetsIn(outputs.map((nodeId) => state.outputs[nodeId]))]);
+      for (const hash of assetsIn(asked.map(([, review]) => review))) named.add(hash);
+      const has = new Set([...named].filter((hash) => had.has(hash) || naming.has(hash) || this.#isFound(hash)));
+      const images = has.size === had.size && [...has].every((hash) => had.has(hash)) ? undefined : has;
+      // Until the write lands, storage may hold either list, so both are kept from the sweep.
+      if (images) this.#naming.set(run.id, new Set([...naming, ...has]));
+      const put = this.ctx.storage.put({
+        ...(first && { [RUN_IDS_KEY]: this.#runIds }),
+        ...(graph && { [graphKey(run.id)]: graph }),
+        ...(images && { [imagesKey(run.id)]: [...images] }),
         ...firings,
         [runKey(run.id)]: run,
         ...Object.fromEntries(outputs.map((nodeId) => [outputKey(run.id, nodeId), state.outputs[nodeId]])),
+        ...Object.fromEntries(asked.map(([nodeId, review]) => [reviewKey(run.id, nodeId), review])),
       });
+      // What an approval that asks again and shows nothing showed before goes with this write, and
+      // should the write fail it is no loss: it was not what the step asks now.
+      const cleared = this.#deleteAll(asking.filter(([, review]) => review === undefined).map(([nodeId]) => reviewKey(run.id, nodeId)));
+      await Promise.all([put, cleared]);
       this.#unkept.delete(run.id);
+      if (asking.length) this.#asking.delete(run.id);
+      // The list storage holds is this write's now, or the one it held, which names all it named.
+      this.#naming.delete(run.id);
+      if (images) this.#images.set(run.id, images);
+      if ([...had, ...naming].some((hash) => !(images ?? had).has(hash))) this.#sweepDue = true;
       for (const nodeId of outputs) state.unsaved.delete(nodeId);
+      this.#runs.set(run.id, run);
       // A copy: the engine goes on changing the run it was given.
-      this.#broadcast({ type: "run", run: structuredClone(run) });
+      const kept = structuredClone(run);
+      this.#kept.set(run.id, kept);
+      this.#broadcast({ type: "run", run: kept });
+      // What the retry dropped goes once the run no longer names it, so that a refused write
+      // leaves the run whole. Unnamed, it is never read again (#loadState, #reviews), and what a
+      // stop leaves of it the purge finds by its key.
+      if (retry) {
+        const dropped = [
+          ...retry.outputs.filter((nodeId) => !Object.hasOwn(state.outputs, nodeId)).map((nodeId) => outputKey(run.id, nodeId)),
+          ...retry.reviews.filter((nodeId) => !asking.some(([asked]) => asked === nodeId)).map((nodeId) => reviewKey(run.id, nodeId)),
+        ];
+        await this.#deleteAll(dropped).catch((error) => console.error("Workflow: could not delete what a retry dropped", error));
+      }
     };
     const firing = first?.firing;
     if (firing === undefined) return write();
@@ -688,8 +879,12 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     } finally {
       this.#driving.delete(id);
       this.#cancelling.delete(id);
+      // What its steps lifted is in the run's writes by now, or was never kept.
+      this.#letGo(id);
+      this.#asking.delete(id);
     }
     if (!this.#unkept.has(id)) await this.#prune();
+    await this.#sweep().catch((error) => console.error("Workflow: could not delete images no run refers to", error));
     return run;
   }
 
@@ -701,9 +896,9 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   }
 
   // Refuses when as many runs as may be open are: in progress, waiting, or claimed by a call
-  // that is about to carry one on.
-  #requireRoom(): void {
-    const open = this.#listRuns().filter((run) => run.status === "running" || run.status === "waiting" || this.#driving.has(run.id)).length;
+  // that is about to carry one on -- but `except`, the run the caller claimed to carry on.
+  #requireRoom(except?: string): void {
+    const open = this.#listRuns().filter((run) => run.id !== except && (run.status === "running" || run.status === "waiting" || this.#driving.has(run.id))).length;
     if (open >= MAX_OPEN_RUNS) throw new Error(`${open} runs are in progress or waiting. Let some finish, or cancel them, before starting another.`);
   }
 
@@ -725,6 +920,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       // Storage took none of it, and the engine keeps a run before it runs a step: nothing
       // happened, nothing is left, and the caller hears, so that a firing is delivered again.
       this.#runs.delete(run.id);
+      this.#images.delete(run.id);
+      if (this.#naming.delete(run.id)) this.#sweepDue = true;
       this.#runIds = this.#runIds.filter((id) => id !== run.id);
       this.#broadcast({ type: "runsRemoved", ids: [run.id] });
       throw new Error("The run could not be kept, so it was not started. Try again in a moment.");
@@ -732,10 +929,26 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     return run;
   }
 
+  // Starts a run as #launch does, with the images in its input kept first: held from the sweep
+  // until the run's first write refers to them, or the run is not kept -- refused, or its write
+  // failed -- when they are no run's, and a sweep follows.
+  async #start(workflow: Workflow, trigger: WorkflowNode, input: unknown, firing?: Firing, sender?: string): Promise<Run> {
+    // Asked before any image is kept, so a refusal leaves nothing behind. #launch asks again.
+    this.#requireRoom();
+    const hold = newId("h");
+    try {
+      return await this.#launch(workflow, trigger, await this.#lift(input, hold), firing, sender);
+    } finally {
+      this.#letGo(hold);
+      await this.#sweep().catch((error) => console.error("Workflow: could not delete images no run refers to", error));
+    }
+  }
+
   /**
    * Start a run and wait until it finishes or has to wait (for an approval, for an agent). The
    * answer is the run as it then stands. `input` is the trigger's output; a manual trigger's own
-   * test input when omitted.
+   * test input when omitted. Refused, before anything runs, when a step the run is sure to reach
+   * is sure to fail on a setting (see `#requireUsable`).
    */
   async run(options: RunOptions = {}): Promise<Run> {
     const workflow = await this.#loadWorkflow();
@@ -750,11 +963,24 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         throw new Error(`${trigger.title}: the test input is not valid JSON (${errorMessage(error)}).`);
       }
     }
+    this.#requireUsable(workflow, trigger.id, "This run");
     const sender = typeof options?.sender === "string" ? options.sender.slice(0, 64) : undefined;
-    const finished = this.#launch(workflow, trigger, input, undefined, sender);
+    const finished = this.#start(workflow, trigger, input, undefined, sender);
     // The run outlives a caller that stops listening for the answer.
     this.ctx.waitUntil(finished.catch(() => {}));
     return finished;
+  }
+
+  // Refuses `what` (a run from `trigger`, or a retry running `among` again past the branches it
+  // keeps, which took `taken`) when it is sure to stop at a step's setting (see
+  // `stoppingProblems`), after paying for every step before it. What only may fail -- on a branch,
+  // in an arm of an expression, or handled by continueOnError -- is left to the run, and to
+  // `problems`. A delivery to a trigger is not refused so (see #fire), which would lose it: its
+  // run fails at the step.
+  #requireUsable(workflow: Workflow, trigger: string, what: string, among?: string[], taken?: Record<string, string>): void {
+    const problems = stoppingProblems(workflow, this.#around(), trigger, among, taken);
+    if (!problems.length) return;
+    throw new Error(`${what} would fail, so nothing was run. ${problemsMessage(workflow, problems)} Fix ${problems.length === 1 ? "it" : "them"} and try again. This names only what is sure to stop it; describe().problems lists every problem.`);
   }
 
   /** Stop a run. A step already running finishes, and the run goes no further. */
@@ -772,24 +998,79 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   }
 
   /**
-   * Carry a failed or cancelled run on from the step it stopped at, with the graph it started
-   * with. `retries` is the run's own count as the caller read it (0 for a run never retried):
-   * the retry is of the run as it stopped then, and is refused once the run has been retried
-   * since, when it may have stopped at another step.
+   * Carry a finished run on in the workflow as it now stands (see `retryPlan`): a retry keeps the
+   * steps up to the first one that changed, in the order the run takes them, and runs the rest
+   * again. `options.from` runs that step again although it would be kept, with everything after
+   * it. A failed or cancelled run can be retried, and a succeeded one when that leaves a step to
+   * run again. `retries` is the run's own count as the caller read it (0 for a run never retried):
+   * the retry is of the run as it stood then, and is refused once the run has been retried since,
+   * when it may have stopped somewhere else. `options.revision`, when given, is the workflow's as
+   * the caller planned the retry: refused once the workflow has changed since. Refused, before
+   * anything runs, when a step it would run is sure to fail on a setting. The run is retried once
+   * a write has kept it so: until then, and when storage refuses that write, it is as it was.
    */
-  async retryRun(id: string, retries: number): Promise<Run> {
+  async retryRun(id: string, retries: number, options: RetryOptions = {}): Promise<Run> {
+    const from = options?.from;
+    if (from !== undefined && typeof from !== "string") throw new Error("`from` names the step to run again from, by its id.");
+    const revision = options?.revision;
+    if (revision !== undefined && typeof revision !== "number") throw new Error("`revision` is the workflow's revision the retry was planned against, a number.");
     const run = this.#requireRun(id);
-    if (run.status !== "failed" && run.status !== "cancelled") throw new Error("Only a failed or cancelled run can be retried.");
+    if (run.status === "running" || run.status === "waiting") throw new Error("Only a finished run can be retried, and this one is still going: cancel it first, or let it finish.");
     if (retries !== (run.retries ?? 0)) {
       throw new Error("That run has been retried since, and may have stopped somewhere else. Look at where it stands now before retrying it.");
     }
-    this.#requireRoom();
-    const finished = this.#drive(run, (state) => {
-      prepareRetry(state);
-      return advance(state, this.#host);
-    });
+    if (this.#driving.has(id)) throw new Error("That run is busy. Try again in a moment.");
+    // Claimed while the workflow and the run's records are read and the retry is kept, so that
+    // nothing else drives the run or clears it away meanwhile; let go only for #drive to claim it
+    // again with nothing awaited between.
+    this.#driving.add(id);
+    let staged: RunState;
+    try {
+      const workflow = await this.#loadWorkflow();
+      if (revision !== undefined && revision !== workflow.revision) throw new Error("The workflow has changed since this retry was planned: look at what it would run now.");
+      const state = await this.#loadState(run);
+      const plan = retryPlan(run, state.graph, workflow, from);
+      if ("refused" in plan) throw new Error(plan.refused);
+      if (run.status === "succeeded" && !plan.rerun.length) {
+        throw new Error("Nothing in this run would run again: it succeeded, and the workflow has not changed in any step it ran. Pass the step to run again from as `from`, or start a new run.");
+      }
+      // A kept step that passed went the way its port says (a failure carried on, its last).
+      const taken = Object.fromEntries(plan.keep.flatMap((nodeId) => {
+        const step = run.steps[nodeId];
+        return passed(step) && step.port !== undefined ? [[nodeId, step.port]] : [];
+      }));
+      this.#requireUsable(workflow, run.trigger, "This retry", plan.rerun, taken);
+      // What its approvals showed their reviewers stays with those it keeps, and goes with the rest.
+      const keep = new Set(plan.keep);
+      const approvals = state.graph.nodes.filter((node) => node.kind === "approval").map((node) => node.id);
+      const kept = await this.#getMany<JsonValue>(approvals.filter((nodeId) => keep.has(nodeId)).map((nodeId) => reviewKey(id, nodeId)));
+      this.#requireRoom(id);
+      // Made ready on a copy, which is the run everyone sees once the write that keeps it lands:
+      // should storage refuse it, the run is as it was, and the caller hears why.
+      staged = { run: structuredClone(run), graph: state.graph, outputs: { ...state.outputs }, unsaved: new Set() };
+      const graph: Graph = structuredClone({ nodes: workflow.nodes, edges: workflow.edges });
+      const outputs = prepareRetry(staged, plan.keep, graph, workflow.revision);
+      await this.#saveRun(staged, { outputs, reviews: approvals.filter((nodeId) => !keep.has(nodeId)), kept: [...kept.values()] });
+    } finally {
+      this.#driving.delete(id);
+    }
+    const finished = this.#drive(staged.run, (ready) => advance(ready, this.#host), staged);
     this.ctx.waitUntil(finished.catch(() => {}));
     return finished;
+  }
+
+  /**
+   * Step `nodeId`'s settings as it now stands in the workflow, worked out against what run `runId`
+   * kept, as the step would read them were the run retried from it (see `StepCheck`): only the
+   * steps the workflow runs before it are read, any other as null, and `stale` names those it reads
+   * that the retry would run again. Nothing runs and nothing is kept: this tries a changed setting
+   * on a run's real data before a run is spent on it.
+   */
+  async checkStep(nodeId: string, runId: string): Promise<StepCheck> {
+    const workflow = await this.#loadWorkflow();
+    const node = workflow.nodes.find((each) => each.id === nodeId);
+    if (!node) throw new Error(`There is no step named ${JSON.stringify(nodeId)}.`);
+    return this.#consistent(runId, async (state) => checkStepIn(state, node, workflow));
   }
 
   /** Answer the approval step a run waits on, and carry the run on. */
@@ -828,6 +1109,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const dropped = new Set(gone);
     for (const id of gone) {
       this.#runs.delete(id);
+      this.#kept.delete(id);
       this.#purging.add(id);
     }
     this.#runIds = this.#runIds.filter((id) => !dropped.has(id));
@@ -844,8 +1126,15 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     if (!this.#purging.size) return;
     for (const id of [...this.#purging]) {
       const run = await this.ctx.storage.get<Run>(runKey(id));
-      if (run) await this.#deleteMany([...Object.keys(run.steps).map((nodeId) => outputKey(id, nodeId)), graphKey(id), runKey(id)]);
+      if (run) {
+        // Found by their keys, so those of steps a retry dropped go as well.
+        const kept = [...(await this.ctx.storage.list({ prefix: outputKey(id, "") })).keys(), ...(await this.ctx.storage.list({ prefix: reviewKey(id, "") })).keys()];
+        await this.#deleteMany([...kept, graphKey(id), imagesKey(id), runKey(id)]);
+      }
       this.#purging.delete(id);
+      // Its outputs are gone, and so is what they held of the images.
+      const listed = this.#images.delete(id);
+      if (this.#naming.delete(id) || listed) this.#sweepDue = true;
     }
     if (this.#purging.size) await this.ctx.storage.put(PURGE_KEY, [...this.#purging]);
     else await this.ctx.storage.delete(PURGE_KEY);
@@ -854,6 +1143,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   /** Forget every finished run. */
   async clearRuns(): Promise<void> {
     await this.#prune(0);
+    await this.#sweep();
   }
 
   /* ── Steps ────────────────────────────────────────────────────────────── */
@@ -861,25 +1151,29 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   #binding(name: unknown, what: string): any {
     const names = this.#bindingNames();
     if (typeof name !== "string" || name === "") throw new Error(`Choose ${what} for this step.`);
-    if (!names.includes(name)) {
-      throw new Error(`This gadget has no connection named "${name}". Its connections: ${names.join(", ") || "none yet"}. Add one in the Connections panel, or ask the agent to connect one.`);
-    }
+    if (!names.includes(name)) throw new Error(noSuchConnection(name, names));
     return this.env[name];
   }
 
   // What a connection answered, as the JSON a step hands on: refused as soon as it is seen to be
-  // too long, before the rest of it is copied.
+  // too long, before the rest of it is copied. Its images are kept whole, to be lifted (#lift).
   #bounded(value: unknown): JsonValue {
     try {
-      return toJson(value, MAX_OUTPUT_CHARS);
+      return toJson(value, MAX_OUTPUT_CHARS, { left: MAX_IMAGES_CHARS });
     } catch (error) {
       if (!(error instanceof TooLarge)) throw error;
       throw new Error(`The answer is too large to pass on: a step may hand on ${MAX_OUTPUT_CHARS / 1000} KB. Ask the connection for less. The call itself was made, and a retry makes it again.`);
     }
   }
 
-  // What each kind of step does. A rejection fails the step with its message.
+  // A step, done (#perform), with the images in what it hands on kept apart (see "Images").
   async #execute(node: WorkflowNode, scope: Scope, run: Run): Promise<StepOutcome> {
+    const outcome = await this.#perform(node, scope, run);
+    return "output" in outcome ? { ...outcome, output: await this.#lift(outcome.output, run.id) } : outcome;
+  }
+
+  // What each kind of step does. A rejection fails the step with its message.
+  async #perform(node: WorkflowNode, scope: Scope, run: Run): Promise<StepOutcome> {
     const { config } = node;
     switch (node.kind) {
       case "call": {
@@ -896,9 +1190,11 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         for (const part of path.slice(0, -1)) target = target?.[part];
         const name = path[path.length - 1];
         if (typeof target?.[name] !== "function") throw new Error(`"${config.binding}" has no method "${config.method}".`);
+        // What is recorded keeps the references; what is sent, the images.
+        const sent = (await this.#handOut(args)) as JsonValue[];
         // Called where it is read, on its receiver: a connection is a remote stub, on which a
         // method's own members (its `apply`) would be looked up remotely as well.
-        const result = await withTimeout(target[name](...args), `${config.binding}.${config.method}`);
+        const result = await withTimeout(target[name](...sent), `${config.binding}.${config.method}`);
         try {
           return { output: this.#bounded(result), input: { connection: config.binding, method: config.method, arguments: args } };
         } finally {
@@ -921,30 +1217,36 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         if (!task.trim()) throw new Error("The task is empty.");
         const input = { title, task };
         if (!config.wait) {
-          await withTimeout(spawner.spawn(title, task), "The agent spawner");
+          release(await withTimeout(spawner.spawn(title, task), "The agent spawner"));
           return { output: { started: true }, input };
         }
         // The agent answers through a stub that outlives this call: restoring it names the run,
-        // the step and this attempt, so a late answer to an earlier attempt is refused.
+        // the step and this attempt, so a late answer to an earlier attempt is refused. Each stub
+        // here is this call's own to release: the agent keeps a copy of `done` it was handed, and
+        // the agent's stub (pipelined, not awaited) is one apart from the stub of the spawned chat.
         const attempt = newId("a");
         const key = `${run.id}:${node.id}`;
         const done = await this.ctx.restore({ type: "agentDone", run: run.id, node: node.id, attempt });
         this.#starting.set(key, attempt);
         try {
           const spawned = await withTimeout(spawner.spawnAgent(title, { types: AGENT_TYPES, mainType: "WorkflowStepAgent" }), "The agent spawner");
+          const agent = spawned.getAgent();
           try {
-            const [, chatToken] = await Promise.all([spawned.getAgent().runStep(task, done), spawned.getChatToken()]);
+            // What runStep answers is released as it comes, whatever becomes of the chat token.
+            const [, chatToken] = await Promise.all([agent.runStep(task, done).then(release), spawned.getChatToken()]);
             // An agent may answer before runStep returns, and there is then nothing to wait for.
             const early = this.#early.get(key);
             if (early && "error" in early) throw early.error;
             if (early) return { output: early.output, input };
             return { wait: { kind: "agent", chatToken: typeof chatToken === "string" ? chatToken : undefined, attempt }, input };
           } finally {
+            release(agent);
             release(spawned);
           }
         } finally {
           this.#starting.delete(key);
           this.#early.delete(key);
+          release(done);
         }
       }
       case "condition": {
@@ -955,20 +1257,210 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       }
       case "set":
         return { output: renderJson(String(config.value), scope) };
-      case "approval":
-        return { wait: { kind: "approval", message: renderTemplate(String(config.message), scope).slice(0, 4_000), attempt: newId("a") } };
+      case "approval": {
+        const message = renderTemplate(String(config.message), scope).slice(0, 4_000);
+        // Worked out now, and kept with the write that has the step wait (#saveRun), as the
+        // reviewer sees it from then on: one that cannot be worked out fails the step.
+        const review = this.#review(node, scope);
+        const show = review === undefined ? undefined : ((await this.#lift(review, run.id)) as JsonValue);
+        let asking = this.#asking.get(run.id);
+        if (!asking) this.#asking.set(run.id, (asking = new Map()));
+        asking.set(node.id, show);
+        return { wait: { kind: "approval", message, attempt: newId("a") }, input: show === undefined ? { message } : { message, show } };
+      }
       case "code": {
         const name = String(config.step);
         const step = Object.hasOwn(CUSTOM_STEPS, name) ? CUSTOM_STEPS[name] : undefined;
-        if (!step) {
-          throw new Error(`There is no custom step named "${name}". The custom steps: ${Object.keys(CUSTOM_STEPS).join(", ") || "none"}. An agent can add one to CUSTOM_STEPS in server.js.`);
-        }
+        if (!step) throw new Error(noSuchCustomStep(name, Object.keys(CUSTOM_STEPS)));
         const input = renderJson(String(config.input), scope);
-        const output = await withTimeout(step.run(input, { env: this.env, run: { id: run.id, trigger: run.trigger }, scope }), `The custom step "${name}"`);
+        // The scope goes as it is, its names in the order the workflow lists its steps: a retry
+        // keeps this step's output only while that order is the same (retryPlan).
+        const output = await withTimeout(step.run(await this.#handOut(input), { env: this.env, run: { id: run.id, trigger: run.trigger }, scope }), `The custom step "${name}"`);
         return { output, input };
       }
       default:
         throw new Error(`A ${kindSpec(node.kind).label.toLowerCase()} starts a run; it is not a step.`);
+    }
+  }
+
+  /* ── Images ───────────────────────────────────────────────────────────── */
+
+  // An image a step hands on (see lib/assets.ts) is kept once, by its hash, under `image:<hash>`
+  // (see StoredImage) and `imagepart:<hash>:<n>`, and the output refers to it. A run's
+  // `images:<id>`, written with its outputs and reviews, lists the images they refer to, and
+  // `#images` holds those lists. What keeps a reference from dangling:
+  //
+  // - An image is written, its record marked written last, before anything that refers to it.
+  //   Only an image found whole (`#found`) is counted in a run's list: one this lift wrote to the
+  //   end, or one marked written when it looked. A reference to anything else is text, which no
+  //   list names, and every reference handed on as it came is looked for again.
+  // - From before an image is written or looked for until the run's write refers to it, it is
+  //   reserved (`#held`) by the run or by the start of one. A reservation whose write failed, or
+  //   whose image was not found, is let go of then, and the sweep is due.
+  // - A sweep deletes only an image that neither a kept run's list nor a reservation names,
+  //   decided with nothing awaited between that and the deletes being issued. One reserved after
+  //   that is looked for after the deletes, so it is not found, and is written again.
+  // - A run's list (`#images`) is replaced only once the write that holds it lands. What a write
+  //   was to add counts meanwhile (`#naming`), and should the write fail, each later write of the
+  //   run names it again, until one lands; the list goes when the run's records are purged.
+  //
+  // An image whose run was never kept, or whose write failed or a restart cut off, is named by no
+  // list, and a sweep deletes it: one follows a run that left an image no run's, and every start.
+
+  // `value` with its images kept and replaced by references, for a step to hand on, reserved for
+  // `holder` until its run's write refers to them, as are the whole images it refers to already.
+  // A value too large whatever its images is left as it is, for the engine to refuse as it
+  // refuses any output too large.
+  async #lift(value: unknown, holder: string): Promise<unknown> {
+    let json: JsonValue;
+    try {
+      json = toJson(value, MAX_OUTPUT_CHARS, { left: MAX_IMAGES_CHARS });
+    } catch (error) {
+      if (error instanceof TooLarge) return value;
+      throw error;
+    }
+    const lifted = await liftImages(json);
+    // What this lift wrote to the end, or found written: refused here should a write fail.
+    for (const [hash, dataUrl] of lifted.images) await this.#keepImage(hash, dataUrl, holder);
+    // Each reference it came with is looked for, however `holder` held it before: reserved
+    // first, all read at once, and let go of unless the image is whole (or its write under way
+    // lands).
+    const named = [...assetsIn([json])].filter((hash) => !lifted.images.has(hash));
+    const writing = named.map((hash) => this.#imageWrites.get(hash));
+    for (const hash of named) this.#reserve(holder, hash);
+    const records = await this.#getMany<StoredImage>(named.map((hash) => IMAGE_PREFIX + hash));
+    for (const [at, hash] of named.entries()) {
+      const write = writing[at];
+      const whole = write ? await write.then(() => true, () => false) : records.get(IMAGE_PREFIX + hash)?.written === true;
+      if (whole) this.#find(holder, hash);
+      else this.#unreserve(holder, hash);
+    }
+    return lifted.value;
+  }
+
+  // Reserves the image `hash` for `holder`, and writes it unless it is written already: a write
+  // of it under way is waited for, and should that one fail, this writes it. Should this one
+  // fail, the reservation is let go of, and the failure is the caller's.
+  async #keepImage(hash: string, dataUrl: string, holder: string): Promise<void> {
+    this.#reserve(holder, hash);
+    try {
+      const writing = this.#imageWrites.get(hash);
+      const landed = writing !== undefined && (await writing.then(() => true, () => false));
+      if (!landed && (await this.ctx.storage.get<StoredImage>(IMAGE_PREFIX + hash))?.written !== true) {
+        await (this.#imageWrites.get(hash) ?? this.#writeImage(hash, dataUrl));
+      }
+      this.#find(holder, hash);
+    } catch (error) {
+      this.#unreserve(holder, hash);
+      throw error;
+    }
+  }
+
+  #writeImage(hash: string, dataUrl: string): Promise<void> {
+    this.#sweepDue = true;
+    const write = (async () => {
+      const parts = Math.ceil(dataUrl.length / IMAGE_PART_CHARS);
+      // Marked unwritten first: a write cut off part-way leaves a record the sweep finds, with
+      // how many parts to delete.
+      await this.ctx.storage.put(IMAGE_PREFIX + hash, { parts, written: false } satisfies StoredImage);
+      for (let at = 0; at < parts; at += KEY_BATCH) {
+        const batch: Record<string, string> = {};
+        for (let part = at; part < Math.min(parts, at + KEY_BATCH); part++) {
+          batch[imagePartKey(hash, part)] = dataUrl.slice(part * IMAGE_PART_CHARS, (part + 1) * IMAGE_PART_CHARS);
+        }
+        await this.ctx.storage.put(batch);
+      }
+      await this.ctx.storage.put(IMAGE_PREFIX + hash, { parts, written: true } satisfies StoredImage);
+    })().finally(() => this.#imageWrites.delete(hash));
+    this.#imageWrites.set(hash, write);
+    return write;
+  }
+
+  #reserve(holder: string, hash: string): void {
+    let held = this.#held.get(holder);
+    if (!held) this.#held.set(holder, (held = new Set()));
+    held.add(hash);
+  }
+
+  #find(holder: string, hash: string): void {
+    let found = this.#found.get(holder);
+    if (!found) this.#found.set(holder, (found = new Set()));
+    found.add(hash);
+  }
+
+  // Lets go of `holder`'s reservation of an image that is not whole, which may now be no one's.
+  #unreserve(holder: string, hash: string): void {
+    this.#held.get(holder)?.delete(hash);
+    this.#found.get(holder)?.delete(hash);
+    this.#sweepDue = true;
+  }
+
+  #isFound(hash: string): boolean {
+    return [...this.#found.values()].some((hashes) => hashes.has(hash));
+  }
+
+  // Lets go of what `holder` reserved. What no kept run's list names is then no one's: the next
+  // sweep looks for it, its write having failed or the run that was to keep it not having been kept.
+  #letGo(holder: string): void {
+    const held = this.#held.get(holder);
+    this.#held.delete(holder);
+    this.#found.delete(holder);
+    if (held && [...held].some((hash) => ![...this.#images.values()].some((hashes) => hashes.has(hash)))) this.#sweepDue = true;
+  }
+
+  // Deletes the images nothing refers to (see "Images" above), when one may have been left so.
+  async #sweep(): Promise<void> {
+    if (!this.#sweepDue) return;
+    this.#sweepDue = false;
+    try {
+      const stored = await this.ctx.storage.list<StoredImage>({ prefix: IMAGE_PREFIX });
+      const used = new Set([...this.#images.values(), ...this.#naming.values(), ...this.#held.values()].flatMap((hashes) => [...hashes]));
+      const keys: string[] = [];
+      for (const [key, image] of stored) {
+        const hash = key.slice(IMAGE_PREFIX.length);
+        if (used.has(hash) || this.#imageWrites.has(hash)) continue;
+        for (let part = 0; part < image.parts; part++) keys.push(imagePartKey(hash, part));
+        // The record last: a sweep cut off part-way leaves it for the next to find.
+        keys.push(key);
+      }
+      await this.#deleteAll(keys);
+    } catch (error) {
+      this.#sweepDue = true;
+      throw error;
+    }
+  }
+
+  /** The image an asset reference (`asset:…`, as a step's output holds one) stands for, as a `data:` URL. */
+  async getAsset(ref: string): Promise<string> {
+    if (!isAssetRef(ref)) throw new Error("That is not an image's reference: one is asset: and 32 hex digits, as a step's output holds it.");
+    const image = await this.#readImage(ref.slice(ASSET_REF.length));
+    if (image === undefined) throw new Error(`There is no image ${ref}: no kept run refers to it any more, or it never was one.`);
+    return image;
+  }
+
+  // The image kept under `hash`, as a `data:` URL; undefined when it is not there whole.
+  async #readImage(hash: string): Promise<string | undefined> {
+    const image = await this.ctx.storage.get<StoredImage>(IMAGE_PREFIX + hash);
+    const keys = image?.written ? Array.from({ length: image.parts }, (_, part) => imagePartKey(hash, part)) : [];
+    const stored = await this.#getMany<string>(keys);
+    if (!keys.length || keys.some((key) => typeof stored.get(key) !== "string")) return undefined;
+    return keys.map((key) => stored.get(key)!).join("");
+  }
+
+  // `value` as a step hands it outside the workflow, with the images it refers to whole (see
+  // handOutImages): what is there has no way to read a reference. Refused, before anything is
+  // handed on, when they come to more than a step may hand on. Each image is reserved before it
+  // is read, so a sweep does not take it away part-way through (one that took it before is not
+  // found, and its reference goes as text), and let go of once all is read.
+  async #handOut(value: JsonValue): Promise<JsonValue> {
+    const holder = newId("h");
+    try {
+      return await handOutImages(value, (hash) => {
+        this.#reserve(holder, hash);
+        return this.#readImage(hash);
+      });
+    } finally {
+      this.#letGo(holder);
     }
   }
 
@@ -1016,8 +1508,10 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const key = newId("k");
     const order = ++this.#registrations;
     this.#registering.set(key, node.id);
+    // This object's own stub for the hook, which the connection takes a stub of its own from.
+    let callback: unknown;
     try {
-      const callback = await this.ctx.restore({ type: "trigger", node: node.id, key } satisfies TriggerParams);
+      callback = await this.ctx.restore({ type: "trigger", node: node.id, key } satisfies TriggerParams);
       let scheduleId: unknown;
       if (cadence === "interval") {
         scheduleId = await scheduler.every(Number(node.config.everyMinutes) * 60_000, callback, options);
@@ -1063,6 +1557,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         return { scheduleId: schedule.scheduleId, label, superseded, current: true, registeredAt: schedule.registeredAt };
       });
     } finally {
+      release(callback);
       this.#labelling.delete(label);
       this.#registering.delete(key);
     }
@@ -1105,7 +1600,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const hooks = await this.#hooks();
     if (typeof key !== "string" || !Object.hasOwn(hooks, node.id) || hooks[node.id].key !== key) return;
     if (delivery === undefined) {
-      await this.#launch(workflow, node, payload);
+      await this.#start(workflow, node, payload);
       return;
     }
     // A delivery made again (by the scheduler, or by a connection that delivers a message or an
@@ -1119,7 +1614,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const answering = `${firing.scope}\n${firing.id}`;
     let answer = this.#answering.get(answering);
     if (!answer) {
-      answer = this.#launch(workflow, node, payload, firing).finally(() => this.#answering.delete(answering));
+      answer = this.#start(workflow, node, payload, firing).finally(() => this.#answering.delete(answering));
       this.#answering.set(answering, answer);
     }
     await answer;
@@ -1144,7 +1639,18 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     if (!run || !waiting()) {
       throw new Error("The workflow is no longer waiting for this step: it was answered already, or its run was cancelled, retried or cleared.");
     }
-    await this.#drive(run, (state) => resume(state, this.#host, nodeId, outcome));
+    await this.#drive(run, async (state) => {
+      let settled = outcome;
+      if ("output" in outcome) {
+        // Kept as any step's output is: a result too large or with too large an image fails the step.
+        try {
+          settled = { output: await this.#lift(outcome.output, runId) };
+        } catch (error) {
+          settled = { error };
+        }
+      }
+      await resume(state, this.#host, nodeId, settled);
+    });
   }
 
   // The persistent stubs this gadget hands out: a trigger's callback, which a connection calls

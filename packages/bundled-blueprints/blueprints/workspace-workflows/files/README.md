@@ -21,7 +21,8 @@ passing each step's output to the steps after it.
 
 1. **Ask the gadget what exists.** `describe()` lists every kind of step with
    its settings, the gadget's connections by name, the custom steps, the
-   expression functions and each schedule trigger's registration. `getWorkflow()` is the graph as it stands.
+   expression functions, each schedule trigger's registration, and the
+   workflow's `problems` (see 4). `getWorkflow()` is the graph as it stands.
 2. **Add steps one at a time, connected as you go.** `addNode(node,
    { from })` places the new step beside the one it follows and connects
    them, and the person watching sees the workflow grow. Give each step a
@@ -31,7 +32,10 @@ passing each step's output to the steps after it.
 3. **A step can only call a connection the gadget has.** `call`, `ai`,
    `agent` and `schedule` steps name a connection (a binding of this gadget).
    If the one a step needs is missing, wire it in with `setGadgetBinding`
-   first, then name it in the step's `binding`. Read the connection's own
+   first, then name it in the step's `binding`; if the user has no such
+   connection at all, ask them to add one, saying what it is for, rather
+   than writing the step without it. An `ai` step needs an AI model
+   connection, an `agent` step an agent spawner. Read the connection's own
    API for its methods; the names below are examples. A `call` step passes
    JSON arguments and keeps a JSON answer, so it suits a method that takes
    and returns plain data (Web Search's `search(query)`, Gmail's
@@ -40,26 +44,59 @@ passing each step's output to the steps after it.
    methods of Gmail, Slack and GitHub do): a `call` step keeps only
    `"[remote object]"` of those, so reach them from a custom step, which
    returns the plain data the next steps need (see Custom steps).
-4. **Test it.** `run()` starts a run and answers when the run finishes or has
-   to wait; read the result with `getRun(run.id)`: each step's status, error,
-   and whole output. A run executes the workflow as it was when the run
-   started, so after fixing a step's settings start a new run with `run()`.
-   `retryRun(id, run.retries ?? 0)` carries the same run on with the steps as
-   they were, which is for a failure that was not the workflow's (a
-   connection that was down). It takes the run's `retries` as you read it,
-   and is refused if the run was retried by someone else since: read the run
-   again, since it may have stopped at another step.
-   It runs again the step the run stopped at. When that is a `call`, `agent`
-   or `code` step, find out first whether it did its work all the same, or
-   the email is sent or the record made a second time: a step can fail
+4. **Fix what the edits report, then test it.** Every edit answers with
+   `problems`: each setting no run could use as the workflow now stands
+   (`{ node, field, problem }`: a name no step has, a connection or custom
+   step the gadget lacks, an expression that does not parse, an empty
+   condition, prompt or task, arguments that are not a JSON array), whichever
+   edit caused it. Fix them. `run()` refuses, running nothing, when one is
+   sure to stop the run, and names only those: a step the run is sure to
+   reach (one connected from the trigger through steps with one way out;
+   after a condition or an approval the way is not known), that has no
+   `continueOnError`, and whose setting cannot be read or names a connection
+   or custom step the gadget lacks. A name no step has is not one of them,
+   since an arm of `? :`, `??`, `||` or `&&` the run does not take is never
+   read: `problems` lists everything, so fix what it lists all the same.
+   `run()` starts a run and answers
+   when the run finishes or has to wait; read the result with
+   `getRun(run.id)`: each step's status, error, and whole output.
+5. **Fix a failed step in the same run.** Steps before the failure may have
+   cost time or money; don't start the run over. Change the step, then try
+   the change on what the run already produced: `checkStep(nodeId, run.id)`
+   works the step's settings out, as the step now stands, from the run's
+   outputs, and answers `{ settings, problems, stale }`, running nothing:
+   `stale` names the steps it read that a retry would run again, whose
+   outputs may differ by then. Then
+   `retryRun(run.id, run.retries ?? 0)` carries the same run on in the
+   workflow as it now is: a retry keeps the steps up to the first one that
+   changed, in the order the run takes them, and runs the rest again. A step
+   that reads a step since removed counts as changed, and so does a custom
+   step once any step is added or removed. So a kept step's output is what a
+   new run would have made. To run a
+   step again although it succeeded (to try a changed prompt on the same
+   input), pass `retryRun(run.id, run.retries ?? 0, { from: "summary" })`:
+   that step and everything after it run again; this works on a run that
+   succeeded, too. `retries` is the run's `retries` as you read it, and the
+   call is refused if the run was retried by someone else since: read the
+   run again, since it may have stopped at another step.
+   A retry runs again every step it does not keep: the step the run stopped
+   at, the first that changed or `from`, and every step after it, even one
+   that succeeded. When that is a `call`, `agent` or `code` step, find out first
+   whether it did its work all the same, or the email is sent or the record
+   made a second time: a step can fail
    after acting (it timed out, its answer was too large, the run was
    interrupted or cancelled under it, the connection reported an error for
    work it had begun, or custom code or an agent failed part of the way
    through), whether or not its error says so. The same goes for a later
-   step added to send what an earlier one already sent.
-5. **Leave positions out.** Steps given without `x`/`y` are placed clear of
+   step added to send what an earlier one already sent. A step of those
+   kinds that had begun and that a retry forgot (it was removed, or the run
+   took another way) is listed in the run's `acted`, `{ id, title }` by the
+   name and title it had then, until an attempt begins a `call`, `agent` or
+   `code` step of that name again: its steps no longer say it ran, but what
+   it did is done. `acted` holds the most recent 20 such steps.
+6. **Leave positions out.** Steps given without `x`/`y` are placed clear of
    the others. Don't move steps the user arranged.
-6. **Say which step you mean when you act on one you read.** People and other
+7. **Say which step you mean when you act on one you read.** People and other
    agents edit the workflow while you work, and a step can be removed and
    another added under its name. `getWorkflow()` gives each step's `born`;
    pass it with what you ask of a step you read rather than just added, and
@@ -163,17 +200,31 @@ nodes and 600 edges.
 | `schedule` (trigger) | Starts a run on a timetable | `binding` (a Scheduled Tasks connection, default `SCHEDULER`), `cadence` (`interval`, `hourly`, `daily`, `weekly`), `everyMinutes`, `days` (`"MO,WE,FR"`), `hour`, `minute`, `timeZone` (IANA name) | the firing |
 | `event` (trigger) | Starts a run when a connection delivers an event | `description` (a note for people) | the event |
 | `call` | Calls one method of a connection | `binding`, `method` (`search`; a dot reaches into an object the connection has), `args` (a JSON array, one item per argument) | what the method returned, as plain data |
-| `ai` | Sends a prompt to an AI model connection | `binding`, `prompt`, `system`, `json` (parse the answer as JSON) | the answer |
+| `ai` | Sends a prompt to an AI model connection | `binding` (an AI model connection), `prompt`, `system`, `json` (parse the answer as JSON) | the answer |
 | `agent` | Starts an AI agent on a task | `binding` (an agent spawner connection), `title`, `prompt`, `wait` (pause the run until the agent reports its result; default on) | the agent's result, or `{ started: true }` |
 | `condition` | Branches on an expression | `expression` | `{ result }`; takes port `true` or `false` |
 | `set` | Builds a value for later steps | `value` (JSON) | the value |
-| `approval` | Pauses until a person approves or rejects in the editor | `message` | `{ approved, comment }`; takes port `approved` or `rejected` |
+| `approval` | Pauses until a person approves or rejects in the editor | `message`, `show` (JSON: what the reviewer sees beside the message) | `{ approved, comment }`; takes port `approved` or `rejected` |
 | `code` | Runs a function from `CUSTOM_STEPS` | `step` (its name), `input` (JSON) | what it returned |
 
 `continueOnError: true` on a node lets the run carry on when that step fails:
 its output is `{ error: "…" }`, and a branching step takes its last port. A
 step refused because the run has no room left for outputs (see How a run
 goes) ends the run all the same.
+
+An approval's `show` setting ("Show the reviewer") is JSON whose strings are
+templates, like a `set` step's `value`: `{{ draft }}`, or
+`{"subject": "{{ draft.subject }}", "cover": "{{ art.image }}"}`. It is worked
+out when the step asks, and a step whose `show` cannot be worked out fails
+then. What it worked out is kept: the editor shows it beside the message,
+images as images, and `(await getRun(id)).reviews[nodeId]` gives it, as the
+reviewer saw it, for an approval that is waiting or was decided, until the
+step asks again. A step that shows nothing has no entry, and nor does one
+that asked before reviews were kept. `reviews` holds at most 1,000,000
+characters (as JSON) in all: waiting approvals come first, then decided
+ones, each in the order of the run's graph, and a review that would not fit
+is left out, so with several large reviews an earlier decided one may be
+missing. The step's `input` preview is `{ message, show }`.
 
 ## Expressions
 
@@ -197,8 +248,9 @@ An expression reads `trigger` (the trigger's output), `run` (`id`,
 `isEmpty`, `contains`, `startsWith`, `endsWith`, `lower`, `upper`, `trim`,
 `replace`, `split`, `join`, `slice`, `first`, `last`, `keys`, `values`,
 `pluck`, `get`, `default`, `not`, `string`, `number`, `json`, `parseJson`,
-`min`, `max`, `round`, `now`, `if`. There are no loops and no list literals;
-use a custom step for those.
+`min`, `max`, `round`, `now`, `if`. Lists are written in brackets: `[]`,
+`[trigger.a, 'b']`. There are no object literals (build an object in a `set`
+step's JSON) and no loops (use a custom step).
 
 Renaming a step (`updateNode(id, { id: "new_name" })`) rewrites the
 expressions that read it. It also ends the step's hooks, when it is a trigger
@@ -216,18 +268,65 @@ until it is answered; the run survives restarts in that state.
 
 Each run keeps the graph it started with, so editing the workflow never
 changes a run in progress, and `(await getRun(id)).graph` is that graph: a waiting
-step is answered by the name it has there. The last 50 finished runs are
-kept, and at most 20 may be open (in progress or waiting) at once: starting
+step is answered by the name it has there. A retry takes up the workflow as it
+then is, and the run keeps that graph from then on (see `retryRun`). The last
+50 finished runs are kept, and at most 20 may be open (in progress or
+waiting) at once: starting
 or retrying one more is refused until one finishes or is cancelled. A step's
 output may be at most 256 KB, and all of a run's outputs 4 MB between them: a
 step is not started once less than 256 KB of that is left, so no step does
 its work and then fails for want of room. What a setting's expressions fill
 in may be 1 MB as JSON, and one call may take 10 minutes.
 
+## Images
+
+A step's output, or a run's input, may hold images: a `data:image/…` URL
+anywhere in it, or an image block as MCP tools answer with
+(`{ type: "image", data, mimeType }`). They come from a connection or an
+agent that answers with one, a custom step that returns one, or a `set` step
+or a trigger's input that holds one. The run keeps each image once, apart
+from the outputs, and the output holds a reference in its place: the string
+`asset:` and 32 hex digits. A block is kept as
+`{ type: "image", mimeType, image, data }`, its other keys as they were:
+`image` holds the reference, and `data` the base64 reference, the reference
+followed by `:base64`, which stands for the base64 text the block had.
+`getAsset(ref)` gives the image back as a `data:` URL. A block kept so, handed
+on again (by a `set` step, say), stays as it is, and so does a block that
+already has an `image` field of its own: that one is left whole, its data the
+text it is. SVG markup stays the text it is, and bytes are kept as
+`"[N bytes]"`.
+
+One image may be 8,000,000 characters as a `data:` URL, and one output's
+images 32,000,000 between them; a step that hands on more fails, saying so.
+A reference counts as 40 characters toward the output's 256 KB. A later step
+reads the reference, not the image: `{{ art.image }}` passes the `asset:`
+text on, which shows as the image in the editor. What a step hands outside
+the workflow is the image: in a `call` step's arguments and a `code` step's
+input, a value that is exactly a reference to a kept image (`["{{ art.image }}"]`)
+reaches the connection or the custom step as the image's `data:` URL, one
+that is exactly a base64 reference (`["{{ generate.content[0].data }}"]`) as
+the image's base64 text alone, as the block had it, and a block an MCP tool
+answered with goes on as the block it was, `{ type: "image", mimeType, data }`
+with its other keys and without `image`. A step may hand out 32,000,000
+characters of images that way, each time one is handed out counted, and
+fails before it calls anything when there are more. The step's `input`
+preview shows the references. A base64 reference inside longer text handed
+out that way becomes the base64 text there too, so
+`"data:{{ art.mimeType }};base64,{{ art.data }}"` is the image's `data:` URL.
+Text that only holds a plain reference inside it (`"see {{ art.image }}"`)
+stays text, and so do a custom step's `scope` and
+the prompts of `ai` and `agent` steps, which are text: an agent or a model
+cannot be handed an image this way, only the `asset:` text. A reference of
+either form handed on as it came, in a run's input say, stands for an image
+only while that image is kept; one to no image is text, and goes as text. An
+image is deleted once no kept run refers to it by either form.
+
 ## API
 
-Editing (each returns `{ workflow, created }`, `created` being the ids of the
-nodes it added):
+Editing (each returns `{ workflow, created, problems }`, `created` being the
+ids of the nodes it added, `problems` every setting no run could use as the
+workflow now stands, each `{ node, field, problem }`: see How agents should
+build a workflow, 4):
 
 - Removing or renaming a trigger, or replacing the workflow, ends that
   trigger's hooks: register a schedule again, and make an event hook again.
@@ -251,7 +350,29 @@ nodes it added):
 - `setWorkflow({ nodes, edges })` — replace everything, even with a copy of
   itself: every step is then a new step. An edge is `{ from, to, port? }`.
 
-Reading: `getWorkflow()`, `describe()`, `listRuns()`, `getRun(id)`.
+Reading:
+
+- `getWorkflow()`, `describe()` (its `problems` as an edit answers them),
+  `listRuns()`.
+- `getRun(id)` — the run with its `graph`, its `outputs` by step id, and
+  `reviews`, what each approval showed its reviewer, all as one write of the
+  run left them: it is read again should the run change meanwhile.
+- `checkStep(nodeId, runId)` — the step's settings, as the step now stands in
+  the workflow, worked out from what the run's steps handed on, as a retry
+  of the run would have the step read them: `{ settings, problems, stale }`.
+  Of the steps the workflow as it now is runs before this one (from the
+  run's trigger), one the retry keeps reads as its output, and one it runs
+  again as the run's output of it; every other step reads as `null`: one
+  the retry does not reach or that a condition or approval it keeps is sure
+  to skip, one after this step, and every step for a step the workflow does
+  not run from that trigger, which reads only `trigger` and `run`. `stale`
+  names the steps the settings read that the retry would run again, so what
+  the settings come to then may differ; a `code` step, whose code may read
+  any of them, lists every such step before it. A run that cannot be
+  retried (one still going, say) is read as it stands, and nothing is stale.
+  Nothing is run or kept.
+- `getAsset(ref)` — the image an `asset:` reference stands for, as a `data:`
+  URL (see Images).
 
 Running:
 
@@ -261,15 +382,39 @@ Running:
   showed, with its `born`, so a trigger put in that one's place meanwhile is
   not started instead. `sender` is kept on the run: an editor follows the
   run that carries the name it gave, not one started elsewhere meanwhile.
-- `cancelRun(id)`, `retryRun(id, retries)` (carries a failed or cancelled run
-  on from the step it stopped at, with the steps as they were when it
-  started; `retries` is the run's `retries` as read, 0 when it has none, and
-  the call is refused when the run has been retried since),
-  `decide(runId, nodeId, { approved, comment?, attempt })`, `clearRuns()`.
+  Refused, with nothing run, when a problem is sure to stop the run (see How
+  agents should build a workflow, 4: the refusal names only those, and
+  `problems` lists every one); a hook's delivery is never refused for one,
+  and its run fails at the step.
+- `retryRun(id, retries, { from?, revision? }?)` — carries a finished run on
+  in the workflow as it now is: a retry keeps the steps up to the first one
+  that changed, in the order the run takes them, and runs the rest again. A
+  step counts as unchanged when it is the same step (by `born`), with the
+  same kind, settings, `continueOnError` and connections into it, in the
+  same place in that order, it succeeded, and it reads nothing it could not
+  read now: every name its settings read is a step's still (even in an arm
+  of an expression it did not take), and for a `code` step, which is handed
+  every step's name, the workflow's steps are the same ones. One a branch
+  skipped stays skipped. `from` ends what is kept at that step. `retries` is the run's
+  `retries` as read, 0 when it has none; `revision`, when given, is the
+  workflow's revision the retry was planned against. Refused when the run
+  has been retried since, the workflow has changed since `revision`, the run
+  is in progress or waiting, started from a trigger since removed, renamed
+  or replaced, or succeeded and would run nothing again; when `from` is the
+  trigger, a step the run does not reach or one on a branch it did not
+  take; and, with nothing run, when a problem is sure to stop a step it
+  would run: past a condition or an approval the retry keeps, the way the
+  run is sure to go is the one that step took, and only one it runs again
+  leaves the way unknown. Should storage refuse the write that keeps the
+  retry, the call fails and the run is as it was.
+- `cancelRun(id)`, `decide(runId, nodeId, { approved, comment?, attempt })`,
+  `clearRuns()`.
   A waiting approval's `wait.attempt` names that asking, and `decide` takes
-  it back as `attempt`: read the run, show what `wait.message` asks, and
-  answer with the `attempt` read with it. The answer is refused if the run
-  was stopped and retried since, which asks again.
+  it back as `attempt`: read the run, show whoever decides what
+  `wait.message` asks together with what the step shows,
+  `(await getRun(runId)).reviews[nodeId]` (the message alone is not what is
+  being approved), and answer with the `attempt` read with them. The answer
+  is refused if the run was stopped and retried since, which asks again.
 
 ## Triggers
 
@@ -408,9 +553,13 @@ export const CUSTOM_STEPS = {
 };
 ```
 
-`run(input, { env, run, scope })` gets the step's `input` setting, the
-gadget's connections, the run's `id` and `trigger`, and every earlier step's
-output. What it returns is the step's output, and must be plain JSON data.
+`run(input, { env, run, scope })` gets the step's `input` setting, with the
+images it refers to as `data:` URLs (see Images), the gadget's connections,
+the run's `id` and `trigger`, and every earlier step's output in `scope`, by
+the steps' names in the order the workflow lists them, then `trigger` and
+`run`: a retry keeps a `code` step's output only while the workflow lists the
+same steps in the same order. What it returns is the step's output, and must be plain JSON
+data.
 
 ## Changing this gadget's code
 
@@ -431,7 +580,17 @@ output. What it returns is the step's output, and must be plain JSON data.
 - A run and the outputs of the steps that finished since its last write go to
   storage in one `put` (`#saveRun`). Keep it one: a restart between two
   writes must never find a step's output without the state that says the
-  step finished, or the other way round.
+  step finished, or the other way round. The run's `images:` list, an
+  approval's review as it asks, and after a retry its new graph go with that
+  write, never before it. A retry is made on a copy of the run, which
+  becomes the run once that write lands; what it dropped is deleted only
+  then, and until then is not read, as the run's record no longer names it.
+- An image is written, its `image:` record marked written last, before
+  anything refers to it, and deleted only by `#sweep`, which keeps every
+  image a kept run's `images:` list or a hold names (see "Images" in
+  `server.js`).
+- `problemsIn` (`lib/graph`) and the step panel say the same of a setting:
+  change their messages together.
 - A run's first write is what starts it. A run that write did not keep is
   taken back whole (`#launch`), never kept as a failure by a later write: a
   delivery that names itself (a schedule's firing, a message or an event
@@ -447,4 +606,7 @@ output. What it returns is the step's output, and must be plain JSON data.
   its stubs carry, and a schedule's registration),
   `firings:<hook key>:<kind>` (the named deliveries of that kind already
   run for that hook, newest first), `purge` (runs
-  dropped from the history whose records are still being deleted).
+  dropped from the history whose records are still being deleted),
+  `images:<runId>` (the images its outputs and reviews refer to),
+  `review:<runId>:<nodeId>` (what an approval showed its reviewer),
+  `image:<hash>` (`{ parts, written }`) and `imagepart:<hash>:<n>`.

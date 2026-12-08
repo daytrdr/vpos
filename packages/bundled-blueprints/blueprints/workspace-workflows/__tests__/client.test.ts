@@ -1,12 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import client, { type Editor } from "../files/client.ts";
 import { applyOps, bornAfter, freshNodeId, starterGraph } from "../files/lib/graph.ts";
-import type { EditResult, GadgetStub, Graph, GraphOp, Pulse, Run, ScheduleState, Snapshot, Subscriber, Workflow, WorkflowEvent } from "../files/lib/protocol.ts";
+import type { EditResult, GadgetStub, Graph, GraphOp, JsonValue, Problem, Pulse, Run, ScheduleState, Snapshot, Subscriber, Workflow, WorkflowEvent } from "../files/lib/protocol.ts";
 
 /** An event as a test describes it; the fake gadget numbers it. */
 type EventBody = { [K in WorkflowEvent["type"]]: Omit<Extract<WorkflowEvent, { type: K }>, "seq"> }[WorkflowEvent["type"]];
 
 const unused = async (): Promise<never> => { throw new Error("The test does not expect this call."); };
+
+// jsdom has no modal dialogs: enough of one for the editor's, opened and closed as a browser does
+// it, which tells of the closing a moment later.
+HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
+  this.setAttribute("open", "");
+  this.querySelector<HTMLElement>("[autofocus]")?.focus();
+};
+HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
+  if (!this.open) return;
+  this.removeAttribute("open");
+  queueMicrotask(() => this.dispatchEvent(new Event("close")));
+};
 
 // The editor over a gadget that keeps its workflow in memory and applies edits with the real graph
 // rules, so what the editor draws after an edit is what a real gadget would have answered. jsdom
@@ -17,7 +29,16 @@ function fakeGadget(initial: Graph = starterGraph()) {
   const runs: Run[] = [];
   // The graph each run executes, as the server keeps it beside the run.
   const runGraphs = new Map<string, Graph>();
-  const state = { subscriber: undefined as Subscriber | undefined, pulse: undefined as Partial<Pulse> | undefined, seq: 0 };
+  // What the server would find wrong with the workflow, and the reviews and whole outputs of each
+  // run (by run id, then node id), as a test sets them.
+  const state = {
+    subscriber: undefined as Subscriber | undefined,
+    pulse: undefined as Partial<Pulse> | undefined,
+    seq: 0,
+    problems: [] as Problem[],
+    reviews: {} as Record<string, Record<string, JsonValue>>,
+    outputs: {} as Record<string, Record<string, JsonValue>>,
+  };
   // Numbers an event as the server does and sends it to the subscribed editor; a `lost` one is
   // numbered and never arrives.
   const emit = (body: EventBody, lost = false): WorkflowEvent => {
@@ -34,12 +55,12 @@ function fakeGadget(initial: Graph = starterGraph()) {
     const applied = applyOps(workflow, ops);
     const revision = workflow.revision + 1;
     workflow = { ...applied.graph, revision, born: bornAfter(workflow.born, applied.graph, applied.removed, revision), lastModified: 0 };
-    return { workflow, created: applied.created };
+    return { workflow, created: applied.created, problems: state.problems };
   };
   const gadget: GadgetStub = {
     subscribe: async (callback) => {
       state.subscriber = callback;
-      return { workflow, runs: [...runs], bindings: ["SLACK"], customSteps: [], schedules: {}, seq: state.seq };
+      return { workflow, runs: [...runs], bindings: ["SLACK"], customSteps: [], schedules: {}, problems: state.problems, seq: state.seq };
     },
     heartbeat: async () => ({ revision: workflow.revision, seq: state.seq, subscribed: true, ...state.pulse }),
     getWorkflow: async () => workflow,
@@ -70,7 +91,7 @@ function fakeGadget(initial: Graph = starterGraph()) {
       return run;
     },
     listRuns: async () => [...runs],
-    getRun: async (id) => ({ ...runs.find((run) => run.id === id)!, graph: runGraphs.get(id) ?? workflow, outputs: { start: {} } }),
+    getRun: async (id) => ({ ...runs.find((run) => run.id === id)!, graph: runGraphs.get(id) ?? workflow, outputs: state.outputs[id] ?? { start: {} }, reviews: state.reviews[id] ?? {} }),
     updateNode: unused,
     removeNode: unused,
     connectSteps: unused,
@@ -79,6 +100,8 @@ function fakeGadget(initial: Graph = starterGraph()) {
     describe: unused,
     cancelRun: unused,
     retryRun: unused,
+    checkStep: unused,
+    getAsset: unused,
     decide: unused,
     clearRuns: unused,
     registerSchedule: unused,
@@ -888,7 +911,7 @@ describe("events and snapshots", () => {
       // Sent while the snapshot is on its way: one it already holds, and one after it.
       callback({ type: "run", run: waitingRun("before"), seq: 4 });
       callback({ type: "run", run: waitingRun("after"), seq: 6 });
-      return { workflow: fake.workflow(), runs: [], bindings: [], customSteps: [], schedules: {}, seq: 5 };
+      return { workflow: fake.workflow(), runs: [], bindings: [], customSteps: [], schedules: {}, problems: [], seq: 5 };
     });
     const { state } = await open(fake);
     $('button[title="Runs"]')!.click();
@@ -913,11 +936,11 @@ describe("events and snapshots", () => {
       fake.state.subscriber = callback;
       fake.state.seq = 3;
       // The run began to wait (2), which never arrived; then something else happened (3).
-      callback({ type: "surroundings", surroundings: { bindings: [], customSteps: [], schedules: {} }, seq: 3 });
-      return { workflow: fake.workflow(), runs: [running], bindings: [], customSteps: [], schedules: {}, seq: 1 };
+      callback({ type: "surroundings", surroundings: { bindings: [], customSteps: [], schedules: {}, problems: [] }, seq: 3 });
+      return { workflow: fake.workflow(), runs: [running], bindings: [], customSteps: [], schedules: {}, problems: [], seq: 1 };
     }).mockImplementationOnce(async (callback): Promise<Snapshot> => {
       fake.state.subscriber = callback;
-      return { workflow: fake.workflow(), runs: [waiting], bindings: [], customSteps: [], schedules: {}, seq: 3 };
+      return { workflow: fake.workflow(), runs: [waiting], bindings: [], customSteps: [], schedules: {}, problems: [], seq: 3 };
     });
     await open(fake);
     await tick(1_000);
@@ -1591,6 +1614,8 @@ describe("the step an action is for", () => {
     fake.commit([
       { op: "addNode", node: { id: "post", kind: "call", title: "Post it" } },
       { op: "addNode", node: { id: "note", kind: "set", title: "Note it" } },
+      { op: "addEdge", from: "start", to: "post" },
+      { op: "addEdge", from: "start", to: "note" },
     ]);
     const { gadget, addRun, workflow } = await open(fake);
     const failedAt = (id: string, step: string, more: Partial<Run> = {}) => earlierRun(workflow(), { id, status: "failed", steps: { start: { status: "succeeded" }, [step]: { status: "failed", error: "It failed." } }, ...more });
@@ -1617,7 +1642,7 @@ describe("the step an action is for", () => {
     await tick(1_000);
     buttonSaying("Run it again").click();
     await tick();
-    expect(retried).toHaveBeenCalledWith("r1", 0);
+    expect(retried).toHaveBeenCalledWith("r1", 0, { revision: 2 });
 
     // A question asked of one failure is not an answer about the next: the run, retried
     // elsewhere, failed again at another time.
@@ -1633,7 +1658,7 @@ describe("the step an action is for", () => {
     await viewTheRun();
     buttonSaying("Retry").click();
     await tick();
-    expect(retried).toHaveBeenLastCalledWith("r2", 2);
+    expect(retried).toHaveBeenLastCalledWith("r2", 2, { revision: 2 });
 
     // A run stopped while such a step was under way is asked about as well.
     addRun(earlierRun(workflow(), { id: "r3", status: "cancelled", steps: { start: { status: "succeeded" }, post: { status: "skipped", finishedAt: 5 } } }));
@@ -1642,6 +1667,141 @@ describe("the step an action is for", () => {
     await tick();
     expect(retried).toHaveBeenCalledTimes(2);
     expect(buttonSaying("Run it again")).toBeTruthy();
+  });
+
+  it("retries only once it knows which steps would run again, and asks when one of them already acted", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "post", kind: "call", title: "Post it" } },
+      { op: "addNode", node: { id: "sum", kind: "set", title: "Sum up" } },
+      { op: "addEdge", from: "start", to: "post" },
+      { op: "addEdge", from: "post", to: "sum" },
+    ]);
+    const { gadget, addRun, workflow, commit, emit } = await open(fake);
+    const done = { status: "succeeded" } as const;
+    const run = earlierRun(workflow(), { steps: { start: done, post: done, sum: done } });
+    addRun(run);
+    // (The gadget's answer is the run as it was: what follows is about what was asked of it.)
+    const retried = vi.spyOn(gadget, "retryRun").mockImplementation(async () => run);
+    // The run's detail, which tells what the run last executed, does not arrive at first.
+    const loaded = vi.spyOn(gadget, "getRun").mockRejectedValueOnce(new Error("The connection dropped."));
+    await viewTheRun();
+    emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "sum", patch: { config: { value: '"more"' } } }]).workflow });
+    const waiting = buttonSaying("Retry with changes");
+    expect(waiting.getAttribute("aria-disabled")).toBe("true");
+    expect(waiting.getAttribute("aria-label")).toBe("Working out which steps a retry would run again…");
+    waiting.click();
+    expect(retried).not.toHaveBeenCalled();
+    expect(toastText()).toBe("Working out which steps a retry would run again. Try again in a moment.");
+    await tick();
+    expect(loaded).toHaveBeenCalledTimes(2);
+
+    // Only "Sum up" changed, and only it runs again: at once, on the workflow as it was shown.
+    const ready = buttonSaying("Retry with changes");
+    expect(ready.hasAttribute("aria-disabled")).toBe(false);
+    ready.click();
+    await tick();
+    expect(retried).toHaveBeenLastCalledWith("r1", 0, { revision: 3 });
+
+    // "Post it" changed too, which posted in this run: a retry posts again, which is asked first,
+    // and the retry is of the workflow as it was when asked.
+    emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "post", patch: { config: { method: "send" } } }]).workflow });
+    buttonSaying("Retry with changes").click();
+    expect($(".banner [role=alert]")!.textContent).toBe("“Post it” may already have done what it does. A retry runs it again.");
+    await tick(1_000);
+    buttonSaying("Run it again").click();
+    await tick();
+    expect(retried).toHaveBeenCalledTimes(2);
+    expect(retried).toHaveBeenLastCalledWith("r1", 0, { revision: 4 });
+  });
+
+  it("asks before retrying a run whose acting step has been renamed since, and keeps the focus", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "post", kind: "call", title: "Post it" } },
+      { op: "addNode", node: { id: "sum", kind: "set", title: "Sum up" } },
+      { op: "addEdge", from: "start", to: "post" },
+      { op: "addEdge", from: "post", to: "sum" },
+    ]);
+    const { gadget, addRun, workflow, commit, emit } = await open(fake);
+    const done = { status: "succeeded" } as const;
+    const run = earlierRun(workflow(), { steps: { start: done, post: done, sum: done } });
+    addRun(run);
+    const retried = vi.spyOn(gadget, "retryRun");
+    let arrive!: () => void;
+    const real = gadget.getRun.bind(gadget);
+    vi.spyOn(gadget, "getRun").mockImplementationOnce((id) => new Promise((resolve) => { arrive = () => resolve(real(id)); }));
+    await viewTheRun();
+    // Under its new name the step has no part in the run, and runs as a new step: its action again.
+    emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "post", patch: { id: "publish" } }]).workflow });
+    // Waiting for the plan, the button has the focus, and keeps it once the plan is here.
+    buttonSaying("Retry with changes").focus();
+    arrive();
+    await tick();
+    const retry = buttonSaying("Retry with changes");
+    expect(retry.hasAttribute("aria-disabled")).toBe(false);
+    expect(document.activeElement).toBe(retry);
+    // Other news of the run leaves the control as it is.
+    emit({ type: "run", run: { ...run } });
+    await tick();
+    expect(buttonSaying("Retry with changes")).toBe(retry);
+    retry.click();
+    expect($(".banner [role=alert]")!.textContent).toBe("“Post it” may already have done what it does. A retry runs it again.");
+    expect(retried).not.toHaveBeenCalled();
+
+    // A change that withdraws the question says so, and the focus goes to the Retry in its place.
+    expect(document.activeElement).toBe(buttonSaying("Don't retry"));
+    emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "sum", patch: { config: { value: '"more"' } } }]).workflow });
+    expect($(".banner [role=alert]")).toBeNull();
+    expect(toastText()).toBe("The question about retrying was withdrawn: the run or the workflow changed. Look at the run again before retrying.");
+    expect($(".toast")!.getAttribute("aria-live")).toBe("polite");
+    expect(document.activeElement).toBe(buttonSaying("Retry with changes"));
+  });
+
+  it("asks before retrying a run that remembers a step that acted in an attempt a retry forgot", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "send", kind: "call", title: "Send" } },
+      { op: "addNode", node: { id: "sum", kind: "set", title: "Sum up" } },
+      { op: "addEdge", from: "start", to: "send" },
+      { op: "addEdge", from: "send", to: "sum" },
+    ]);
+    const { gadget, addRun, workflow } = await open(fake);
+    // Its steps no longer say "Send" ran; the run remembers that it did.
+    addRun(earlierRun(workflow(), { status: "failed", retries: 2, acted: [{ id: "send", title: "Send it" }], steps: { start: { status: "succeeded" }, sum: { status: "failed", error: "No." } } }));
+    const retried = vi.spyOn(gadget, "retryRun");
+    await viewTheRun();
+    buttonSaying("Retry").click();
+    expect($(".banner [role=alert]")!.textContent).toBe("“Send it” may already have done what it does. A retry runs it again.");
+    expect(retried).not.toHaveBeenCalled();
+  });
+
+  it("withdraws a question about retrying a run that is cleared, says so, and gives the focus to Runs", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "post", kind: "call", title: "Post it" } }, { op: "addEdge", from: "start", to: "post" }]);
+    const { addRun, workflow, emit } = await open(fake);
+    addRun(earlierRun(workflow(), { status: "failed", steps: { start: { status: "succeeded" }, post: { status: "failed", error: "No." } } }));
+    await viewTheRun();
+    buttonSaying("Retry").click();
+    expect(document.activeElement).toBe(buttonSaying("Don't retry"));
+    emit({ type: "runsRemoved", ids: ["r1"] });
+    expect($(".banner")!.hidden).toBe(true);
+    expect(toastText()).toBe("The run was cleared, so the question about retrying it was withdrawn.");
+    expect(document.activeElement).toBe($('button[title="Runs"]'));
+  });
+
+  it("says nothing of the viewed run going when this editor cleared it", async () => {
+    const { gadget, addRun, workflow, emit } = await open();
+    addRun(earlierRun(workflow(), { steps: { start: { status: "succeeded" } } }));
+    await viewTheRun();
+    const cleared = vi.spyOn(gadget, "clearRuns").mockImplementation(async () => {
+      emit({ type: "runsRemoved", ids: ["r1"] });
+    });
+    buttonSaying("Clear").click();
+    await tick();
+    expect(cleared).toHaveBeenCalled();
+    expect($(".banner")!.hidden).toBe(true);
+    expect(toastText()).toBeNull();
   });
 
   // A hook made for the schedule as it was is not one to turn on: the gadget refuses that
@@ -1664,8 +1824,8 @@ describe("the step an action is for", () => {
     await tick();
     expect(toastText()).toBe("Registered. In the Connections tab, under Hooks, turn on the hook marked K7QF.");
     const told = (state: ScheduleState) => {
-      emit({ type: "surroundings", surroundings: { bindings: [], customSteps: [], schedules: { nightly: state } } });
-      return $(".panel .note")!.textContent;
+      emit({ type: "surroundings", surroundings: { bindings: [], customSteps: [], schedules: { nightly: state }, problems: [] } });
+      return $(".panel .note:not([hidden])")!.textContent;
     };
     expect(told(first)).toBe("Registered. In the Connections tab, under Hooks, turn on the hook marked K7QF if you have not yet.");
     // Changed since: the hook made for the old times still runs at them.
@@ -1713,5 +1873,636 @@ describe("the step an action is for", () => {
     run.click();
     await tick();
     expect(ran).toHaveBeenCalledTimes(1);
+  });
+});
+
+const PNG = "data:image/png;base64,iVBORw0KGgo=";
+const ASSET = `asset:${"a".repeat(32)}`;
+const reviewDialog = () => $<HTMLDialogElement>("dialog.review")!;
+// The review's own button that says `text`: the page under the review is inert in a browser.
+// The images drawn so far, as the browser tells of each once it has made it out (jsdom does not).
+const showImages = () => document.querySelectorAll(".vv img").forEach((each) => each.dispatchEvent(new Event("load")));
+const runItem = (index: number) => document.querySelectorAll<HTMLElement>(".run-item")[index];
+const inPanel = (text: string) => Array.from(document.querySelectorAll<HTMLButtonElement>('.panel[aria-label="Step"] button')).find((each) => each.textContent === text)!;
+const inReview = (text: string) => Array.from(reviewDialog().querySelectorAll("button")).find((each) => each.textContent === text)!;
+const pressEscape = (dialog: HTMLDialogElement) => {
+  dialog.dispatchEvent(new Event("cancel"));
+  dialog.close();
+};
+
+// The run of `openWaitingReview`, its "review" step asking under `attempt`.
+const askedAt = (attempt: string): Run => ({
+  id: "r1",
+  trigger: "start",
+  status: "waiting",
+  startedAt: Date.now(),
+  revision: 2,
+  steps: { start: { status: "succeeded" }, review: { status: "waiting", wait: { kind: "approval", message: "Ship these?\nAll three of them.", attempt } } },
+});
+
+// A workflow whose "review" step asks for approval of what it shows, with a run of it waiting
+// there under attempt `a1`, not yet viewed.
+async function openWaitingReview() {
+  const fake = fakeGadget();
+  fake.commit([
+    { op: "addNode", node: { id: "review", kind: "approval", title: "Check the ads" } },
+    { op: "addEdge", from: "start", to: "review" },
+  ]);
+  const opened = await open(fake);
+  opened.state.reviews.r1 = { review: { headline: "Fly cheap", banner: ASSET } };
+  const getAsset = vi.spyOn(opened.gadget, "getAsset").mockResolvedValue(PNG);
+  opened.addRun(askedAt("a1"));
+  return { ...opened, asked: askedAt, getAsset };
+}
+
+describe("reviewing an approval", () => {
+  it("opens from the step's panel, shows what the step shows, and answers the asking it was opened for", async () => {
+    const { gadget, asked, addRun, getAsset } = await openWaitingReview();
+    await viewTheRun();
+    tap("review");
+    await tick();
+    // The panel shows it too, compactly, with its question as written.
+    const panel = $('.panel[aria-label="Step"]')!;
+    expect(panel.querySelector(".msg")!.textContent).toBe("Ship these?\nAll three of them.");
+    expect(panel.querySelector(".vv img")!.getAttribute("alt")).toBe("banner");
+    typeInto('.panel textarea[aria-label="Comment"]', "Lovely");
+
+    buttonSaying("Open review").click();
+    await tick();
+    const dialog = reviewDialog();
+    expect(dialog.open).toBe(true);
+    expect(dialog.getAttribute("aria-labelledby")).toBe("review-title");
+    expect($("#review-title")!.textContent).toBe("Check the ads");
+    expect(dialog.querySelector(".review-message")!.textContent).toBe("Ship these?\nAll three of them.");
+    expect(Array.from(dialog.querySelectorAll(".vv-obj > dt"), (each) => each.textContent)).toEqual(["headline", "banner"]);
+    expect(dialog.querySelector<HTMLImageElement>(".vv img")!.src).toBe(PNG);
+    expect(getAsset).toHaveBeenCalledTimes(1);
+    // What was typed in the panel is the comment here.
+    expect($<HTMLTextAreaElement>("#review-comment")!.value).toBe("Lovely");
+    expect(document.activeElement).toBe($("#review-comment"));
+
+    const decided = vi.spyOn(gadget, "decide").mockImplementation(async () => {
+      const done: Run = { ...asked("a1"), status: "succeeded", finishedAt: Date.now(), steps: { start: { status: "succeeded" }, review: { status: "succeeded", port: "approved", finishedAt: 5 } } };
+      addRun(done);
+      return done;
+    });
+    showImages();
+    inReview("Approve").click();
+    await tick();
+    expect(decided).toHaveBeenCalledWith("r1", "review", { approved: true, comment: "Lovely", attempt: "a1" });
+    expect(dialog.open).toBe(false);
+    // Closed by its own decision, it says nothing of having been closed.
+    expect(toastText()).toBeNull();
+  });
+
+  it("opens from the run's row in the Runs panel, showing the run and the step", async () => {
+    await openWaitingReview();
+    $('button[title="Runs"]')!.click();
+    buttonSaying("Review").click();
+    await tick();
+    expect(reviewDialog().open).toBe(true);
+    expect($('.node[data-id="review"]')!.classList.contains("selected")).toBe(true);
+    expect($(".banner")!.hidden).toBe(false);
+    // Escape closes it without deciding, and the step's panel is open beside the run.
+    pressEscape(reviewDialog());
+    await tick();
+    expect(reviewDialog().open).toBe(false);
+    expect(visible('.panel[aria-label="Step"]')).toHaveLength(1);
+    expect(toastText()).toBeNull();
+    // The banner offers it again while the run waits.
+    $<HTMLElement>('.banner button[title="Review the approval this run waits for"]')!.click();
+    expect(reviewDialog().open).toBe(true);
+  });
+
+  it("closes, saying why, when the step is asked again under another attempt or decided elsewhere", async () => {
+    const { gadget, asked, addRun } = await openWaitingReview();
+    const decided = vi.spyOn(gadget, "decide");
+    await viewTheRun();
+    tap("review");
+    buttonSaying("Open review").click();
+    await tick();
+    // Stopped and retried elsewhere: the step asks again, perhaps of something else.
+    addRun(asked("a2"));
+    await tick();
+    expect(reviewDialog().open).toBe(false);
+    expect(toastText()).toBe("The run was retried and asks for this approval again. Open the review again to see what it asks now.");
+    expect(decided).not.toHaveBeenCalled();
+
+    // Opened again, it answers the new asking.
+    buttonSaying("Open review").click();
+    await tick();
+    addRun({ ...asked("a2"), status: "running", steps: { start: { status: "succeeded" }, review: { status: "succeeded", finishedAt: 9 } } });
+    await tick();
+    expect(reviewDialog().open).toBe(false);
+    expect(toastText()).toBe("This approval was decided elsewhere.");
+  });
+
+  it("says inside the review why a decision was refused, and keeps it open", async () => {
+    const { gadget } = await openWaitingReview();
+    vi.spyOn(gadget, "decide").mockRejectedValue(new Error("This approval was asked again since."));
+    await viewTheRun();
+    tap("review");
+    buttonSaying("Open review").click();
+    await tick();
+    showImages();
+    inReview("Reject").click();
+    await tick();
+    expect(reviewDialog().open).toBe(true);
+    expect(reviewDialog().querySelector("[role=alert]")!.textContent).toBe("This approval was asked again since.");
+    expect(inReview("Reject").disabled).toBe(false);
+  });
+
+  it("lets a decision be made only once what the step shows has loaded", async () => {
+    const { gadget, asked } = await openWaitingReview();
+    const real = gadget.getRun.bind(gadget);
+    let arrive!: () => void;
+    vi.spyOn(gadget, "getRun").mockImplementationOnce((id) => new Promise((resolve) => { arrive = () => resolve(real(id)); }));
+    const decided = vi.spyOn(gadget, "decide").mockResolvedValue(asked("a1"));
+    await viewTheRun();
+    tap("review");
+    for (const each of [inPanel("Approve"), inPanel("Reject")]) {
+      expect(each.getAttribute("aria-disabled")).toBe("true");
+      expect(each.getAttribute("aria-describedby")).toBe("panel-review-gate");
+    }
+    expect($("#panel-review-gate")!.textContent).toBe("Approve and Reject wait until what this step shows has loaded.");
+    inPanel("Approve").click();
+    inPanel("Reject").click();
+
+    inPanel("Open review").click();
+    await tick();
+    expect(reviewDialog().querySelector(".review-shown")!.textContent).toBe("Loading what this step shows…");
+    expect(inReview("Approve").getAttribute("aria-disabled")).toBe("true");
+    expect(inReview("Reject").getAttribute("aria-describedby")).toBe("review-gate");
+    inReview("Approve").click();
+    inReview("Reject").click();
+    await tick();
+    expect(decided).not.toHaveBeenCalled();
+    // The comment can be written meanwhile.
+    typeInto("#review-comment", "Hm");
+
+    arrive();
+    await tick();
+    showImages();
+    expect(inReview("Approve").hasAttribute("aria-disabled")).toBe(false);
+    expect(inPanel("Approve").hasAttribute("aria-disabled")).toBe(false);
+    expect($("#review-gate")).toBeNull();
+    inReview("Approve").click();
+    await tick();
+    expect(decided).toHaveBeenCalledWith("r1", "review", { approved: true, comment: "Hm", attempt: "a1" });
+  });
+
+  it("offers to load what the step shows again when it failed to, or to decide without seeing it", async () => {
+    const { gadget, asked } = await openWaitingReview();
+    const loaded = vi.spyOn(gadget, "getRun").mockRejectedValue(new Error("The connection dropped."));
+    const decided = vi.spyOn(gadget, "decide").mockResolvedValue(asked("a1"));
+    await viewTheRun();
+    tap("review");
+    buttonSaying("Open review").click();
+    await tick();
+    const dialog = reviewDialog();
+    expect(dialog.querySelector(".review-shown")!.textContent).toBe("What this step shows could not be loaded.");
+    expect($("#review-gate")!.textContent).toContain("What this step shows could not be loaded. Approve and Reject wait for it.");
+    expect(inReview("Approve").getAttribute("aria-disabled")).toBe("true");
+
+    // Asked again, it is on its way again; the focus goes to Approve, which waits for it.
+    const calls = loaded.mock.calls.length;
+    inReview("Try again").focus();
+    inReview("Try again").click();
+    expect(loaded).toHaveBeenCalledTimes(calls + 1);
+    expect($("#review-gate")!.textContent).toBe("Approve and Reject wait until what this step shows has loaded.");
+    expect(document.activeElement).toBe(inReview("Approve"));
+    await tick();
+
+    // Failed again: the reviewer may decide all the same, by saying so.
+    inReview("Decide without seeing it").click();
+    expect($("#review-gate")!.textContent).toBe("You are deciding without seeing what this step shows.");
+    expect(inReview("Approve").hasAttribute("aria-disabled")).toBe(false);
+    inReview("Reject").click();
+    await tick();
+    expect(decided).toHaveBeenCalledWith("r1", "review", { approved: false, comment: "", attempt: "a1" });
+  });
+
+  it("lets a decision be made only once the images of what the step shows are in view, in the panel and the review", async () => {
+    const { gadget, asked, getAsset } = await openWaitingReview();
+    let deliver!: () => void;
+    getAsset.mockImplementation(() => new Promise((resolve) => { deliver = () => resolve(PNG); }));
+    const decided = vi.spyOn(gadget, "decide").mockResolvedValue(asked("a1"));
+    await viewTheRun();
+    tap("review");
+    await tick();
+    expect($("#panel-review-gate")!.textContent).toBe("Approve and Reject wait until 1 image has loaded.");
+    expect(inPanel("Approve").getAttribute("aria-disabled")).toBe("true");
+    inPanel("Approve").click();
+    inPanel("Open review").click();
+    await tick();
+    expect($("#review-gate")!.textContent).toBe("Approve and Reject wait until 1 image has loaded.");
+    inReview("Approve").click();
+    // Fetched, it has yet to be made out.
+    deliver();
+    await tick();
+    expect(reviewDialog().querySelector(".vv img")).not.toBeNull();
+    inReview("Reject").click();
+    await tick();
+    expect(decided).not.toHaveBeenCalled();
+    expect(inReview("Reject").getAttribute("aria-disabled")).toBe("true");
+
+    showImages();
+    expect($("#review-gate")).toBeNull();
+    expect(inReview("Approve").hasAttribute("aria-disabled")).toBe(false);
+    expect($("#panel-review-gate")).toBeNull();
+    expect(inPanel("Approve").hasAttribute("aria-disabled")).toBe(false);
+    inReview("Approve").click();
+    await tick();
+    expect(decided).toHaveBeenCalledWith("r1", "review", { approved: true, comment: "", attempt: "a1" });
+  });
+
+  it("asks for an image that failed again, or for the choice to decide without seeing it", async () => {
+    const { gadget, asked, getAsset } = await openWaitingReview();
+    getAsset.mockRejectedValue(new Error("Gone."));
+    const decided = vi.spyOn(gadget, "decide").mockResolvedValue(asked("a1"));
+    await viewTheRun();
+    tap("review");
+    await tick();
+    expect($("#panel-review-gate")!.textContent).toContain("1 image could not be loaded. Approve and Reject wait for it.");
+    inPanel("Approve").click();
+    inPanel("Open review").click();
+    await tick();
+    expect($("#review-gate")!.textContent).toContain("1 image could not be loaded. Approve and Reject wait for it.");
+    inReview("Approve").click();
+    await tick();
+    expect(decided).not.toHaveBeenCalled();
+
+    // Asked for again, it is fetched again.
+    const fetched = getAsset.mock.calls.length;
+    inReview("Try again").click();
+    expect($("#review-gate")!.textContent).toBe("Approve and Reject wait until 1 image has loaded.");
+    await tick();
+    expect(getAsset.mock.calls.length).toBeGreaterThan(fetched);
+    expect($("#review-gate")!.textContent).toContain("1 image could not be loaded.");
+
+    inReview("Decide without seeing it").click();
+    expect($("#review-gate")!.textContent).toBe("You are deciding without seeing 1 image that could not be loaded.");
+    inReview("Approve").click();
+    await tick();
+    expect(decided).toHaveBeenCalledTimes(1);
+  });
+
+  it("says how many images it has not loaded yet, and lets the reviewer decide all the same", async () => {
+    const { gadget, asked, state } = await openWaitingReview();
+    state.reviews.r1 = { review: Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`shot_${i + 1}`, ASSET])) };
+    const decided = vi.spyOn(gadget, "decide").mockResolvedValue(asked("a1"));
+    await viewTheRun();
+    tap("review");
+    await tick();
+    showImages();
+    // The panel loads the first six by itself.
+    expect($("#panel-review-gate")!.textContent).toBe("2 images not loaded yet: load them above, or decide without them.");
+    expect(inPanel("Approve").hasAttribute("aria-disabled")).toBe(false);
+    expect(inPanel("Approve").getAttribute("aria-describedby")).toBe("panel-review-gate");
+    inPanel("Load image: shot 7").click();
+    await tick();
+    showImages();
+    expect($("#panel-review-gate")!.textContent).toBe("1 image not loaded yet: load it above, or decide without it.");
+    inPanel("Approve").click();
+    await tick();
+    expect(decided).toHaveBeenCalledTimes(1);
+  });
+
+  it("fetches the review of a run picked while another run's detail is still on its way, and gives up waiting after a while", async () => {
+    const { gadget, addRun, state } = await openWaitingReview();
+    state.reviews.r2 = state.reviews.r1;
+    const real = gadget.getRun.bind(gadget);
+    const loaded = vi.spyOn(gadget, "getRun").mockImplementation((id) => (id === "r1" ? new Promise(() => {}) : real(id)));
+    await viewTheRun();
+    addRun({ ...askedAt("b1"), id: "r2" });
+    $('button[title="Runs"]')!.click();
+    Array.from(document.querySelectorAll<HTMLButtonElement>('.panel[aria-label="Runs"] button')).find((each) => each.textContent === "Review")!.click();
+    await tick();
+    expect(loaded).toHaveBeenLastCalledWith("r2");
+    expect(reviewDialog().querySelector(".vv-obj")).not.toBeNull();
+    showImages();
+    expect($("#review-gate")).toBeNull();
+
+    // A detail that does not come counts as failed after a while, with the ways out of that.
+    pressEscape(reviewDialog());
+    await tick();
+    loaded.mockImplementation(() => new Promise(() => {}));
+    $('button[title="Runs"]')!.click();
+    Array.from(document.querySelectorAll<HTMLButtonElement>('.panel[aria-label="Runs"] button')).filter((each) => each.textContent === "Review")[1].click();
+    await tick();
+    expect($("#review-gate")!.textContent).toBe("Approve and Reject wait until what this step shows has loaded.");
+    await tick(15_000);
+    expect($("#review-gate")!.textContent).toContain("What this step shows could not be loaded.");
+    expect(inReview("Try again")).toBeTruthy();
+    expect(inReview("Decide without seeing it")).toBeTruthy();
+  });
+
+  it("shows every field of an image block put up for review, beside its picture, in the panel and the review", async () => {
+    const { state } = await openWaitingReview();
+    state.reviews.r1 = { review: { type: "image", mimeType: "image/png", image: ASSET, data: `${ASSET}:base64`, caption: "Internal draft. Do not publish." } };
+    await viewTheRun();
+    tap("review");
+    await tick();
+    const panel = $('.panel[aria-label="Step"]')!;
+    expect(Array.from(panel.querySelectorAll(".vv-block dt"), (each) => each.textContent)).toEqual(["caption"]);
+    expect(panel.querySelector(".vv-block dd")!.textContent).toBe("Internal draft. Do not publish.");
+    inPanel("Open review").click();
+    await tick();
+    expect(Array.from(reviewDialog().querySelectorAll(".vv-block dt"), (each) => each.textContent)).toEqual(["caption"]);
+    expect(reviewDialog().querySelector(".vv-block dd")!.textContent).toBe("Internal draft. Do not publish.");
+    expect(reviewDialog().querySelectorAll(".vv img")).toHaveLength(1);
+  });
+
+  it("says to show the review formatted to see its images, while it is shown as JSON", async () => {
+    await openWaitingReview();
+    await viewTheRun();
+    tap("review");
+    inPanel("Open review").click();
+    await tick();
+    showImages();
+    expect($("#review-gate")).toBeNull();
+    inReview("Show JSON").click();
+    expect($("#review-gate")!.textContent).toBe("1 image not shown, as this is the JSON: press “Show formatted” to see it, or decide without it.");
+    expect(inReview("Approve").hasAttribute("aria-disabled")).toBe(false);
+  });
+
+  it("does not take a detail fetched before a step began waiting as what it shows", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "first", kind: "approval", title: "First look" } },
+      { op: "addNode", node: { id: "second", kind: "approval", title: "Second look" } },
+      { op: "addEdge", from: "start", to: "first" },
+      { op: "addEdge", from: "first", to: "second" },
+    ]);
+    const { gadget, addRun, workflow } = await open(fake);
+    const waitingAt = (step: "first" | "second"): Run => earlierRun(workflow(), {
+      status: "waiting",
+      steps: {
+        start: { status: "succeeded" },
+        first: step === "first" ? { status: "waiting", wait: { kind: "approval", message: "First?", attempt: "x1" } } : { status: "succeeded", port: "approved", finishedAt: 5 },
+        ...(step === "second" && { second: { status: "waiting", wait: { kind: "approval", message: "Second?", attempt: "x2" } } }),
+      },
+    });
+    addRun(waitingAt("first"));
+    await viewTheRun();
+    // The first is decided elsewhere and the second asks; its detail is still on its way.
+    vi.spyOn(gadget, "getRun").mockImplementation(() => new Promise(() => {}));
+    addRun(waitingAt("second"));
+    await tick();
+    tap("second");
+    expect($("#panel-review-gate")!.textContent).toBe("Approve and Reject wait until what this step shows has loaded.");
+    expect(inPanel("Approve").getAttribute("aria-disabled")).toBe("true");
+  });
+
+  it("waits for the fetch on its way for a run viewed again, rather than ask for it twice", async () => {
+    const { gadget, addRun } = await openWaitingReview();
+    const real = gadget.getRun.bind(gadget);
+    const loaded = vi.spyOn(gadget, "getRun").mockImplementation((id) => (id === "r1" ? new Promise(() => {}) : real(id)));
+    addRun({ ...askedAt("b1"), id: "r2" });
+    $('button[title="Runs"]')!.click();
+    runItem(1).click();
+    await tick();
+    runItem(0).click();
+    await tick();
+    runItem(1).click();
+    await tick();
+    expect(loaded.mock.calls.filter(([id]) => id === "r1")).toHaveLength(1);
+    // Past the time it is given, it is asked for afresh.
+    await tick(15_000);
+    runItem(0).click();
+    runItem(1).click();
+    await tick();
+    expect(loaded.mock.calls.filter(([id]) => id === "r1")).toHaveLength(2);
+  });
+
+  it("keeps what was reviewed, and how it was decided, in the step's panel", async () => {
+    const { asked, addRun, state } = await openWaitingReview();
+    await viewTheRun();
+    tap("review");
+    state.outputs.r1 = { start: {}, review: { approved: false, comment: "Too loud" } };
+    addRun({ ...asked("a1"), status: "succeeded", finishedAt: 9, steps: { start: { status: "succeeded" }, review: { status: "succeeded", port: "rejected", finishedAt: 9 } } });
+    await tick();
+    const panel = $('.panel[aria-label="Step"]')!;
+    expect(panel.textContent).toContain("Rejected: Too loud");
+    expect(panel.textContent).toContain("What was reviewed");
+    expect(panel.querySelector(".vv img")!.getAttribute("alt")).toBe("banner");
+  });
+});
+
+describe("a step's output", () => {
+  it("is drawn from the run's whole output, its images opened large", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "make", kind: "set", title: "Make the ads" } }, { op: "addEdge", from: "start", to: "make" }]);
+    const { addRun, state, workflow, gadget } = await open(fake);
+    vi.spyOn(gadget, "getAsset").mockResolvedValue(PNG);
+    state.outputs.r1 = { start: {}, make: { copy: "Fly cheap", shots: [ASSET] } };
+    addRun(earlierRun(workflow(), { steps: { start: { status: "succeeded" }, make: { status: "succeeded", output: "{\"copy\":…" } } }));
+    await viewTheRun();
+    tap("make");
+    await tick();
+    const panel = $('.panel[aria-label="Step"]')!;
+    expect(panel.querySelector(".pre")).toBeNull();
+    expect(panel.querySelector(".vv-obj")!.textContent).toContain("Fly cheap");
+    panel.querySelector<HTMLButtonElement>(".vv-img")!.click();
+    const viewer = $<HTMLDialogElement>("dialog.viewer")!;
+    expect(viewer.open).toBe(true);
+    expect(viewer.querySelector("img")!.getAttribute("alt")).toBe("shots 1");
+    expect(viewer.querySelector("img")!.getAttribute("src")).toBe(PNG);
+  });
+});
+
+describe("running again from a step", () => {
+  it("carries a finished run on from the chosen step, and shows why the gadget refused", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "make", kind: "set", title: "Make the ads" } }, { op: "addEdge", from: "start", to: "make" }]);
+    const { gadget, addRun, workflow, commit, emit } = await open(fake);
+    addRun(earlierRun(workflow(), { retries: 1, steps: { start: { status: "succeeded" }, make: { status: "succeeded" } } }));
+    const retried = vi.spyOn(gadget, "retryRun").mockRejectedValueOnce(new Error("The run is running."));
+    await viewTheRun();
+    // Not offered for the trigger.
+    tap("start");
+    expect(() => buttonSaying("Run again from this step")).toThrow();
+    tap("make");
+    expect($('.panel[aria-label="Step"]')!.textContent).toContain("This step and the steps after it run again, on what the steps before it already produced.");
+    buttonSaying("Run again from this step").click();
+    await tick();
+    expect(retried).toHaveBeenCalledWith("r1", 1, { from: "make", revision: 2 });
+    expect(toastText()).toBe("The run is running.");
+
+    // Once the workflow has changed, the run takes it up. A change that leaves every step doing
+    // what it did (a new title) leaves a run that went well nothing to run again, so no retry is
+    // offered; a changed setting does, and Retry says so.
+    emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "make", patch: { title: "Make better ads" } }]).workflow });
+    expect($('.panel[aria-label="Step"]')!.textContent).toContain("The run takes up the workflow as it is now, with the changes made since.");
+    expect(() => buttonSaying("Retry with changes")).toThrow();
+    emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "make", patch: { config: { value: '{"better":true}' } } }]).workflow });
+    expect(buttonSaying("Retry with changes").getAttribute("aria-label")).toBe("Carry on with the workflow as it is now: steps that changed, and those after them, run again");
+  });
+
+  it("says which steps that already acted will act again, and retries the run as it was when pressed", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "post", kind: "call", title: "Post it" } },
+      { op: "addNode", node: { id: "sum", kind: "set", title: "Sum up" } },
+      { op: "addEdge", from: "start", to: "post" },
+      { op: "addEdge", from: "post", to: "sum" },
+    ]);
+    const { gadget, addRun, workflow } = await open(fake);
+    const done = { status: "succeeded" } as const;
+    const run = earlierRun(workflow(), { retries: 1, steps: { start: done, post: done, sum: done } });
+    // Something typed for "Sum up" before the run was viewed, still being saved when the retry is
+    // asked for.
+    const release = holdNext(gadget, "applyOps");
+    tap("sum");
+    typeInto("#f-value", '"more"');
+    addRun(run);
+    await viewTheRun();
+    const retried = vi.spyOn(gadget, "retryRun").mockImplementation(async () => run);
+    tap("sum");
+    expect(visible(".panel .note.warn")).toHaveLength(0);
+    tap("post");
+    const warning = visible(".panel .note.warn")[0];
+    expect(warning.textContent).toBe("“Post it” already did what it does in this run, and will do it again.");
+    const again = buttonSaying("Run again from this step anyway");
+    expect(again.getAttribute("aria-describedby")).toBe(warning.id);
+
+    // The run is retried elsewhere while what was typed is being saved: the retry is still of the
+    // run as it was when pressed, which the gadget refuses, on the workflow that save left.
+    again.click();
+    await tick();
+    addRun({ ...run, retries: 2 });
+    release();
+    await tick();
+    expect(retried).toHaveBeenCalledWith("r1", 1, { from: "post", revision: 3 });
+  });
+
+  it("does not run again when what it saved first would repeat a step it did not warn of", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "calc", kind: "set", title: "Work it out" } },
+      { op: "addNode", node: { id: "post", kind: "call", title: "Post it" } },
+      { op: "addNode", node: { id: "sum", kind: "set", title: "Sum up" } },
+      { op: "addEdge", from: "start", to: "calc" },
+      { op: "addEdge", from: "calc", to: "post" },
+      { op: "addEdge", from: "post", to: "sum" },
+    ]);
+    const { gadget, addRun, workflow } = await open(fake);
+    const done = { status: "succeeded" } as const;
+    // A change to "Work it out", typed before the run was viewed and still being saved: saved, it
+    // runs again, and "Post it" after it.
+    const release = holdNext(gadget, "applyOps");
+    tap("calc");
+    typeInto("#f-value", '"other"');
+    addRun(earlierRun(workflow(), { steps: { start: done, calc: done, post: done, sum: done } }));
+    await viewTheRun();
+    const retried = vi.spyOn(gadget, "retryRun");
+    tap("sum");
+    expect(visible(".panel .note.warn")).toHaveLength(0);
+    buttonSaying("Run again from this step").click();
+    await tick();
+    release();
+    await tick();
+    expect(retried).not.toHaveBeenCalled();
+    expect(toastText()).toBe("What was saved changes which steps run again. Look at what the step says now, and press again.");
+    expect(visible(".panel .note.warn")[0].textContent).toBe("“Post it” already did what it does in this run, and will do it again.");
+  });
+
+  it("tells steps that acted apart by name, not by title", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "first", kind: "call", title: "Send" } },
+      { op: "addNode", node: { id: "second", kind: "call", title: "Send" } },
+      { op: "addEdge", from: "start", to: "first" },
+      { op: "addEdge", from: "first", to: "second" },
+    ]);
+    const { gadget, addRun, workflow } = await open(fake);
+    const done = { status: "succeeded" } as const;
+    // A change to the first "Send", still being saved when the second is run again.
+    const release = holdNext(gadget, "applyOps");
+    tap("first");
+    typeInto("#f-method", "post");
+    addRun(earlierRun(workflow(), { steps: { start: done, first: done, second: done } }));
+    await viewTheRun();
+    const retried = vi.spyOn(gadget, "retryRun");
+    tap("second");
+    expect(visible(".panel .note.warn")[0].textContent).toBe("“Send” already did what it does in this run, and will do it again.");
+    buttonSaying("Run again from this step anyway").click();
+    await tick();
+    release();
+    await tick();
+    // Saved, the first "Send" runs again too: a step the warning was not about.
+    expect(retried).not.toHaveBeenCalled();
+    expect(toastText()).toBe("What was saved changes which steps run again. Look at what the step says now, and press again.");
+    expect(visible(".panel .note.warn")[0].textContent).toBe("“Send” and “Send” already did what they do in this run, and will do it again.");
+  });
+
+  it("is not offered for a step the workflow no longer has, or while the run goes on", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "make", kind: "set" } }, { op: "addEdge", from: "start", to: "make" }]);
+    const { addRun, workflow, commit, emit } = await open(fake);
+    addRun(earlierRun(workflow(), { status: "running", steps: { start: { status: "succeeded" }, make: { status: "running" } } }));
+    await viewTheRun();
+    tap("make");
+    expect(() => buttonSaying("Run again from this step")).toThrow();
+    addRun(earlierRun(workflow(), { status: "failed", steps: { start: { status: "succeeded" }, make: { status: "failed", error: "No." } } }));
+    expect(buttonSaying("Run again from this step")).toBeTruthy();
+    emit({ type: "workflow", workflow: commit(theirs("make")).workflow });
+    expect(() => buttonSaying("Run again from this step")).toThrow();
+  });
+});
+
+describe("problems", () => {
+  it("marks a step the server finds a problem with, and says what in its panel where no check of its own does", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "post", kind: "call", title: "Post it", config: { binding: "GONE", method: "send", args: '["{{nobody}}"]' } } }]);
+    fake.state.problems = [{ node: "post", field: "binding", problem: "The gadget has no connection named GONE." }];
+    const { emit } = await open(fake);
+    const mark = $('.node[data-id="post"] .node-warn')!;
+    expect(mark.hidden).toBe(false);
+    expect(mark.title).toBe("The gadget has no connection named GONE.");
+    expect($('.node[data-id="post"]')!.getAttribute("aria-label")).toMatch(/\. 1 problem: The gadget has no connection named GONE\.$/);
+    expect($('.node[data-id="start"] .node-warn')!.hidden).toBe(true);
+
+    tap("post");
+    const reported = () => visible(".panel [data-reported]").map((each) => each.textContent);
+    expect(reported()).toEqual(["The gadget has no connection named GONE."]);
+
+    // A setting whose own check shows a problem shows that alone; one the panel has no control
+    // for is said at the top.
+    emit({ type: "surroundings", surroundings: { bindings: ["SLACK"], customSteps: [], schedules: {}, problems: [
+      { node: "post", field: "args", problem: "The server says so too." },
+      { node: "post", field: "elsewhere", problem: "Something else is wrong." },
+    ] } });
+    expect(reported()).toEqual([]);
+    expect(visible(".panel .note.bad")[0].textContent).toBe("Something else is wrong.");
+
+    // An edit's answer brings the problems as the edit left them.
+    fake.state.problems = [];
+    typeInto("#f-method", "post");
+    await tick(1_000);
+    expect($('.node[data-id="post"] .node-warn')!.hidden).toBe(true);
+    expect(visible(".panel .note.bad")).toHaveLength(0);
+  });
+
+  it("shows a long refusal of Run whole, a line each", async () => {
+    const { gadget } = await open();
+    const said = "This workflow cannot run yet:\n“Post it”: the gadget has no connection named GONE.\n“Summarize”: there is no step named results.";
+    vi.spyOn(gadget, "run").mockRejectedValue(new Error(said));
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    expect(toastText()).toBe(said);
+    await tick(6_000);
+    expect(toastText()).toBe(said);
+  });
+
+  // The approval's "Show the reviewer" setting is JSON that is empty by default; the editor's own
+  // check takes empty JSON as nothing to say, not as a problem.
+  it("finds nothing wrong with an empty JSON setting", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "note", kind: "set", config: { value: "" } } }]);
+    await open(fake);
+    tap("note");
+    expect($<HTMLTextAreaElement>("#f-value")!.value).toBe("");
+    expect(visible(".panel .problem")).toHaveLength(0);
   });
 });
