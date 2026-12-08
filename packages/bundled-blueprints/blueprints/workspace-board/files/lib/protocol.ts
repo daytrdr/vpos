@@ -266,6 +266,13 @@ export interface Snapshot {
   meta: BoardMeta;
   /** Every card, archived ones included (the reports read them). */
   cards: Card[];
+  /**
+   * From `subscribe` only: the `senderId`s of the subscriber's own recent edits (those starting
+   * with its `clientId` and a colon) that this board already holds, so that a page whose change
+   * event was lost does not show an edit both as its guess and as the server's. Kept in memory
+   * for the board's last 500 edits; a restarted object has forgotten them.
+   */
+  applied?: string[];
 }
 
 /** What `heartbeat` answers. */

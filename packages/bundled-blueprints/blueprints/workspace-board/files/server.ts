@@ -44,6 +44,8 @@ const MAX_BOARD_CHARS = 3_000_000;
 // The storage API reads, writes and deletes at most 128 keys in one call.
 const KEY_BATCH = 100;
 const LIST_PAGE = 500;
+// How many recent edits' sender ids are kept for `Snapshot.applied`.
+const APPLIED_KEPT = 500;
 
 /** Who an open editor is, as the others are told: kept up to date by `setPresence`. */
 interface Present {
@@ -68,22 +70,32 @@ const charsOf = (value: unknown) => JSON.stringify(value).length;
  * by hand, a write that never finished): each card not archived in exactly one column, its own
  * state's, which is a state the board has (a card whose state is gone is moved, with a history
  * entry, to the first state); no column naming a card that is not there; cards carrying only labels
- * and people the board has; and each kind's count past every id in use, so that no id is given
- * twice. Changes `cards` in place; answers the board's meta, whether it changed, and the ids of the
+ * and people the board has; and each kind's count past every id of that kind stored anywhere
+ * (cards, archived cards, histories, kept time, columns), so that no id is given twice. Changes `cards` in place; answers the board's meta, whether it changed, and the ids of the
  * cards it changed, to be written back.
  */
 export function repair(meta: BoardMeta, cards: Map<string, Card>, now: number): { meta: BoardMeta; metaChanged: boolean; changed: string[] } {
   const fixed = structuredClone(meta);
   const changed = new Set<string>();
-  const inUse: Record<Kind, string[]> = {
-    card: [...cards.keys()],
-    state: [...fixed.states, ...fixed.retired].map((state) => state.id),
-    label: fixed.labels.map((label) => label.id),
-    person: fixed.people.map((person) => person.id),
-  };
-  for (const kind of Object.keys(inUse) as Kind[]) {
-    const numbers = inUse[kind].filter((id) => isId(id, kind)).map((id) => Number(id.slice(kind.length + 1)));
-    fixed.next[kind] = Math.max(fixed.next[kind], ...numbers.map((n) => n + 1));
+  // Every id stored anywhere, whatever it is stored as, so that no count gives one out again:
+  // a card's state, labels and people (before the ones the board lacks are dropped below), the
+  // states in its history and kept time, and the columns' keys and the cards they name.
+  const referenced = new Set<string>([
+    ...[...fixed.states, ...fixed.retired].map((state) => state.id),
+    ...fixed.labels.map((label) => label.id),
+    ...fixed.people.map((person) => person.id),
+    ...Object.keys(fixed.order),
+    ...Object.values(fixed.order).flat(),
+  ]);
+  for (const [key, card] of cards) {
+    for (const id of [key, card.id, card.state, ...card.labels, ...card.assignees]) referenced.add(id);
+    for (const entry of card.history) referenced.add(entry.state);
+    for (const entry of card.spent ?? []) referenced.add(entry.state);
+  }
+  for (const kind of Object.keys(fixed.next) as Kind[]) {
+    for (const id of referenced) {
+      if (isId(id, kind)) fixed.next[kind] = Math.max(fixed.next[kind], Number(id.slice(kind.length + 1)) + 1);
+    }
   }
   if (!fixed.states.length) fixed.states.push({ id: `state-${fixed.next.state++}`, name: "Backlog", category: "todo", wipLimit: null });
   const labels = new Set(fixed.labels.map((label) => label.id));
@@ -140,6 +152,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   #chars = 0;
   // The editors' subscriptions by client id.
   #editors = new Map<string, Subscriber>();
+  // The sender ids of the last edits applied, oldest first, which a subscriber is told of (see `Snapshot.applied`).
+  #applied: string[] = [];
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -216,6 +230,10 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         removed: result.removed,
         ...(sender !== undefined && { senderId: sender }),
       };
+      if (sender !== undefined) {
+        this.#applied.push(sender);
+        if (this.#applied.length > APPLIED_KEPT) this.#applied.shift();
+      }
       this.#broadcast(change);
       return { revision, created: result.created, conflicts: [], change };
     });
@@ -416,8 +434,12 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     }
     const handle = this.subscribers.add(callback, present);
     if (who.clientId) this.#editors.set(who.clientId, handle);
-    // Read in the edits' queue, so that the board is as of an event's revision.
-    return this.mutations.run(async () => this.snapshot());
+    // Read in the edits' queue, so that the board is as of an event's revision, and holds every edit `applied` names.
+    const mine = `${who.clientId}:`;
+    return this.mutations.run(async () => ({
+      ...(await this.snapshot()),
+      ...(who.clientId && { applied: this.#applied.filter((sender) => sender.startsWith(mine)) }),
+    }));
   }
 
   /**

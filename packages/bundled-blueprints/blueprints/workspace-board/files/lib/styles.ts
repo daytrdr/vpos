@@ -325,6 +325,15 @@ textarea.field { height: auto; padding: 8px 9px; resize: vertical; line-height: 
 .timeline time { color: var(--muted); font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums; min-width: 118px; }
 .notice { padding: 10px 12px; border-radius: 10px; background: var(--accent-soft); margin-bottom: 12px; font-size: 12.5px; }
 .notice .row { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.notice.bad { background: var(--bad-soft); }
+.field-error { color: var(--bad); font-size: 12px; }
+[aria-invalid="true"] { box-shadow: inset 0 0 0 1.5px var(--bad); }
+.stranded-list { position: absolute; left: 16px; bottom: 14px; z-index: 21; width: min(460px, calc(100% - 32px)); display: flex; flex-direction: column; gap: 8px; }
+.stranded { box-shadow: var(--shadow-pop); padding: 10px 12px; border-radius: 10px; background: var(--raised); border: 1px solid var(--bad); font-size: 12.5px; display: flex; flex-direction: column; gap: 6px; }
+.stranded textarea { width: 100%; font: inherit; }
+.stranded .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.quick .note { font-size: 12px; color: var(--muted); }
+.quick .note.bad { color: var(--bad); }
 .confirm { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 12px; border-radius: 10px; background: var(--bad-soft); }
 .rows { display: flex; flex-direction: column; gap: 6px; }
 .row-edit { display: flex; align-items: center; gap: 6px; }

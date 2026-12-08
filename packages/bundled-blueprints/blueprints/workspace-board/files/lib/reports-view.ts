@@ -69,6 +69,8 @@ function durationAxis(maxMs: number): { scale: { max: number; ticks: number[] };
 export function createReportsView(app: App): ReportsView {
   let range: number | null = 30;
   let label: string | null = null;
+  // Said under the controls when a filter was let go because what it named is gone.
+  let dropped: string | null = null;
   const controls = el("div", { class: "report-controls" });
   const tiles = el("div", { class: "tiles" });
   const charts = el("div", { class: "charts" });
@@ -93,12 +95,22 @@ export function createReportsView(app: App): ReportsView {
     const labels = el("select", { class: "field", "aria-label": "Only cards with label" });
     labels.append(el("option", { value: "" }, ["All labels"]));
     for (const each of app.state.meta.labels) labels.append(el("option", { value: each.id, selected: each.id === label }, [each.name]));
-    if (label !== null && !app.state.meta.labels.some((each) => each.id === label)) label = null;
     labels.addEventListener("change", () => {
       label = labels.value || null;
+      dropped = null;
       render();
     });
-    controls.replaceChildren(seg, labels, el("span", { class: "note" }, [`Days in ${localTimeZone()}`]));
+    controls.replaceChildren(seg, labels, el("span", { class: "note" }, [`Days in ${localTimeZone()}`]), ...(dropped ? [el("span", { class: "note", role: "status" }, [dropped])] : []));
+  }
+
+  // Every filter the reports have, checked against the board as it is now, before anything is
+  // computed or drawn from them: a filter naming something since deleted is let go.
+  function resolveFilters(): void {
+    if (!RANGES.includes(range)) range = 30;
+    if (label !== null && !app.state.meta.labels.some((each) => each.id === label)) {
+      label = null;
+      dropped = "The label chosen was deleted: showing all labels.";
+    }
   }
 
   // Drawn anew on every change, keeping open the tables that were open and focus where it was.
@@ -107,6 +119,7 @@ export function createReportsView(app: App): ReportsView {
   }
 
   function draw(): void {
+    resolveFilters();
     const metrics = computeMetrics({ meta: app.state.meta, cards: [...app.state.cards.values()], now: Date.now(), days: range, label, timeZone: localTimeZone() });
     drawControls();
     drawTiles(metrics);

@@ -11,9 +11,15 @@
 // The typed text lives in a draft kept per card for as long as the page is open, not in the panel:
 // text that comes back refused or in conflict after the panel closed is still there, with the
 // question, when the card is opened again, and a toast says so.
+//
+// Nothing typed is given up but by deleting the card here. Every other way out of the panel
+// (closing it, archiving the card, opening another card or a side panel) first saves what is
+// unsaved, waiting for a save on its way and sending again if the text moved on since; when the
+// last save is refused or in conflict, the panel stays open with the text and says why. A card
+// someone else deletes leaves its typed text in the panel, to copy, until the person closes it.
 
-import { el, icon, promptInline } from "@gadgets/bundled-blueprints/libraries/ui/client";
-import { type App, avatar, formatMoment, iconButton, keeping, personAvatar } from "./app.ts";
+import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
+import { type App, ask, avatar, formatMoment, holdFocus, iconButton, keeping, personAvatar, usable } from "./app.ts";
 import { ICONS } from "./icons.ts";
 import { cycleTime, formatDuration, leadTime } from "./metrics.ts";
 import { categoryOf, isUnsaved, stateName } from "./model.ts";
@@ -37,6 +43,8 @@ interface Draft {
   settled: Record<TextField, number>;
   /** A save the server answered with a conflict, with the revision whose text it reports. */
   conflicts: (Conflict & { revision: number })[];
+  /** Why a field's last save was refused, until it is typed in or saved again. */
+  errors: Partial<Record<TextField, string>>;
   /** Their text, taken from a conflict, shown until the page has the revision it came from. */
   taken: Partial<Record<TextField, { value: string; revision: number }>>;
   /** Each field's saves, one after another. */
@@ -60,13 +68,22 @@ export interface CardPanel {
   cardId: string;
   /** Redraw from the state, keeping what is being typed. */
   render(): void;
-  /** Save typed text now (the page is going away, or the panel is closing). */
+  /** Save typed text now (the page is going away). */
   flush(): Promise<void>;
-  /** Close the panel, saving typed text first unless `saving` is false. */
-  close(saving?: boolean): void;
+  /**
+   * Save what is typed, then close; resolves `true` once closed, or `false` when a save was
+   * refused or is in conflict, and the panel stays open saying so.
+   */
+  requestClose(): Promise<boolean>;
+  /** Close at once: the page is going away (typed text is sent, not waited for). */
+  close(): void;
 }
 
-export function openCardPanel(app: App, cardId: string, onClose: () => void): CardPanel {
+/**
+ * Open the panel for `cardId`. `onClose` is told when it has closed, and whether it could not put
+ * focus back on what had it when it opened (that is gone), so that the caller puts it somewhere.
+ */
+export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boolean) => void): CardPanel {
   const returnFocus = document.activeElement as HTMLElement | null;
   const scrim = el("div", { class: "scrim" });
   const title = el("textarea", { class: "title-input", rows: "1", "aria-label": "Title", maxlength: "300" });
@@ -78,8 +95,8 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
   const presence = el("div", { class: "faces", "aria-label": "Also looking at this card" });
   const foot = el("div", { class: "panel-foot" });
   const heading = el("h2", { id: "card-panel-title" }, ["Card"]);
-  const panel = el("div", { class: "panel", role: "dialog", "aria-modal": "true", "aria-labelledby": "card-panel-title" }, [
-    el("div", { class: "panel-head" }, [heading, presence, iconButton("icon-btn", "Close (Esc)", ICONS.close, () => close())]),
+  const panel = el("div", { class: "panel", role: "dialog", "aria-modal": "true", "aria-labelledby": "card-panel-title", tabindex: "-1" }, [
+    el("div", { class: "panel-head" }, [heading, presence, iconButton("icon-btn", "Close (Esc)", ICONS.close, () => void requestClose())]),
     el("div", { class: "panel-body" }, [
       notice,
       title,
@@ -94,7 +111,7 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
     foot,
   ]);
   document.body.append(scrim, panel);
-  scrim.addEventListener("click", () => close());
+  scrim.addEventListener("click", () => void requestClose());
 
   // The draft this card's text is typed into: kept from an earlier panel, or started from the card.
   const fields: Record<TextField, HTMLTextAreaElement> = { title, description };
@@ -106,6 +123,7 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
     typed: { title: 0, description: 0 },
     settled: { title: 0, description: 0 },
     conflicts: [],
+    errors: {},
     taken: {},
     saving: { title: Promise.resolve(), description: Promise.resolve() },
     panel: null,
@@ -117,6 +135,16 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
   for (const field of ["title", "description"] as const) fields[field].value = draft.text[field];
   let confirmingDelete = false;
   let closed = false;
+  // Set while a way out waits for saves; a second one joins it.
+  let closing: Promise<boolean> | null = null;
+  // Someone else deleted the card while text typed here was unsaved: the panel shows only that text.
+  let gone = false;
+  // The due date box, kept across redraws so that a date being typed is not lost.
+  const dueInput = el("input", { class: "field", type: "date", "aria-label": "Due date" });
+  dueInput.addEventListener("change", () => {
+    const value = dueInput.value || null;
+    if (value !== card()?.due) void app.edit([{ op: "updateCard", id: cardId, due: value }]);
+  });
 
   const card = (): Card | undefined => app.state.cards.get(cardId);
   const dirty = (field: TextField) => draft.typed[field] !== draft.settled[field];
@@ -130,6 +158,10 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
     fields[field].addEventListener("input", () => {
       draft.typed[field]++;
       draft.text[field] = fields[field].value;
+      if (draft.errors[field] !== undefined) {
+        delete draft.errors[field];
+        drawNotice();
+      }
       if (field === "title") fitTitle();
       clearTimeout(timers[field]);
       timers[field] = setTimeout(() => void save(field), TEXT_SAVE_MS);
@@ -183,14 +215,17 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
       return;
     }
     const named = `Your ${FIELD_NAMES[field]} of "${current.title}"`;
-    const result = await app.edit([{ op: "updateCard", id: cardId, [field]: value, was: { [field]: was } }], {
-      refused: (reason) => (draft.panel ? reason : `${named} did not save: ${reason} It is kept: open the card to try again.`),
-    });
+    const answer = await app.attempt([{ op: "updateCard", id: cardId, [field]: value, was: { [field]: was } }]);
     if (draft.dropped) return;
-    if (result?.conflicts.length) {
-      draft.conflicts = [...draft.conflicts.filter((each) => each.field !== field), ...result.conflicts.filter((each) => each.field === field).map((each) => ({ ...each, revision: result.revision }))];
+    if (typeof answer === "string") {
+      draft.errors[field] = answer;
+      if (!draft.panel) app.toast(`${named} did not save: ${answer} It is kept: open the card to try again.`);
+    } else if (answer.conflicts.length) {
+      delete draft.errors[field];
+      draft.conflicts = [...draft.conflicts.filter((each) => each.field !== field), ...answer.conflicts.filter((each) => each.field === field).map((each) => ({ ...each, revision: answer.revision }))];
       if (!draft.panel) app.toast(`${named} did not save: someone else changed it meanwhile. It is kept: open the card to choose.`);
-    } else if (result) {
+    } else {
+      delete draft.errors[field];
       draft.conflicts = draft.conflicts.filter((each) => each.field !== field);
       draft.base[field] = value;
       // Typed in since this save went, the field is still edited, and its next save is based on this one.
@@ -207,7 +242,30 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
 
   function drawNotice(): void {
     const conflict = draft.conflicts[0];
-    notice.hidden = !conflict;
+    const refused = (["title", "description"] as const).find((field) => draft.errors[field] !== undefined);
+    notice.hidden = !conflict && !refused && !gone;
+    notice.classList.toggle("bad", gone || (!conflict && !!refused));
+    if (gone) {
+      notice.replaceChildren(
+        el("strong", {}, ["Someone else deleted this card."]),
+        el("div", {}, ["What you typed is still below, to copy; it cannot be saved to this card. Closing the panel lets it go."]),
+      );
+      return;
+    }
+    if (!conflict && refused) {
+      notice.replaceChildren(
+        el("strong", {}, [`Your ${FIELD_NAMES[refused]} did not save.`]),
+        el("div", {}, [draft.errors[refused]!]),
+        el("div", {}, ["It is still in the box: change it, or try again."]),
+        el("div", { class: "row" }, [
+          el("button", { class: "btn small primary", type: "button", "data-keep": "retry", onclick: () => {
+            delete draft.errors[refused];
+            void save(refused).then(() => !closed && render());
+          } }, ["Try again"]),
+        ]),
+      );
+      return;
+    }
     if (!conflict) return;
     const label = FIELD_NAMES[conflict.field as TextField];
     notice.replaceChildren(
@@ -232,11 +290,32 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
     );
   }
 
-  function render(): void {
+  function render(focus?: string): void {
+    if (closed) return;
     const current = card();
     if (!current) {
-      app.toast("That card was deleted.");
-      close(false);
+      // Deleted by someone else: with nothing typed, there is nothing to keep.
+      if (!unsaved()) {
+        app.toast("That card was deleted.");
+        close();
+        return;
+      }
+      if (!gone) {
+        gone = true;
+        for (const field of ["title", "description"] as const) {
+          clearTimeout(timers[field]);
+          fields[field].readOnly = true;
+        }
+        heading.textContent = "Deleted card";
+        draft.dropped = true;
+        props.replaceChildren();
+        facts.replaceChildren();
+        timeline.replaceChildren();
+        keeping(panel, () => {
+          drawNotice();
+          foot.replaceChildren(el("span", { style: { flex: "1 1 auto" } }), el("button", { class: "btn", type: "button", onclick: () => close() }, ["Close"]));
+        });
+      }
       return;
     }
     heading.textContent = current.archived ? "Archived card" : "Card";
@@ -253,7 +332,12 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
     keeping(panel, () => {
       drawNotice();
       drawControls(current);
-    });
+    }, undefined, focus);
+  }
+
+  // Whether anything typed is not on the board yet: unsaved, refused, or in conflict.
+  function unsaved(): boolean {
+    return dirty("title") || dirty("description") || draft.conflicts.length > 0;
   }
 
   function drawControls(current: Card): void {
@@ -284,23 +368,23 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
       chip.addEventListener("click", () => void app.edit([{ op: "updateCard", id: cardId, ...(on ? { removeAssignees: [person.id] } : { addAssignees: [person.id] }) }]));
       return chip;
     });
-    const addPerson = el("button", { class: "toggle-chip add", type: "button", html: icon(ICONS.plus) }, ["Person"]);
-    addPerson.addEventListener("click", async () => {
-      const name = (await promptInline("Who should this card be assigned to?", "", { placeholder: "Name", okLabel: "Assign" }))?.trim();
-      if (!name) return;
+    const addPerson = el("button", { class: "toggle-chip add", type: "button", html: icon(ICONS.plus), "data-keep": "add-person" }, ["Person"]);
+    addPerson.addEventListener("click", () => void ask("Who should this card be assigned to?", "", { placeholder: "Name", okLabel: "Assign" }, async (typed, sent) => {
+      const name = typed.trim();
+      if (!name) return null;
       const existing = app.state.meta.people.find((person) => person.name.toLowerCase() === name.toLowerCase());
-      void app.edit(existing
+      const answer = await app.attempt(existing
         ? [{ op: "updateCard", id: cardId, addAssignees: [existing.id] }]
-        : [{ op: "addPerson", person: { name: name.slice(0, 60) }, as: "new" }, { op: "updateCard", id: cardId, addAssignees: ["$new"] }]);
-    });
+        : [{ op: "addPerson", person: { name: name.slice(0, 60) }, as: "new" }, { op: "updateCard", id: cardId, addAssignees: ["$new"] }], { sent });
+      return typeof answer === "string" ? answer : null;
+    }));
 
-    // Due date.
-    const dueInput = el("input", { class: "field", type: "date", value: current.due ?? "", "aria-label": "Due date" });
-    dueInput.addEventListener("change", () => {
-      const value = dueInput.value || null;
-      if (value !== current.due) void app.edit([{ op: "updateCard", id: cardId, due: value }]);
-    });
-    const clearDue = current.due ? iconButton("icon-btn", "Clear the due date", ICONS.close, () => void app.edit([{ op: "updateCard", id: cardId, due: null }])) : null;
+    // Due date: the box is kept, and follows the board unless it is being typed in.
+    if (document.activeElement !== dueInput) dueInput.value = current.due ?? "";
+    const clearDue = current.due ? iconButton("icon-btn", "Clear the due date", ICONS.close, () => {
+      void app.edit([{ op: "updateCard", id: cardId, due: null }]);
+      dueInput.focus();
+    }) : null;
 
     props.replaceChildren(
       el("div", { class: "k" }, ["State"]), el("div", { class: "v" }, [stateSelect]),
@@ -331,27 +415,43 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
     foot.replaceChildren();
     if (confirmingDelete) {
       foot.append(el("div", { class: "confirm", role: "alert" }, [
-        el("span", { style: { flex: "1 1 auto" } }, ["Delete this card for everyone? It leaves the reports too. Archive keeps it in them."]),
-        el("button", { class: "btn small danger solid", type: "button", onclick: () => {
+        el("span", { style: { flex: "1 1 auto" } }, ["Delete this card for everyone? It leaves the reports too. Archive keeps it in them. Text you typed and did not save goes with it."]),
+        el("button", { class: "btn small danger solid", type: "button", "data-keep": "delete-confirm", onclick: () => {
+          // The one way out that gives up what was typed: the person asked for the card to go.
+          draft.dropped = true;
           void app.edit([{ op: "deleteCard", id: cardId }]);
           app.announce(`Deleted "${current.title}".`);
-          close(false);
+          close();
         } }, ["Delete"]),
-        el("button", { class: "btn small", type: "button", onclick: () => { confirmingDelete = false; render(); } }, ["Cancel"]),
+        el("button", { class: "btn small", type: "button", "data-keep": "delete-cancel", onclick: () => { confirmingDelete = false; render("delete"); } }, ["Cancel"]),
       ]));
     } else {
       foot.append(
         current.archived
-          ? el("button", { class: "btn", type: "button", html: icon(ICONS.restore), onclick: () => void app.edit([{ op: "restoreCard", id: cardId }]) }, ["Restore to board"])
-          : el("button", { class: "btn", type: "button", html: icon(ICONS.archive), onclick: () => {
-            void app.edit([{ op: "archiveCard", id: cardId }]);
-            app.announce(`Archived "${current.title}".`);
-            close(false);
-          } }, ["Archive"]),
+          ? el("button", { class: "btn", type: "button", html: icon(ICONS.restore), "data-keep": "archive-toggle", onclick: () => void app.edit([{ op: "restoreCard", id: cardId }]) }, ["Restore to board"])
+          : el("button", { class: "btn", type: "button", html: icon(ICONS.archive), "data-keep": "archive-toggle", onclick: (event: Event) => void archive(event.currentTarget as HTMLButtonElement) }, ["Archive"]),
         el("span", { style: { flex: "1 1 auto" } }),
-        el("button", { class: "btn danger", type: "button", html: icon(ICONS.trash), onclick: () => { confirmingDelete = true; render(); } }, ["Delete…"]),
+        el("button", { class: "btn danger", type: "button", html: icon(ICONS.trash), "data-keep": "delete", onclick: () => { confirmingDelete = true; render("delete-cancel"); } }, ["Delete…"]),
       );
     }
+  }
+
+  // Archive once what is typed is saved; refused or in conflict, the panel stays, saying why.
+  async function archive(button: HTMLButtonElement): Promise<void> {
+    button.disabled = true;
+    const saved = await settleAll();
+    if (closed) return;
+    button.disabled = false;
+    if (!saved) return showWhy();
+    const title = card()?.title ?? "";
+    const answer = await app.attempt([{ op: "archiveCard", id: cardId }]);
+    if (closed) return;
+    if (typeof answer === "string") {
+      app.toast(`The card was not archived: ${answer}`);
+      return;
+    }
+    app.announce(`Archived "${title}".`);
+    close();
   }
 
   function describe(entry: Transition, previous: Transition | undefined): string {
@@ -370,49 +470,78 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
   const onKey = (event: KeyboardEvent) => {
     if (event.key === "Escape" && !document.querySelector(".menu, .prompt-overlay")) {
       event.preventDefault();
-      close();
-    }
-    // Keep Tab inside the panel while it is open.
-    if (event.key === "Tab") {
-      const focusable = [...panel.querySelectorAll<HTMLElement>("button, input, select, textarea")].filter((each) => !(each as HTMLButtonElement).disabled && each.offsetParent !== null);
-      if (!focusable.length) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
+      void requestClose();
     }
   };
   document.addEventListener("keydown", onKey);
+  // Tab and Shift+Tab stay inside the panel, from wherever focus is.
+  const releaseFocus = holdFocus(panel);
 
   async function flush(): Promise<void> {
     await Promise.all([save("title"), save("description")]);
   }
 
-  function close(saving = true): void {
+  // Saves until nothing typed is unsaved: waits for saves on their way, and sends again what was
+  // typed meanwhile. Answers whether everything typed is on the board (`false`: a save was refused
+  // or is in conflict, or the card is gone).
+  async function settleAll(): Promise<boolean> {
+    const stuck = () => gone || closed || !card() || draft.conflicts.length > 0 || Object.keys(draft.errors).length > 0;
+    for (;;) {
+      if (stuck()) return false;
+      await Promise.all([draft.saving.title, draft.saving.description]);
+      if (stuck()) return false;
+      if (!dirty("title") && !dirty("description")) return true;
+      await flush();
+    }
+  }
+
+  function showWhy(): void {
+    render();
+    if (gone) return;
+    const field = draft.conflicts[0]?.field as TextField | undefined ?? (["title", "description"] as const).find((each) => draft.errors[each] !== undefined);
+    (notice.querySelector<HTMLElement>("button") ?? (field ? fields[field] : panel)).focus();
+  }
+
+  function requestClose(): Promise<boolean> {
+    if (closed) return Promise.resolve(true);
+    if (gone) {
+      close();
+      return Promise.resolve(true);
+    }
+    closing ??= (async () => {
+      const saved = await settleAll();
+      closing = null;
+      if (closed) return true;
+      if (!saved) {
+        showWhy();
+        return false;
+      }
+      close();
+      return true;
+    })();
+    return closing;
+  }
+
+  // Close now. Whatever is still typed and unsaved is sent, as when the page goes away.
+  function close(): void {
     if (closed) return;
-    if (saving) void flush();
+    if (!draft.dropped) void flush();
     closed = true;
     draft.panel = null;
-    // Closed without saving (the card was archived or deleted, or the page stopped), the typing is
-    // given up; otherwise the draft stays while saves are out or a conflict waits for an answer.
-    if (!saving) draft.dropped = true;
-    const clean = !dirty("title") && !dirty("description") && !draft.conflicts.length;
-    if ((!saving || clean) && draftsOf(app).get(cardId) === draft) draftsOf(app).delete(cardId);
+    const clean = !unsaved();
+    if ((draft.dropped || clean) && draftsOf(app).get(cardId) === draft) draftsOf(app).delete(cardId);
     for (const timer of Object.values(timers)) clearTimeout(timer);
     document.removeEventListener("keydown", onKey);
+    releaseFocus();
     scrim.remove();
     panel.remove();
-    onClose();
-    if (returnFocus?.isConnected) returnFocus.focus();
+    const back = usable(returnFocus);
+    if (back) returnFocus.focus();
+    onClose(!back);
   }
 
   render();
   title.focus();
   title.setSelectionRange(title.value.length, title.value.length);
-  return { cardId, render, flush, close };
+  return { cardId, render: () => render(), flush, requestClose, close };
 }

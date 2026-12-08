@@ -172,7 +172,9 @@ patch fields), `moveCard` (`id`, `state?`, position fields), `archiveCard`,
 take is refused. The four add ops take `as` (1–40 letters, digits, `_` or
 `-`), which later ops of the same batch refer to as `"$" + as`: as a card's
 `id`, a position's `before` or `after`, or wherever a state, label or person
-goes. A card is named only by its id or such a `$name`.
+goes. A card is named only by its id or such a `$name`. A `was` on a card
+the same batch adds is refused as an invalid batch (there is no stored value
+to compare with yet), without `conflicts`: leave `was` out there.
 
 **Compare-and-set.** `updateCard`'s `was: { title?, description?, due? }`
 says what you read: if the stored value has changed since, the batch is
@@ -181,9 +183,11 @@ someone's edit, and `revision` is the board's revision that `current` is
 from. `was` is checked against the board as it was before the batch (not as
 earlier ops of the batch left it), and `current` is that stored value. Read
 `current`, decide, and send again with `was` set to it. The page
-saves typed text this way, one save of a field at a time; text refused or in
-conflict stays in the page (with the question) until the person answers,
-even after they close the card.
+saves typed text this way, one save of a field at a time. Closing a card,
+archiving it, or opening another card or panel first saves what is typed
+(waiting for a save on its way, and sending again what was typed since);
+refused or in conflict, the card stays open with the text and says why.
+Only deleting the card gives typed text up.
 
 Reading:
 
@@ -301,7 +305,10 @@ which answers the board as of its `meta.revision`, and receive `change` and
 more than the last; the revision is stored with the board, so it keeps
 counting when the object restarts, and an editor takes changes in that
 order, reads the board again on a gap, and on a heartbeat whose revision is
-not its own. `setPresence(clientId,
+not its own. The answer to `subscribe` also lists, as `applied`, the
+`senderId`s of that client's own recent edits (the last 500 on the board,
+kept in memory) the board already holds, so that an editor whose change
+event was lost does not show the edit twice while its answer is out. `setPresence(clientId,
 { name?, color?, cardId? })` says which card a viewer has open, and
 `heartbeat(clientId)` whether the server still has the subscription. Agents
 need none of this: their edits reach every open editor by themselves.
@@ -342,19 +349,29 @@ or shorten descriptions to make room.
   storage was damaged (`repair`): every card not archived ends up in its
   own state's column, a card whose state is gone is moved (with a history
   entry) to the first state, cards keep only labels and people the board
-  has, and each kind's count stays past every id in use; anything it fixes
-  is written back.
+  has, and each kind's count stays past every id stored anywhere (cards,
+  archived cards, histories, kept time, columns), even one a card is cleared
+  of; anything it fixes is written back.
 - Every id comes from `applyOps`, from the counts in `meta.next`; nothing
   takes one from outside. `find` resolves a state, label or person
   reference: text in the shape of an id (`idShaped`) is looked up only as an
   id, anything else only as a name. The editor shows what it adds before the
   server answers under a stand-in id (`ApplyContext.mint`, `isUnsaved`) that
   it never sends: such a column or card is drawn as saving and cannot be
-  used until the server's answer replaces it. Quick add keeps its text, read
-  only, until the server has added the cards. A card field typed into while
+  used until the server's answer replaces it. A drop anywhere but inside a
+  column the server has (a gap, a column still saving, one deleted during
+  the drag) moves nothing. Quick add keeps what is typed in the page, not in
+  the box: closing the box keeps it, it is read-only while it is being
+  added, only the titles the server added (at most 50 at a time) leave it,
+  and titles whose column someone else deleted are shown in a notice over
+  the board, to put into another column. The name dialogs (Add state, Rename, WIP
+  limit, Person) close once the edit is on its way and come back with the
+  text and the reason if the server refuses it. A card field typed into while
   its save is on the way is sent again after the answer if it still differs,
   even when it was typed back to what the board had.
 - A redraw gives focus back by `data-keep` (what a control is and the id it
   acts on, such as `restore:card-3` or `aging:card-3`, chart marks
-  included); when that control is gone, focus goes to the view's fallback
-  (the archive's search box) or its container.
+  included); when that control is gone, disabled or hidden, focus goes to
+  the view's fallback (the archive's search box, a neighbouring card) or the
+  dialog it is in, never out of a dialog. Every dialog keeps Tab and
+  Shift+Tab inside it and gives focus back to what opened it.

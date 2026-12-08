@@ -118,6 +118,10 @@ export function isUnsaved(id: string): boolean {
  */
 export function find<T extends { id: string; name: string }>(meta: BoardMeta, kind: Exclude<Kind, "card">, key: string): T | string {
   const list = (kind === "state" ? meta.states : kind === "label" ? meta.labels : meta.people) as unknown as T[];
+  // A page's stand-in for something its batch adds (a `$name` it applies before the server
+  // answers). The server has none, so there it is only ever a name.
+  const standIn = isUnsaved(key) ? list.find((each) => each.id === key) : undefined;
+  if (standIn) return standIn;
   if (!idShaped(key)) return list.find((each) => same(each.name, key)) ?? `there is no ${KIND_NAMES[kind]} "${key}".`;
   return list.find((each) => each.id === key) ?? (wasGiven(meta, kind, key) ? `${KIND_NAMES[kind]} "${key}" was deleted.` : `there is no ${KIND_NAMES[kind]} with the id "${key}".`);
 }
@@ -500,8 +504,10 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
   const removed = new Set<string>();
   const created: string[] = [];
   const conflicts: Conflict[] = [];
-  // Each card as it was before the batch (or when the batch added it): what `was` is checked against.
+  // Each card as it was before the batch: what `was` is checked against.
   const before = new Map<string, Card>();
+  // Cards this batch added, which have no committed value for `was` to check.
+  const addedHere = new Set<string>();
   // What the batch added `as` a name, for `$name`.
   const locals = new Map<string, { kind: Kind; id: string }>();
 
@@ -585,13 +591,16 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
         fresh.createdAt = fresh.history[0].at;
         cards.set(cardId_, fresh);
         touched.add(cardId_);
-        before.set(cardId_, structuredClone(fresh));
+        addedHere.add(cardId_);
         meta.order[state.id] = place(column(state.id), cardId_, anchor(op, w));
         remember(op.as, "card", cardId_, w);
         break;
       }
       case "updateCard": {
         const c = card(op.id, w);
+        if (op.was && addedHere.has(c.id)) {
+          throw new BoardError(`${w}: "was" checks a card against the board as it was before the batch, and this card is added by the same batch, so there is nothing stored to check. Leave "was" out.`);
+        }
         const base = before.get(c.id)!;
         for (const field of ["title", "description", "due"] as const) {
           if (op.was && Object.hasOwn(op.was, field) && op.was[field] !== base[field]) {

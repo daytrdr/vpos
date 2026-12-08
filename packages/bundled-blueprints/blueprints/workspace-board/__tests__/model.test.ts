@@ -434,6 +434,20 @@ describe("compare-and-set within a batch", () => {
     expect(retried.conflicts).toEqual([]);
     expect(retried.data.cards.get("card-1")!.title).toBe("Final");
   });
+
+  it("refuses `was` on a card the same batch adds, with no `current`", () => {
+    const data = withCards(1);
+    const batch = [
+      { op: "addCard", card: { title: "Fresh" }, as: "fresh" },
+      { op: "updateCard", id: "$fresh", title: "Final", was: { title: "Fresh" } },
+    ];
+    expect(() => run(data, batch)).toThrow(BoardError);
+    expect(() => run(data, batch)).toThrow(/ops\[1\] \(updateCard\): "was" checks a card against the board as it was before the batch, and this card is added by the same batch/);
+    // Without `was` the same batch lands.
+    const landed = run(data, [batch[0], { op: "updateCard", id: "$fresh", title: "Final" }]);
+    expect(landed.conflicts).toEqual([]);
+    expect(landed.data.cards.get(landed.created[0])!.title).toBe("Final");
+  });
 });
 
 describe("filtering by a deleted state", () => {

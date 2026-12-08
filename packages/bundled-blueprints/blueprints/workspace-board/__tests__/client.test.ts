@@ -19,14 +19,17 @@ const unused = async (): Promise<never> => {
 function fakeGadget() {
   let data: BoardData = { meta: starterMeta(), cards: new Map() };
   // `seq` numbers events the way an earlier server did, from 0 again after each restart; the editor
-  // must not trust it. `delay` holds each edit's answer back that long.
-  const state = { subscriber: undefined as Subscriber | undefined, seq: 0, subscribes: 0, refuse: null as string | null, sent: [] as BoardOp[][], presence: [] as unknown[], delay: 0 };
+  // must not trust it. `delay` holds each edit back that long before it is applied; `answerDelay`
+  // applies it at once and holds back only the answer. `applied` is every sender id applied, which
+  // `subscribe` reports to the page whose client id it starts with.
+  const state = { subscriber: undefined as Subscriber | undefined, seq: 0, subscribes: 0, refuse: null as string | null, sent: [] as BoardOp[][], presence: [] as unknown[], delay: 0, answerDelay: 0, applied: [] as string[] };
   const emit = (event: BoardEvent) => state.subscriber?.(structuredClone(event));
   // Applies ops as the server does and tells the subscriber; `lost` numbers the change and drops it.
   const commit = (ops: BoardOp[], senderId?: string, lost = false): EditResult => {
     const result = applyOps(data, ops, { now: Date.now() });
     if (result.conflicts.length) return { revision: data.meta.revision, created: [], conflicts: result.conflicts, change: null };
     data = result.data;
+    if (senderId) state.applied.push(senderId);
     const change = {
       type: "change",
       seq: ++state.seq,
@@ -41,10 +44,10 @@ function fakeGadget() {
   };
   const snapshot = (): Snapshot => structuredClone({ meta: data.meta, cards: [...data.cards.values()], seq: state.seq } as Snapshot);
   const gadget: GadgetStub = {
-    subscribe: async (callback) => {
+    subscribe: async (callback, client) => {
       state.subscriber = callback;
       state.subscribes++;
-      return snapshot();
+      return { ...snapshot(), applied: state.applied.filter((sender) => sender.startsWith(`${client?.clientId}:`)) };
     },
     heartbeat: async () => ({ revision: data.meta.revision, seq: state.seq, subscribed: state.subscriber !== undefined }) as Awaited<ReturnType<GadgetStub["heartbeat"]>>,
     setPresence: async (_clientId, presence) => void state.presence.push(presence),
@@ -53,7 +56,9 @@ function fakeGadget() {
       state.sent.push(structuredClone(ops));
       if (state.delay) await new Promise((resolve) => setTimeout(resolve, state.delay));
       if (state.refuse) throw new Error(`BoardError: ${state.refuse}`);
-      return commit(ops, senderId);
+      const result = commit(ops, senderId);
+      if (state.answerDelay) await new Promise((resolve) => setTimeout(resolve, state.answerDelay));
+      return result;
     },
     getBoard: unused,
     listCards: unused,
@@ -127,6 +132,7 @@ async function withCard() {
   fake.commit([{ op: "addCard", card: { title: "Plan", description: "First draft" } }]);
   await open(fake);
   cardEl("Plan").click();
+  await tick();
   return fake;
 }
 
@@ -443,6 +449,7 @@ describe("the card panel", () => {
     const fake = await withCard();
     expect(fake.state.presence.at(-1)).toMatchObject({ cardId: fake.card("Plan").id });
     key($('[role="dialog"]')!, "Escape");
+    await tick();
     expect($('[role="dialog"]')).toBeNull();
     expect(fake.state.presence.at(-1)).toMatchObject({ cardId: null });
   });
@@ -541,33 +548,38 @@ describe("review regressions", () => {
     expect(fake.state.sent.map((ops) => (ops[0] as { was?: unknown }).was)).toEqual([{ description: "First draft" }, { description: "Second" }]);
   });
 
-  it("keeps a draft that comes back in conflict after the panel closed, for when the card is opened again", async () => {
+  it("does not close while a save is out, and stays open with the question when it comes back in conflict", async () => {
     const fake = await withCard();
     const id = fake.card("Plan").id;
     fake.commit([{ op: "updateCard", id, description: "Their draft" }], "other", true);
     fake.state.delay = 1_000;
     type(box(), "My draft");
     key($('[role="dialog"]')!, "Escape");
-    expect($('[role="dialog"]')).toBeNull();
+    await tick();
+    expect($('[role="dialog"]')).not.toBeNull();
     await tick(1_000);
-    expect($(".toast")?.textContent).toMatch(/did not save/);
-    cardEl("Plan").click();
+    expect($('[role="dialog"]')).not.toBeNull();
     expect(box().value).toBe("My draft");
     expect($(".notice")?.textContent).toContain('Theirs: "Their draft"');
+    expect(document.activeElement?.textContent).toBe("Keep mine");
   });
 
-  it("keeps a draft the server refused after the panel closed, and sends it again", async () => {
+  it("stays open with text the server refused, says why, and closes once it is saved", async () => {
     const fake = await withCard();
     fake.state.refuse = "The board is too large to save this.";
     type(box(), "Long draft");
     key($('[role="dialog"]')!, "Escape");
     await tick();
-    fake.state.refuse = null;
-    cardEl("Plan").click();
+    expect($('[role="dialog"]')).not.toBeNull();
     expect(box().value).toBe("Long draft");
-    box().dispatchEvent(new FocusEvent("blur"));
+    expect($(".notice")?.textContent).toContain("The board is too large to save this.");
+    fake.state.refuse = null;
+    button("Try again").click();
     await tick();
     expect(fake.card("Plan").description).toBe("Long draft");
+    key($('[role="dialog"]')!, "Escape");
+    await tick();
+    expect($('[role="dialog"]')).toBeNull();
   });
 
   it("takes their text from the conflict when their change never reached this page", async () => {
@@ -634,6 +646,7 @@ describe("review regressions", () => {
   it("keeps focus in the settings panel when another editor's change redraws it", async () => {
     const fake = await open();
     $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    await tick();
     $<HTMLSelectElement>('select[aria-label="What To do means"]')!.focus();
     fake.commit([{ op: "updateState", id: S.review, wipLimit: 4 }], "other");
     expect(document.activeElement?.getAttribute("aria-label")).toBe("What To do means");
@@ -755,9 +768,16 @@ describe("ids the page has not been given yet", () => {
     await tick();
     fake.state.refuse = null;
     fake.commit([{ op: "deleteCard", id: first }], "other");
+    // The text stays, to copy, until the person closes the panel.
+    expect(box().value).toBe("Kept draft");
+    expect($(".notice")?.textContent).toContain("Someone else deleted this card.");
+    key($('[role="dialog"]')!, "Escape");
+    await tick();
+    expect($('[role="dialog"]')).toBeNull();
     fake.commit([{ op: "addCard", card: { title: "Next" } }], "other");
     expect(fake.card("Next").id).not.toBe(first);
     cardEl("Next").click();
+    await tick();
     expect(box().value).toBe("");
   });
 
@@ -782,6 +802,7 @@ describe("ids the page has not been given yet", () => {
     fake.commit(["First", "Second", "Third"].map((title) => ({ op: "archiveCard", id: fake.card(title).id })));
     await open(fake);
     $$<HTMLButtonElement>("button").find((each) => each.title.startsWith("Archived cards"))!.click();
+    await tick();
     const rows = () => $$(".archived-row").map((row) => row.querySelector(".grow > div")?.textContent);
     const restore = (title: string) => [...$$(".archived-row").find((row) => row.querySelector(".grow > div")?.textContent === title)!.querySelectorAll("button")].find((each) => each.textContent === "Restore")!;
     const second = fake.card("Second").id;
@@ -816,6 +837,521 @@ describe("ids the page has not been given yet", () => {
     fake.commit([{ op: "updateCard", id: fake.card("Slow").id, title: "Slow one" }], "other");
     expect(mark("Quick fix")).toBeDefined();
     expect(document.activeElement).toBe(mark("Quick fix"));
+  });
+});
+
+// The fourth round: nothing typed is lost to anything but an explicit discard, and focus always
+// lands on a control in use.
+describe("input that is unsaved or on its way", () => {
+  const box = () => $<HTMLTextAreaElement>('textarea[aria-label="Description"]')!;
+  const button = (text: string) => $$<HTMLButtonElement>("button").find((each) => each.textContent === text)!;
+
+  it("shows an edit once when a reconnect's snapshot already holds it, before its answer comes", async () => {
+    const fake = await open();
+    fake.state.answerDelay = 5_000;
+    // Someone else's change is lost, so this page's own change event is held behind it.
+    fake.commit([{ op: "addCard", card: { title: "Theirs" } }], "other", true);
+    $<HTMLButtonElement>(`.column[data-state="${S.backlog}"] .quick-add`)!.click();
+    const input = $<HTMLTextAreaElement>(".composer textarea")!;
+    input.value = "Mine";
+    key(input, "Enter");
+    await tick();
+    expect(titlesIn(S.backlog)).toEqual(["Mine"]);
+    // The gap: the board is read again, and the snapshot holds "Mine" before its answer is in.
+    await tick(2_000);
+    expect(fake.state.subscribes).toBe(2);
+    expect(titlesIn(S.backlog)).toEqual(["Theirs", "Mine"]);
+    await tick(5_000);
+    expect(titlesIn(S.backlog)).toEqual(["Theirs", "Mine"]);
+  });
+
+  /* ── The card panel: every way out sends what is typed first ── */
+
+  it("archives only once a save on its way, and the text typed since, are saved", async () => {
+    const fake = await withCard();
+    fake.state.delay = 1_000;
+    type(box(), "Second");
+    await tick(700);
+    // A save of "Second" is on its way; more is typed; then Archive.
+    type(box(), "Second, and more");
+    button("Archive").click();
+    await tick();
+    expect(fake.card("Plan").archived).toBe(false);
+    expect($('[role="dialog"]')).not.toBeNull();
+    await tick(3_000);
+    expect(fake.card("Plan").description).toBe("Second, and more");
+    expect(fake.card("Plan").archived).toBe(true);
+    expect($('[role="dialog"]')).toBeNull();
+    // The archive went after the last save of the text.
+    expect(fake.state.sent.map((ops) => ops[0].op)).toEqual(["updateCard", "updateCard", "archiveCard"]);
+  });
+
+  it("does not archive, and stays open saying why, when the last save is refused", async () => {
+    const fake = await withCard();
+    fake.state.refuse = "The board is too large to save this.";
+    type(box(), "Too long");
+    button("Archive").click();
+    await tick(1_000);
+    expect(fake.card("Plan").archived).toBe(false);
+    expect(fake.state.sent.some((ops) => ops[0].op === "archiveCard")).toBe(false);
+    expect(box().value).toBe("Too long");
+    expect($(".notice")?.textContent).toContain("The board is too large to save this.");
+    expect(document.activeElement?.textContent).toBe("Try again");
+  });
+
+  it("opens another card or a side panel only once the text is saved, and not at all when it is refused", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addCard", card: { title: "Plan" } }, { op: "addCard", card: { title: "Other" } }]);
+    await open(fake);
+    cardEl("Plan").click();
+    await tick();
+    fake.state.refuse = "The board is too large to save this.";
+    type(box(), "Refused text");
+    cardEl("Other").click();
+    await tick(1_000);
+    expect($('[role="dialog"]')?.getAttribute("aria-label")).toBe("Card: Plan");
+    expect(box().value).toBe("Refused text");
+    $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    await tick(1_000);
+    expect($$(".panel")).toHaveLength(1);
+    expect($('[role="dialog"]')?.getAttribute("aria-label")).toBe("Card: Plan");
+    fake.state.refuse = null;
+    fake.state.delay = 500;
+    type(box(), "Fixed text");
+    $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    await tick();
+    expect($('[role="dialog"]')?.getAttribute("aria-label")).toBe("Card: Plan");
+    await tick(1_000);
+    expect(fake.card("Plan").description).toBe("Fixed text");
+    expect($("#side-panel-title")?.textContent).toBe("Board settings");
+    // Closed, focus goes back to the settings button that opened it, not to the card.
+    key($('[role="dialog"]')!, "Escape");
+    expect(document.activeElement?.getAttribute("title")).toMatch(/^Board settings/);
+  });
+
+  it("closes for a card someone else deleted when nothing typed is unsaved, with focus on the card that took its place", async () => {
+    const fake = await three();
+    cardEl("B").focus();
+    cardEl("B").click();
+    await tick();
+    fake.commit([{ op: "deleteCard", id: fake.card("B").id }], "other");
+    expect($('[role="dialog"]')).toBeNull();
+    expect(document.activeElement).toBe(cardEl("C"));
+  });
+
+  it("keeps the due date box, and the date being typed in it, when someone else's change redraws the panel", async () => {
+    const fake = await withCard();
+    const due = $<HTMLInputElement>('input[aria-label="Due date"]')!;
+    due.focus();
+    // Typed, not yet committed (no change event).
+    due.value = "2026-07-01";
+    fake.commit([{ op: "updateCard", id: fake.card("Plan").id, title: "Plan B" }], "other");
+    expect($<HTMLInputElement>('input[aria-label="Due date"]')).toBe(due);
+    expect(due.value).toBe("2026-07-01");
+    expect(document.activeElement).toBe(due);
+  });
+
+  it("keeps a refused name in the Person dialog, with the reason, and puts focus back when it closes", async () => {
+    const fake = await withCard();
+    const addPerson = $$<HTMLButtonElement>(".toggle-chip.add")[0];
+    addPerson.focus();
+    addPerson.click();
+    const input = $<HTMLInputElement>(".prompt-overlay input")!;
+    fake.state.refuse = "The board holds 100 people, which is as many as it can.";
+    input.value = "Dana Ortiz";
+    key(input, "Enter");
+    await tick();
+    expect($(".prompt-overlay")).not.toBeNull();
+    expect(input.value).toBe("Dana Ortiz");
+    expect($(".prompt-overlay .field-error")?.textContent).toContain("as many as it can");
+    fake.state.refuse = null;
+    key(input, "Enter");
+    await tick();
+    expect($(".prompt-overlay")).toBeNull();
+    expect(fake.card("Plan").assignees).toHaveLength(1);
+    expect((document.activeElement as HTMLElement).dataset.keep).toBe("add-person");
+  });
+
+  /* ── Quick add: the draft is the page's, and only what the server added leaves it ── */
+
+  it("keeps the titles past the batch limit in the box, and says how many were added and how many remain", async () => {
+    const fake = await open();
+    $<HTMLButtonElement>(`.column[data-state="${S.todo}"] .quick-add`)!.click();
+    const input = $<HTMLTextAreaElement>(".composer textarea")!;
+    type(input, Array.from({ length: 51 }, (_, i) => `Task ${i + 1}`).join("\n"));
+    key(input, "Enter");
+    await tick();
+    expect(fake.data().cards.size).toBe(50);
+    expect(input.value).toBe("Task 51");
+    expect($(".composer .note")?.textContent).toMatch(/Added 50\. 1 more title is still here/);
+    key(input, "Enter");
+    await tick();
+    expect(fake.data().cards.size).toBe(51);
+    expect(input.value).toBe("");
+  });
+
+  it("shows the titles of an add whose column someone else deleted meanwhile, and puts them into another column", async () => {
+    const fake = await open();
+    fake.state.delay = 1_000;
+    $<HTMLButtonElement>(`.column[data-state="${S.review}"] .quick-add`)!.click();
+    type($<HTMLTextAreaElement>(".composer textarea")!, "Check copy\nCheck links");
+    key($<HTMLTextAreaElement>(".composer textarea")!, "Enter");
+    await tick();
+    fake.commit([{ op: "deleteState", id: S.review }], "other");
+    await tick(1_000);
+    expect(fake.data().cards.size).toBe(0);
+    const stranded = $(".stranded")!;
+    expect(stranded.textContent).toContain('someone else deleted the column "Review"');
+    expect(stranded.querySelector("textarea")!.value).toBe("Check copy\nCheck links");
+    // Still there after more redraws.
+    fake.commit([{ op: "addCard", card: { title: "Elsewhere" } }], "other");
+    expect($<HTMLTextAreaElement>(".stranded textarea")!.value).toBe("Check copy\nCheck links");
+    const target = $<HTMLSelectElement>(".stranded select")!;
+    target.value = S.done;
+    $$<HTMLButtonElement>(".stranded button").find((each) => each.textContent === "Put them there")!.click();
+    expect($(".stranded")).toBeNull();
+    const box2 = $<HTMLTextAreaElement>(`.column[data-state="${S.done}"] .composer textarea`)!;
+    expect(box2.value).toBe("Check copy\nCheck links");
+    expect(document.activeElement).toBe(box2);
+  });
+
+  it("keeps what is typed when the box is closed with Escape or its close button", async () => {
+    await open();
+    $<HTMLButtonElement>(`.column[data-state="${S.todo}"] .quick-add`)!.click();
+    type($<HTMLTextAreaElement>(".composer textarea")!, "Half a thought");
+    key($<HTMLTextAreaElement>(".composer textarea")!, "Escape");
+    expect($(".composer")).toBeNull();
+    const reopen = $<HTMLButtonElement>(`.column[data-state="${S.todo}"] .quick-add`)!;
+    expect(document.activeElement).toBe(reopen);
+    expect(reopen.textContent).toBe("Add card (draft kept)");
+    reopen.click();
+    expect($<HTMLTextAreaElement>(".composer textarea")!.value).toBe("Half a thought");
+    $<HTMLButtonElement>('.composer button[title^="Close"]')!.click();
+    $<HTMLButtonElement>(`.column[data-state="${S.todo}"] .quick-add`)!.click();
+    expect($<HTMLTextAreaElement>(".composer textarea")!.value).toBe("Half a thought");
+  });
+
+  /* ── Moves: only into a column that is unambiguously there ── */
+
+  // Columns 280px wide, 300px apart, in the order they are on screen; cards 80px apart.
+  const layout = () => vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    const element = this as HTMLElement;
+    const column = element.closest<HTMLElement>(".column");
+    const left = Math.max(0, $$(".board > .column").indexOf(column!)) * 300;
+    if (element.classList.contains("card")) {
+      const row = [...element.parentElement!.children].filter((each) => each.classList.contains("card")).indexOf(element);
+      return { left, right: left + 280, top: 100 + row * 80, bottom: 170 + row * 80, width: 280, height: 70, x: left, y: 100 + row * 80, toJSON: () => ({}) };
+    }
+    return { left, right: left + 280, top: 0, bottom: 800, width: 280, height: 800, x: left, y: 0, toJSON: () => ({}) };
+  });
+
+  it("moves nothing for a drop on a column still being saved, in a gap, or on a column deleted during the drag", async () => {
+    const fake = await three();
+    fake.state.delay = 5_000;
+    $<HTMLButtonElement>(".add-col")!.click();
+    const name = $<HTMLInputElement>(".prompt-overlay input")!;
+    name.value = "QA";
+    key(name, "Enter");
+    await tick();
+    // QA is drawn in front of Done, at index 4 on screen, until the server answers.
+    expect($$(".board > .column")[4].classList.contains("unsaved")).toBe(true);
+    layout();
+    // Into the pending column.
+    pointer("pointerdown", cardEl("A"), 20, 120);
+    pointer("pointermove", window, 1210, 120);
+    expect($$(".column.drop")).toHaveLength(0);
+    pointer("pointerup", window, 1210, 120);
+    await tick();
+    // Into the gap between To do and In progress.
+    pointer("pointerdown", cardEl("A"), 20, 120);
+    pointer("pointermove", window, 590, 120);
+    pointer("pointerup", window, 590, 120);
+    await tick();
+    expect(fake.state.sent.filter((ops) => ops[0].op === "moveCard")).toEqual([]);
+    // Into To do, which someone else deletes before the drop.
+    pointer("pointerdown", cardEl("A"), 20, 120);
+    pointer("pointermove", window, 320, 120);
+    expect($(`.column[data-state="${S.todo}"]`)!.classList.contains("drop")).toBe(true);
+    fake.commit([{ op: "deleteState", id: S.todo }], "other");
+    pointer("pointerup", window, 320, 120);
+    await tick();
+    expect(fake.state.sent.filter((ops) => ops[0].op === "moveCard")).toEqual([]);
+    expect($(".toast")?.textContent).toContain("deleted while you dragged");
+    expect(titlesIn(S.backlog)).toEqual(["A", "B", "C"]);
+  });
+
+  it("moves nothing from \"Move to\" when the column was deleted while the menu was open", async () => {
+    const fake = await three();
+    key(cardEl("A"), "m");
+    fake.commit([{ op: "deleteState", id: S.review }], "other");
+    menuItem("Review").click();
+    await tick();
+    expect(fake.state.sent).toEqual([]);
+    expect($(".toast")?.textContent).toContain("That column was deleted");
+  });
+
+  /* ── Prompts and settings fields keep refused text ── */
+
+  it("keeps a refused state name in the Add state dialog, keeps Tab inside it, and puts focus back when it closes", async () => {
+    await open();
+    const addState = $<HTMLButtonElement>(".add-col")!;
+    addState.focus();
+    addState.click();
+    const input = $<HTMLInputElement>(".prompt-overlay input")!;
+    input.value = "Review";
+    key(input, "Enter");
+    await tick();
+    expect($(".prompt-overlay")).not.toBeNull();
+    expect(input.value).toBe("Review");
+    expect($(".prompt-overlay .field-error")?.textContent).toContain('already a state named "Review"');
+    expect(document.activeElement).toBe(input);
+    // Shift+Tab from the field goes round to OK, and Tab from OK back to the field.
+    key(input, "Tab", { shiftKey: true });
+    expect(document.activeElement?.textContent).toBe("Add");
+    key(document.activeElement!, "Tab");
+    expect(document.activeElement).toBe(input);
+    key(input, "Escape");
+    expect($(".prompt-overlay")).toBeNull();
+    expect(document.activeElement).toBe(addState);
+  });
+
+  it("closes the Add state dialog once the column is on its way, and opens it again with the name when the server refuses", async () => {
+    const fake = await open();
+    fake.state.delay = 1_000;
+    fake.state.refuse = "The board holds 20 states, which is as many as it can.";
+    $<HTMLButtonElement>(".add-col")!.click();
+    const input = $<HTMLInputElement>(".prompt-overlay input")!;
+    input.value = "QA";
+    key(input, "Enter");
+    await tick();
+    // The board is usable while the server answers: the dialog is gone and the column shows as saving.
+    expect($(".prompt-overlay")).toBeNull();
+    expect($$(".column.unsaved")).toHaveLength(1);
+    await tick(1_000);
+    expect($(".prompt-overlay")).not.toBeNull();
+    expect($<HTMLInputElement>(".prompt-overlay input")!.value).toBe("QA");
+    expect($(".prompt-overlay .field-error")?.textContent).toContain("as many as it can");
+    expect(document.activeElement).toBe($(".prompt-overlay input"));
+  });
+
+  it("keeps focus in the quick add box it opens, so typing goes there", async () => {
+    await open();
+    const add = $<HTMLButtonElement>(`.column[data-state="${S.todo}"] .quick-add`)!;
+    add.focus();
+    add.click();
+    expect(document.activeElement).toBe($(`.column[data-state="${S.todo}"] .composer textarea`));
+  });
+
+  it("keeps a WIP limit that is not a number in the column's dialog, saying why", async () => {
+    const fake = await open();
+    $<HTMLButtonElement>(`.column[data-state="${S.doing}"] .col-head button`)!.click();
+    menuItem("Set WIP limit").click();
+    const input = $<HTMLInputElement>(".prompt-overlay input")!;
+    input.value = "three";
+    key(input, "Enter");
+    await tick();
+    expect(input.value).toBe("three");
+    expect($(".prompt-overlay .field-error")?.textContent).toContain("whole number");
+    input.value = "3";
+    key(input, "Enter");
+    await tick();
+    expect(fake.data().meta.states.find((state) => state.id === S.doing)!.wipLimit).toBe(3);
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Column options");
+  });
+
+  it("keeps a name the board refused in its settings field, marked, after the panel redraws", async () => {
+    const fake = await open();
+    $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    await tick();
+    const field = () => $<HTMLInputElement>('input[aria-label="Name of To do"]')!;
+    field().focus();
+    field().value = "Review";
+    key(field(), "Enter");
+    await tick();
+    $<HTMLSelectElement>('select[aria-label="What To do means"]')!.focus();
+    await tick();
+    fake.commit([{ op: "addCard", card: { title: "Elsewhere" } }], "other");
+    expect(field().value).toBe("Review");
+    expect(field().getAttribute("aria-invalid")).toBe("true");
+    expect($(".toast")?.textContent).toContain("What you typed is kept in the field.");
+    // Escape puts the stored name back.
+    field().focus();
+    key(field(), "Escape");
+    expect(field().value).toBe("To do");
+  });
+
+  it("clears the new person's name only once the board has them", async () => {
+    const fake = await open();
+    $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    await tick();
+    $$<HTMLButtonElement>('.panel [role="tab"]').find((each) => each.textContent === "People")!.click();
+    const name = () => $<HTMLInputElement>('input[aria-label="New person\'s name"]')!;
+    fake.state.refuse = "The board holds 100 people, which is as many as it can.";
+    type(name(), "Ezra Lin");
+    button("Add person").click();
+    await tick();
+    expect(name().value).toBe("Ezra Lin");
+    expect(name().getAttribute("aria-invalid")).toBe("true");
+    fake.state.refuse = null;
+    button("Add person").click();
+    await tick();
+    expect(fake.data().meta.people.map((person) => person.name)).toEqual(["Ezra Lin"]);
+    expect(name().value).toBe("");
+  });
+
+  it("keeps a WIP limit that is not a whole number in its settings field", async () => {
+    await open();
+    $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    await tick();
+    const limit = $<HTMLInputElement>('input[aria-label="WIP limit of In progress"]')!;
+    limit.value = "0";
+    limit.dispatchEvent(new Event("change"));
+    expect(limit.value).toBe("0");
+    expect(limit.getAttribute("aria-invalid")).toBe("true");
+  });
+
+  it("opens \"Who are you?\" again with a name the board refused, and the reason", async () => {
+    const fake = await open();
+    fake.state.refuse = "The board holds 100 people, which is as many as it can.";
+    $<HTMLButtonElement>('button[title^="You are a guest"]')!.click();
+    const name = $<HTMLInputElement>('.menu input[aria-label="Your name"]')!;
+    type(name, "Cleo Park");
+    key(name, "Enter");
+    await tick();
+    const again = $<HTMLInputElement>('.menu input[aria-label="Your name"]')!;
+    expect(again.value).toBe("Cleo Park");
+    expect($(".menu .field-error")?.textContent).toContain("as many as it can");
+  });
+});
+
+describe("reports filtered by a label someone else deletes", () => {
+  it("shows every label's cards, and says why, rather than none", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addCard", card: { title: "Shipped", state: S.done } }]);
+    await open(fake);
+    $$<HTMLButtonElement>(".bar .seg button").find((each) => each.textContent === "Reports")!.click();
+    const tile = (name: string) => $$(".tile").find((each) => each.querySelector(".k")?.textContent === name)!;
+    const select = () => $<HTMLSelectElement>('select[aria-label="Only cards with label"]')!;
+    select().value = L.feature;
+    select().dispatchEvent(new Event("change"));
+    expect(tile("Shipped").querySelector(".v")?.textContent).toBe("0");
+    fake.commit([{ op: "deleteLabel", id: L.feature }], "other");
+    expect(select().value).toBe("");
+    expect(tile("Shipped").querySelector(".v")?.textContent).toBe("1");
+    expect($(".report-controls")?.textContent).toContain("The label chosen was deleted: showing all labels.");
+  });
+});
+
+describe("where focus goes", () => {
+  const button = (text: string) => $$<HTMLButtonElement>("button").find((each) => each.textContent === text)!;
+
+  it("stays on the view button that switched the view", async () => {
+    await open();
+    button("Reports").focus();
+    button("Reports").click();
+    expect(document.activeElement).toBe(button("Reports"));
+    expect(button("Reports").getAttribute("aria-pressed")).toBe("true");
+    button("Board").focus();
+    button("Board").click();
+    expect(document.activeElement).toBe(button("Board"));
+  });
+
+  it("keeps Tab and Shift+Tab inside the archive and the settings panels", async () => {
+    await open();
+    for (const opener of ['button[title^="Archived cards"]', 'button[title^="Board settings"]']) {
+      $<HTMLButtonElement>(opener)!.click();
+      await tick();
+      const panel = $('[role="dialog"]')!;
+      const stops = [...panel.querySelectorAll<HTMLElement>("button, input, select, textarea")].filter((each) => !(each as HTMLButtonElement).disabled);
+      stops[0].focus();
+      key(stops[0], "Tab", { shiftKey: true });
+      expect(document.activeElement).toBe(stops.at(-1));
+      key(stops.at(-1)!, "Tab");
+      expect(document.activeElement).toBe(stops[0]);
+      // From outside the panel (focus a redraw dropped), Tab goes into it.
+      document.body.focus();
+      key(document.body, "Tab");
+      expect(panel.contains(document.activeElement)).toBe(true);
+      key(document.activeElement!, "Escape");
+      expect(document.activeElement).toBe($(opener));
+    }
+  });
+
+  it("keeps Tab inside the card panel", async () => {
+    await withCard();
+    const panel = $('[role="dialog"]')!;
+    const stops = [...panel.querySelectorAll<HTMLElement>("button, input, select, textarea")].filter((each) => !(each as HTMLButtonElement).disabled);
+    stops[0].focus();
+    key(stops[0], "Tab", { shiftKey: true });
+    expect(document.activeElement).toBe(stops.at(-1));
+    key(stops.at(-1)!, "Tab");
+    expect(document.activeElement).toBe(stops[0]);
+  });
+
+  it("does not leave focus on a control a redraw disabled, nor send it out of the dialog", async () => {
+    const fake = await withCard();
+    $<HTMLSelectElement>('select[aria-label="State"]')!.focus();
+    fake.commit([{ op: "archiveCard", id: fake.card("Plan").id }], "other");
+    expect($<HTMLSelectElement>('select[aria-label="State"]')!.disabled).toBe(true);
+    expect(document.activeElement).toBe($('[role="dialog"]'));
+  });
+
+  it("moves focus to Cancel on Delete…, and back to Delete… on Cancel", async () => {
+    await withCard();
+    button("Delete…").focus();
+    button("Delete…").click();
+    expect(document.activeElement?.textContent).toBe("Cancel");
+    button("Cancel").click();
+    expect(document.activeElement?.textContent).toBe("Delete…");
+  });
+
+  it("moves focus to Keep when an archived card's delete is asked, and back on Keep", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addCard", card: { title: "Old" } }]);
+    fake.commit([{ op: "archiveCard", id: fake.card("Old").id }]);
+    await open(fake);
+    $<HTMLButtonElement>('button[title^="Archived cards"]')!.click();
+    await tick();
+    $<HTMLButtonElement>('button[aria-label="Delete Old"]')!.click();
+    expect(document.activeElement?.textContent).toBe("Keep");
+    button("Keep").click();
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Delete Old");
+  });
+
+  it("returns focus to the menu's button when an item closes it, and keeps it on a toggled filter", async () => {
+    await open();
+    const labels = $<HTMLButtonElement>('button[title^="Filter by label"]')!;
+    labels.click();
+    menuItem("Feature").click();
+    expect(document.activeElement?.textContent).toContain("Feature");
+    menuItem("Clear").click();
+    expect(document.activeElement).toBe(labels);
+  });
+
+  it("puts focus on a neighbouring card when a card is archived from its menu", async () => {
+    await three();
+    const card = cardEl("B");
+    card.focus();
+    key(card, "m");
+    menuItem("Archive").click();
+    expect(document.activeElement).toBe(cardEl("C"));
+  });
+
+  it("puts focus in the search box after Clear filter", async () => {
+    await three();
+    const search = $<HTMLInputElement>('input[aria-label="Filter cards by text"]')!;
+    type(search, "nothing like this");
+    button("Clear filter").focus();
+    button("Clear filter").click();
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("keeps focus on a column's button when another editor moves the column", async () => {
+    const fake = await open();
+    const options = $<HTMLButtonElement>(`.column[data-state="${S.review}"] .col-head button`)!;
+    options.focus();
+    fake.commit([{ op: "moveState", id: S.review, index: 0 }], "other");
+    expect(document.activeElement).toBe(options);
   });
 });
 

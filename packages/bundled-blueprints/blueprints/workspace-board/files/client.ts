@@ -104,15 +104,20 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
   const sync = el("div", { class: "sync", role: "status", hidden: true }, ["Reconnecting…"]);
   const faces = el("div", { class: "faces", "aria-label": "Who else is here" });
 
-  const viewTabs = el("div", { class: "seg", role: "group", "aria-label": "View" });
+  // The view buttons stay the same elements, so the one pressed keeps focus as the view changes.
+  const viewButtons = {
+    board: el("button", { type: "button", html: icon(ICONS.board), onclick: () => setView("board") }, ["Board"]),
+    reports: el("button", { type: "button", html: icon(ICONS.chart), onclick: () => setView("reports") }, ["Reports"]),
+  };
+  const viewTabs = el("div", { class: "seg", role: "group", "aria-label": "View" }, [viewButtons.board, viewButtons.reports]);
   const search = el("input", { class: "search", type: "search", placeholder: "Filter cards", "aria-label": "Filter cards by text" });
   const searchWrap = el("div", { class: "search-wrap" }, [el("span", { html: icon(ICONS.search) }), search]);
   const labelFilter = iconButton("tb labeled chip-filter", "Filter by label", ICONS.tag, (event) => filterMenu("labels", event.currentTarget as HTMLElement), "Labels");
   const peopleFilter = iconButton("tb labeled chip-filter", "Filter by assignee", ICONS.users, (event) => filterMenu("people", event.currentTarget as HTMLElement), "People");
   const youButton = el("button", { class: "tb labeled", type: "button", title: "Say who you are", "aria-haspopup": "menu" });
   youButton.addEventListener("click", () => identityMenu());
-  const archiveButton = iconButton("tb", "Archived cards", ICONS.archive, () => openSide("archive"));
-  const settingsButton = iconButton("tb", "Board settings: states, labels, people", ICONS.settings, () => openSide("settings"));
+  const archiveButton = iconButton("tb", "Archived cards", ICONS.archive, () => void openSide("archive"));
+  const settingsButton = iconButton("tb", "Board settings: states, labels, people", ICONS.settings, () => void openSide("settings"));
   const bar = el("header", { class: "bar" }, [
     viewTabs,
     el("div", { class: "sep" }),
@@ -174,17 +179,40 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     youButton.title = state.me === null ? "You are a guest. Say who you are so others see your name and you can find your cards." : `You are ${who.name}`;
   }
 
+  // The name typed into "Who are you?", kept while the page is open until it is on the board, and why it was refused.
+  let typedName = "";
+  let nameRefused: string | null = null;
+
   function identityMenu(): void {
-    const name = el("input", { class: "field", placeholder: "Your name", "aria-label": "Your name", maxlength: "60" });
+    const name = el("input", { class: "field", placeholder: "Your name", "aria-label": "Your name", maxlength: "60", value: typedName });
+    const why = el("div", { class: "field-error", role: "alert", hidden: nameRefused === null, style: { maxWidth: "260px", marginTop: "4px" } }, [nameRefused ?? ""]);
+    if (nameRefused !== null) name.setAttribute("aria-invalid", "true");
+    name.addEventListener("input", () => {
+      typedName = name.value;
+      nameRefused = null;
+      why.hidden = true;
+      name.removeAttribute("aria-invalid");
+    });
     const join = () => {
       const value = name.value.trim();
       if (!value) return;
       closeMenu();
       const existing = state.meta.people.find((person) => !isUnsaved(person.id) && person.name.toLowerCase() === value.toLowerCase());
-      if (existing) return becomeMe(existing.id);
-      // Who this is becomes known once the server has said which id it gave.
-      void edit([{ op: "addPerson", person: { name: value.slice(0, 60) } }]).then((result) => {
-        if (result?.created[0]) becomeMe(result.created[0]);
+      if (existing) {
+        typedName = "";
+        return becomeMe(existing.id);
+      }
+      // Who this is becomes known once the server has said which id it gave. Refused, the name
+      // is kept, and the menu opens again with it and the reason.
+      void attempt([{ op: "addPerson", person: { name: value.slice(0, 60) } }]).then((answer) => {
+        if (typeof answer === "string") {
+          nameRefused = answer;
+          if (!document.querySelector(".menu, .prompt-overlay, .panel")) identityMenu();
+          else toast(`You were not added: ${answer} Your name is kept in the You menu.`);
+          return;
+        }
+        if (typedName.trim() === value) typedName = "";
+        if (answer.created[0]) becomeMe(answer.created[0]);
       });
     };
     name.addEventListener("keydown", (event) => {
@@ -197,7 +225,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
       { title: "Who are you?" },
       { element: el("p", { class: "empty-note", style: { margin: "0 9px 4px", maxWidth: "260px" } }, ["The board does not know who is viewing it. Pick your name so others see it beside you, and so you can filter to your cards. It is kept while this page is open."]) },
       ...state.meta.people.filter((person) => !isUnsaved(person.id)).map((person): MenuEntry => ({ label: person.name, checked: state.me === person.id, onSelect: () => { closeMenu(); becomeMe(person.id); } })),
-      { element: el("div", { style: { padding: "4px 6px" } }, [name]) },
+      { element: el("div", { style: { padding: "4px 6px" } }, [name, why]) },
       { label: "Add me with this name", icon: ICONS.plus, onSelect: join },
       { separator: true },
       { label: `Stay a guest (${guest.name})`, checked: state.me === null, onSelect: () => { closeMenu(); becomeMe(null); } },
@@ -211,28 +239,30 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     refresh();
   }
 
-  function filterMenu(kind: "labels" | "people", anchor: HTMLElement): void {
+  // `focus` names the item to focus when the menu opens again after one was toggled.
+  function filterMenu(kind: "labels" | "people", anchor: HTMLElement, focus?: string): void {
     const chosen = state.filter[kind];
-    const toggle = (id: string) => () => {
+    const toggle = (id: string, label: string) => () => {
       if (chosen.has(id)) chosen.delete(id);
       else chosen.add(id);
       refresh();
-      filterMenu(kind, anchor);
+      filterMenu(kind, anchor, label);
     };
     const entries: MenuEntry[] = kind === "labels"
       ? state.meta.labels.filter((label) => !isUnsaved(label.id)).map((label): MenuEntry => ({
         label: label.name,
         checked: chosen.has(label.id),
         swatch: el("span", { class: "swatch", "aria-hidden": "true", style: { background: `var(--lbl-${label.color}-dot)`, width: "10px", height: "10px" } }),
-        onSelect: toggle(label.id),
+        onSelect: toggle(label.id, label.name),
       }))
       : [
-        ...(state.me !== null ? [{ label: "Assigned to me", checked: chosen.size === 1 && chosen.has(state.me), onSelect: () => { chosen.clear(); chosen.add(state.me!); refresh(); filterMenu(kind, anchor); } } as MenuEntry, { separator: true } as MenuEntry] : []),
-        ...state.meta.people.filter((person) => !isUnsaved(person.id)).map((person): MenuEntry => ({ label: person.name, checked: chosen.has(person.id), onSelect: toggle(person.id) })),
+        ...(state.me !== null ? [{ label: "Assigned to me", checked: chosen.size === 1 && chosen.has(state.me), onSelect: () => { chosen.clear(); chosen.add(state.me!); refresh(); filterMenu(kind, anchor, "Assigned to me"); } } as MenuEntry, { separator: true } as MenuEntry] : []),
+        ...state.meta.people.filter((person) => !isUnsaved(person.id)).map((person): MenuEntry => ({ label: person.name, checked: chosen.has(person.id), onSelect: toggle(person.id, person.name) })),
       ];
     if (!entries.length) entries.push({ title: kind === "labels" ? "No labels yet" : "Nobody on the board yet" });
     if (chosen.size) entries.push({ separator: true }, { label: "Clear", onSelect: () => { chosen.clear(); refresh(); } });
-    showMenu(anchor, entries, kind === "labels" ? "Filter by label" : "Filter by assignee");
+    const menu = showMenu(anchor, entries, kind === "labels" ? "Filter by label" : "Filter by assignee");
+    if (focus !== undefined) [...menu.querySelectorAll<HTMLElement>(".menu-item")].find((item) => item.querySelector(".grow")?.textContent === focus)?.focus();
   }
 
   /* ── The app the parts are handed ─────────────────────────────────────── */
@@ -242,12 +272,17 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     gadget,
     clientId,
     edit,
+    attempt,
     synced: () => server.meta.revision,
     openCard,
     refresh,
     toast,
     announce,
     viewersOf,
+    focusSearch: () => {
+      if (state.view !== "board") setView("board");
+      search.focus();
+    },
   };
   const board: BoardView = createBoardView(app);
   const reports: ReportsView = createReportsView(app);
@@ -255,10 +290,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
   function drawToolbar(): void {
     // A filter cleared elsewhere (the board's "Clear filter") empties the box too.
     if (search.value !== state.filter.text) search.value = state.filter.text;
-    viewTabs.replaceChildren(
-      el("button", { type: "button", "aria-pressed": String(state.view === "board"), html: icon(ICONS.board), onclick: () => setView("board") }, ["Board"]),
-      el("button", { type: "button", "aria-pressed": String(state.view === "reports"), html: icon(ICONS.chart), onclick: () => setView("reports") }, ["Reports"]),
-    );
+    for (const view of ["board", "reports"] as const) viewButtons[view].setAttribute("aria-pressed", String(state.view === view));
     for (const [button, chosen, word] of [[labelFilter, state.filter.labels, "Labels"], [peopleFilter, state.filter.people, "People"]] as const) {
       button.setAttribute("aria-pressed", String(chosen.size > 0));
       const count = button.querySelector(".count") ?? el("span", { class: "count" });
@@ -298,23 +330,37 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     sidePanel?.render();
   }
 
-  function openCard(id: string): void {
+  // The card panel lets go once what is typed in it is saved; `false` when it stays open (a save
+  // was refused or is in conflict), and then nothing else opens in its place.
+  async function leaveCard(): Promise<boolean> {
+    return cardPanel ? cardPanel.requestClose() : true;
+  }
+
+  async function openCard(id: string): Promise<void> {
     if (state.readOnly || isUnsaved(id) || !state.cards.has(id)) return;
+    if (cardPanel?.cardId === id) return;
+    if (!(await leaveCard()) || stopped || !state.cards.has(id)) return;
     sidePanel?.close();
-    cardPanel?.close();
-    cardPanel = openCardPanel(app, id, () => {
-      cardPanel = null;
+    const panel = openCardPanel(app, id, (lostFocus) => {
+      if (cardPanel === panel) cardPanel = null;
       reporter.sendNow();
+      // What opened it is gone (the card was archived or deleted): focus goes to the board.
+      if (lostFocus) {
+        if (state.view === "board") board.focusNear(id);
+        else viewButtons.reports.focus();
+      }
     });
+    cardPanel = panel;
     reporter.sendNow();
   }
 
-  function openSide(kind: SidePanel["kind"]): void {
-    cardPanel?.close();
+  async function openSide(kind: SidePanel["kind"]): Promise<void> {
+    const opener = kind === "settings" ? settingsButton : archiveButton;
+    if (!(await leaveCard()) || stopped) return;
     const was = sidePanel?.kind;
     sidePanel?.close();
     if (was === kind) return;
-    sidePanel = (kind === "settings" ? openSettings : openArchive)(app, () => (sidePanel = null));
+    sidePanel = (kind === "settings" ? openSettings : openArchive)(app, () => (sidePanel = null), opener);
   }
 
   function toast(message: string): void {
@@ -347,15 +393,20 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     state.cards = data.cards;
   }
 
-  async function edit(ops: BoardOp[], options: { refused?: (reason: string) => string } = {}): Promise<EditResult | null> {
-    if (state.readOnly) return null;
-    const refuse = (reason: string) => {
-      toast(options.refused?.(reason) ?? reason);
-      return null;
-    };
+  async function edit(ops: BoardOp[]): Promise<EditResult | null> {
+    const answer = await attempt(ops);
+    if (typeof answer !== "string") return answer;
+    toast(answer);
+    return null;
+  }
+
+  // Apply `ops` now and send them: the server's answer, or why it was refused.
+  // `sent` is called once the ops passed this page's checks, are shown, and are on their way.
+  async function attempt(ops: BoardOp[], options: { sent?: () => void } = {}): Promise<EditResult | string> {
+    if (state.readOnly) return "The board is read-only here.";
     // Something this page added has no id until the server answers, so nothing may name it yet.
     if (referencesIn(ops).some((each) => typeof each === "string" && isUnsaved(each))) {
-      return refuse("That is still being saved. Try again in a moment.");
+      return "That is still being saved. Try again in a moment.";
     }
     const n = ++edits;
     let parsed: BoardOp[];
@@ -363,12 +414,13 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
       parsed = parseOps(ops);
       applyOps(state, parsed, { now: Date.now(), mint: standIns(n) });
     } catch (error) {
-      return refuse(error instanceof BoardError ? error.message.replace(/^ops\[\d+\] \(\w+\): /, "") : String(error));
+      return error instanceof BoardError ? error.message.replace(/^ops\[\d+\] \(\w+\): /, "") : String(error);
     }
     const entry = { ops: parsed, n };
     pending.push(entry);
     recompute();
     refresh();
+    options.sent?.();
     try {
       // Tagged with the edit, so that its change event, which may come before this answer, takes its place.
       const result = await gadget.applyOps(parsed, `${clientId}:${n}`);
@@ -378,7 +430,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
       return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      return refuse(message.replace(/^(BoardError|Error): /, "").replace(/^ops\[\d+\] \(\w+\): /, ""));
+      return message.replace(/^(BoardError|Error): /, "").replace(/^ops\[\d+\] \(\w+\): /, "");
     } finally {
       settle(entry);
     }
@@ -455,6 +507,10 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
   function takeSnapshot(snapshot: Snapshot): void {
     server = { meta: snapshot.meta, cards: new Map(snapshot.cards.map((card) => [card.id, card])) };
     for (const key of held.keys()) if (key <= server.meta.revision) held.delete(key);
+    // This page's edits the snapshot already holds: their guesses go now, whether or not their
+    // change event (perhaps dropped above, or lost) or their answer ever comes.
+    const applied = new Set(snapshot.applied ?? []);
+    for (const each of [...pending]) if (applied.has(`${clientId}:${each.n}`)) pending.splice(pending.indexOf(each), 1);
     recompute();
     refresh();
   }
@@ -550,7 +606,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
       clearTimeout(gapTimer);
       stopPresence();
       board.stop();
-      cardPanel?.close(false);
+      cardPanel?.close();
       sidePanel?.close();
       document.removeEventListener("visibilitychange", onVisible);
       document.removeEventListener("keydown", onKey);

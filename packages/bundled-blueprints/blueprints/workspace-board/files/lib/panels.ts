@@ -1,9 +1,11 @@
 // The side panels beside the board other than a card's: Board settings (states, labels, people)
 // and the archive. Each redraws from the state when the board changes, keeping focus on the
 // control in use, except while one of its text fields is being typed in, which it redraws after.
+// A name or limit the board refuses stays in its field, marked, until it is changed or Escape
+// puts the stored one back.
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
-import { type App, type MenuEntry, closeMenu, iconButton, keeping, labelChip, personAvatar, showMenu } from "./app.ts";
+import { type App, type MenuEntry, closeMenu, holdFocus, iconButton, keeping, labelChip, personAvatar, showMenu, usable } from "./app.ts";
 import { ICONS } from "./icons.ts";
 import { columnOf, isUnsaved, stateName } from "./model.ts";
 import { CATEGORY_NAMES, LABEL_COLORS } from "./palette.ts";
@@ -32,21 +34,23 @@ function row(id: string, children: HTMLElement[]): HTMLElement {
   return out;
 }
 
-function frame(title: string, onClose: () => void): { panel: HTMLElement; body: HTMLElement; close: () => void; head: HTMLElement } {
-  const returnFocus = document.activeElement as HTMLElement | null;
+// A modal side panel: Tab stays in it, Escape and the scrim close it, and focus goes back to `opener`.
+function frame(title: string, onClose: () => void, opener: HTMLElement | null): { panel: HTMLElement; body: HTMLElement; close: () => void; head: HTMLElement } {
   const scrim = el("div", { class: "scrim" });
   const body = el("div", { class: "panel-body" });
   const head = el("div", { class: "panel-head" }, [el("h2", { id: "side-panel-title" }, [title])]);
-  const panel = el("div", { class: "panel", role: "dialog", "aria-modal": "true", "aria-labelledby": "side-panel-title" }, [head, body]);
+  const panel = el("div", { class: "panel", role: "dialog", "aria-modal": "true", "aria-labelledby": "side-panel-title", tabindex: "-1" }, [head, body]);
   let closed = false;
+  const release = holdFocus(panel);
   const close = () => {
     if (closed) return;
     closed = true;
     document.removeEventListener("keydown", onKey);
+    release();
     scrim.remove();
     panel.remove();
     onClose();
-    if (returnFocus?.isConnected) returnFocus.focus();
+    if (usable(opener)) opener.focus();
   };
   const onKey = (event: KeyboardEvent) => {
     if (event.key === "Escape" && !document.querySelector(".menu, .prompt-overlay")) {
@@ -83,33 +87,92 @@ function redrawer(body: HTMLElement, draw: () => void): () => void {
   };
 }
 
-// A text field that sends `commit(value)` when Enter is pressed or it loses focus, if it changed.
-function committingInput(value: string, label: string, max: number, commit: (value: string) => void, className = "field"): HTMLInputElement {
-  const input = el("input", { class: className, value, "aria-label": label, maxlength: String(max) });
-  const send = () => {
-    const next = input.value.trim();
-    if (!next) input.value = value;
-    else if (next !== value) commit(next);
+// What was typed into a panel's fields and is not on the board yet: on its way, or refused (with why), by field key.
+type Typed = Map<string, { text: string; reason: string | null }>;
+
+// A text field, found again by `key`, that sends `commit(value)` when Enter is pressed or it loses
+// focus, if it changed. `commit` answers why it was refused, or `null`. Refused, the text stays in
+// the field (redrawn too), marked and with the reason in a toast, until it is changed or Escape
+// puts the stored `value` back. A field emptied gets the stored value back.
+function committingInput(typed: Typed, key: string, value: string, label: string, max: number, commit: (value: string) => Promise<string | null>, redraw: () => void, className = "field"): HTMLInputElement {
+  const kept = typed.get(key);
+  const input = el("input", { class: className, value: kept?.text ?? value, "aria-label": label, maxlength: String(max), "data-keep": key });
+  const mark = (reason: string | null) => {
+    if (reason === null) {
+      input.removeAttribute("aria-invalid");
+      input.removeAttribute("title");
+    } else {
+      input.setAttribute("aria-invalid", "true");
+      input.title = reason;
+    }
   };
+  mark(kept?.reason ?? null);
+  let sending: string | null = null;
+  // `again`: Enter, which sends a refused text again; leaving the field does not.
+  const send = async (again = false) => {
+    const next = input.value.trim();
+    if (!next) {
+      typed.delete(key);
+      input.value = value;
+      mark(null);
+      return;
+    }
+    if (next === value) {
+      typed.delete(key);
+      mark(null);
+      return;
+    }
+    if (sending === next) return;
+    const was = typed.get(key);
+    if (!again && was?.reason && was.text === next) return;
+    sending = next;
+    typed.set(key, { text: next, reason: null });
+    const reason = await commit(next);
+    sending = null;
+    if (reason === null) {
+      if (typed.get(key)?.text === next) typed.delete(key);
+      return;
+    }
+    typed.set(key, { text: next, reason });
+    mark(reason);
+    redraw();
+  };
+  input.addEventListener("input", () => {
+    if (typed.has(key)) typed.set(key, { text: input.value, reason: null });
+    mark(null);
+  });
   input.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
       event.preventDefault();
-      send();
-      input.blur();
-    } else if (event.key === "Escape") {
+      void send(true);
+    } else if (event.key === "Escape" && (input.value !== value || typed.has(key))) {
+      // Escape puts the stored text back (and, with nothing to put back, closes the panel).
+      event.stopPropagation();
+      typed.delete(key);
       input.value = value;
-      input.blur();
+      mark(null);
     }
   });
-  input.addEventListener("blur", send);
+  input.addEventListener("blur", () => void send());
   return input;
+}
+
+// `ops` sent, answering why they were refused (said in a toast too), or `null`.
+async function refusal(app: App, what: string, ops: BoardOp[]): Promise<string | null> {
+  const answer = await app.attempt(ops);
+  if (typeof answer !== "string") return null;
+  app.toast(`${what} was not saved: ${answer} What you typed is kept in the field.`);
+  return answer;
 }
 
 /* ── Board settings ─────────────────────────────────────────────────────── */
 
-export function openSettings(app: App, onClose: () => void, tab: "states" | "labels" | "people" = "states"): SidePanel {
-  const { panel, body, close, head } = frame("Board settings", onClose);
+export function openSettings(app: App, onClose: () => void, opener: HTMLElement | null, tab: "states" | "labels" | "people" = "states"): SidePanel {
+  const { panel, body, close, head } = frame("Board settings", onClose, opener);
   let current = tab;
+  const typed: Typed = new Map();
+  // The new person's name, kept across redraws until the board has them.
+  let newPerson = "";
   const tabs = el("div", { class: "seg", role: "tablist", "aria-label": "Settings" });
   head.insertBefore(tabs, head.lastElementChild);
 
@@ -127,16 +190,31 @@ export function openSettings(app: App, onClose: () => void, tab: "states" | "lab
       const category = el("select", { class: "field", "aria-label": `What ${state.name} means`, "data-keep": `state-category:${state.id}` });
       for (const cat of ["todo", "doing", "done"] as const) category.append(el("option", { value: cat, selected: cat === state.category }, [CATEGORY_NAMES[cat]]));
       category.addEventListener("change", () => void app.edit([{ op: "updateState", id: state.id, category: category.value as Category }]));
-      const limit = el("input", { class: "field narrow", type: "number", min: "1", max: "999", placeholder: "No limit", value: state.wipLimit === null ? "" : String(state.wipLimit), "aria-label": `WIP limit of ${state.name}`, "data-keep": `state-limit:${state.id}` });
-      limit.addEventListener("change", () => {
+      const limitKey = `state-limit:${state.id}`;
+      const keptLimit = typed.get(limitKey);
+      const limit = el("input", { class: "field narrow", type: "number", min: "1", max: "999", placeholder: "No limit", value: keptLimit?.text ?? (state.wipLimit === null ? "" : String(state.wipLimit)), "aria-label": `WIP limit of ${state.name}`, "data-keep": limitKey });
+      if (keptLimit?.reason) limit.setAttribute("aria-invalid", "true");
+      limit.addEventListener("input", () => limit.removeAttribute("aria-invalid"));
+      limit.addEventListener("change", async () => {
         const text = limit.value.trim();
         const value = text === "" ? null : Number(text);
         if (value !== null && (!Number.isInteger(value) || value < 1 || value > 999)) {
+          // Kept as typed, to fix.
+          typed.set(limitKey, { text: limit.value, reason: "A WIP limit is a whole number from 1 to 999." });
+          limit.setAttribute("aria-invalid", "true");
           app.toast("A WIP limit is a whole number from 1 to 999.");
-          limit.value = state.wipLimit === null ? "" : String(state.wipLimit);
           return;
         }
-        if (value !== state.wipLimit) void app.edit([{ op: "updateState", id: state.id, wipLimit: value }]);
+        typed.delete(limitKey);
+        limit.removeAttribute("aria-invalid");
+        if (value === state.wipLimit) return;
+        typed.set(limitKey, { text: limit.value, reason: null });
+        const reason = await refusal(app, `The WIP limit of ${state.name}`, [{ op: "updateState", id: state.id, wipLimit: value }]);
+        if (reason === null) typed.delete(limitKey);
+        else {
+          typed.set(limitKey, { text: text, reason });
+          render();
+        }
       });
       const remove = keyed(iconButton("icon-btn", `Delete ${state.name}`, ICONS.trash, (event) => {
         if (meta.states.length === 1) return app.toast("A board needs at least one state.");
@@ -147,7 +225,7 @@ export function openSettings(app: App, onClose: () => void, tab: "states" | "lab
         ], `Delete ${state.name}`);
       }), `state-delete:${state.id}`);
       return row(state.id, [
-        keyed(committingInput(state.name, `Name of ${state.name}`, 40, (name) => void app.edit([{ op: "updateState", id: state.id, name }])), `state-name:${state.id}`),
+        committingInput(typed, `state-name:${state.id}`, state.name, `Name of ${state.name}`, 40, (name) => refusal(app, `The name of ${state.name}`, [{ op: "updateState", id: state.id, name }]), () => render()),
         category,
         limit,
         keyed(iconButton("icon-btn", `Move ${state.name} left`, ICONS.left, () => index > 0 && void app.edit([{ op: "moveState", id: state.id, index: index - 1 }])), `state-left:${state.id}`),
@@ -178,7 +256,7 @@ export function openSettings(app: App, onClose: () => void, tab: "states" | "lab
       swatch.addEventListener("click", () => colorMenu(swatch, label.color, (color) => void app.edit([{ op: "updateLabel", id: label.id, color }])));
       return row(label.id, [
         swatch,
-        keyed(committingInput(label.name, `Name of ${label.name}`, 40, (name) => void app.edit([{ op: "updateLabel", id: label.id, name }])), `label-name:${label.id}`),
+        committingInput(typed, `label-name:${label.id}`, label.name, `Name of ${label.name}`, 40, (name) => refusal(app, `The name of ${label.name}`, [{ op: "updateLabel", id: label.id, name }]), () => render()),
         labelChip(label),
         el("span", { class: "empty-note", style: { flex: "0 0 64px", textAlign: "right" } }, [`${used} card${used === 1 ? "" : "s"}`]),
         keyed(iconButton("icon-btn", `Delete ${label.name}`, ICONS.trash, () => {
@@ -206,24 +284,42 @@ export function openSettings(app: App, onClose: () => void, tab: "states" | "lab
       const assigned = [...cards.values()].filter((card) => !card.archived && card.assignees.includes(person.id)).length;
       return row(person.id, [
         personAvatar(person, "lg"),
-        keyed(committingInput(person.name, `Name of ${person.name}`, 60, (name) => void app.edit([{ op: "updatePerson", id: person.id, name }])), `person-name:${person.id}`),
+        committingInput(typed, `person-name:${person.id}`, person.name, `Name of ${person.name}`, 60, (name) => refusal(app, `The name of ${person.name}`, [{ op: "updatePerson", id: person.id, name }]), () => render()),
         el("span", { class: "empty-note", style: { flex: "0 0 80px", textAlign: "right" } }, [`${assigned} open card${assigned === 1 ? "" : "s"}`]),
         keyed(iconButton("icon-btn", `Remove ${person.name}`, ICONS.trash, () => void app.edit([{ op: "removePerson", id: person.id }])), `person-remove:${person.id}`),
       ]);
     });
-    const name = el("input", { class: "field", placeholder: "Name", "aria-label": "New person's name", maxlength: "60" });
-    const add = () => {
+    const name = el("input", { class: "field", placeholder: "Name", "aria-label": "New person's name", maxlength: "60", value: newPerson, "data-keep": "new-person" });
+    name.addEventListener("input", () => {
+      newPerson = name.value;
+      name.removeAttribute("aria-invalid");
+    });
+    // The name stays in the box until the board has the person; refused, it stays, marked.
+    const add = async () => {
       const value = name.value.trim();
       if (!value) return;
-      if (meta.people.some((person) => person.name.toLowerCase() === value.toLowerCase())) return app.toast(`${value} is already on the board.`);
-      name.value = "";
-      void app.edit([{ op: "addPerson", person: { name: value } }]);
+      if (meta.people.some((person) => person.name.toLowerCase() === value.toLowerCase())) {
+        name.setAttribute("aria-invalid", "true");
+        return app.toast(`${value} is already on the board.`);
+      }
+      const answer = await app.attempt([{ op: "addPerson", person: { name: value } }]);
+      const box = body.querySelector<HTMLInputElement>('[data-keep="new-person"]');
+      if (typeof answer === "string") {
+        app.toast(`${value} was not added: ${answer}`);
+        box?.setAttribute("aria-invalid", "true");
+        return;
+      }
+      if (newPerson.trim() === value) {
+        newPerson = "";
+        if (box) box.value = "";
+      }
+      app.announce(`Added ${value}.`);
     };
-    name.addEventListener("keydown", (event) => event.key === "Enter" && add());
+    name.addEventListener("keydown", (event) => event.key === "Enter" && void add());
     return [
       el("p", { class: "empty-note" }, ["The people cards can be assigned to. Anyone who says who they are with the You button is added here; you can add people who have not opened the board too. Removing someone unassigns them."]),
       rows.length ? el("div", { class: "rows" }, rows) : el("p", { class: "empty-note" }, ["Nobody yet."]),
-      el("div", { class: "row-edit", style: { marginTop: "12px" } }, [name, el("button", { class: "btn", type: "button", html: icon(ICONS.plus), onclick: add }, ["Add person"])]),
+      el("div", { class: "row-edit", style: { marginTop: "12px" } }, [name, el("button", { class: "btn", type: "button", html: icon(ICONS.plus), onclick: () => void add() }, ["Add person"])]),
     ];
   }
 
@@ -256,8 +352,8 @@ export function colorMenu(anchor: HTMLElement, current: LabelColor, pick: (color
 
 /* ── Archive ────────────────────────────────────────────────────────────── */
 
-export function openArchive(app: App, onClose: () => void): SidePanel {
-  const { body, close } = frame("Archived cards", onClose);
+export function openArchive(app: App, onClose: () => void, opener: HTMLElement | null): SidePanel {
+  const { body, close } = frame("Archived cards", onClose, opener);
   const search = el("input", { class: "field", type: "search", placeholder: "Search archived cards", "aria-label": "Search archived cards", style: { width: "100%", marginBottom: "8px" } });
   const list = el("div", { role: "list" });
   let confirming: string | null = null;
@@ -283,12 +379,12 @@ export function openArchive(app: App, onClose: () => void): SidePanel {
       const actions: HTMLElement[] = confirming === card.id
         ? [
           el("button", { class: "btn small danger solid", type: "button", "data-keep": `confirm-delete:${card.id}`, onclick: () => { confirming = null; void app.edit([{ op: "deleteCard", id: card.id }] satisfies BoardOp[]); } }, ["Delete"]),
-          el("button", { class: "btn small", type: "button", "data-keep": `keep:${card.id}`, onclick: () => { confirming = null; draw(); } }, ["Keep"]),
+          el("button", { class: "btn small", type: "button", "data-keep": `keep:${card.id}`, onclick: () => { confirming = null; keeping(list, draw, search, `delete:${card.id}`); } }, ["Keep"]),
         ]
         : [
           el("button", { class: "btn small", type: "button", "data-keep": `open:${card.id}`, onclick: () => app.openCard(card.id) }, ["Open"]),
           el("button", { class: "btn small", type: "button", "data-keep": `restore:${card.id}`, onclick: () => void app.edit([{ op: "restoreCard", id: card.id }]) }, ["Restore"]),
-          keyed(iconButton("icon-btn", `Delete ${card.title}`, ICONS.trash, () => { confirming = card.id; draw(); }), `delete:${card.id}`),
+          keyed(iconButton("icon-btn", `Delete ${card.title}`, ICONS.trash, () => { confirming = card.id; keeping(list, draw, search, `keep:${card.id}`); }), `delete:${card.id}`),
         ];
       return el("div", { class: "archived-row", role: "listitem" }, [
         el("div", { class: "grow" }, [

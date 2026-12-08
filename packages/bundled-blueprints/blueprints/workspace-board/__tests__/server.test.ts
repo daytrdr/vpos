@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExportHandler, Gadget, repair } from "../files/server.ts";
-import { starterMeta } from "../files/lib/model.ts";
+import { applyOps, parseOps, starterMeta } from "../files/lib/model.ts";
 import type { BoardEvent, Card, ChangeEvent, GadgetStub, Subscriber } from "../files/lib/protocol.ts";
 import { L, S } from "./starter.ts";
 
@@ -397,10 +397,29 @@ describe("loading a stored board", () => {
     const card = { ...storedCard("card-7", S.todo), labels: [L.bug, "label-30"], assignees: ["person-2", "person-5"] };
     const cards = new Map([["card-7", card]]);
     const { meta: fixed, metaChanged, changed } = repair(meta, cards, T);
-    expect(fixed.next).toEqual({ card: 8, state: 9, label: 4, person: 3 });
+    // Past the label and person the card names too, though it is cleared of them below: an id
+    // something stored once carried is never given to something else.
+    expect(fixed.next).toEqual({ card: 8, state: 9, label: 31, person: 6 });
     expect(metaChanged).toBe(true);
     expect(changed).toEqual(["card-7"]);
     expect(cards.get("card-7")).toMatchObject({ labels: [L.bug], assignees: ["person-2"] });
+  });
+
+  it("keeps each count past ids only an archived card, a history entry, kept time or a column names", () => {
+    const meta = starterMeta();
+    // The board lost state-6..8 and card-12 from its own lists, and its counts went back.
+    meta.next = { card: 3, state: 6, label: 4, person: 1 };
+    meta.order[S.todo] = ["card-12"];
+    const archived = { ...storedCard("card-2", "state-6", true) };
+    const moved = storedCard("card-1", S.todo);
+    moved.history.unshift({ at: T - 2, state: "state-7", cat: "doing" });
+    moved.spent = [{ state: "state-8", cat: "doing", ms: 5 }];
+    const cards = new Map([["card-1", moved], ["card-2", archived]]);
+    const { meta: fixed } = repair(meta, cards, T);
+    expect(fixed.next).toEqual({ card: 13, state: 9, label: 4, person: 1 });
+    // So the next state added is state-9, not state-6, which the archived card still carries.
+    const data = applyOps({ meta: fixed, cards }, parseOps([{ op: "addState", state: { name: "New", category: "doing" } }]), { now: T });
+    expect(data.created).toEqual(["state-9"]);
   });
 
   it("changes nothing on a board that is whole", () => {
