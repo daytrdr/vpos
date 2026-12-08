@@ -5,7 +5,7 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { GraphOp, JsonValue, Run, ScheduleState, StepState, WorkflowNode } from "./protocol.ts";
-import { type App, askingKey, bornOf as bornIn, detailOf, duration, selectedNode, viewedRun, visibleFields } from "./app.ts";
+import { type App, askingKey, bornOf as bornIn, detailOf, duration, inRun, selectedNode, viewedRun, visibleFields } from "./app.ts";
 import { type FieldSpec, MAX_SETTING_CHARS, checkNodeId, isTrigger, kindSpec, upstreamOf } from "./graph.ts";
 import { checkExpression, checkJson, checkTemplate, referencedNames } from "./expr.ts";
 import { nodeSize } from "./geometry.ts";
@@ -704,6 +704,7 @@ export function createStepPanel(app: App): StepPanel {
         step.continued && el("span", { class: "help", text: "The run carried on." }),
       ]));
       if (step.error) parts.push(el("div", { class: "note bad msg", text: step.error }));
+      parts.push(runAgainFrom(node, run));
 
       const shown = (label: string, value: JsonValue) => el("div", { class: "field" }, [el("div", { class: "label", text: label }), valueView(value, app, { label: node.title })]);
       if (step.status === "waiting" && step.wait?.kind === "approval") {
@@ -761,6 +762,34 @@ export function createStepPanel(app: App): StepPanel {
     foot.hidden = false;
   }
 
+  // Whether `node` of the finished `run` can be run again from: a step, not a trigger, that the
+  // workflow still has (see `inRun`), since the run carries on with the workflow as it is now.
+  const canRunAgainFrom = (node: WorkflowNode, run: Run): boolean =>
+    (run.status === "succeeded" || run.status === "failed" || run.status === "cancelled") && !isTrigger(node.kind) && inRun(app.state, run, node.id);
+
+  // "Run again from this step": the run takes up the workflow as it is now, keeps what the steps
+  // before this one produced, and runs this one and those after it again -- to try a step that was
+  // fixed without running the whole workflow again.
+  function runAgainFrom(node: WorkflowNode, run: Run): HTMLElement | null {
+    if (!canRunAgainFrom(node, run)) return null;
+    const again = el("button", { class: "btn", type: "button", html: icon(UI_ICONS.retry) });
+    again.append("Run again from this step");
+    again.addEventListener("click", async () => {
+      again.disabled = true;
+      // What was typed is part of the workflow the run takes up, so it is saved first.
+      const saved = await flush();
+      // The run as it stands now: the gadget refuses a retry of it as it was before another.
+      const latest = app.state.runs.find((each) => each.id === run.id) ?? run;
+      const done = saved && await app.attempt(() => app.gadget.retryRun(run.id, latest.retries ?? 0, { from: node.id }));
+      if (!done) again.disabled = false;
+    });
+    const changed = run.revision !== app.state.workflow.revision ? " The run takes up the workflow as it is now, with the changes made since." : "";
+    return el("div", { class: "field" }, [
+      el("div", { class: "row" }, [again]),
+      el("div", { class: "help", text: `This step and the steps after it run again, on what the steps before it already produced.${changed}` }),
+    ]);
+  }
+
   /* ── Drawing ──────────────────────────────────────────────────────────── */
 
   function render(): void {
@@ -788,7 +817,7 @@ export function createStepPanel(app: App): StepPanel {
     // Everything a rebuild would draw differently. A value typed in is not among them: that is
     // put into the control it belongs to.
     const next = run
-      ? JSON.stringify(["run", run.id, node.id, node.kind, node.title, step ?? null, seenCount])
+      ? JSON.stringify(["run", run.id, run.status, run.revision === state.workflow.revision, canRunAgainFrom(node, run), node.id, node.kind, node.title, step ?? null, seenCount])
       : JSON.stringify([
         "edit",
         node.id,

@@ -1904,6 +1904,45 @@ describe("a step's output", () => {
   });
 });
 
+describe("running again from a step", () => {
+  it("carries a finished run on from the chosen step, and shows why the gadget refused", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "make", kind: "set", title: "Make the ads" } }, { op: "addEdge", from: "start", to: "make" }]);
+    const { gadget, addRun, workflow, commit, emit } = await open(fake);
+    addRun(earlierRun(workflow(), { retries: 1, steps: { start: { status: "succeeded" }, make: { status: "succeeded" } } }));
+    const retried = vi.spyOn(gadget, "retryRun").mockRejectedValueOnce(new Error("The run is running."));
+    await viewTheRun();
+    // Not offered for the trigger.
+    tap("start");
+    expect(() => buttonSaying("Run again from this step")).toThrow();
+    tap("make");
+    expect($('.panel[aria-label="Step"]')!.textContent).toContain("This step and the steps after it run again, on what the steps before it already produced.");
+    buttonSaying("Run again from this step").click();
+    await tick();
+    expect(retried).toHaveBeenCalledWith("r1", 1, { from: "make" });
+    expect(toastText()).toBe("The run is running.");
+
+    // Once the workflow has changed, the run takes it up, and Retry says so.
+    emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "make", patch: { title: "Make better ads" } }]).workflow });
+    expect($('.panel[aria-label="Step"]')!.textContent).toContain("The run takes up the workflow as it is now, with the changes made since.");
+    expect(buttonSaying("Retry with changes").getAttribute("aria-label")).toBe("Carry on with the workflow as it is now: steps that changed, and those after them, run again");
+  });
+
+  it("is not offered for a step the workflow no longer has, or while the run goes on", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "make", kind: "set" } }, { op: "addEdge", from: "start", to: "make" }]);
+    const { addRun, workflow, commit, emit } = await open(fake);
+    addRun(earlierRun(workflow(), { status: "running", steps: { start: { status: "succeeded" }, make: { status: "running" } } }));
+    await viewTheRun();
+    tap("make");
+    expect(() => buttonSaying("Run again from this step")).toThrow();
+    addRun(earlierRun(workflow(), { status: "failed", steps: { start: { status: "succeeded" }, make: { status: "failed", error: "No." } } }));
+    expect(buttonSaying("Run again from this step")).toBeTruthy();
+    emit({ type: "workflow", workflow: commit(theirs("make")).workflow });
+    expect(() => buttonSaying("Run again from this step")).toThrow();
+  });
+});
+
 describe("problems", () => {
   it("marks a step the server finds a problem with, and says what in its panel where no check of its own does", async () => {
     const fake = fakeGadget();

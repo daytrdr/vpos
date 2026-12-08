@@ -152,12 +152,16 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     banner.hidden = !run;
     if (run) {
       const stale = run.revision !== state.workflow.revision;
-      const retriable = run.status === "failed" || run.status === "cancelled";
+      // A retry carries the run on with the workflow as it is now, so a run that went well is
+      // retried too once the workflow has changed: the steps changed since run again.
+      const retriable = run.status === "failed" || run.status === "cancelled" || (run.status === "succeeded" && stale);
       // What is asked is asked of one failure: the run failing again, there or elsewhere, is another.
       if (retryAsked && (!retriable || retryAsked.key !== retryKey(run))) retryAsked = null;
       if (retryAsked) askRetry(run, retryAsked);
       else {
-        const retry = retriable && button("tb labeled", "Carry on from the step it stopped at", UI_ICONS.retry, "Retry");
+        const retry = retriable && (stale
+          ? button("tb labeled", "Carry on with the workflow as it is now: steps that changed, and those after them, run again", UI_ICONS.retry, "Retry with changes")
+          : button("tb labeled", "Carry on from the step it stopped at", UI_ICONS.retry, "Retry"));
         if (retry) {
           retry.addEventListener("click", () => {
             // A retry runs again the step the run stopped at. A step that acts on a connection
@@ -198,6 +202,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   }
 
   // What a retry of `run` would carry on from: the run as it stopped this time.
+  // TODO(merge): rerunOnRetry is to be the planner that takes the workflow as it is now.
   const retryKey = (run: Run): string => JSON.stringify([run.id, run.retries ?? 0, run.finishedAt, rerunOnRetry(run)]);
 
   // Puts the question in the banner, in place of the run's controls: the warning stays in view
@@ -235,6 +240,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   function repeatedByRetry(run: Run): string | null {
     const { nodes } = shownGraph(state);
     let unknown = false;
+    // TODO(merge): rerunOnRetry is to be the planner that takes the workflow as it is now.
     for (const id of rerunOnRetry(run)) {
       const node = nodes.find((each) => each.id === id);
       if (!node) unknown = true;
