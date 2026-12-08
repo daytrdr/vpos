@@ -258,6 +258,8 @@ export interface Surroundings {
   customSteps: CustomStepInfo[];
   /** By schedule node id. */
   schedules: Record<string, ScheduleState>;
+  /** Every problem in the workflow's settings as it stands, with the connections it now has (see `Problem`). */
+  problems: Problem[];
 }
 
 /** What `subscribe` answers with: everything the editor shows. */
