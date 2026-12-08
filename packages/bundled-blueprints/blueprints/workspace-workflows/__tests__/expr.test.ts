@@ -147,6 +147,58 @@ describe("access", () => {
   });
 });
 
+describe("lists", () => {
+  it("writes a list in brackets, empty or of any values, nested", () => {
+    expect(run("[]")).toEqual([]);
+    expect(run(`[1, "two", trigger.count, null, [list[0], []]]`)).toEqual([1, "two", 3, null, [1, []]]);
+    expect(run("length([text, text])")).toBe(2);
+    expect(run("[1, 2] == [1, 2]")).toBe(true);
+  });
+
+  it("indexes a list literal, and a value by one", () => {
+    expect(run("[10, 20, 30][1]")).toBe(20);
+    expect(run("list[[2][0]]")).toBe(3);
+    expect(run("[][0]")).toBe(null);
+  });
+
+  // What the field report's review step wrote: a list as a fallback.
+  it("gives a list as a fallback", () => {
+    expect(run("get(fetch_issue, 'copy.variants', [])")).toEqual([]);
+    expect(run("skipped ?? ['none']")).toEqual(["none"]);
+    expect(renderJson("{{ default(skipped, []) }}", scope)).toEqual([]);
+    expect(renderJson('{"items": "{{ [trigger.priority, text] }}"}', scope)).toEqual({ items: ["high", "hello"] });
+    expect(renderTemplate("{{ [1, 'a'] }}", scope)).toBe('[1,"a"]');
+  });
+
+  it("says what is wrong with a list that is not closed or not separated", () => {
+    expect(checkExpression("[1, 2")).toBe(`Expected "]" to close the list that starts at character 1, but found the end of the expression (at character 6)`);
+    expect(checkExpression("[1 2]")).toContain(`Expected "]" to close the list that starts at character 1, but found "2"`);
+    expect(checkExpression("[1, ]")).toContain(`Expected a value but found "]"`);
+    expect(checkExpression("[, 1]")).toContain(`Expected a value but found ","`);
+    // No object literals: braces are a template's.
+    expect(checkExpression("{ a: 1 }")).toContain(`Unexpected character "{"`);
+  });
+
+  it("nests no deeper than any expression may", () => {
+    expect(checkExpression(`${"[".repeat(64)}1${"]".repeat(64)}`)).toBe(null);
+    expect(checkExpression(`${"[".repeat(65)}1${"]".repeat(65)}`)).toContain("nested more than 64 levels deep");
+  });
+
+  // A list's items are taken as they are, so one large value listed many times is measured.
+  it("refuses a list longer than a text may be as JSON", () => {
+    const big = { big: "x".repeat(300_000) };
+    expect(evaluate("[big, big, big]", big)).toHaveLength(3);
+    expect(errorOf(() => evaluate("[big, big, big, big]", big))).toBe("The list would be longer than 1,000,000 characters as JSON (at character 1)");
+    expect(errorOf(() => evaluate("[[big, big], [big, big]]", big))).toContain("The list would be longer than 1,000,000 characters as JSON");
+  });
+
+  it("renames and reads the names inside a list", () => {
+    expect(renameInTemplate("{{ [fetch, fetch.x, other][0] }}", "fetch", "source", false)).toBe("{{ [source, source.x, other][0] }}");
+    expect(renameInJson('"{{ [fetch] }}"', "fetch", "source")).toBe('"{{ [source] }}"');
+    expect(referencedNames("[a, b.c, [d]][e]", true)).toEqual(["a", "b", "d", "e"]);
+  });
+});
+
 describe("operators", () => {
   it("does arithmetic on numbers", () => {
     expect(run("7 + 2")).toBe(9);
