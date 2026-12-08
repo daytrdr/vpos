@@ -297,6 +297,10 @@ describe("bundled blueprints", () => {
       "format.workflow": [
         'id: "json", label: "Workflow JSON", mode: "server", contentType: "application/json"',
       ],
+      "format.board": [
+        'id: "csv", label: "Cards (CSV)", mode: "server", contentType: "text/csv"',
+        'id: "pdf", label: "PDF", mode: "browser", contentType: "application/pdf"',
+      ],
       "format.spreadsheet": [
         // `const` in the source; the TypeScript build emits `var`.
         'CSV_FORMAT_PREFIX = "csv:"',

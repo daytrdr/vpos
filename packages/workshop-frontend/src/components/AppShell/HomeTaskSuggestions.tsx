@@ -3,6 +3,7 @@ import {
   AppWindow,
   ChartLineUp,
   FileText,
+  Kanban,
   Lightning,
   Presentation,
   type Icon,
@@ -53,6 +54,14 @@ const SUGGESTIONS: TaskSuggestion[] = [
     icon: Lightning,
     prompt:
       'Create an agent workflow that runs automatically when a new email arrives: read the message, decide what to do, and take action or draft a reply. Ask me which inbox to watch and what it should handle.',
+  },
+  {
+    id: 'board',
+    label: 'Plan work on a board',
+    description: 'A Kanban board with WIP limits and flow reports',
+    icon: Kanban,
+    prompt:
+      'Create a board to track what my team is working on: a column for each stage our work goes through, labels for the kinds of work, and a card for each piece in flight. Ask me about the work and how it moves before you start.',
   },
   {
     id: 'app',
