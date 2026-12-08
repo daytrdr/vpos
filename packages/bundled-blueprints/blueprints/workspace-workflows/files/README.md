@@ -91,8 +91,9 @@ passing each step's output to the steps after it.
    step added to send what an earlier one already sent. A step of those
    kinds that had begun and that a retry forgot (it was removed, or the run
    took another way) is listed in the run's `acted`, `{ id, title }` by the
-   name and title it had then, until an attempt begins a step of that name
-   again: its steps no longer say it ran, but what it did is done.
+   name and title it had then, until an attempt begins a `call`, `agent` or
+   `code` step of that name again: its steps no longer say it ran, but what
+   it did is done. `acted` holds the most recent 20 such steps.
 6. **Leave positions out.** Steps given without `x`/`y` are placed clear of
    the others. Don't move steps the user arranged.
 7. **Say which step you mean when you act on one you read.** People and other
@@ -285,9 +286,13 @@ anywhere in it, or an image block as MCP tools answer with
 agent that answers with one, a custom step that returns one, or a `set` step
 or a trigger's input that holds one. The run keeps each image once, apart
 from the outputs, and the output holds a reference in its place: the string
-`asset:` and 32 hex digits, or, in a block, `image` holding the reference
-where `data` was. `getAsset(ref)` gives the image back as a `data:` URL. SVG
-markup stays the text it is, and bytes are kept as `"[N bytes]"`.
+`asset:` and 32 hex digits. A block is kept as
+`{ type: "image", mimeType, image, data }`, its other keys as they were:
+`image` holds the reference, and `data` the base64 reference, the reference
+followed by `:base64`, which stands for the base64 text the block had.
+`getAsset(ref)` gives the image back as a `data:` URL. A block kept so, handed
+on again (by a `set` step, say), stays as it is. SVG markup stays the text it
+is, and bytes are kept as `"[N bytes]"`.
 
 One image may be 8,000,000 characters as a `data:` URL, and one output's
 images 32,000,000 between them; a step that hands on more fails, saying so.
@@ -296,18 +301,20 @@ reads the reference, not the image: `{{ art.image }}` passes the `asset:`
 text on, which shows as the image in the editor. What a step hands outside
 the workflow is the image: in a `call` step's arguments and a `code` step's
 input, a value that is exactly a reference to a kept image (`["{{ art.image }}"]`)
-reaches the connection or the custom step as the image's `data:` URL, and a
-block an MCP tool answered with goes on as the block it was,
-`{ type: "image", mimeType, data }`. A step may hand out 32,000,000
+reaches the connection or the custom step as the image's `data:` URL, one
+that is exactly a base64 reference (`["{{ generate.content[0].data }}"]`) as
+the image's base64 text alone, as the block had it, and a block an MCP tool
+answered with goes on as the block it was, `{ type: "image", mimeType, data }`
+with its other keys and without `image`. A step may hand out 32,000,000
 characters of images that way, each time one is handed out counted, and
 fails before it calls anything when there are more. The step's `input`
 preview shows the references. Text that only holds a reference inside it
 (`"see {{ art.image }}"`) stays text, and so do a custom step's `scope` and
 the prompts of `ai` and `agent` steps, which are text: an agent or a model
-cannot be handed an image this way, only the `asset:` text. A reference
-handed on as it came, in a run's input say, stands for an image only while
-that image is kept; one to no image is text, and goes as text. An image is
-deleted once no kept run refers to it.
+cannot be handed an image this way, only the `asset:` text. A reference of
+either form handed on as it came, in a run's input say, stands for an image
+only while that image is kept; one to no image is text, and goes as text. An
+image is deleted once no kept run refers to it by either form.
 
 ## API
 
@@ -343,17 +350,22 @@ Reading:
 - `getWorkflow()`, `describe()` (its `problems` as an edit answers them),
   `listRuns()`.
 - `getRun(id)` — the run with its `graph`, its `outputs` by step id, and
-  `reviews`, what each approval showed its reviewer.
+  `reviews`, what each approval showed its reviewer, all as one write of the
+  run left them: it is read again should the run change meanwhile.
 - `checkStep(nodeId, runId)` — the step's settings, as the step now stands in
-  the workflow, worked out from what the run's steps handed on:
-  `{ settings, problems, stale }`. Only the steps the workflow as it now is
-  runs before this one (from the run's trigger) are read, as a run of it
-  would read them; every other step reads as `null`, and all do for a step
-  the workflow does not run from that trigger, which reads only `trigger`
-  and `run`. `stale` names the steps the settings read whose outputs are the
-  run's but which a retry of the run would run again, so what the settings
-  come to then may differ; a `code` step, whose code may read any of them,
-  lists every such step before it. Nothing is run or kept.
+  the workflow, worked out from what the run's steps handed on, as a retry
+  of the run would have the step read them: `{ settings, problems, stale }`.
+  Of the steps the workflow as it now is runs before this one (from the
+  run's trigger), one the retry keeps reads as its output, and one it runs
+  again as the run's output of it; every other step reads as `null`: one
+  the retry does not reach or that a condition or approval it keeps is sure
+  to skip, one after this step, and every step for a step the workflow does
+  not run from that trigger, which reads only `trigger` and `run`. `stale`
+  names the steps the settings read that the retry would run again, so what
+  the settings come to then may differ; a `code` step, whose code may read
+  any of them, lists every such step before it. A run that cannot be
+  retried (one still going, say) is read as it stands, and nothing is stale.
+  Nothing is run or kept.
 - `getAsset(ref)` — the image an `asset:` reference stands for, as a `data:`
   URL (see Images).
 

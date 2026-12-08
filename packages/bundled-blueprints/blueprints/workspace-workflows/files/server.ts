@@ -168,6 +168,8 @@ const MAX_WORKFLOW_CHARS = 1_000_000;
 const MAX_REVIEWS_CHARS = 1_000_000;
 // The storage API reads and deletes at most 128 keys in one call.
 const KEY_BATCH = 100;
+// How many times a run is read for one answer while writes of it keep landing (see #consistent).
+const READ_ATTEMPTS = 3;
 
 const INTERRUPTED = "The run was interrupted before this step finished. The step may have done what it does all the same: check before you retry the run, which runs the step again.";
 
@@ -311,6 +313,9 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   // Every kept run, and their ids newest first. Loaded once, then kept in step with storage.
   #runs = new Map<string, Run>();
   #runIds: string[] = [];
+  // Each kept run as the last write of it that landed left it, which nothing changes: a new copy
+  // is put in its place as each write lands (see #consistent).
+  #kept = new Map<string, Run>();
   // The runs being driven by a call in progress, and those among them asked to stop.
   #driving = new Set<string>();
   #cancelling = new Set<string>();
@@ -383,6 +388,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     }
     this.#runIds = runs.map((run) => run.id);
     this.#runs = new Map(runs.map((run) => [run.id, run]));
+    this.#kept = new Map(runs.map((run) => [run.id, structuredClone(run)]));
     const images = await this.#getMany<string[]>(this.#runIds.map(imagesKey));
     this.#images = new Map(this.#runIds.map((id) => [id, new Set(images.get(imagesKey(id)) ?? [])]));
     // What an earlier purge left to delete can wait: it stays noted, and the next purge takes it up.
@@ -719,8 +725,21 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
    * reply; so does the history, of which each run carries a bounded summary (SUMMARY_CHARS).
    */
   async getRun(id: string): Promise<RunDetail> {
-    const state = await this.#loadState(this.#requireRun(id));
-    return { ...state.run, graph: state.graph, outputs: state.outputs, reviews: await this.#reviews(state) };
+    return this.#consistent(id, async (state) => ({ ...state.run, graph: state.graph, outputs: state.outputs, reviews: await this.#reviews(state) }));
+  }
+
+  // What `read` makes of run `id` as its last landed write left it, with its graph and outputs:
+  // read again should a write of the run land meanwhile, so that the answer is one picture of the
+  // run, never a step's state with records read for an earlier one. A run whose first write has
+  // not landed is read as it stands, with nothing kept yet.
+  async #consistent<T>(id: string, read: (state: RunState) => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      const run = this.#requireRun(id);
+      const kept = this.#kept.get(run.id);
+      const answer = await read(await this.#loadState(structuredClone(kept ?? run)));
+      if (this.#kept.get(run.id) === kept) return answer;
+      if (attempt === READ_ATTEMPTS) throw new Error("That run changed each time it was read. Read it again in a moment.");
+    }
   }
 
   // What an approval step puts before its reviewer: its "Show the reviewer" setting as `scope`
@@ -805,7 +824,9 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       for (const nodeId of outputs) state.unsaved.delete(nodeId);
       this.#runs.set(run.id, run);
       // A copy: the engine goes on changing the run it was given.
-      this.#broadcast({ type: "run", run: structuredClone(run) });
+      const kept = structuredClone(run);
+      this.#kept.set(run.id, kept);
+      this.#broadcast({ type: "run", run: kept });
       // What the retry dropped goes once the run no longer names it, so that a refused write
       // leaves the run whole. Unnamed, it is never read again (#loadState, #reviews), and what a
       // stop leaves of it the purge finds by its key.
@@ -1049,7 +1070,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const workflow = await this.#loadWorkflow();
     const node = workflow.nodes.find((each) => each.id === nodeId);
     if (!node) throw new Error(`There is no step named ${JSON.stringify(nodeId)}.`);
-    return checkStepIn(await this.#loadState(this.#requireRun(runId)), node, workflow);
+    return this.#consistent(runId, async (state) => checkStepIn(state, node, workflow));
   }
 
   /** Answer the approval step a run waits on, and carry the run on. */
@@ -1088,6 +1109,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const dropped = new Set(gone);
     for (const id of gone) {
       this.#runs.delete(id);
+      this.#kept.delete(id);
       this.#purging.add(id);
     }
     this.#runIds = this.#runIds.filter((id) => !dropped.has(id));
@@ -1430,9 +1452,19 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
 
   // `value` as a step hands it outside the workflow, with the images it refers to whole (see
   // handOutImages): what is there has no way to read a reference. Refused, before anything is
-  // handed on, when they come to more than a step may hand on.
-  #handOut(value: JsonValue): Promise<JsonValue> {
-    return handOutImages(value, (hash) => this.#readImage(hash));
+  // handed on, when they come to more than a step may hand on. Each image is reserved before it
+  // is read, so a sweep does not take it away part-way through (one that took it before is not
+  // found, and its reference goes as text), and let go of once all is read.
+  async #handOut(value: JsonValue): Promise<JsonValue> {
+    const holder = newId("h");
+    try {
+      return await handOutImages(value, (hash) => {
+        this.#reserve(holder, hash);
+        return this.#readImage(hash);
+      });
+    } finally {
+      this.#letGo(holder);
+    }
   }
 
   /* ── Triggers and waits ───────────────────────────────────────────────── */

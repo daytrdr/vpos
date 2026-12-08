@@ -874,6 +874,25 @@ describe("prepareRetry", () => {
     expect(state.run).not.toHaveProperty("acted");
   });
 
+  // The reviewer's case: the forgotten call is replaced by a step that does not act, under its
+  // name. That step beginning says nothing of the call: it is still remembered.
+  it("remembers a step that acted while a step of another kind runs under its name", async () => {
+    const withSend = graphOf([{ kind: "manual" }, { kind: "call", id: "send", title: "Send" }, { kind: "set", id: "after", y: 200 }], [["start", "send"], ["send", "after"]]);
+    const replaced = graphOf([{ kind: "manual" }, { kind: "set", id: "send", title: "Note" }, { kind: "set", id: "after", y: 200 }], [["start", "send"], ["send", "after"]]);
+    const state = begin(withSend);
+    const host = new FakeHost({ after: fails("bad setting") });
+    await advance(state, host);
+    retry(state, graphOf([{ kind: "manual" }]));
+    await advance(state, host);
+    expect(state.run.acted).toEqual([{ id: "send", title: "Send" }]);
+
+    retry(state, replaced);
+    host.script = {};
+    await advance(state, host);
+    expect(state.run.steps.send.status).toBe("succeeded");
+    expect(state.run.acted).toEqual([{ id: "send", title: "Send" }]);
+  });
+
   it("remembers only the kinds that act, as they had begun, and the most recent twenty", async () => {
     const forked = graphOf(
       [

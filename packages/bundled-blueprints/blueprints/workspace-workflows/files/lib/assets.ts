@@ -4,11 +4,12 @@
 // `liftImages` finds.
 //
 // An image is a `data:image/…` URL, or an image block as MCP tools answer with one,
-// `{ type: "image", data: <base64>, mimeType }`, which becomes `{ type: "image", mimeType, image }`
-// with the reference as its `image`. SVG markup stays the text it is, and bytes stay "[N bytes]".
+// `{ type: "image", data: <base64>, mimeType }`, which becomes `{ type: "image", mimeType, image,
+// data }` with the reference as its `image` and the base64 reference (see ./images.ts) as its
+// `data`. SVG markup stays the text it is, and bytes stay "[N bytes]".
 
 import type { JsonValue } from "./protocol.ts";
-import { ASSET_REF, isAssetRef, isImageDataUrl, isImageType } from "./images.ts";
+import { ASSET_REF, BASE64_SUFFIX, isAssetRef, isBase64Ref, isImageDataUrl, isImageType } from "./images.ts";
 
 /** The longest one image may be, as a `data:` URL. */
 export const MAX_IMAGE_CHARS = 8_000_000;
@@ -72,9 +73,11 @@ export async function liftImages(value: JsonValue): Promise<{ value: JsonValue; 
       return items;
     }
     const entries: [string, JsonValue][] = [];
+    // A block lifted already is no image block (its `data` is a reference), and stays as it is.
     if (isImageBlock(each)) {
-      for (const [key, item] of Object.entries(each)) if (key !== "data") entries.push([key, await walk(item)]);
-      entries.push(["image", await lift(`data:${each.mimeType};base64,${each.data}`)]);
+      const ref = await lift(`data:${each.mimeType};base64,${each.data}`);
+      for (const [key, item] of Object.entries(each)) entries.push([key, key === "data" ? ref + BASE64_SUFFIX : await walk(item)]);
+      entries.push(["image", ref]);
     } else {
       for (const [key, item] of Object.entries(each)) entries.push([key, await walk(item)]);
     }
@@ -84,68 +87,80 @@ export async function liftImages(value: JsonValue): Promise<{ value: JsonValue; 
   return { value: await walk(value), images };
 }
 
-/** A lifted MCP image block: `{ type: "image", mimeType, image }`, its `image` an asset reference. */
-function isLiftedBlock(value: { [key: string]: JsonValue }): boolean {
-  return value.type === "image" && typeof value.mimeType === "string" && isAssetRef(value.image) && !Object.hasOwn(value, "data");
+/** The hash of the image `value` refers to, by its reference or its base64 reference; undefined for any other value. */
+export function refHash(value: unknown): string | undefined {
+  if (isAssetRef(value)) return value.slice(ASSET_REF.length);
+  if (isBase64Ref(value)) return value.slice(ASSET_REF.length, -BASE64_SUFFIX.length);
+  return undefined;
 }
 
-const BASE64_DATA_URL = /^data:([^;,]+)(?:;[^;,]*)*;base64,/i;
+// A lifted MCP image block: `{ type: "image", image, data }`, its `image` a reference and its
+// `data` the base64 reference to the same image.
+function isLiftedBlock(value: { [key: string]: JsonValue }): boolean {
+  return value.type === "image" && isAssetRef(value.image) && isBase64Ref(value.data) && refHash(value.data) === refHash(value.image);
+}
+
+const BASE64_DATA_URL = /^data:[^;,]+(?:;[^;,]*)*;base64,/i;
 
 /**
  * `value` with the images it refers to handed out whole, for a step to hand outside the workflow (a
- * connection's arguments, a custom step's input), which has no way to read an asset reference: a
- * string that is exactly a reference to an image `read` finds becomes the image's `data:` URL,
- * and a lifted MCP image block becomes the block it was, `{ type: "image", mimeType, data }`.
- * Anything else stays as it is: a reference `read` does not find, and text with one inside it.
- * Throws, saying so, once the images handed out come to more than MAX_IMAGES_CHARS as `data:`
- * URLs, each time one is handed out counted; `read` is asked once for each image.
+ * connection's arguments, a custom step's input), which has no way to read a reference: a string
+ * that is exactly a reference to an image `read` finds becomes the image's `data:` URL, one that is
+ * exactly a base64 reference becomes the image's base64 text alone, and a lifted MCP image block
+ * goes out as it came in, `{ type: "image", mimeType, data }` with its other keys, without
+ * `image`. Anything else stays as it is: a reference `read` does not find, a base64 reference to
+ * an image that is not base64, and text with a reference inside it. Throws, saying so, once what
+ * is handed out of images comes to more than MAX_IMAGES_CHARS, each time one is handed out
+ * counted; `read` is asked once for each image.
  */
 export async function handOutImages(value: JsonValue, read: (hash: string) => Promise<string | undefined>): Promise<JsonValue> {
   const found = new Map<string, Promise<string | undefined>>();
   let left = MAX_IMAGES_CHARS;
+  const spend = (text: string): string => {
+    left -= text.length;
+    if (left < 0) {
+      throw new Error(`The images it would hand on come to more than ${MAX_IMAGES_CHARS.toLocaleString("en-US")} characters between them, which is as much as a step may hand on. Hand on fewer or smaller images.`);
+    }
+    return text;
+  };
+  // What `ref` (either form) hands out, unspent; undefined when it stays as it is.
   const image = async (ref: string): Promise<string | undefined> => {
-    const hash = ref.slice(ASSET_REF.length);
+    const hash = refHash(ref)!;
     if (!found.has(hash)) found.set(hash, read(hash));
     const dataUrl = await found.get(hash);
-    if (dataUrl === undefined) return undefined;
-    left -= dataUrl.length;
-    if (left < 0) {
-      throw new Error(`The images it would hand on come to more than ${MAX_IMAGES_CHARS.toLocaleString("en-US")} characters between them as data URLs, which is as much as a step may hand on. Hand on fewer or smaller images.`);
-    }
-    return dataUrl;
+    if (dataUrl === undefined || isAssetRef(ref)) return dataUrl;
+    const head = BASE64_DATA_URL.exec(dataUrl);
+    return head ? dataUrl.slice(head[0].length) : undefined;
   };
   const walk = async (each: JsonValue): Promise<JsonValue> => {
-    if (typeof each === "string") return isAssetRef(each) ? ((await image(each)) ?? each) : each;
+    if (typeof each === "string") {
+      if (refHash(each) === undefined) return each;
+      const out = await image(each);
+      return out === undefined ? each : spend(out);
+    }
     if (typeof each !== "object" || each === null) return each;
     if (Array.isArray(each)) {
       const items: JsonValue[] = [];
       for (const item of each) items.push(await walk(item));
       return items;
     }
+    // A lifted block whose data can be handed out goes without the `image` that names it again.
+    const block = isLiftedBlock(each) && (await image(each.data as string)) !== undefined;
     const entries: [string, JsonValue][] = [];
-    if (isLiftedBlock(each)) {
-      const dataUrl = await image(each.image as string);
-      const head = dataUrl === undefined ? null : BASE64_DATA_URL.exec(dataUrl);
-      for (const [key, item] of Object.entries(each)) {
-        // A block whose image is not base64 has no `data` to give: its `image` goes as a reference does.
-        if (key === "image") entries.push(head ? ["data", dataUrl!.slice(head[0].length)] : [key, dataUrl ?? item]);
-        else entries.push([key, head && key === "mimeType" ? head[1] : await walk(item)]);
-      }
-    } else {
-      for (const [key, item] of Object.entries(each)) entries.push([key, await walk(item)]);
-    }
+    for (const [key, item] of Object.entries(each)) if (!(block && key === "image")) entries.push([key, await walk(item)]);
     // fromEntries defines own properties, so a "__proto__" key stays a key.
     return Object.fromEntries(entries);
   };
   return walk(value);
 }
 
-/** The hashes of the images `values` refer to (see `isAssetRef`). */
+/** The hashes of the images `values` refer to, by either form of reference (see `refHash`). */
 export function assetsIn(values: Iterable<JsonValue>): Set<string> {
   const found = new Set<string>();
   const walk = (each: JsonValue): void => {
     if (typeof each === "string") {
-      if (isAssetRef(each)) found.add(each.slice(ASSET_REF.length));
+      const hash = refHash(each);
+      if (hash !== undefined) found.add(hash);
     } else if (Array.isArray(each)) {
       each.forEach(walk);
     } else if (typeof each === "object" && each !== null) {

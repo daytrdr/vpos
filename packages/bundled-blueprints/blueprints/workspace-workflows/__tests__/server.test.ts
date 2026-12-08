@@ -85,7 +85,8 @@ function rpcStub(target: Record<string, unknown>, path: string[] = []): unknown 
 // handed to waitUntil has. `puts` lists the keys of each write, in order, and `afterPut` is called
 // with them once the write has landed; `storage.fail` (from the start, `options.fail`), when set,
 // is called before each read, write or delete and may throw to refuse it; `storage.gate`, when
-// set, is awaited before each write, for a test to hold one back.
+// set, is awaited before each write, for a test to hold one back, and `storage.readGate` so before
+// each read by key.
 type StorageFailure = (op: "get" | "put" | "delete", keys: string[]) => void;
 
 function harness(options: { stored?: Map<string, unknown>; fake?: FakeEnv; env?: Record<string, unknown>; fail?: StorageFailure } = {}) {
@@ -95,12 +96,18 @@ function harness(options: { stored?: Map<string, unknown>; fake?: FakeEnv; env?:
   const released: unknown[] = [];
   const pending: Promise<unknown>[] = [];
   const puts: string[][] = [];
-  const storage: { fail?: StorageFailure; afterPut?: (keys: string[]) => void; gate?: (keys: string[]) => Promise<void> | void } = { fail: options.fail };
+  const storage: {
+    fail?: StorageFailure;
+    afterPut?: (keys: string[]) => void;
+    gate?: (keys: string[]) => Promise<void> | void;
+    readGate?: (keys: string[]) => Promise<void> | void;
+  } = { fail: options.fail };
   let ready: Promise<unknown> = Promise.resolve();
   let gadget: Gadget | undefined;
   const state = {
     storage: {
       get: async (key: string | string[]) => {
+        await storage.readGate?.(Array.isArray(key) ? key : [key]);
         storage.fail?.("get", Array.isArray(key) ? key : [key]);
         if (!Array.isArray(key)) return structuredClone(stored.get(key));
         const found = new Map<string, unknown>();
@@ -2314,6 +2321,31 @@ describe("checkStep", () => {
     }
   });
 
+  // The reviewer's case: lookup moves to the condition's other port. The retry keeps the condition,
+  // which went the first way, so lookup is skipped and post reads null: so does the check.
+  it("reads as null a step the retry would skip past a branch it keeps", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow({
+      nodes: [
+        { ...start(), x: 80, y: 120 },
+        { id: "check", kind: "condition", x: 400, y: 120, config: { expression: "true" } },
+        { id: "lookup", kind: "set", x: 720, y: 40, config: { value: '{"amount": 5}' } },
+        { id: "post", kind: "call", x: 1040, y: 120, config: { binding: "SLACK", method: "postMessage", args: '["{{ lookup.amount * 2 }}"]' } },
+      ],
+      edges: [{ from: "start", to: "check" }, { from: "check", to: "lookup", port: "true" }, { from: "check", to: "post", port: "true" }, { from: "lookup", to: "post" }],
+    });
+    const run = await gadget.run();
+    expect(run.status).toBe("succeeded");
+    expect((await gadget.checkStep("post", run.id)).settings.args).toEqual([10]);
+
+    await gadget.disconnectSteps("check", "lookup", "true");
+    await gadget.connectSteps("check", "lookup", "false");
+    const check = await gadget.checkStep("post", run.id);
+    expect(check.settings).not.toHaveProperty("args");
+    expect(check.problems).toEqual([{ node: "post", field: "args", problem: expect.any(String) }]);
+    expect(check.stale).toEqual([]);
+  });
+
   it("refuses a step or a run there is not", async () => {
     const { gadget } = await open();
     const run = await gadget.run();
@@ -2570,8 +2602,26 @@ describe("images", () => {
 
     const run = await gadget.run();
     const ref = refOf(`data:image/png;base64,${data}`);
-    expect((await gadget.getRun(run.id)).outputs.make).toEqual({ content: [{ type: "text", text: "Here" }, { type: "image", mimeType: "image/png", image: ref }] });
+    expect((await gadget.getRun(run.id)).outputs.make).toEqual({ content: [{ type: "text", text: "Here" }, { type: "image", mimeType: "image/png", image: ref, data: `${ref}:base64` }] });
     expect(await gadget.getAsset(ref)).toBe(`data:image/png;base64,${data}`);
+  });
+
+  // A step that hands a lifted block on as it came leaves it as it is: it is lifted once.
+  it("leaves a block lifted already as it is", async () => {
+    const { gadget, env } = await open();
+    const data = "iVBORw0KGgo".repeat(10);
+    env.SLACK.postMessage.mockResolvedValueOnce({ content: [{ type: "image", data, mimeType: "image/png", annotations: { audience: ["user"] } }] } as never);
+    await gadget.setWorkflow(chain(
+      start(),
+      { id: "make", kind: "call", config: { binding: "SLACK", method: "postMessage", args: "[]" } },
+      { id: "copy", kind: "set", config: { value: '"{{ make.content[0] }}"' } },
+    ));
+
+    const run = await gadget.run();
+    const ref = refOf(`data:image/png;base64,${data}`);
+    const { outputs } = await gadget.getRun(run.id);
+    expect(outputs.copy).toEqual({ type: "image", mimeType: "image/png", annotations: { audience: ["user"] }, image: ref, data: `${ref}:base64` });
+    expect(outputs.copy).toEqual((outputs.make as { content: unknown[] }).content[0]);
   });
 
   // An image larger than a step may hand on as text still goes on, kept in parts.
@@ -2797,6 +2847,30 @@ describe("images", () => {
     expect((await gadget.getRun(run.id)).outputs.post).toEqual({ ok: true, args: [refOf(PNG), { also: [refOf(PNG)] }, `see ${refOf(PNG)}`, none] });
   });
 
+  // The reviewer's case: a step hands out an image only an older run keeps, by its reference, and
+  // that run is cleared while the image is read. The image is held through the read.
+  it("holds an image it hands out while reading it", async () => {
+    const { gadget, env, storage } = await open();
+    await gadget.setWorkflow(chain(start()));
+    await gadget.run({ input: { photo: PNG } });
+    await gadget.setWorkflow(chain(start(), { id: "post", kind: "call", config: { binding: "SLACK", method: "postMessage", args: JSON.stringify([refOf(PNG)]) } }));
+    const held = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    storage.readGate = (keys) => {
+      if (!keys.some((key) => key.startsWith("imagepart:"))) return;
+      storage.readGate = undefined;
+      reached.resolve();
+      return held.promise;
+    };
+    const running = gadget.run();
+    await reached.promise;
+    await gadget.clearRuns();
+    held.resolve();
+
+    expect(await running).toMatchObject({ status: "succeeded" });
+    expect(env.SLACK.postMessage).toHaveBeenCalledWith(PNG);
+  });
+
   // An MCP tool's image block, lifted as the step handed it on, goes to the next tool as the block it was.
   it("hands an MCP image block on as the block it was", async () => {
     const { gadget, env } = await open();
@@ -2811,7 +2885,27 @@ describe("images", () => {
     const run = await gadget.run();
     expect(run.status).toBe("succeeded");
     expect(env.SLACK.chat.post).toHaveBeenCalledWith({ type: "image", mimeType: "image/png", data });
-    expect(JSON.parse(run.steps.send.input!).arguments).toEqual([{ type: "image", mimeType: "image/png", image: refOf(`data:image/png;base64,${data}`) }]);
+    const ref = refOf(`data:image/png;base64,${data}`);
+    expect(JSON.parse(run.steps.send.input!).arguments).toEqual([{ type: "image", mimeType: "image/png", image: ref, data: `${ref}:base64` }]);
+  });
+
+  // The reviewer's case (revision 1): a setting written to read a block's `data` hands on the
+  // base64 text it did then, though the run keeps the image apart.
+  it("hands on a block's base64 text where a setting reads its data", async () => {
+    const { gadget, env } = await open();
+    const data = "iVBORw0KGgo".repeat(10);
+    env.SLACK.postMessage.mockResolvedValueOnce({ content: [{ type: "image", data, mimeType: "image/png" }] } as never);
+    await gadget.setWorkflow(chain(
+      start(),
+      { id: "generate", kind: "call", config: { binding: "SLACK", method: "postMessage", args: "[]" } },
+      { id: "send", kind: "call", config: { binding: "SLACK", method: "chat.post", args: '["{{ generate.content[0].data }}", "{{ generate.content[0].image }}"]' } },
+    ));
+
+    const run = await gadget.run();
+    expect(run.status).toBe("succeeded");
+    expect(env.SLACK.chat.post).toHaveBeenCalledWith(data, `data:image/png;base64,${data}`);
+    const ref = refOf(`data:image/png;base64,${data}`);
+    expect(JSON.parse(run.steps.send.input!).arguments).toEqual([`${ref}:base64`, ref]);
   });
 
   it("hands a custom step the images its input refers to", async () => {
@@ -2836,8 +2930,32 @@ describe("images", () => {
       { id: "post", kind: "call", config: { binding: "SLACK", method: "postMessage", args: JSON.stringify(Array.from({ length: 33 }, () => "{{ trigger.photo }}")) } },
     ], { photo: large });
 
-    expect(run.steps.post).toMatchObject({ status: "failed", error: expect.stringMatching(/The images it would hand on come to more than 32,000,000 characters between them as data URLs/) });
+    expect(run.steps.post).toMatchObject({ status: "failed", error: expect.stringMatching(/The images it would hand on come to more than 32,000,000 characters between them/) });
     expect(env.SLACK.postMessage).not.toHaveBeenCalled();
+  });
+
+  // A run that refers to an image only by its base64 reference keeps it: the run that kept it
+  // cleared, the image is still there. One to no image is text, and not counted.
+  it("counts a base64 reference as a reference to its image", async () => {
+    const { gadget, env, stored } = await open();
+    const data = "iVBORw0KGgo".repeat(10);
+    const ref = refOf(`data:image/png;base64,${data}`);
+    env.SLACK.postMessage.mockResolvedValueOnce({ content: [{ type: "image", data, mimeType: "image/png" }] } as never);
+    await gadget.setWorkflow(chain(start(), { id: "make", kind: "call", config: { binding: "SLACK", method: "postMessage", args: "[]" } }));
+    const source = await gadget.run();
+    // Runs that wait, which clearing the finished ones leaves.
+    await gadget.setWorkflow(chain(start(), { id: "gate", kind: "approval", config: { message: "OK?" } }));
+    const none = await gadget.run({ input: { data: "asset:" + "0".repeat(32) + ":base64" } });
+    expect(stored.get(`images:${none.id}`)).toBeUndefined();
+    const copied = await gadget.run({ input: { data: `${ref}:base64` } });
+    expect(stored.get(`images:${copied.id}`)).toEqual([ref.slice(6)]);
+
+    await gadget.clearRuns();
+    expect(stored.has(`run:${source.id}`)).toBe(false);
+    expect(await gadget.getAsset(ref)).toBe(`data:image/png;base64,${data}`);
+    // And after a restart, from the run's list.
+    const again = await open({ stored });
+    expect(await again.gadget.getAsset(ref)).toBe(`data:image/png;base64,${data}`);
   });
 
   // The write that keeps a step's image-bearing output fails once; the write that keeps the run
@@ -2912,6 +3030,36 @@ describe("what an approval shows its reviewer", () => {
     // Decided, it still says what was reviewed, as it was when asked.
     await gadget.decide(waiting.id, "gate", { approved: true, attempt: attemptOf(waiting) });
     expect((await gadget.getRun(waiting.id)).reviews).toEqual({ gate: { title: "Otters", cover: refOf(PNG), svg: "<svg></svg>" } });
+  });
+
+  // The reviewer's case: getRun reads the reviews while the first of two approvals waits, and the
+  // first is decided meanwhile. The answer is one picture: the second waiting, with its review.
+  it("answers a run with the reviews read for that same state of it", async () => {
+    const { gadget, storage } = await open();
+    await gadget.setWorkflow(chain(
+      start({ topic: "otters" }),
+      { id: "first", kind: "approval", config: { message: "First?", show: '"one"' } },
+      { id: "second", kind: "approval", config: { message: "Second?", show: '"two"' } },
+    ));
+    const waiting = await gadget.run();
+    const held = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    storage.readGate = (keys) => {
+      if (!keys.some((key) => key.startsWith("review:"))) return;
+      storage.readGate = undefined;
+      reached.resolve();
+      return held.promise;
+    };
+    const read = gadget.getRun(waiting.id);
+    await reached.promise;
+    const wait = waiting.steps.first.wait;
+    const next = await gadget.decide(waiting.id, "first", { approved: true, attempt: wait?.kind === "approval" ? wait.attempt : "" });
+    expect(next.steps.second.status).toBe("waiting");
+    held.resolve();
+
+    const detail = await read;
+    expect(detail.steps.second).toMatchObject({ status: "waiting", wait: next.steps.second.wait });
+    expect(detail.reviews).toEqual({ first: "one", second: "two" });
   });
 
   it("shows nothing more when the setting is empty", async () => {

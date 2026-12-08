@@ -12,7 +12,7 @@ import type { Graph, JsonValue, Run, StepCheck, StepState, StepWait, Workflow, W
 import { type FieldType, fieldApplies, kindSpec, passed, retryPlan, runOrder } from "./graph.ts";
 import { evaluate, referencedNames, renderJson, renderTemplate, type Scope } from "./expr.ts";
 import { isImageBlock, spendImage } from "./assets.ts";
-import { isImageDataUrl } from "./images.ts";
+import { BASE64_SUFFIX, isImageDataUrl } from "./images.ts";
 
 /** The longest output a step may hand on, as JSON text. */
 export const MAX_OUTPUT_CHARS = 256_000;
@@ -136,8 +136,10 @@ function convert(value: unknown, depth: number, seen: Set<object>, budget: { lef
   spend(2);
   const item = (each: unknown) => (spend(1), convert(each, depth + 1, seen, budget, images));
   const entry = (key: unknown, each: unknown): [string, JsonValue] => (spend(String(key).length + 3), [String(key), item(each)]);
-  // An image block's data is its image, kept whole beside the rest of the block.
+  // An image block's data is its image, kept whole beside the rest of the block. Lifted, the block
+  // holds the base64 reference as its `data` and the reference as its `image` (see liftImages).
   const block = images !== undefined && isImageBlock(object) ? `data:${object.mimeType};base64,`.length : 0;
+  if (block) spend(BASE64_SUFFIX.length + `"image":`.length + 1 + REF_CHARS);
   try {
     if (Array.isArray(object)) return object.map(item);
     if (object instanceof Set) return Array.from(object, item);
@@ -337,8 +339,9 @@ export async function advance(state: RunState, host: EngineHost): Promise<void> 
     const room = hasRoom(state);
     const step: StepState = { status: "running", startedAt: host.now() };
     run.steps[nextId] = step;
-    // Its steps say it began now, and say it again of an attempt that forgets it (prepareRetry).
-    if (run.acted?.some((each) => each.id === nextId)) {
+    // Its steps say it began now, and say it again of an attempt that forgets it (prepareRetry):
+    // so they do of a step that acts, and of no other kind.
+    if (ACTING_KINDS.has(node.kind) && run.acted?.some((each) => each.id === nextId)) {
       run.acted = run.acted.filter((each) => each.id !== nextId);
       if (!run.acted.length) delete run.acted;
     }
@@ -454,22 +457,29 @@ export function prepareRetry(state: RunState, keep: Iterable<string>, graph: Gra
 
 /**
  * Step `node` of `now`, the workflow as it stands, checked against what `state`'s run kept, as
- * `StepCheck` says: its settings read only the steps `now` runs before it (`scopeFor`), and
- * `stale` names those of them it reads whose outputs are the run's, but which a retry of the run
- * in `now` (`retryPlan`) would run again. Custom code may read any step before it, so a `code`
- * step lists every such one. Nothing runs.
+ * `StepCheck` says, as a retry of the run in `now` (`retryPlan`) would have it read them: of the
+ * steps `now` runs before it, one the retry keeps reads as its output, and one it runs again as
+ * the run's output of it, which may differ by then -- `stale` names those the settings read (a
+ * `code` step, whose code may read any, every one); any other step, one the retry does not reach
+ * or a kept branch is sure to skip, reads as null. When the run cannot be retried so (it is still
+ * going, or its trigger was replaced), every step `now` runs before it reads as its output, and
+ * nothing is stale. Nothing runs.
  */
 export function checkStepIn(state: RunState, node: WorkflowNode, now: Workflow): StepCheck {
-  const check = checkSettings(node, scopeFor(state, node.id, now));
+  const scope = scopeFor(state, node.id, now);
   const plan = retryPlan(state.run, state.graph, now);
-  const rerun = new Set("refused" in plan ? [] : plan.rerun);
+  if ("refused" in plan) return { ...checkSettings(node, scope), stale: [] };
+  const keep = new Set(plan.keep);
+  const rerun = new Set(plan.rerun);
+  const before = stepsBefore(state, node.id, now);
+  for (const id of before) if (!keep.has(id) && !rerun.has(id)) scope[id] = null;
   const read = new Set<string>();
   for (const field of kindSpec(node.kind).fields) {
     if (!fieldApplies(field, node.config) || (field.type !== "template" && field.type !== "json" && field.type !== "expression")) continue;
     for (const name of referencedNames(String(node.config[field.key] ?? field.default), field.type === "expression", field.type === "json")) read.add(name);
   }
-  const stale = stepsBefore(state, node.id, now).filter((id) => (node.kind === "code" || read.has(id)) && own(state.outputs, id) !== undefined && rerun.has(id));
-  return { ...check, stale };
+  const stale = before.filter((id) => (node.kind === "code" || read.has(id)) && own(state.outputs, id) !== undefined && rerun.has(id));
+  return { ...checkSettings(node, scope), stale };
 }
 
 /**
