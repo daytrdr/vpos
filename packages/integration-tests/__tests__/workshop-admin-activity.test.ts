@@ -124,14 +124,7 @@ it("counts what people do, by kind and output format, under their names", async 
   // A second sign-in, with a password.
   stack.use(await logIn(publicApi, name!));
 
-  const person = await waitFor("the activity to be counted", async () => {
-    const found = await personOf(name!);
-    return found && found.counts.gadgetCreated === 2 && found.counts.signIn === 1 &&
-        found.counts.messageSent === 2 ? found : null;
-  });
-  expect(person.user).toEqual({ id: name, name: "Activity Person" });
-  expect(person.account).toMatch(/^[0-9a-f]{64}$/);
-  expect(person.counts).toEqual({
+  const expected: AdminActivityCounts = {
     accountCreated: 1,
     // The password sign-in; signing up hands out a session without one.
     signIn: 1,
@@ -150,7 +143,16 @@ it("counts what people do, by kind and output format, under their names", async 
     connectionRemoved: 0,
     blueprintPublished: 0,
     blueprintImported: 0,
+  };
+  // Each count reaches the store by a call of its own, in no order among them: wait for them all.
+  const total = Object.values(expected).reduce((sum, count) => sum + count, 0);
+  const person = await waitFor("the activity to be counted", async () => {
+    const found = await personOf(name!);
+    return found?.total === total ? found : null;
   });
+  expect(person.user).toEqual({ id: name, name: "Activity Person" });
+  expect(person.account).toMatch(/^[0-9a-f]{64}$/);
+  expect(person.counts).toEqual(expected);
   expect(person.total).toBe(Object.values(person.counts).reduce((sum, n) => sum + n, 0));
 
   const after = await admin.getActivityReport({ days: 1 });
@@ -201,7 +203,8 @@ it("counts a format its blueprint does not declare without naming it, and its id
 
   const after = await countsOf(name!, "the instantiation and the last chat to be counted",
       counts => counts.gadgetCreated === seeded.gadgetCreated + 1 &&
-          counts.chatStarted === seeded.chatStarted + 1);
+          counts.chatStarted === seeded.chatStarted + 1 &&
+          counts.messageSent === seeded.messageSent + 1);
   expect(after.chatStarted - seeded.chatStarted).toBe(1);
   expect(after.messageSent - seeded.messageSent).toBe(1);
 
@@ -235,10 +238,13 @@ it("counts no workspace from a blueprint whose code cannot be read, and so is ne
   const listed = (await user.listWorkspaces()).length;
   await expect(user.newWorkspaceFromBlueprint(blueprintId, {})).rejects.toThrow();
   expect(await user.listWorkspaces()).toHaveLength(listed);
-  // A chat after it, so that anything the failure counted has landed when this has.
+  // A chat after it. The counts' calls are not ordered among themselves, so this cannot prove
+  // that nothing more is to land, but a workspace or gadget the failure counted would have been
+  // sent well before the chat's count was.
   await ws.newChat("After the failure", null);
   const after = await countsOf(name!, "the chat after the failure to be counted",
-      counts => counts.chatStarted === before.chatStarted + 1);
+      counts => counts.chatStarted === before.chatStarted + 1 &&
+          counts.workspaceOpened === before.workspaceOpened + 1);
   expect(after.workspaceCreated).toBe(before.workspaceCreated);
   expect(after.gadgetCreated).toBe(before.gadgetCreated);
   // The new workspace was opened before its setup failed, and an open is counted as it happens.

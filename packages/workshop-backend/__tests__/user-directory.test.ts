@@ -517,6 +517,24 @@ describe("UserDirectoryDurableObject.usersOfAccounts", () => {
         .toEqual([{ account: first }, { account: third }]);
   });
 
+  it("clamps a name an earlier release stored whole, whichever revision the sync has", async () => {
+    const stub = directory("account-legacy-name");
+    const whole = "n".repeat(MAX_DIRECTORY_TEXT_LENGTH + 500);
+    const [same, stale] = [account("a"), account("b")];
+    for (const [id, rev, reported] of [["same", 3, same], ["stale", 2, stale]] as const) {
+      await stub.syncUser(user(id, "Short"), 3);
+      await runInDurableObject(stub, (_instance, state) => {
+        state.storage.sql.exec("UPDATE users SET name = ? WHERE id = ?", whole, id);
+      });
+      // Neither sync replaces the row, so the name kept for the account is the stored one's.
+      await stub.syncUser(user(id, "Short"), rev, { account: reported });
+    }
+    expect(await stub.usersOfAccounts([same, stale])).toEqual([
+      user("same", whole.slice(0, MAX_DIRECTORY_TEXT_LENGTH)),
+      user("stale", whole.slice(0, MAX_DIRECTORY_TEXT_LENGTH)),
+    ]);
+  });
+
   it("names an account from its own row, reading nothing of the users' table", async () => {
     const stub = directory("account-own-row");
     const [ada, grace] = [account("a"), account("b")];

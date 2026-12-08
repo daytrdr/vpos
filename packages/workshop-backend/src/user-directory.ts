@@ -216,7 +216,8 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
       this.ctx.storage.sql.exec(
         `INSERT INTO account_users (account, id, name) VALUES (?, ?, ?)
          ON CONFLICT (account) DO UPDATE SET id = excluded.id, name = excluded.name`,
-        activity.account, record.id, listed.name);
+        // Clamped again: a row an earlier release wrote holds its name whole.
+        activity.account, record.id, clamp(listed.name));
     }
     return true;
   }
