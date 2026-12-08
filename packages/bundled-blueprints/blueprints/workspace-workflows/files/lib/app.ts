@@ -3,6 +3,7 @@
 // them talks to the server or to another part directly.
 
 import type {
+  ActedStep,
   EditResult,
   GadgetHost,
   GadgetStub,
@@ -71,8 +72,8 @@ export interface App {
    */
   readonly comments: Map<string, string>;
   /**
-   * The askings of an approval (see `askingKey`) the reviewer chose to decide without seeing what
-   * they show, which failed to load (see `reviewShown`).
+   * What the reviewer of an asking of an approval chose to decide without seeing, having failed to
+   * load: what the step shows, or images in it (see `unseenKey`).
    */
   readonly unseen: Set<string>;
   /** Sends edits and takes the workflow they leave. A refusal is shown and answers null. */
@@ -96,6 +97,8 @@ export interface App {
   offerSteps(at: Point, from?: ConnectFrom): void;
   addStep(kind: NodeKind, from?: ConnectFrom): Promise<void>;
   removeSelection(): void;
+  /** Forgets every finished run, the one viewed among them without saying so: this editor asked. */
+  clearRuns(): Promise<void>;
   startRun(trigger?: string): void;
   /**
    * Opens the review of step `node` of run `run` (the viewed run when not given), which waits
@@ -138,17 +141,11 @@ export function detailOf(state: AppState, run: Run, id: string): RunDetail | und
   return same ? detail : undefined;
 }
 
-/** A step that acted in a run: its name and its title as the run had them. */
-export interface Acted {
-  id: string;
-  title: string;
-}
-
 /**
  * A retry as the gadget would make it (see `planRetry`): the steps it keeps and those it runs
  * again, and the steps that acted in the run and would act again. Or why the gadget refuses it.
  */
-export type RetryAgain = { keep: string[]; rerun: string[]; acted: Acted[] } | { refused: string };
+export type RetryAgain = { keep: string[]; rerun: string[]; acted: ActedStep[] } | { refused: string };
 
 // The kinds of step that act outside the workflow: on a connection, through an agent, in custom code.
 const ACTS = new Set<string>(["call", "agent", "code"]);
@@ -162,8 +159,9 @@ const ACTS = new Set<string>(["call", "agent", "code"]);
  * A retry would repeat an action when a step that acted in the run -- one of those kinds, in the
  * run's own graph, that the run had begun (whatever its status says now: one can fail after
  * acting) -- is not among those kept, and the retry runs a step of those kinds. Those steps are
- * `acted`. This is cautious: a step renamed since is not kept under its old name, and counts,
- * and so does one removed, while another that acts runs again.
+ * `acted`, with those the run remembers from an attempt a retry forgot (`Run.acted`). This is
+ * cautious: a step renamed since is not kept under its old name, and counts, and so does one
+ * removed, while another that acts runs again.
  */
 export function planRetry(state: AppState, run: Run, from?: string): RetryAgain | null {
   const detail = state.runDetail;
@@ -178,12 +176,18 @@ export function planRetry(state: AppState, run: Run, from?: string): RetryAgain 
     const step = Object.hasOwn(run.steps, id) ? run.steps[id] : undefined;
     return !!step && step.status !== "pending" && (step.status !== "skipped" || step.finishedAt !== undefined);
   };
-  const acted = acts ? was.nodes.filter((node) => ACTS.has(node.kind) && begun(node.id) && !plan.keep.includes(node.id)) : [];
-  return { keep: plan.keep, rerun: plan.rerun, acted: acted.map((node) => ({ id: node.id, title: node.title || node.id })) };
+  const acted = new Map<string, ActedStep>();
+  if (acts) {
+    for (const node of was.nodes) {
+      if (ACTS.has(node.kind) && begun(node.id) && !plan.keep.includes(node.id)) acted.set(node.id, { id: node.id, title: node.title || node.id });
+    }
+    for (const step of run.acted ?? []) if (!acted.has(step.id)) acted.set(step.id, { id: step.id, title: step.title || step.id });
+  }
+  return { keep: plan.keep, rerun: plan.rerun, acted: [...acted.values()] };
 }
 
 /** Steps' titles, quoted, as a list for a sentence: “A”, “B” and “C”. */
-export function titled(steps: Acted[]): string {
+export function titled(steps: ActedStep[]): string {
   return new Intl.ListFormat("en").format(steps.map((step) => `“${step.title}”`));
 }
 
@@ -197,8 +201,23 @@ export function titled(steps: Acted[]): string {
 export function reviewShown(app: Pick<App, "state" | "unseen">, run: Run, node: string): "shown" | "loading" | "failed" | "unseen" {
   if (detailOf(app.state, run, node)) return "shown";
   if (!app.state.runDetailFailed) return "loading";
+  return choseUnseen(app, run, node, "detail") ? "unseen" : "failed";
+}
+
+/**
+ * Names, in `App.unseen`, what the reviewer of step `node` of `run`, as it is asked now, chose to
+ * decide without: what the step shows, or the images in it that failed to load. One choice is not
+ * the other: having let go of the one, the reviewer is asked again about the other.
+ */
+export function unseenKey(run: Run, node: string, what: "detail" | "images"): string | null {
   const wait = run.steps[node]?.wait;
-  return wait?.kind === "approval" && app.unseen.has(askingKey(run.id, node, wait.attempt)) ? "unseen" : "failed";
+  return wait?.kind === "approval" ? JSON.stringify([askingKey(run.id, node, wait.attempt), what]) : null;
+}
+
+/** Whether the reviewer chose to decide without `what` (see `unseenKey`). */
+export function choseUnseen(app: Pick<App, "unseen">, run: Run, node: string, what: "detail" | "images"): boolean {
+  const key = unseenKey(run, node, what);
+  return key !== null && app.unseen.has(key);
 }
 
 const NOTHING: Graph = { nodes: [], edges: [] };

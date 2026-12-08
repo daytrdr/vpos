@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createImageStore, sameValue, valueView } from "../files/lib/value-view.ts";
+import { IMAGE_PATIENCE_MS, type ImageProgress, createImageStore, sameValue, valueView } from "../files/lib/value-view.ts";
 import type { JsonValue } from "../files/lib/protocol.ts";
 import { isImageDataUrl, isImageType, svgDataUrl } from "../files/lib/images.ts";
 
@@ -152,6 +152,70 @@ describe("a value as a person reads it", () => {
   });
 });
 
+// A value drawn as a review is, with what it last told of its images.
+function drawTold(value: JsonValue, getAsset: (ref: string) => Promise<string>) {
+  let last!: ImageProgress;
+  const view = valueView(value, { images: createImageStore({ getAsset }), showImage: vi.fn() }, {
+    onImages: (progress) => { last = progress; },
+  });
+  document.body.append(view);
+  return { now: () => ({ loading: last.loading, failed: last.failed, unshown: last.unshown }), retry: () => last.retry() };
+}
+
+describe("how a drawing's images are coming along", () => {
+  it("counts an image loading until the browser has made it out, and one that failed until it is fetched again", async () => {
+    let fail = true;
+    const { now, retry } = drawTold({ a: REF(1), b: REF(2) }, async (ref) => {
+      if (ref === REF(2) && fail) throw new Error("No.");
+      return PNG;
+    });
+    expect(now()).toEqual({ loading: 2, failed: 0, unshown: 0 });
+    await flush();
+    // Fetched is not yet shown: the browser has still to decode it.
+    expect(now()).toEqual({ loading: 1, failed: 1, unshown: 0 });
+    images()[0].dispatchEvent(new Event("load"));
+    expect(now()).toEqual({ loading: 0, failed: 1, unshown: 0 });
+    fail = false;
+    retry();
+    expect(now()).toEqual({ loading: 1, failed: 0, unshown: 0 });
+    await flush();
+    images()[1].dispatchEvent(new Event("error"));
+    expect(now()).toEqual({ loading: 0, failed: 1, unshown: 0 });
+  });
+
+  it("counts an image that never arrives as failed after a while", async () => {
+    vi.useFakeTimers();
+    try {
+      const getAsset = vi.fn<(ref: string) => Promise<string>>().mockReturnValueOnce(new Promise(() => {})).mockResolvedValue(PNG);
+      const { now, retry } = drawTold({ a: REF(1) }, getAsset);
+      vi.advanceTimersByTime(IMAGE_PATIENCE_MS);
+      expect(now()).toEqual({ loading: 0, failed: 1, unshown: 0 });
+      expect(document.querySelector(".note.bad")!.textContent).toBe("a: the image could not be loaded.");
+      // Asked for again, it is fetched afresh, not waited on where it was given up on.
+      retry();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getAsset).toHaveBeenCalledTimes(2);
+      images()[0].dispatchEvent(new Event("load"));
+      expect(now()).toEqual({ loading: 0, failed: 0, unshown: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("counts the images it has not started: past the first few, in what is not shown yet, and as JSON", async () => {
+    const refs = Array.from({ length: 9 }, (_, i) => REF(i + 1));
+    const { now } = drawTold({ gallery: refs, more: { shot: REF(20) }, deep: { deeper: { deepest: [REF(30)] } } }, async () => PNG);
+    // Six of the gallery's nine; "shot", past the first six, waits to be asked for; the deepest is JSON.
+    expect(now()).toEqual({ loading: 6, failed: 0, unshown: 5 });
+    buttonSaying("Show 3 more")!.click();
+    expect(now()).toEqual({ loading: 9, failed: 0, unshown: 2 });
+    buttonSaying(`Load image: shot`)!.click();
+    expect(now()).toEqual({ loading: 10, failed: 0, unshown: 1 });
+    buttonSaying("Show JSON")!.click();
+    expect(now()).toEqual({ loading: 0, failed: 0, unshown: 11 });
+  });
+});
+
 describe("the image store", () => {
   it("fetches an image once while kept, a few at a time, and again after a failure", async () => {
     let fail = true;
@@ -181,6 +245,28 @@ describe("the image store", () => {
   });
 });
 
+describe("giving up on an image", () => {
+  it("fetches it afresh next time, frees its place among the fetches, and keeps nothing of a late answer", async () => {
+    const late: ((url: string) => void)[] = [];
+    const getAsset = vi.fn(async (ref: string) => (ref === REF(9) ? PNG : new Promise<string>((resolve) => { late.push(resolve); })));
+    const store = createImageStore({ getAsset });
+    // As many stuck as are fetched at once, and given up on.
+    const stuck = [1, 2, 3].map((n) => store.get(REF(n)));
+    stuck.forEach((image, n) => store.drop(REF(n + 1), image));
+    await expect(stuck[0]).rejects.toThrow("The image took too long to arrive.");
+    // Another gets its turn at once.
+    expect(await store.get(REF(9))).toBe(PNG);
+    // And one given up on is asked for afresh; the answer it had been waiting for is let go.
+    const again = store.get(REF(1));
+    expect(getAsset).toHaveBeenCalledTimes(5);
+    late[0]("data:image/png;base64,AAAA");
+    late[3](PNG);
+    expect(await again).toBe(PNG);
+    expect(await store.get(REF(1))).toBe(PNG);
+    expect(getAsset).toHaveBeenCalledTimes(5);
+  });
+});
+
 describe("sameValue", () => {
   it("tells values apart by what they hold", () => {
     expect(sameValue({ a: [1] }, { a: [1] })).toBe(true);
@@ -207,6 +293,13 @@ describe("telling an image from text", () => {
     expect(base64(`${"AAAA\n".repeat(25_000)}A==`)).toBe(false);
     expect(base64(`${"A".repeat(100_000)}"}], "next": "`)).toBe(false);
     expect(base64(`<script>${"A".repeat(100_000)}`)).toBe(false);
+    // Padding followed, or split, by more whitespace than the tail that is read for the alphabet.
+    expect(base64(`${"A".repeat(1_000)}AA=${" ".repeat(300)}=${"\n".repeat(300)}`)).toBe(true);
+    expect(base64(`AAAAAA${"\n".repeat(300)}==`)).toBe(true);
+    expect(base64(`AAAAA${"\n".repeat(300)}==`)).toBe(false);
+    // Percent-encoded base64 is text, though a browser would decode it.
+    expect(base64("AAA%3D")).toBe(false);
+    expect(base64("AA%3D%3D")).toBe(false);
     // Nothing after the head, or no head at all.
     expect(isImageDataUrl("data:image/png,")).toBe(false);
     expect(isImageDataUrl("data:image/png;")).toBe(false);
