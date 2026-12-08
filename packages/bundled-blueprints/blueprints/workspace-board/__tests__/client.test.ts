@@ -1547,14 +1547,15 @@ describe("the sixth review's rules (regression)", () => {
     // A text box: a number box the browser cannot read reports "", which reads as no limit.
     expect(limit().type).toBe("text");
     expect(limit().getAttribute("inputmode")).toBe("numeric");
-    expect(limit().maxLength).toBe(String(LIMITS.wipLimit).length);
+    // No maxlength: a number is read as typed, whole, never cut to fit.
+    expect(limit().hasAttribute("maxlength")).toBe(false);
     limit().focus();
     type(limit(), "e");
     key(limit(), "Enter");
     await tick();
     expect(limit().value).toBe("e");
     expect(limit().getAttribute("aria-invalid")).toBe("true");
-    expect(limit().title).toBe(`A WIP limit is a whole number from 1 to ${LIMITS.wipLimit}.`);
+    expect(limit().title).toBe(`A WIP limit is a whole number from 1 to ${LIMITS.wipLimit}, or nothing for no limit.`);
     expect(fake.state.sent).toEqual([]);
     expect(fake.data().meta.states.find((state) => state.id === S.review)!.wipLimit).toBe(7);
     // Emptied, it means no limit.
@@ -1644,5 +1645,131 @@ describe("the sixth review's rules (regression)", () => {
     await tick();
     expect($(".prompt-card")).toBeNull();
     expect(notice()).toBeDefined();
+  });
+});
+
+describe("the seventh review's rules (regression)", () => {
+  const WIP_REASON = `A WIP limit is a whole number from 1 to ${LIMITS.wipLimit}, or nothing for no limit.`;
+  const limitOf = (fake: { data(): BoardData }) => fake.data().meta.states.find((state) => state.id === S.review)!.wipLimit;
+
+  it("reads the Settings WIP limit whole: never cut, rounded, or read as another number", async () => {
+    const fake = await open();
+    fake.commit([{ op: "updateState", id: S.review, wipLimit: 7 }], "other");
+    $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    await tick();
+    const limit = () => $<HTMLInputElement>('input[aria-label="WIP limit of Review"]')!;
+    expect(limit().hasAttribute("maxlength")).toBe(false);
+    for (const typed of ["1000", "12.5", " ", "1e2", "0xA", "0", "-3"]) {
+      limit().focus();
+      type(limit(), typed);
+      key(limit(), "Enter");
+      await tick();
+      expect(limit().value, JSON.stringify(typed)).toBe(typed);
+      expect(limit().getAttribute("aria-invalid")).toBe("true");
+      expect(limit().title).toBe(WIP_REASON);
+      expect(limitOf(fake)).toBe(7);
+    }
+    expect(fake.state.sent).toEqual([]);
+    for (const [typed, saved] of [["007", 7], ["999", 999], [" 12 ", 12], ["", null]] as const) {
+      type(limit(), typed);
+      key(limit(), "Enter");
+      await tick();
+      expect(limitOf(fake), JSON.stringify(typed)).toBe(saved);
+      expect(limit().hasAttribute("aria-invalid")).toBe(false);
+    }
+  });
+
+  it("reads the column's WIP limit dialog the same way", async () => {
+    const fake = await open();
+    fake.commit([{ op: "updateState", id: S.review, wipLimit: 7 }], "other");
+    $<HTMLButtonElement>(`.column[data-state="${S.review}"] [aria-label="Column options"]`)!.click();
+    menuItem("WIP limit: 7…").click();
+    const input = $<HTMLInputElement>(".prompt-overlay input")!;
+    expect(input.hasAttribute("maxlength")).toBe(false);
+    for (const typed of ["1000", "12.5", " ", "1e2", "0xA", "0"]) {
+      input.value = typed;
+      key(input, "Enter");
+      await tick();
+      expect(input.value).toBe(typed);
+      expect($(".prompt-overlay .field-error")!.textContent).toBe(WIP_REASON);
+      expect(limitOf(fake)).toBe(7);
+    }
+    expect(fake.state.sent).toEqual([]);
+    input.value = "007";
+    key(input, "Enter");
+    await tick();
+    expect(limitOf(fake)).toBe(7);
+    expect($(".prompt-overlay")).toBeNull();
+    $<HTMLButtonElement>(`.column[data-state="${S.review}"] [aria-label="Column options"]`)!.click();
+    menuItem("WIP limit: 7…").click();
+    $<HTMLInputElement>(".prompt-overlay input")!.value = "999";
+    key($<HTMLInputElement>(".prompt-overlay input")!, "Enter");
+    await tick();
+    expect(limitOf(fake)).toBe(999);
+  });
+
+  it("keeps a recovered Person draft when its card is deleted under the dialog that recovered it", async () => {
+    const fake = await withCard();
+    $<HTMLButtonElement>('.panel button[data-keep="add-person"]')!.click();
+    type($<HTMLInputElement>(".prompt-card input")!, "Zed");
+    fake.state.delay = 1_000;
+    fake.state.refuse = 'ops[0] (updateCard): no person "Zed".';
+    key($<HTMLInputElement>(".prompt-card input")!, "Enter");
+    await tick();
+    $$<HTMLButtonElement>(".prompt-card button").find((each) => each.textContent === "Close")!.click();
+    await tick(1_000);
+    fake.state.delay = 0;
+    const notice = () => $$(".notices .stranded").find((each) => each.querySelector("textarea")?.value === "Zed");
+    $$<HTMLButtonElement>("button").find((each) => each.textContent === "Open the card" && notice()?.contains(each))!.click();
+    await tick();
+    expect($<HTMLInputElement>(".prompt-card input")!.value).toBe("Zed");
+    expect(notice()).toBeUndefined();
+    // Someone deletes the card before the recovered text is touched: it goes back to a notice.
+    fake.commit([{ op: "deleteCard", id: fake.card("Plan").id }], "other");
+    await tick();
+    expect($(".prompt-card")).toBeNull();
+    expect(notice()).toBeDefined();
+  });
+
+  it("saves the due date the box shows when it is left: a partial date is marked, every part cleared is no date", async () => {
+    const fake = await withCard();
+    fake.commit([{ op: "updateCard", id: fake.card("Plan").id, due: "2027-03-15" }], "other");
+    await tick();
+    const due = $<HTMLInputElement>('input[aria-label="Due date"]')!;
+    let partial = true;
+    Object.defineProperty(due, "validity", { get: () => ({ badInput: partial }) });
+    due.focus();
+    // The first part cleared: the browser reads the box as "" with bad input, and fires change.
+    due.value = "";
+    due.dispatchEvent(new Event("input", { bubbles: true }));
+    due.dispatchEvent(new Event("change", { bubbles: true }));
+    await tick();
+    expect(due.getAttribute("aria-invalid")).toBe("true");
+    expect(fake.card("Plan").due).toBe("2027-03-15");
+    // The last part cleared: an input event only, and then the box is left.
+    partial = false;
+    due.dispatchEvent(new Event("input", { bubbles: true }));
+    due.blur();
+    await tick();
+    expect(due.hasAttribute("aria-invalid")).toBe(false);
+    expect(fake.card("Plan").due).toBeNull();
+    // A partial date left as it is stays marked, and nothing is sent.
+    fake.commit([{ op: "updateCard", id: fake.card("Plan").id, due: "2027-04-01" }], "other");
+    await tick();
+    const sent = fake.state.sent.length;
+    due.focus();
+    partial = true;
+    due.value = "";
+    due.dispatchEvent(new Event("input", { bubbles: true }));
+    due.blur();
+    await tick();
+    expect(due.getAttribute("aria-invalid")).toBe("true");
+    expect(fake.state.sent).toHaveLength(sent);
+    // Clear saves no date and takes the mark away.
+    partial = false;
+    $<HTMLButtonElement>('button[aria-label="Clear the due date"]')!.click();
+    await tick();
+    expect(fake.card("Plan").due).toBeNull();
+    expect(due.hasAttribute("aria-invalid")).toBe(false);
   });
 });

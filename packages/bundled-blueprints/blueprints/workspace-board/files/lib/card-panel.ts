@@ -166,19 +166,25 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
   let gone = false;
   // The due date box, kept across redraws so that a date being typed is not lost.
   const dueInput = el("input", { class: "field", type: "date", "aria-label": "Due date" });
-  dueInput.addEventListener("change", () => {
-    // A date only partly there (one part cleared) reads as empty: it is not "no date", so nothing
-    // is sent until the date is whole again, or cleared (the button, or every part).
+  // What the box shows is what is saved, or marked: a whole date is saved, and so is an empty box
+  // (every part cleared: no due date); a date only partly there, which the browser reads as empty,
+  // is marked and sends nothing. Read on every input (the browser fires no change when the last
+  // part is cleared), change and blur; an input saves only an emptied box, since a date being
+  // typed passes through whole dates on its way.
+  const takeDue = (send: boolean) => {
     if (dueInput.validity.badInput) {
       dueInput.setAttribute("aria-invalid", "true");
-      dueInput.title = "Not a whole date: finish it, or clear it for no due date.";
+      dueInput.title = "Not a whole date: finish it, or clear every part for no due date.";
       return;
     }
     dueInput.removeAttribute("aria-invalid");
     dueInput.removeAttribute("title");
     const value = dueInput.value || null;
-    if (value !== card()?.due) void app.edit([{ op: "updateCard", id: cardId, due: value }]);
-  });
+    if (send && value !== card()?.due) void app.edit([{ op: "updateCard", id: cardId, due: value }]);
+  };
+  dueInput.addEventListener("input", () => takeDue(dueInput.value === ""));
+  dueInput.addEventListener("change", () => takeDue(true));
+  dueInput.addEventListener("blur", () => takeDue(true));
 
   const card = (): Card | undefined => app.state.cards.get(cardId);
   // Whether the person may change anything now: not while a way out is under way.
@@ -381,11 +387,13 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     const addPerson = el("button", { class: "toggle-chip add", type: "button", disabled: locked, html: icon(ICONS.plus), "data-keep": "add-person" }, ["Person"]);
     addPerson.addEventListener("click", () => void assignSomeone(""));
 
-    // Due date: the box is kept, and follows the board unless it is being typed in.
-    if (document.activeElement !== dueInput) dueInput.value = current.due ?? "";
+    // Due date: the box is kept, and follows the board unless it is being typed in or holds a
+    // date only partly there (marked: what the person left is shown until they finish or clear it).
+    if (document.activeElement !== dueInput && !dueInput.hasAttribute("aria-invalid")) dueInput.value = current.due ?? "";
     dueInput.disabled = locked;
     const clearDue = current.due ? iconButton("icon-btn", "Clear the due date", ICONS.close, () => {
-      void app.edit([{ op: "updateCard", id: cardId, due: null }]);
+      dueInput.value = "";
+      takeDue(true);
       focusIn(dueInput);
     }) : null;
     if (clearDue) clearDue.disabled = locked;

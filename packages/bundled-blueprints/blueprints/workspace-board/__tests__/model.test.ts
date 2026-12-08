@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { BoardError, LIMITS, STALE, applyOps, entryAt, matches, parseOps, place, starterMeta } from "../files/lib/model.ts";
+import { BoardError, LIMITS, STALE, applyOps, entryAt, matches, parseOps, place, starterMeta, wipLimitOf } from "../files/lib/model.ts";
 import type { BoardData, BoardOp } from "../files/lib/protocol.ts";
 import { L, S } from "./starter.ts";
 
@@ -491,5 +491,29 @@ describe("filtering by a deleted state", () => {
     expect(archived.state).toBe(S.review);
     expect(matches(data.meta, archived, { state: S.review, archived: true })).toBe(true);
     expect(matches(data.meta, data.cards.get("card-2")!, { state: S.review })).toBe(false);
+  });
+});
+
+describe("a WIP limit as typed (wipLimitOf)", () => {
+  const invalid = { invalid: `A WIP limit is a whole number from 1 to ${LIMITS.wipLimit}, or nothing for no limit.` };
+
+  it("takes one to three ASCII digits from 1 to 999, white space around them and leading zeros allowed", () => {
+    expect(wipLimitOf("1")).toBe(1);
+    expect(wipLimitOf("999")).toBe(999);
+    expect(wipLimitOf("007")).toBe(7);
+    expect(wipLimitOf("05")).toBe(5);
+    expect(wipLimitOf(" 12 ")).toBe(12);
+    expect(wipLimitOf("\t5\n")).toBe(5);
+  });
+
+  it("reads the empty string, and only it, as no limit", () => {
+    expect(wipLimitOf("")).toBeNull();
+    for (const blank of [" ", "   ", "\t", "\n"]) expect(wipLimitOf(blank)).toEqual(invalid);
+  });
+
+  it("never repairs anything else into a number", () => {
+    for (const typed of ["0", "000", "1000", "0999", "12.5", "12.", ".5", "1e2", "1E2", "0xA", "0b1", "-5", "+5", "1,0", "5 5", "five", "١٢", "１２", "12a", "Infinity", "NaN"]) {
+      expect(wipLimitOf(typed), JSON.stringify(typed)).toEqual(invalid);
+    }
   });
 });

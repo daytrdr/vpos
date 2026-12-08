@@ -15,7 +15,7 @@ import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import { type App, type MenuEntry, type Outcome, closeMenu, iconButton, isUnconfirmed, keeping, labelChip, personAvatar, showMenu } from "./app.ts";
 import { ICONS } from "./icons.ts";
 import { focusIn, openModal } from "./modal.ts";
-import { LIMITS, columnOf, stateName } from "./model.ts";
+import { LIMITS, columnOf, stateName, wipLimitOf } from "./model.ts";
 import { CATEGORY_NAMES, LABEL_COLORS } from "./palette.ts";
 import type { BoardOp, Category, LabelColor } from "./protocol.ts";
 import { FieldSaver, type Prepared, type SaveAnswer } from "./saver.ts";
@@ -127,8 +127,8 @@ export function strandSettings(app: App): void {
 // A text field drawn from `saver`, found again by `key`, that saves when Enter is pressed or it
 // loses focus. Refused, the text stays (redrawn too), marked, with the reason as its title and in a
 // toast, until it is changed or Escape puts the stored text back.
-function savingInput(saver: FieldSaver, key: string, label: string, max: number, attrs: Record<string, string> = {}): HTMLInputElement {
-  const input = el("input", { class: "field", value: saver.text, "aria-label": label, maxlength: String(max), "data-keep": key, ...attrs });
+function savingInput(saver: FieldSaver, key: string, label: string, max: number | null, attrs: Record<string, string> = {}): HTMLInputElement {
+  const input = el("input", { class: "field", value: saver.text, "aria-label": label, ...(max !== null && { maxlength: String(max) }), "data-keep": key, ...attrs });
   showSaver(input, saver);
   input.addEventListener("input", () => {
     saver.input(input.value);
@@ -252,13 +252,12 @@ export function openSettings(app: App, onClose: () => void, opener: HTMLElement 
       category.addEventListener("change", () => void app.edit([{ op: "updateState", id: state.id, category: category.value as Category }]));
       const live = () => app.state.meta.states.some((each) => each.id === state.id);
       const name = saverFor(`state-name:${state.id}`, state.name, `The name of ${state.name}`, live, (value) => saved(app, [{ op: "updateState", id: state.id, name: value }]));
-      // Its box is text, not type=number: a number box the browser cannot read gives "" (badInput),
-      // which would read as "no limit"; as text, what was typed is what is checked here.
+      // Its box is text, not type=number (a number box the browser cannot read gives "", which
+      // would read as "no limit"), with no maxlength (which would cut a pasted number into
+      // another): what was typed is read whole by `wipLimitOf`.
       const limit = saverFor(`state-limit:${state.id}`, state.wipLimit === null ? "" : String(state.wipLimit), `The WIP limit of ${state.name}`, live, (value) => saved(app, [{ op: "updateState", id: state.id, wipLimit: value === "" ? null : Number(value) }]), (typed) => {
-        const text = typed.trim();
-        if (text === "") return { value: "" };
-        const value = Number(text);
-        return Number.isInteger(value) && value >= 1 && value <= LIMITS.wipLimit ? { value: String(value) } : { invalid: `A WIP limit is a whole number from 1 to ${LIMITS.wipLimit}.` };
+        const limit = wipLimitOf(typed);
+        return limit !== null && typeof limit === "object" ? limit : { value: limit === null ? "" : String(limit) };
       });
       const remove = keyed(iconButton("icon-btn", `Delete ${state.name}`, ICONS.trash, (event) => {
         if (meta.states.length === 1) return app.toast("A board needs at least one state.");
@@ -271,7 +270,7 @@ export function openSettings(app: App, onClose: () => void, opener: HTMLElement 
       return el("div", { class: "row-edit" }, [
         savingInput(name, `state-name:${state.id}`, `Name of ${state.name}`, LIMITS.stateName),
         category,
-        savingInput(limit, `state-limit:${state.id}`, `WIP limit of ${state.name}`, String(LIMITS.wipLimit).length, { class: "field narrow", inputmode: "numeric", placeholder: "No limit" }),
+        savingInput(limit, `state-limit:${state.id}`, `WIP limit of ${state.name}`, null, { class: "field narrow", inputmode: "numeric", placeholder: "No limit" }),
         keyed(iconButton("icon-btn", `Move ${state.name} left`, ICONS.left, () => index > 0 && void moveState(state.id, { before: meta.states[index - 1].id })), `state-left:${state.id}`),
         keyed(iconButton("icon-btn", `Move ${state.name} right`, ICONS.right, () => index < meta.states.length - 1 && void moveState(state.id, { after: meta.states[index + 1].id })), `state-right:${state.id}`),
         remove,

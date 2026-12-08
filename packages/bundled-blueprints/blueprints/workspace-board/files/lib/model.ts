@@ -48,7 +48,26 @@ export const LIMITS = {
   /** Longest `as` name, and longest name a reference may give. */
   id: 40,
   ref: 60,
+  /** Longest `senderId` an edit may be sent under, and longest client id an editor may give. */
+  senderId: 100,
+  clientId: 64,
 } as const;
+
+const WIP_TEXT = new RegExp(`^\\s*([0-9]{1,${String(LIMITS.wipLimit).length}})\\s*$`);
+
+/**
+ * A WIP limit as a person typed it, read whole and never repaired: one to three ASCII digits
+ * (leading zeros are fine: "007" is 7), with white space around them or not, from 1 to
+ * `LIMITS.wipLimit`. The empty string, and only it, is no limit (`null`). Anything else (white
+ * space alone, a sign, a decimal point, an exponent, hex, other digits, a fourth digit) is not a
+ * limit, and the answer says why.
+ */
+export function wipLimitOf(typed: string): number | null | { invalid: string } {
+  if (typed === "") return null;
+  const digits = WIP_TEXT.exec(typed)?.[1];
+  const value = digits === undefined ? 0 : Number(digits);
+  return value >= 1 && value <= LIMITS.wipLimit ? value : { invalid: `A WIP limit is a whole number from 1 to ${LIMITS.wipLimit}, or nothing for no limit.` };
+}
 
 /** A refusal: the batch was malformed or asked something the board cannot do. Nothing was applied. */
 export class BoardError extends Error {

@@ -202,7 +202,9 @@ to compare with yet), without `conflicts`: leave `was` out there.
 
 **Sending again.** `applyOps(ops, senderId)` names the batch: `senderId` is
 `<who>:<n>`, where `<who>` is the same for all your edits and `n` differs for
-each. The board answers each `senderId` once and remembers the answer,
+each, at most 100 characters in all (`describe().limits.senderId`). It is taken
+whole: a longer one is refused, never shortened, so two ids that differ
+anywhere always name two edits. The board answers each `senderId` once and remembers the answer,
 whatever it was: the edit changed the board, changed nothing (a WIP limit
 cleared on a column without one), met a conflict, or was refused. A batch
 sent again under a `senderId` the board remembers is not applied again: it
@@ -266,8 +268,8 @@ return { mine: mine.map((c) => c.title), overdue: overdue.map((c) => c.title) };
 ## Reports
 
 `getMetrics({ days?, label?, timeZone? })` — `days` is 7, 14, 30 or 90 (the
-range ends now) or `null`/absent for all time; `label` (id or name) counts
-only cards carrying it; `timeZone` is an IANA name (default `UTC`) whose days
+range ends now) or `null`/absent for all time; `label` (id or name, at most
+60 characters: longer is refused) counts only cards carrying it; `timeZone` is an IANA name (default `UTC`) whose days
 and weeks the report counts in. Durations are milliseconds, with `days`
 beside them.
 
@@ -353,8 +355,9 @@ the board as printed.
 
 ## Live editing
 
-Editors subscribe with `subscribe(callback, { clientId, name, color })`,
-which answers the board as of its `meta.revision`, and receive `change` and
+Editors subscribe with `subscribe(callback, { clientId, name, color })`
+(a client id of at most 64 characters, a name of at most 60, a `#hex` or
+`hsl()` colour; anything else is refused, never shortened or replaced), which answers the board as of its `meta.revision`, and receive `change` and
 `presence` events. Each `change` carries the board's revision after it, one
 more than the last; the revision is stored with the board, so it keeps
 counting when the object restarts, and an editor takes changes in that
@@ -442,14 +445,18 @@ or shorten descriptions to make room.
   snapshot listing it settles it, and once it is settled its id is not sent
   again: what is done after a refusal is a new edit.
 - What a person types is never shortened or read as something else. Every
-  one-value box takes at most the board's limit (`LIMITS` in `lib/model.ts`,
-  the server's own), so the limit shows while typing; quick add, one title a
-  line, refuses a title over the limit by its line, keeps the text and sends
-  nothing. A box the page cannot read as what it asks for (a WIP limit that
-  is not a whole number, a due date only partly there) is marked with why
-  and sends nothing; only an emptied one means "none". The WIP limit boxes
-  are text boxes, because a number box the browser cannot read gives the
-  page an empty value.
+  one-value text box takes at most the board's limit (`LIMITS` in
+  `lib/model.ts`, the server's own), so the limit shows while typing; quick
+  add, one title a line, refuses a title over the limit by its line, keeps the
+  text and sends nothing. A box the page cannot read as what it asks for is
+  marked with why and sends nothing; only an emptied one means "none". Both
+  WIP limit boxes (Settings and the column's dialog) read what was typed whole
+  with `wipLimitOf`: one to three digits from 1 to 999, white space around
+  them allowed and leading zeros too (`007` is 7), and nothing else; they are
+  text boxes with no maxlength, since a number box the browser cannot read
+  gives an empty value and a length cap turns a pasted `1000` into `100`. The
+  due date box saves what it shows when it is left: a whole date, or nothing
+  once every part is cleared; a date only partly there is marked.
 - Every move says everything the person saw: a card's names its column and
   the card beside the place it was dropped, a column's the column beside
   it, both by id (`state` is sent even within a column). A move whose
@@ -470,9 +477,11 @@ or shorten descriptions to make room.
 - One dialog at a time keeps Tab and hears Escape: the top one
   (`lib/modal.ts`), and nothing focuses anything outside it while it is
   open (every focus goes through `focusIn`). A dialog opened over another
-  (Person over the card panel) closes with it, and what was typed in it goes
-  to a notice, whose "Open the card" opens the card with the Person dialog
-  holding that text (the notice goes only then). The name dialogs (Add state, Rename, WIP limit, Person) stay
+  (Person over the card panel) closes with it, and its text goes to a notice
+  whenever it is not empty and not what is already saved (text it was opened
+  with, such as a recovered draft, counts as typed), whose "Open the card"
+  opens the card with the Person dialog holding that text (the notice goes
+  only then). The name dialogs (Add state, Rename, WIP limit, Person) stay
   open, read-only, saying "Adding…" or "Saving…" until the board answers,
   and show its refusal with the text; not answered, they hold the edit with
   Try again and Discard. One closed meanwhile leaves a refusal in a notice

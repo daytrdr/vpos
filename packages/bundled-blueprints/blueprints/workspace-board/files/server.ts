@@ -4,7 +4,7 @@
 // (lib/metrics.ts) and the CSV export (lib/csv.ts). The queue and the subscriber registry are the
 // sync library's.
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import { MutationQueue, SubscriberRegistry, normalizeCollaborator } from "@gadgets/bundled-blueprints/libraries/sync/server";
+import { type Collaborator, MutationQueue, SubscriberRegistry, normalizeCollaborator } from "@gadgets/bundled-blueprints/libraries/sync/server";
 import { boardCsv } from "./lib/csv.ts";
 import { RANGES, calendarFor, computeMetrics } from "./lib/metrics.ts";
 import { BoardError, LIMITS, applyOps, columnOf, isId, matches, parseOps, record, starterMeta, summarize } from "./lib/model.ts";
@@ -72,6 +72,27 @@ type StoredAnswer = Omit<AnsweredEdit, "conflicts"> & { conflicts?: Omit<Conflic
 interface AnsweredRecord {
   at: number;
   edits: StoredAnswer[];
+}
+
+// What a caller gave as `senderId`: nothing, or text of 1 to `LIMITS.senderId` characters, taken
+// whole. Longer is refused, never shortened: two ids that differ anywhere name two edits.
+function senderIdOf(senderId: unknown): string | undefined {
+  if (senderId === undefined || senderId === null) return undefined;
+  if (typeof senderId !== "string" || !senderId || senderId.length > LIMITS.senderId) throw new BoardError(`senderId must be text of 1 to ${LIMITS.senderId} characters.`);
+  return senderId;
+}
+
+// Who an editor says it is, taken as given: refused, never shortened or replaced, when it is not
+// what the board takes (a client id of at most `LIMITS.clientId` characters, a name of at most
+// `LIMITS.personName` once its surrounding white space is trimmed, a colour the presence list can
+// draw). No name is the guest name, and no colour the default one.
+function editorOf(input: { clientId?: unknown; name?: unknown; color?: unknown } | null | undefined, where: string): Collaborator {
+  const { clientId = "", name = "", color } = input ?? {};
+  if (typeof clientId !== "string" || clientId.length > LIMITS.clientId) throw new BoardError(`${where}: clientId must be text of at most ${LIMITS.clientId} characters.`);
+  if (typeof name !== "string" || name.trim().length > LIMITS.personName) throw new BoardError(`${where}: name must be text of at most ${LIMITS.personName} characters.`);
+  const fallback = normalizeCollaborator({ clientId });
+  if (color !== undefined && (typeof color !== "string" || normalizeCollaborator({ color }).color !== color)) throw new BoardError(`${where}: color must be a #hex or hsl() colour.`);
+  return { clientId, name: name.trim() || fallback.name, color: color ?? fallback.color };
 }
 
 // Who sent an edit named `senderId`: the part before its last colon (a page's client id), or all of it.
@@ -267,7 +288,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   // again gets the same answer without being applied again.
   async #edit(input: unknown, senderId?: unknown): Promise<EditResult> {
     const ops = parseOps(input);
-    const sender = typeof senderId === "string" && senderId ? senderId.slice(0, 100) : undefined;
+    const sender = senderIdOf(senderId);
     return this.mutations.run(async () => {
       const done = sender === undefined ? undefined : this.#answered.get(senderOf(sender))?.edits.find((each) => each.senderId === sender);
       if (done) {
@@ -512,7 +533,9 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const { meta } = this.#data;
     let label: string | null = null;
     if (raw.label !== undefined && raw.label !== null) {
-      const key = String(raw.label).slice(0, LIMITS.ref);
+      // Taken whole: longer than any id or name the board gives is refused, never shortened.
+      if (typeof raw.label !== "string" || raw.label.length > LIMITS.ref) throw new BoardError(`getMetrics: label must be a label's id or name, of at most ${LIMITS.ref} characters.`);
+      const key = raw.label;
       const found = meta.labels.find((each) => each.id === key) ?? meta.labels.find((each) => each.name.toLowerCase() === key.trim().toLowerCase());
       if (!found) throw new BoardError(`getMetrics: there is no label "${key}".`);
       label = found.id;
@@ -559,7 +582,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
    * the board as of the last event it will not hear.
    */
   async subscribe(callback: Subscriber, client?: { clientId?: string; name?: string; color?: string }): Promise<Snapshot> {
-    const who = normalizeCollaborator(client ?? {});
+    const who = editorOf(client, "subscribe");
     const present: Present = { ...who, cardId: null };
     // An editor that subscribes again (it missed an event) replaces its earlier subscription.
     for (const [id, handle] of this.#editors) {
@@ -580,14 +603,14 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
    * also what keeps it in their list of who is here.
    */
   async setPresence(clientId: string, presence: { name?: string; color?: string; cardId?: string | null }): Promise<void> {
-    const id = String(clientId ?? "");
-    const present = this.subscribers.members().find((member) => member.clientId === id);
+    const present = this.subscribers.members().find((member) => member.clientId === clientId);
     if (!present) return;
-    const who = normalizeCollaborator({ clientId: id, name: presence?.name ?? present.name, color: presence?.color ?? present.color });
-    const cardId = presence?.cardId;
+    const who = editorOf({ clientId, name: presence?.name ?? present.name, color: presence?.color ?? present.color }, "setPresence");
+    const cardId = presence?.cardId ?? null;
+    if (cardId !== null && !isId(cardId, "card")) throw new BoardError("setPresence: cardId must be a card id, or null.");
     present.name = who.name;
     present.color = who.color;
-    present.cardId = isId(cardId, "card") ? cardId : null;
+    present.cardId = cardId;
     this.subscribers.broadcast((send) => send({ type: "presence", presence: { type: "cursor", ...present, at: Date.now() } }));
   }
 

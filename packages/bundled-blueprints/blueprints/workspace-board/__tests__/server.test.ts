@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ANSWERS_KEPT, ExportHandler, Gadget, repair } from "../files/server.ts";
-import { applyOps, parseOps, starterMeta } from "../files/lib/model.ts";
+import { LIMITS, applyOps, parseOps, starterMeta } from "../files/lib/model.ts";
 import type { BoardEvent, Card, ChangeEvent, GadgetStub, Subscriber } from "../files/lib/protocol.ts";
 import { L, S } from "./starter.ts";
 
@@ -361,9 +361,13 @@ describe("open editors", () => {
     expect(a.events).toContainEqual({ type: "presence", presence: { type: "cursor", clientId: "cb", name: "Bo", color: expect.any(String), cardId: null } });
     await gadget.setPresence("ca", { name: "Ann Lee", cardId: "card-1" });
     expect(b.events.at(-1)).toMatchObject({ type: "presence", presence: { type: "cursor", clientId: "ca", name: "Ann Lee", cardId: "card-1" } });
-    // What a client says about itself is bounded before it is repeated.
-    await gadget.setPresence("ca", { name: "x".repeat(500), color: "url(javascript:x)", cardId: "<script>" });
-    expect(b.events.at(-1)).toMatchObject({ presence: { name: "x".repeat(40), color: "#e1632e", cardId: null } });
+    // What a client says about itself is taken whole or refused, and a refusal is not repeated.
+    const told = b.events.length;
+    await expect(gadget.setPresence("ca", { name: "x".repeat(500) })).rejects.toThrow(/name must be text of at most/);
+    await expect(gadget.setPresence("ca", { color: "url(javascript:x)" })).rejects.toThrow(/color must be/);
+    await expect(gadget.setPresence("ca", { cardId: "<script>" })).rejects.toThrow(/cardId must be a card id/);
+    await flush();
+    expect(b.events).toHaveLength(told);
     a.breakIt();
     expect(b.events.at(-1)).toEqual({ type: "presence", presence: { type: "leave", clientId: "ca" } });
   });
@@ -743,5 +747,57 @@ describe("export", () => {
     expect(lines[2]).toBe(`${id},"'=HYPERLINK(""x""), ""quoted""",Done,done,Bug,Ann,,no,2026-06-01T09:00:00.000Z,2026-06-02T09:00:00.000Z,2026-06-03T09:00:00.000Z,2.00,1.00,"line one\nline two"`);
     expect(lines).toHaveLength(4);
     await expect(handler.export(gadget as unknown as GadgetStub, "xlsx")).rejects.toThrow(/Unsupported/);
+  });
+});
+
+describe("what a caller sends is taken whole or refused, never shortened (regression)", () => {
+  it("refuses a senderId over the limit, so two that share their first 100 characters never share an answer", async () => {
+    const { gadget, stored } = await open();
+    const base = "x".repeat(LIMITS.senderId);
+    for (const senderId of [`${base}:1`, `${base}:2`]) {
+      await expect(gadget.applyOps([{ op: "addCard", card: { title: senderId.slice(-1) } }], senderId)).rejects.toThrow(`senderId must be text of 1 to ${LIMITS.senderId} characters.`);
+    }
+    expect((await gadget.snapshot()).cards).toEqual([]);
+    expect([...stored.keys()].some((key) => key.startsWith("answered:"))).toBe(false);
+    // At the limit, two ids that differ only at the end are two edits.
+    const a = `${"y".repeat(LIMITS.senderId - 2)}:1`;
+    const b = `${"y".repeat(LIMITS.senderId - 2)}:2`;
+    await gadget.applyOps([{ op: "addCard", card: { title: "A" } }], a);
+    await gadget.applyOps([{ op: "addCard", card: { title: "B" } }], b);
+    expect((await gadget.snapshot()).cards.map((card) => card.title)).toEqual(["A", "B"]);
+  });
+
+  it("refuses a senderId that is not text, or is empty", async () => {
+    const { gadget } = await open();
+    for (const senderId of ["", 7, {}]) {
+      await expect(gadget.applyOps([{ op: "addCard", card: { title: "x" } }], senderId as never)).rejects.toThrow(/senderId must be text/);
+    }
+    expect((await gadget.snapshot()).cards).toEqual([]);
+  });
+
+  it("refuses a getMetrics label longer than any id or name, instead of matching its start", async () => {
+    const { gadget } = await open();
+    await expect(gadget.getMetrics({ label: `Bug${" ".repeat(LIMITS.ref)}x` })).rejects.toThrow(`getMetrics: label must be a label's id or name, of at most ${LIMITS.ref} characters.`);
+    await expect(gadget.getMetrics({ label: 7 as never })).rejects.toThrow(/label must be/);
+    expect((await gadget.getMetrics({ label: "Bug" })).range).toMatchObject({ label: L.bug });
+  });
+
+  it("takes an editor's client id, name and colour whole, or refuses them", async () => {
+    const { gadget } = await open();
+    const long = "N".repeat(LIMITS.personName);
+    const a = subscriber();
+    await gadget.subscribe(a.fn, { clientId: "ca", name: long, color: "#123456" });
+    await flush();
+    const b = subscriber();
+    await gadget.subscribe(b.fn, { clientId: "cb" });
+    await flush();
+    expect(b.events).toContainEqual({ type: "presence", presence: { type: "cursor", clientId: "ca", name: long, color: "#123456", cardId: null } });
+    await expect(gadget.subscribe(subscriber().fn, { clientId: "c".repeat(LIMITS.clientId + 1) })).rejects.toThrow(`subscribe: clientId must be text of at most ${LIMITS.clientId} characters.`);
+    await expect(gadget.subscribe(subscriber().fn, { clientId: "cc", name: `${long}N` })).rejects.toThrow(`subscribe: name must be text of at most ${LIMITS.personName} characters.`);
+    await expect(gadget.subscribe(subscriber().fn, { clientId: "cc", color: "red; background: url(x)" })).rejects.toThrow("subscribe: color must be a #hex or hsl() colour.");
+    await expect(gadget.setPresence("ca", { name: `${long}N` })).rejects.toThrow(/setPresence: name must be/);
+    await expect(gadget.setPresence("ca", { cardId: "not a card" })).rejects.toThrow("setPresence: cardId must be a card id, or null.");
+    await flush();
+    expect(b.events.filter((event) => event.type === "presence" && event.presence.type === "cursor" && event.presence.clientId === "ca")).toHaveLength(1);
   });
 });

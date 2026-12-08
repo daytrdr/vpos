@@ -250,12 +250,14 @@ export function keeping(container: HTMLElement, draw: () => void, fallback?: HTM
  * dialog (the card panel), it closes when that one does, and what was typed goes to `late`. Tab
  * stays in the dialog, and focus goes back where it was when it closes (or to `fallback()` when that
  * is gone). `maxLength` is the board's limit for the text, so the box takes no more; `inputMode`
- * picks the keyboard. Answers whether the board has the text.
+ * picks the keyboard. `saved` is the text the board already has, when the dialog edits it: closed
+ * from under the person, the dialog keeps its text in a notice unless it is empty or that (what
+ * it opened with may be unsaved text, given back from a notice). Answers whether the board has the text.
  */
 export function ask(
   message: string,
   initial: string,
-  options: { okLabel: string; busy: string; placeholder?: string; maxLength: number; inputMode?: "numeric"; fallback?: () => HTMLElement | null | undefined; late?: (text: string, answer: string | Unconfirmed) => void },
+  options: { okLabel: string; busy: string; placeholder?: string; maxLength?: number; inputMode?: "numeric"; saved?: string; fallback?: () => HTMLElement | null | undefined; late?: (text: string, answer: string | Unconfirmed) => void },
   submit: (value: string) => Promise<string | null | Unconfirmed> | string | null,
 ): Promise<boolean> {
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -263,7 +265,7 @@ export function ask(
   const openerKey = opener?.dataset.keep;
   const openerNow = () => (usable(opener) ? opener : [...document.querySelectorAll<HTMLElement>("[data-keep]")].find((each) => each.dataset.keep === openerKey && usable(each)));
   return new Promise((resolve) => {
-    const input = el("input", { value: initial, placeholder: options.placeholder ?? "", "aria-label": message, maxlength: String(options.maxLength), ...(options.inputMode && { inputmode: options.inputMode }) });
+    const input = el("input", { value: initial, placeholder: options.placeholder ?? "", "aria-label": message, ...(options.maxLength !== undefined && { maxlength: String(options.maxLength) }), ...(options.inputMode && { inputmode: options.inputMode }) });
     const error = el("div", { class: "field-error", role: "alert", hidden: true });
     const status = el("div", { class: "prompt-status", role: "status" });
     const ok = el("button", { class: "text-btn primary", type: "button" }, [options.okLabel]);
@@ -287,7 +289,7 @@ export function ask(
         overlay.remove();
         modal.close({ focus: false });
         if (held) options.late?.(text, held);
-        else if (!busy && text.trim() && text !== initial) options.late?.(text, "It was closed with what it was opened from, before it was sent.");
+        else if (!busy && text.trim() && text.trim() !== options.saved?.trim()) options.late?.(text, "It was closed with what it was opened from, before it was sent.");
         if (!busy) finish(false);
       },
     });

@@ -32,7 +32,7 @@ import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import { type App, type MenuEntry, type Outcome, type Unconfirmed, ask, closeMenu, dueStatus, formatDue, iconButton, isUnconfirmed, keeping, labelChip, personAvatar, showMenu, usable } from "./app.ts";
 import { ICONS } from "./icons.ts";
 import { focusIn } from "./modal.ts";
-import { LIMITS, columnOf, matches } from "./model.ts";
+import { LIMITS, columnOf, matches, wipLimitOf } from "./model.ts";
 import { CATEGORY_NAMES } from "./palette.ts";
 import type { BoardOp, BoardState, Card, Category, Position } from "./protocol.ts";
 
@@ -761,7 +761,7 @@ export function createBoardView(app: App): BoardView {
   function rename(stateId: string, initial: string): boolean {
     const state = app.state.meta.states.find((each) => each.id === stateId);
     if (!state) return false;
-    void ask("Rename the state", initial, { maxLength: LIMITS.stateName, okLabel: "Rename", busy: "Saving…", fallback: () => columnFallback(stateId), late: lateFor(`Not renamed: ${state.name} to`, `renaming ${state.name} to`, (text) => rename(stateId, text)) }, async (typed) => {
+    void ask("Rename the state", initial, { maxLength: LIMITS.stateName, saved: state.name, okLabel: "Rename", busy: "Saving…", fallback: () => columnFallback(stateId), late: lateFor(`Not renamed: ${state.name} to`, `renaming ${state.name} to`, (text) => rename(stateId, text)) }, async (typed) => {
       const name = typed.trim();
       if (!name) return "A state needs a name.";
       if (name === app.state.meta.states.find((each) => each.id === stateId)?.name) return null;
@@ -775,10 +775,10 @@ export function createBoardView(app: App): BoardView {
   function setLimit(stateId: string, initial: string): boolean {
     const state = app.state.meta.states.find((each) => each.id === stateId);
     if (!state) return false;
-    void ask("Most cards this column should hold (empty for no limit)", initial, { maxLength: String(LIMITS.wipLimit).length, inputMode: "numeric", okLabel: "Save", busy: "Saving…", fallback: () => columnFallback(stateId), late: lateFor(`Not saved: the WIP limit of ${state.name},`, `setting the WIP limit of ${state.name} to`, (text) => setLimit(stateId, text)) }, async (typed) => {
-      const trimmed = typed.trim();
-      const limit = trimmed === "" ? null : Number(trimmed);
-      if (limit !== null && (!Number.isInteger(limit) || limit < 1 || limit > LIMITS.wipLimit)) return `A WIP limit is a whole number from 1 to ${LIMITS.wipLimit}.`;
+    void ask("Most cards this column should hold (empty for no limit)", initial, { inputMode: "numeric", saved: state.wipLimit === null ? "" : String(state.wipLimit), okLabel: "Save", busy: "Saving…", fallback: () => columnFallback(stateId), late: lateFor(`Not saved: the WIP limit of ${state.name},`, `setting the WIP limit of ${state.name} to`, (text) => setLimit(stateId, text)) }, async (typed) => {
+      // Read whole by `wipLimitOf`, as the Settings box is: never repaired into another number.
+      const limit = wipLimitOf(typed);
+      if (limit !== null && typeof limit === "object") return limit.invalid;
       const answer = await app.attempt([{ op: "updateState", id: stateId, wipLimit: limit }]);
       return typeof answer === "string" || isUnconfirmed(answer) ? answer : null;
     });
