@@ -206,14 +206,17 @@ each. The board answers each `senderId` once and remembers the answer,
 whatever it was: the edit changed the board, changed nothing (a WIP limit
 cleared on a column without one), met a conflict, or was refused. A batch
 sent again under a `senderId` the board remembers is not applied again: it
-gets the same answer (`revision`, `created` and `conflicts`, with
-`change: null`), or the same refusal, even if the board would answer it
-differently now. So when an answer is lost (the call failed and you cannot
-tell whether the edit landed), send the same batch under the same id, never
-under a new one. The board remembers the last 100 answers of each of the 50
-senders that edited most recently (and fewer when their answers are long: a
-batch that adds 200 cards counts for more); past that, a batch sent again is
-taken as a new edit. A batch refused as malformed (an unknown op, a field it
+gets the same answer (`revision` and `created`, with `change: null`), or the
+same refusal, even if the board would answer it differently now. One that met
+a conflict gets the same conflicts, each with the board's `current` text as
+it is when sent again (and `revision` then the board's), so that what you
+compare with is never out of date. So when an answer is lost (the call failed
+and you cannot tell whether the edit landed), send the same batch under the
+same id, never under a new one; once you know its answer, a new attempt is a
+new edit, under a new id. The board remembers the last 100 answers of each of
+the 50 senders it answered most recently (and fewer when their answers are
+long: a batch that adds 200 cards counts for more); past that, a batch sent
+again is taken as a new edit. A batch refused as malformed (an unknown op, a field it
 does not take) is refused before it is answered under its id, and is refused
 the same way whenever it is sent.
 
@@ -398,7 +401,10 @@ or shorten descriptions to make room.
 - Storage: `meta` (states, labels, people, column order, deleted states,
   the next number of each kind of id, revision), `card:<id>` per card, and
   `answered:<sender>` per sender, how the board answered its edits
-  (`ANSWERS_KEPT` bounds them). Every write the server makes is one commit:
+  (`ANSWERS_KEPT` bounds them: a conflict is stored as its card and field,
+  not the text, so one answer is far within the size bound; and each record
+  stores its place among the senders' answers, which orders forgetting the
+  least recent sender across restarts too). Every write the server makes is one commit:
   its puts and deletes are issued together, in batches of at most 100 keys,
   with no `await` between them, which Durable Object storage submits
   atomically ("automatic write coalescing": all of them are stored, or none,
@@ -433,7 +439,17 @@ or shorten descriptions to make room.
   again, which sends it under the same id, and Discard. Its text is never
   put back where Enter would send it as a new edit, and nothing whose
   outcome is unknown is ever sent under a new id. Its change event or a
-  snapshot listing it settles it.
+  snapshot listing it settles it, and once it is settled its id is not sent
+  again: what is done after a refusal is a new edit.
+- What a person types is never shortened or read as something else. Every
+  one-value box takes at most the board's limit (`LIMITS` in `lib/model.ts`,
+  the server's own), so the limit shows while typing; quick add, one title a
+  line, refuses a title over the limit by its line, keeps the text and sends
+  nothing. A box the page cannot read as what it asks for (a WIP limit that
+  is not a whole number, a due date only partly there) is marked with why
+  and sends nothing; only an emptied one means "none". The WIP limit boxes
+  are text boxes, because a number box the browser cannot read gives the
+  page an empty value.
 - Every move says everything the person saw: a card's names its column and
   the card beside the place it was dropped, a column's the column beside
   it, both by id (`state` is sent even within a column). A move whose
@@ -455,7 +471,8 @@ or shorten descriptions to make room.
   (`lib/modal.ts`), and nothing focuses anything outside it while it is
   open (every focus goes through `focusIn`). A dialog opened over another
   (Person over the card panel) closes with it, and what was typed in it goes
-  to a notice. The name dialogs (Add state, Rename, WIP limit, Person) stay
+  to a notice, whose "Open the card" opens the card with the Person dialog
+  holding that text (the notice goes only then). The name dialogs (Add state, Rename, WIP limit, Person) stay
   open, read-only, saying "Adding…" or "Saving…" until the board answers,
   and show its refusal with the text; not answered, they hold the edit with
   Try again and Discard. One closed meanwhile leaves a refusal in a notice

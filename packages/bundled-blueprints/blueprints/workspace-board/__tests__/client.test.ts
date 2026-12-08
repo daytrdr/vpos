@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import client, { type Editor } from "../files/client.ts";
 import { closeMenu } from "../files/lib/app.ts";
-import { applyOps, starterMeta } from "../files/lib/model.ts";
+import { LIMITS, applyOps, starterMeta } from "../files/lib/model.ts";
 import type { AnsweredEdit, BoardData, BoardEvent, BoardOp, ChangeEvent, EditResult, GadgetStub, PresenceMessage, Snapshot, Subscriber } from "../files/lib/protocol.ts";
 import { L, S } from "./starter.ts";
 
@@ -1215,6 +1215,7 @@ describe("input that is unsaved or on its way", () => {
     expect(notice.textContent).toContain('Not added: the state "QA": The board holds 20 states');
     expect(notice.querySelector("textarea")!.value).toBe("QA");
     $$<HTMLButtonElement>(".notices button").find((each) => each.textContent === "Open again")!.click();
+    await tick();
     expect($<HTMLInputElement>(".prompt-overlay input")!.value).toBe("QA");
     expect($(".notices .stranded")).toBeNull();
   });
@@ -1533,5 +1534,115 @@ describe("export", () => {
     expect($(".card-menu")).toBeNull();
     cardEl("Printed").click();
     expect($('[role="dialog"]')).toBeNull();
+  });
+});
+
+describe("the sixth review's rules (regression)", () => {
+  it("never reads a WIP limit it cannot read as no limit: the field keeps what was typed, marked, and sends nothing", async () => {
+    const fake = await open();
+    fake.commit([{ op: "updateState", id: S.review, wipLimit: 7 }], "other");
+    $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    await tick();
+    const limit = () => $<HTMLInputElement>('input[aria-label="WIP limit of Review"]')!;
+    // A text box: a number box the browser cannot read reports "", which reads as no limit.
+    expect(limit().type).toBe("text");
+    expect(limit().getAttribute("inputmode")).toBe("numeric");
+    expect(limit().maxLength).toBe(String(LIMITS.wipLimit).length);
+    limit().focus();
+    type(limit(), "e");
+    key(limit(), "Enter");
+    await tick();
+    expect(limit().value).toBe("e");
+    expect(limit().getAttribute("aria-invalid")).toBe("true");
+    expect(limit().title).toBe(`A WIP limit is a whole number from 1 to ${LIMITS.wipLimit}.`);
+    expect(fake.state.sent).toEqual([]);
+    expect(fake.data().meta.states.find((state) => state.id === S.review)!.wipLimit).toBe(7);
+    // Emptied, it means no limit.
+    type(limit(), "");
+    key(limit(), "Enter");
+    await tick();
+    expect(fake.data().meta.states.find((state) => state.id === S.review)!.wipLimit).toBeNull();
+  });
+
+  it("refuses a quick-add title longer than the board takes, naming its line and the limit, and sends nothing", async () => {
+    const fake = await open();
+    $<HTMLButtonElement>(`.column[data-state="${S.todo}"] .quick-add`)!.click();
+    const input = $<HTMLTextAreaElement>(`.column[data-state="${S.todo}"] .composer textarea`)!;
+    const typed = `First\n\n${"x".repeat(LIMITS.title + 1)}\nLast`;
+    type(input, typed);
+    key(input, "Enter");
+    await tick();
+    expect(fake.state.sent).toEqual([]);
+    expect(input.value).toBe(typed);
+    expect($(`.column[data-state="${S.todo}"] .composer .note`)!.textContent).toBe(`Line 3 is ${LIMITS.title + 1} characters long; a card title takes at most ${LIMITS.title}. Shorten it, then press Enter. Nothing was added.`);
+    // At the limit, it is added whole.
+    type(input, `First\n${"x".repeat(LIMITS.title)}`);
+    key(input, "Enter");
+    await tick();
+    expect([...fake.data().cards.values()].map((card) => card.title.length)).toContain(LIMITS.title);
+  });
+
+  it("gives every one-value box the board's limit, so nothing typed is cut before it is sent", async () => {
+    const fake = await withCard();
+    expect($<HTMLTextAreaElement>('textarea[aria-label="Title"]')!.maxLength).toBe(LIMITS.title);
+    expect($<HTMLTextAreaElement>('textarea[aria-label="Description"]')!.maxLength).toBe(LIMITS.description);
+    $<HTMLButtonElement>('.panel button[data-keep="add-person"]')!.click();
+    const person = $<HTMLInputElement>(".prompt-card input")!;
+    expect(person.maxLength).toBe(LIMITS.personName);
+    // What fits is sent as typed.
+    type(person, "P".repeat(LIMITS.personName));
+    key(person, "Enter");
+    await tick();
+    expect(fake.data().meta.people.map((each) => each.name)).toContain("P".repeat(LIMITS.personName));
+    key(document.body, "Escape");
+    await tick();
+    $<HTMLButtonElement>(".add-col")!.click();
+    expect($<HTMLInputElement>(".prompt-card input")!.maxLength).toBe(LIMITS.stateName);
+  });
+
+  it("brings a refused Person draft back in the Person dialog of its card; only then does its notice go", async () => {
+    const fake = await withCard();
+    $<HTMLButtonElement>('.panel button[data-keep="add-person"]')!.click();
+    const input = $<HTMLInputElement>(".prompt-card input")!;
+    type(input, "Zed");
+    fake.state.delay = 1_000;
+    fake.state.refuse = 'ops[0] (updateCard): no person "Zed".';
+    key(input, "Enter");
+    await tick();
+    $$<HTMLButtonElement>(".prompt-card button").find((each) => each.textContent === "Close")!.click();
+    await tick(1_000);
+    fake.state.delay = 0;
+    const notice = () => $$(".notices .stranded").find((each) => each.querySelector("textarea")?.value === "Zed");
+    expect(notice()).toBeDefined();
+    key(document.body, "Escape");
+    await tick();
+    expect($(".panel")).toBeNull();
+    $$<HTMLButtonElement>("button").find((each) => each.textContent === "Open the card" && notice()?.contains(each))!.click();
+    await tick();
+    expect($(".panel")).not.toBeNull();
+    expect($<HTMLInputElement>(".prompt-card input")!.value).toBe("Zed");
+    expect(notice()).toBeUndefined();
+  });
+
+  it("keeps a refused Person draft's notice when its card is gone", async () => {
+    const fake = await withCard();
+    $<HTMLButtonElement>('.panel button[data-keep="add-person"]')!.click();
+    type($<HTMLInputElement>(".prompt-card input")!, "Zed");
+    fake.state.delay = 1_000;
+    fake.state.refuse = 'ops[0] (updateCard): no person "Zed".';
+    key($<HTMLInputElement>(".prompt-card input")!, "Enter");
+    await tick();
+    $$<HTMLButtonElement>(".prompt-card button").find((each) => each.textContent === "Close")!.click();
+    await tick(1_000);
+    fake.state.delay = 0;
+    key(document.body, "Escape");
+    await tick();
+    fake.commit([{ op: "deleteCard", id: fake.card("Plan").id }], "other");
+    await tick();
+    const notice = () => $$(".notices .stranded").find((each) => each.querySelector("textarea")?.value === "Zed");
+    $$<HTMLButtonElement>("button").find((each) => each.textContent === "Open the card" && notice()?.contains(each))!.click();
+    await tick();
+    expect($(".prompt-card")).toBeNull();
+    expect(notice()).toBeDefined();
   });
 });

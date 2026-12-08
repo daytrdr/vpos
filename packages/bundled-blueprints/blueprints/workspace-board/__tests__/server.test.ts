@@ -441,15 +441,44 @@ describe("an edit sent again under its sender id", () => {
     expect((await gadget.snapshot()).meta.states.find((state) => state.id === S.todo)!.wipLimit).toBe(5);
   });
 
-  it("is answered the same conflict, though the text it was based on is back", async () => {
+  it("is answered the same conflict, though the text it was based on is back, with the board's text now", async () => {
     const { gadget } = await open();
     const { created: [id] } = await gadget.addCard({ title: "x" });
     await gadget.updateCard(id, { description: "Theirs" });
     const first = await gadget.applyOps([{ op: "updateCard", id, description: "Mine", was: { description: "" } }], "page:1");
     expect(first.conflicts).toEqual([{ id, field: "description", current: "Theirs" }]);
-    await gadget.updateCard(id, { description: "" });
-    expect(await gadget.applyOps([{ op: "updateCard", id, description: "Mine", was: { description: "" } }], "page:1")).toEqual({ ...first, change: null });
+    const { revision } = await gadget.updateCard(id, { description: "" });
+    // Still the conflict, not applied; its text is the board's as it is now.
+    expect(await gadget.applyOps([{ op: "updateCard", id, description: "Mine", was: { description: "" } }], "page:1")).toEqual({ revision, created: [], conflicts: [{ id, field: "description", current: "" }], change: null });
     expect((await gadget.getCard(id)).description).toBe("");
+    expect((await gadget.subscribe(subscriber().fn, { clientId: "page" })).answered).toEqual([{ senderId: "page:1", revision, created: [], conflicts: [{ id, field: "description", current: "" }] }]);
+  });
+
+  it("keeps a sender's record within its bound, even for one batch of long conflicts (regression)", async () => {
+    const { gadget, stored } = await open();
+    const long = "d".repeat(9_000);
+    const { created } = await gadget.applyOps(Array.from({ length: 12 }, (_, n) => ({ op: "addCard" as const, card: { title: `c${n}`, description: long } })));
+    const ops = created.map((id) => ({ op: "updateCard" as const, id, description: "Mine", was: { description: "" } }));
+    const first = await gadget.applyOps(ops, "page:1");
+    expect(first.conflicts).toHaveLength(12);
+    expect(first.conflicts[0].current).toBe(long);
+    expect(JSON.stringify(stored.get("answered:page")).length).toBeLessThanOrEqual(ANSWERS_KEPT.chars);
+    // Sent again: still the conflicts, naming the same fields, with the board's text.
+    expect((await gadget.applyOps(ops, "page:1")).conflicts).toEqual(first.conflicts);
+  });
+
+  it("forgets the senders answered least recently, in that order after a restart too (regression)", async () => {
+    const { gadget, stored } = await open();
+    // Answers that change nothing leave the revision where it is: every sender is answered at revision 0.
+    for (let n = 0; n <= ANSWERS_KEPT.senders; n++) await gadget.applyOps([{ op: "updateState", id: S.todo, wipLimit: null }], `${String.fromCharCode(122 - (n % 26))}${n}:1`);
+    const first = `${String.fromCharCode(122)}0`;
+    expect(stored.has(`answered:${first}`)).toBe(false);
+    const restarted = await open(stored);
+    await restarted.gadget.applyOps([{ op: "updateState", id: S.todo, wipLimit: null }], "late:1");
+    // After the restart the next forgotten is the one answered next after it, not the first by key.
+    const second = `${String.fromCharCode(121)}1`;
+    expect(stored.has(`answered:${second}`)).toBe(false);
+    expect([...stored.keys()].filter((key) => key.startsWith("answered:"))).toHaveLength(ANSWERS_KEPT.senders);
   });
 
   it("is refused the same again when the board refused it, though the board would take it now", async () => {
@@ -466,14 +495,19 @@ describe("an edit sent again under its sender id", () => {
     expect((stored.get("answered:page") as { edits: unknown[] }).edits).toHaveLength(1);
   });
 
-  it("is stored with its answer in one commit: stopped there, neither is kept", async () => {
-    const { gadget, stored, storage } = await open();
-    storage.crash = () => true;
-    void gadget.applyOps([{ op: "addCard", card: { title: "Lost" } }], "page:1");
-    for (let i = 0; i < 5; i++) await flush();
-    const restarted = await open(stored);
-    expect((await restarted.gadget.snapshot()).cards).toEqual([]);
-    expect(stored.has("answered:page")).toBe(false);
+  it("is stored with its answer in one commit: stopped at any commit, both are kept or neither", async () => {
+    for (const stopAt of [1, 2]) {
+      const { gadget, stored, storage } = await open();
+      let commit = 0;
+      storage.crash = () => ++commit >= stopAt;
+      void gadget.applyOps([{ op: "addCard", card: { title: "Lost" } }], "page:1");
+      for (let i = 0; i < 5; i++) await flush();
+      const restarted = await open(stored);
+      const cards = (await restarted.gadget.snapshot()).cards;
+      // Split into two commits (the edit, then its answer), stopping at the second would keep the card alone.
+      expect(cards.length === 1).toBe(stored.has("answered:page"));
+      expect(cards.length).toBe(stopAt === 1 ? 0 : 1);
+    }
   });
 
   it("is applied again, as a new edit, past the bound of what is remembered", async () => {

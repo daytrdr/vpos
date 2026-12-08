@@ -22,6 +22,7 @@ import type {
   CardSummary,
   Category,
   ChangeEvent,
+  Conflict,
   EditResult,
   GadgetStub,
   Label,
@@ -56,10 +57,21 @@ const LIST_PAGE = 500;
  */
 export const ANSWERS_KEPT = { perSender: 100, senders: 50, chars: 60_000 };
 
-/** A sender's answered edits as stored: the board's revision at its last one, and the edits, oldest first. */
+/**
+ * An answer as stored: a conflict is kept as the field it was on, not the text, which is read from
+ * the board when the answer is given again (so that a record stays within `ANSWERS_KEPT.chars`: one
+ * batch's conflicts could hold 200 descriptions).
+ */
+type StoredAnswer = Omit<AnsweredEdit, "conflicts"> & { conflicts?: Omit<Conflict, "current">[] };
+
+/**
+ * A sender's answered edits as stored: `at`, the place of its last answer among all the senders'
+ * answers (counting up, so the senders' order survives a restart, ties impossible), and the edits,
+ * oldest first.
+ */
 interface AnsweredRecord {
   at: number;
-  edits: AnsweredEdit[];
+  edits: StoredAnswer[];
 }
 
 // Who sent an edit named `senderId`: the part before its last colon (a page's client id), or all of it.
@@ -222,7 +234,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       if (page.size < LIST_PAGE) break;
     }
     const answered = await this.ctx.storage.list<AnsweredRecord>({ prefix: ANSWERED_PREFIX });
-    // In the order the senders last edited (storage lists them by key), the order eviction goes by.
+    // In the order the senders were last answered (storage lists them by key), the order eviction goes by.
     this.#answered = new Map([...answered].toSorted(([, a], [, b]) => a.at - b.at).map(([key, record]) => [key.slice(ANSWERED_PREFIX.length), record]));
     const repaired = repair(meta, cards, Date.now(), [...this.#answered.values()].flatMap((record) => record.edits.flatMap((edit) => edit.created)));
     if (repaired.metaChanged || repaired.changed.length || repaired.moved.length) {
@@ -260,7 +272,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       const done = sender === undefined ? undefined : this.#answered.get(senderOf(sender))?.edits.find((each) => each.senderId === sender);
       if (done) {
         if (done.refused !== undefined) throw new BoardError(done.refused);
-        return { revision: done.revision, created: done.created, conflicts: done.conflicts ?? [], change: null };
+        const { revision, created, conflicts = [] } = this.#answerOf(done);
+        return { revision, created, conflicts, change: null };
       }
       let result: ReturnType<typeof applyOps>;
       let sizes = this.#sizes;
@@ -285,7 +298,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       const revision = result.data.meta.revision;
       const changed = !result.conflicts.length && result.data !== this.#data;
       const created = changed ? result.created : [];
-      const remembered = sender === undefined ? undefined : this.#remember({ senderId: sender, revision, created, ...(result.conflicts.length > 0 && { conflicts: result.conflicts }) });
+      const remembered = sender === undefined ? undefined : this.#remember({ senderId: sender, revision, created, ...(result.conflicts.length > 0 && { conflicts: result.conflicts.map(({ id, field }) => ({ id, field })) }) });
       if (!changed) {
         if (remembered) await this.#store([], [], remembered);
         return { revision, created, conflicts: result.conflicts, change: null };
@@ -310,16 +323,26 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     });
   }
 
+  // A remembered answer as it is given again: a conflict with the board's text as it is now (and
+  // the revision that text is from).
+  #answerOf(stored: StoredAnswer): AnsweredEdit {
+    if (!stored.conflicts) return stored as AnsweredEdit;
+    const { cards, meta } = this.#data;
+    return { ...stored, revision: meta.revision, conflicts: stored.conflicts.map(({ id, field }) => ({ id, field, current: cards.get(id)?.[field] ?? null })) };
+  }
+
   // The senders' records with `answer` added to its sender's, the oldest forgotten past the bounds.
-  #remember(answer: AnsweredEdit): Remembered {
+  // One answer is far within `ANSWERS_KEPT.chars` (a refusal's reason, ids, conflicts' fields), so
+  // a record never passes it.
+  #remember(answer: StoredAnswer): Remembered {
     const answered = new Map(this.#answered);
     const from = senderOf(answer.senderId);
     const edits = [...(answered.get(from)?.edits ?? []), answer].slice(-ANSWERS_KEPT.perSender);
-    while (edits.length > 1 && JSON.stringify(edits).length > ANSWERS_KEPT.chars) edits.shift();
-    const record: AnsweredRecord = { at: answer.revision, edits };
+    while (JSON.stringify(edits).length > ANSWERS_KEPT.chars) edits.shift();
+    const record: AnsweredRecord = { at: ([...answered.values()].at(-1)?.at ?? 0) + 1, edits };
     answered.delete(from);
     answered.set(from, record);
-    // The senders that edited least recently are forgotten past the bound (the map is in the order they last edited).
+    // The senders answered least recently are forgotten past the bound (the map is in the order they were last answered).
     const deletes: string[] = [];
     for (const old of [...answered.keys()].slice(0, Math.max(0, answered.size - ANSWERS_KEPT.senders))) {
       answered.delete(old);
@@ -548,7 +571,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     // Read in the edits' queue, so that the board is as of an event's revision, and holds every edit `answered` names.
     return this.mutations.run(async () => ({
       ...(await this.snapshot()),
-      ...(who.clientId && { answered: this.#answered.get(who.clientId)?.edits ?? [] }),
+      ...(who.clientId && { answered: (this.#answered.get(who.clientId)?.edits ?? []).map((edit) => this.#answerOf(edit)) }),
     }));
   }
 

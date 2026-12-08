@@ -286,7 +286,10 @@ export interface AnsweredEdit {
   revision: number;
   /** What it created: empty unless it changed the board. */
   created: string[];
-  /** Present when it met a conflict, and so changed nothing. */
+  /**
+   * Present when it met a conflict, and so changed nothing: the fields, each with the board's text
+   * as it is when this is given (and `revision` is then the board's revision at that time).
+   */
   conflicts?: Conflict[];
   /** Present when the board refused it: why, as the refusal said. */
   refused?: string;

@@ -284,3 +284,49 @@ describe("leaving the card panel", () => {
     expect(board.control.sent.map((each) => each.ops[0].op)).toEqual(["updateCard", "archiveCard"]);
   });
 });
+
+describe("a field whose save the board did not answer (regression)", () => {
+  it("once a snapshot says it was refused, saving the same text again is a new edit, not the refused one again", async () => {
+    const board = await open();
+    $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    await tick();
+    // Someone adds a state "QA", and this page does not hear of it.
+    board.control.dropEvents = true;
+    await board.other([{ op: "addState", state: { name: "QA", category: "doing" } }]);
+    board.control.dropEvents = false;
+    // The rename to "QA" fails for the page each time while the try is still on its way: given up.
+    board.control.strandEdits = 3;
+    const field = () => $<HTMLInputElement>('input[aria-label="Name of Review"]')!;
+    field().focus();
+    type(field(), "QA");
+    key(field(), "Enter");
+    await tick(10_000);
+    expect(field().title).toMatch(/did not answer/);
+    const first = board.control.sent[0].senderId;
+    expect(new Set(board.control.sent.map((each) => each.senderId))).toEqual(new Set([first]));
+    // The tries reach the board, which refuses the first and answers the others the same.
+    board.release("edits");
+    await tick(100);
+    // Two edits by someone else, the first not heard of: the page sees the revision it missed,
+    // reads the board again, and the snapshot remembers the refusal.
+    board.control.dropEvents = true;
+    await board.other([{ op: "updateState", id: S.todo, wipLimit: 4 }]);
+    board.control.dropEvents = false;
+    await board.other([{ op: "updateState", id: S.todo, wipLimit: 5 }]);
+    await tick(10_000);
+    expect(field().value).toBe("QA");
+    expect(field().title).toMatch(/already a state named "QA"/);
+    // Someone renames their "QA"; saving "QA" again is a new edit, which the board takes (the
+    // refused one, sent again, would be answered with its refusal).
+    const qa = (await board.board()).meta.states.find((state) => state.name === "QA")!.id;
+    await board.other([{ op: "updateState", id: qa, name: "QA old" }]);
+    await tick();
+    const before = board.control.sent.length;
+    key(field(), "Enter");
+    await tick(1_000);
+    const again = board.control.sent.slice(before);
+    expect(again).toHaveLength(1);
+    expect(again[0].senderId).not.toBe(first);
+    expect((await board.board()).meta.states.find((state) => state.id === S.review)!.name).toBe("QA");
+  });
+});

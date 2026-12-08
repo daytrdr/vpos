@@ -32,7 +32,7 @@ import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import { type App, type MenuEntry, type Outcome, type Unconfirmed, ask, closeMenu, dueStatus, formatDue, iconButton, isUnconfirmed, keeping, labelChip, personAvatar, showMenu, usable } from "./app.ts";
 import { ICONS } from "./icons.ts";
 import { focusIn } from "./modal.ts";
-import { columnOf, matches } from "./model.ts";
+import { LIMITS, columnOf, matches } from "./model.ts";
 import { CATEGORY_NAMES } from "./palette.ts";
 import type { BoardOp, BoardState, Card, Category, Position } from "./protocol.ts";
 
@@ -441,7 +441,16 @@ export function createBoardView(app: App): BoardView {
     if (box) draft.text = box.value;
     const titles = lines(draft.text);
     if (!titles.length) return;
-    const batch = titles.slice(0, QUICK_ADD_MAX).map((title) => title.slice(0, 300));
+    const batch = titles.slice(0, QUICK_ADD_MAX);
+    // A title the board would refuse as too long is said here, by its line, and nothing is sent:
+    // the page never shortens what was typed.
+    const typed = draft.text.split(/\r?\n/);
+    const long = typed.findIndex((line) => line.trim().length > LIMITS.title);
+    if (long >= 0) {
+      draft.bad = true;
+      draft.note = `Line ${long + 1} is ${typed[long].trim().length} characters long; a card title takes at most ${LIMITS.title}. Shorten it, then press Enter. Nothing was added.`;
+      return render();
+    }
     const rest = titles.slice(QUICK_ADD_MAX);
     const { filter } = app.state;
     const ops: BoardOp[] = batch.map((title) => ({
@@ -735,13 +744,13 @@ export function createBoardView(app: App): BoardView {
   // Asks for the name, and waits in the dialog for the board; refused (a name already taken, say),
   // the dialog stays with the name and why.
   async function newState(initial = ""): Promise<void> {
-    await ask("Name the new state", initial, { placeholder: "QA, Blocked, Released…", okLabel: "Add", busy: "Adding…", fallback: () => addColumn, late: lateFor("Not added: the state", "adding the state", (text) => (void newState(text), true)) }, async (typed) => {
+    await ask("Name the new state", initial, { placeholder: "QA, Blocked, Released…", maxLength: LIMITS.stateName, okLabel: "Add", busy: "Adding…", fallback: () => addColumn, late: lateFor("Not added: the state", "adding the state", (text) => (void newState(text), true)) }, async (typed) => {
       const name = typed.trim();
       if (!name) return "A state needs a name.";
       // In front of the first done state, as in progress: where most added columns go. Its menu changes either.
       const states = app.state.meta.states;
       const firstDone = states.findIndex((state) => state.category === "done");
-      const answer = await app.attempt([{ op: "addState", state: { name: name.slice(0, 40), category: "doing" }, ...(firstDone >= 0 && { before: states[firstDone].id }) }]);
+      const answer = await app.attempt([{ op: "addState", state: { name, category: "doing" }, ...(firstDone >= 0 && { before: states[firstDone].id }) }]);
       if (typeof answer === "string" || isUnconfirmed(answer)) return answer;
       app.announce(`Added the state "${name}". Its menu sets what it means for the reports.`);
       return null;
@@ -752,11 +761,11 @@ export function createBoardView(app: App): BoardView {
   function rename(stateId: string, initial: string): boolean {
     const state = app.state.meta.states.find((each) => each.id === stateId);
     if (!state) return false;
-    void ask("Rename the state", initial, { okLabel: "Rename", busy: "Saving…", fallback: () => columnFallback(stateId), late: lateFor(`Not renamed: ${state.name} to`, `renaming ${state.name} to`, (text) => rename(stateId, text)) }, async (typed) => {
+    void ask("Rename the state", initial, { maxLength: LIMITS.stateName, okLabel: "Rename", busy: "Saving…", fallback: () => columnFallback(stateId), late: lateFor(`Not renamed: ${state.name} to`, `renaming ${state.name} to`, (text) => rename(stateId, text)) }, async (typed) => {
       const name = typed.trim();
       if (!name) return "A state needs a name.";
       if (name === app.state.meta.states.find((each) => each.id === stateId)?.name) return null;
-      const answer = await app.attempt([{ op: "updateState", id: stateId, name: name.slice(0, 40) }]);
+      const answer = await app.attempt([{ op: "updateState", id: stateId, name }]);
       return typeof answer === "string" || isUnconfirmed(answer) ? answer : null;
     });
     return true;
@@ -766,10 +775,10 @@ export function createBoardView(app: App): BoardView {
   function setLimit(stateId: string, initial: string): boolean {
     const state = app.state.meta.states.find((each) => each.id === stateId);
     if (!state) return false;
-    void ask("Most cards this column should hold (empty for no limit)", initial, { okLabel: "Save", busy: "Saving…", fallback: () => columnFallback(stateId), late: lateFor(`Not saved: the WIP limit of ${state.name},`, `setting the WIP limit of ${state.name} to`, (text) => setLimit(stateId, text)) }, async (typed) => {
+    void ask("Most cards this column should hold (empty for no limit)", initial, { maxLength: String(LIMITS.wipLimit).length, inputMode: "numeric", okLabel: "Save", busy: "Saving…", fallback: () => columnFallback(stateId), late: lateFor(`Not saved: the WIP limit of ${state.name},`, `setting the WIP limit of ${state.name} to`, (text) => setLimit(stateId, text)) }, async (typed) => {
       const trimmed = typed.trim();
       const limit = trimmed === "" ? null : Number(trimmed);
-      if (limit !== null && (!Number.isInteger(limit) || limit < 1 || limit > 999)) return "A WIP limit is a whole number from 1 to 999.";
+      if (limit !== null && (!Number.isInteger(limit) || limit < 1 || limit > LIMITS.wipLimit)) return `A WIP limit is a whole number from 1 to ${LIMITS.wipLimit}.`;
       const answer = await app.attempt([{ op: "updateState", id: stateId, wipLimit: limit }]);
       return typeof answer === "string" || isUnconfirmed(answer) ? answer : null;
     });

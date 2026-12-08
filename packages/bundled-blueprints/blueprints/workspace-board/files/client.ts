@@ -25,7 +25,7 @@ import { type BoardView, createBoardView } from "./lib/board-view.ts";
 import { type CardPanel, openCardPanel } from "./lib/card-panel.ts";
 import { ICONS } from "./lib/icons.ts";
 import { focusIn, modalOpen } from "./lib/modal.ts";
-import { BoardError, applyOps, parseOps, starterMeta, wasGiven } from "./lib/model.ts";
+import { BoardError, LIMITS, applyOps, parseOps, starterMeta, wasGiven } from "./lib/model.ts";
 import { type SidePanel, openArchive, openSettings, strandSettings } from "./lib/panels.ts";
 import { FieldSaver, type SaveAnswer } from "./lib/saver.ts";
 import type { BoardData, BoardEvent, BoardOp, ChangeEvent, EditResult, GadgetHost, GadgetStub, PresenceMessage, Snapshot, Viewing } from "./lib/protocol.ts";
@@ -194,7 +194,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
 
   // The name typed into "Who are you?", kept while the page is open until the board has it, and why it was refused.
   const typedName = new FieldSaver("", {
-    prepare: (typed) => (typed.trim() ? { value: typed.trim().slice(0, 60) } : { revert: true }),
+    prepare: (typed) => (typed.trim() ? { value: typed.trim() } : { revert: true }),
     send: async (value) => {
       const existing = state.meta.people.find((person) => person.name.toLowerCase() === value.toLowerCase());
       if (existing) {
@@ -216,16 +216,13 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
   // The answer to adding this viewer as a person, as the name's saver takes it.
   function joined(answer: Outcome): SaveAnswer {
     if (typeof answer === "string") return { refused: answer };
-    if (isUnconfirmed(answer)) {
-      answer.onSettled((outcome) => typeof outcome !== "string" && outcome.created[0] && becomeMe(outcome.created[0]));
-      return { unconfirmed: answer.unconfirmed, retry: async () => joined(await answer.retry()) };
-    }
+    if (isUnconfirmed(answer)) return { unconfirmed: answer.unconfirmed, retry: async () => joined(await answer.retry()), onSettled: (listener) => answer.onSettled((settled) => listener(joined(settled))) };
     if (answer.created[0]) becomeMe(answer.created[0]);
     return { ok: true };
   }
 
   function identityMenu(): void {
-    const name = el("input", { class: "field", placeholder: "Your name", "aria-label": "Your name", maxlength: "60", value: typedName.text });
+    const name = el("input", { class: "field", placeholder: "Your name", "aria-label": "Your name", maxlength: String(LIMITS.personName), value: typedName.text });
     const why = el("div", { class: "field-error", role: "alert", hidden: typedName.error === null, style: { maxWidth: "260px", marginTop: "4px" } }, [typedName.error ?? ""]);
     if (typedName.error !== null) name.setAttribute("aria-invalid", "true");
     name.addEventListener("input", () => {
@@ -364,10 +361,10 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     return cardPanel ? cardPanel.requestClose() : true;
   }
 
-  async function openCard(id: string): Promise<void> {
-    if (state.readOnly || !state.cards.has(id)) return;
-    if (cardPanel?.cardId === id) return;
-    if (!(await leaveCard()) || stopped || !state.cards.has(id)) return;
+  async function openCard(id: string, assign?: string): Promise<boolean> {
+    if (state.readOnly || !state.cards.has(id)) return false;
+    if (cardPanel?.cardId === id) return assign === undefined || cardPanel.assign(assign);
+    if (!(await leaveCard()) || stopped || !state.cards.has(id)) return false;
     sidePanel?.close();
     const panel = openCardPanel(app, id, (lostFocus) => {
       if (cardPanel === panel) cardPanel = null;
@@ -380,6 +377,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     });
     cardPanel = panel;
     reporter.sendNow();
+    return assign === undefined || panel.assign(assign);
   }
 
   async function openSide(kind: SidePanel["kind"]): Promise<void> {
@@ -412,7 +410,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
       el("strong", {}, [message]),
       box,
       el("div", { class: "row" }, [
-        action ? el("button", { class: "btn small primary", type: "button", onclick: () => action.run() && drop(item) }, [action.label]) : null,
+        action ? el("button", { class: "btn small primary", type: "button", onclick: async () => (await action.run()) && drop(item) }, [action.label]) : null,
         el("button", { class: "btn small", type: "button", onclick: () => drop(item) }, ["Dismiss"]),
       ]),
     ]);
@@ -602,16 +600,21 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     }
   }
 
-  // Edit `entry`, given up with its outcome unknown: kept by its number until it is settled.
+  // Edit `entry`, given up with its outcome unknown: kept by its number until it is settled. Once
+  // settled, trying it again answers how it was settled and sends nothing: its id is not sent again
+  // after its answer is known.
   function givenUp(entry: Pending, why: string): Unconfirmed {
     const listeners: ((outcome: EditResult | string) => void)[] = [];
+    let settled: EditResult | string | undefined;
     unconfirmed.set(entry.n, (outcome) => {
       unconfirmed.delete(entry.n);
+      settled = outcome;
       for (const listener of listeners) listener(outcome);
     });
     return {
       unconfirmed: `the board did not answer (${why.replace(/\.$/, "")}), so it is not known whether this was done. Trying again sends the same edit, which the board does not apply twice if it is among the recent edits it remembers from this page.`,
       retry: () => {
+        if (settled !== undefined) return Promise.resolve(settled);
         unconfirmed.delete(entry.n);
         return send(entry.ops, entry.n);
       },

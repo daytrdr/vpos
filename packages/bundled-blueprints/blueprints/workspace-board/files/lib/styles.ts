@@ -326,8 +326,8 @@ textarea.field { height: auto; padding: 8px 9px; resize: vertical; line-height: 
 .notice.bad { background: var(--bad-soft); }
 .field-error { color: var(--bad); font-size: 12px; }
 [aria-invalid="true"] { box-shadow: inset 0 0 0 1.5px var(--bad); }
-.stranded-list { position: absolute; left: 16px; bottom: 14px; z-index: 21; width: min(460px, calc(100% - 32px)); display: flex; flex-direction: column; gap: 8px; }
-.stranded { box-shadow: var(--shadow-pop); padding: 10px 12px; border-radius: 10px; background: var(--raised); border: 1px solid var(--bad); font-size: 12.5px; display: flex; flex-direction: column; gap: 6px; }
+.stranded-list { position: absolute; left: 16px; bottom: 14px; z-index: 21; width: min(460px, calc(100% - 32px)); max-height: calc(100% - 28px); overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; }
+.stranded { flex: none; box-shadow: var(--shadow-pop); padding: 10px 12px; border-radius: 10px; background: var(--raised); border: 1px solid var(--bad); font-size: 12.5px; display: flex; flex-direction: column; gap: 6px; }
 .stranded textarea { width: 100%; font: inherit; }
 .stranded .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .held-adds { flex: 0 0 auto; padding: 0 8px; display: flex; flex-direction: column; gap: 6px; }
@@ -337,7 +337,7 @@ textarea.field { height: auto; padding: 8px 9px; resize: vertical; line-height: 
 .quick .adding { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
 .quick .adding ul { margin: 2px 0 0; padding-left: 16px; }
 .quick .adding li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.notices { position: fixed; right: 16px; bottom: 14px; z-index: 21; width: min(400px, calc(100% - 32px)); display: flex; flex-direction: column; gap: 8px; }
+.notices { position: fixed; right: 16px; bottom: 14px; z-index: 21; width: min(400px, calc(100% - 32px)); max-height: calc(100vh - 28px); overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; }
 .notices:empty { display: none; }
 .prompt-status { font-size: 12px; color: var(--muted); min-height: 1em; }
 .prompt-status:empty { display: none; }

@@ -26,7 +26,7 @@ import { type App, type Outcome, ask, avatar, formatMoment, iconButton, isUnconf
 import { ICONS } from "./icons.ts";
 import { cycleTime, formatDuration, leadTime } from "./metrics.ts";
 import { focusIn, openModal } from "./modal.ts";
-import { categoryOf, stateName } from "./model.ts";
+import { LIMITS, categoryOf, stateName } from "./model.ts";
 import { CATEGORY_NAMES } from "./palette.ts";
 import type { Card, Transition } from "./protocol.ts";
 import { FieldSaver, type SaveAnswer } from "./saver.ts";
@@ -65,7 +65,7 @@ function draftFor(app: App, cardId: string): Draft {
   const saver = (field: TextField) => new FieldSaver(opening?.[field] ?? "", {
     prepare: (typed) => {
       if (field === "description") return { value: typed };
-      const value = typed.replace(/\s+/g, " ").trim();
+      const value = typed.trim();
       if (value) return { value };
       app.toast("A card needs a title.");
       return { revert: true };
@@ -85,7 +85,7 @@ function draftFor(app: App, cardId: string): Draft {
   // A save's outcome as the field takes it; one the board did not answer keeps the way to send it again.
   const answerOf = (field: TextField) => function answer(outcome: Outcome): SaveAnswer {
     if (typeof outcome === "string") return { refused: outcome };
-    if (isUnconfirmed(outcome)) return { unconfirmed: outcome.unconfirmed, retry: async () => answer(await outcome.retry()) };
+    if (isUnconfirmed(outcome)) return { unconfirmed: outcome.unconfirmed, retry: async () => answer(await outcome.retry()), onSettled: (listener) => outcome.onSettled((settled) => listener(answer(settled))) };
     const conflict = outcome.conflicts.find((each) => each.field === field);
     return conflict ? { conflict: conflict.current, revision: outcome.revision } : { ok: true };
   };
@@ -108,6 +108,8 @@ export interface CardPanel {
   requestClose(): Promise<boolean>;
   /** Close at once: the page is going away (typed text is sent, not waited for). */
   close(): void;
+  /** Open the Person dialog over the panel with `text` in it; answers whether it opened. */
+  assign(text: string): boolean;
 }
 
 /**
@@ -117,8 +119,8 @@ export interface CardPanel {
 export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boolean) => void): CardPanel {
   const returnFocus = document.activeElement as HTMLElement | null;
   const scrim = el("div", { class: "scrim" });
-  const title = el("textarea", { class: "title-input", rows: "1", "aria-label": "Title", maxlength: "300" });
-  const description = el("textarea", { class: "field desc", placeholder: "Add a description…", "aria-label": "Description", maxlength: "10000" });
+  const title = el("textarea", { class: "title-input", rows: "1", "aria-label": "Title", maxlength: String(LIMITS.title) });
+  const description = el("textarea", { class: "field desc", placeholder: "Add a description…", "aria-label": "Description", maxlength: String(LIMITS.description) });
   const notice = el("div", { class: "notice", role: "alert", hidden: true });
   const props = el("div", { class: "props" });
   const facts = el("div", { class: "facts" });
@@ -165,6 +167,15 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
   // The due date box, kept across redraws so that a date being typed is not lost.
   const dueInput = el("input", { class: "field", type: "date", "aria-label": "Due date" });
   dueInput.addEventListener("change", () => {
+    // A date only partly there (one part cleared) reads as empty: it is not "no date", so nothing
+    // is sent until the date is whole again, or cleared (the button, or every part).
+    if (dueInput.validity.badInput) {
+      dueInput.setAttribute("aria-invalid", "true");
+      dueInput.title = "Not a whole date: finish it, or clear it for no due date.";
+      return;
+    }
+    dueInput.removeAttribute("aria-invalid");
+    dueInput.removeAttribute("title");
     const value = dueInput.value || null;
     if (value !== card()?.due) void app.edit([{ op: "updateCard", id: cardId, due: value }]);
   });
@@ -440,15 +451,13 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
   async function assignSomeone(initial: string): Promise<void> {
     await ask("Who should this card be assigned to?", initial, {
       placeholder: "Name",
+      maxLength: LIMITS.personName,
       okLabel: "Assign",
       busy: "Assigning…",
       late: (text, answer) => {
         if (isUnconfirmed(answer)) return app.hold(answer, `assigning ${text.trim()}`, text);
-        app.notice({ message: `${text.trim()} was not assigned: ${answer}`, text, action: { label: "Open the card", run: () => {
-          if (!app.state.cards.has(cardId)) return false;
-          app.openCard(cardId);
-          return true;
-        } } });
+        // Opens the card with its Person dialog, the text in it; the notice goes only then.
+        app.notice({ message: `${text.trim()} was not assigned: ${answer}`, text, action: { label: "Open the card", run: () => app.openCard(cardId, text) } });
       },
     }, async (typed) => {
       const name = typed.trim();
@@ -456,7 +465,7 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
       const existing = app.state.meta.people.find((person) => person.name.toLowerCase() === name.toLowerCase());
       const answer = await app.attempt(existing
         ? [{ op: "updateCard", id: cardId, addAssignees: [existing.id] }]
-        : [{ op: "addPerson", person: { name: name.slice(0, 60) }, as: "new" }, { op: "updateCard", id: cardId, addAssignees: ["$new"] }]);
+        : [{ op: "addPerson", person: { name }, as: "new" }, { op: "updateCard", id: cardId, addAssignees: ["$new"] }]);
       return typeof answer === "string" || isUnconfirmed(answer) ? answer : null;
     });
   }
@@ -587,5 +596,12 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
   render();
   focusIn(title);
   title.setSelectionRange(title.value.length, title.value.length);
-  return { cardId, render: () => render(), flush, requestClose, close };
+  // The Person dialog, open over the panel with `text`; answers whether it opened.
+  function assign(text: string): boolean {
+    if (closed || !editable() || !card()) return false;
+    void assignSomeone(text);
+    return true;
+  }
+
+  return { cardId, render: () => render(), flush, requestClose, close, assign };
 }

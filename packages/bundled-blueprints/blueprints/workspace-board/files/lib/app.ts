@@ -61,7 +61,11 @@ export interface App {
   hold(edit: Unconfirmed, what: string, text?: string): void;
   /** The board's revision as the server last told this page (without this page's unanswered edits). */
   synced(): number;
-  openCard(id: string): void;
+  /**
+   * Opens the card's panel (once what is typed in the one open is saved). With `assign`, its Person
+   * dialog opens over it with that text. Answers whether that happened.
+   */
+  openCard(id: string, assign?: string): Promise<boolean>;
   /** Redraw what shows the state. */
   refresh(): void;
   toast(message: string): void;
@@ -84,9 +88,9 @@ export interface Notice {
   text: string;
   /**
    * Something to do with it, such as opening the dialog again with it. `run` answers whether it
-   * happened (the dialog opened); only then does the notice go.
+   * happened (the dialog opened, with the text in it); only then does the notice go.
    */
-  action?: { label: string; run: () => boolean };
+  action?: { label: string; run: () => boolean | Promise<boolean> };
 }
 
 /**
@@ -245,12 +249,13 @@ export function keeping(container: HTMLElement, draw: () => void, fallback?: HTM
  * them somewhere the person will see; so is an edit held when the dialog closes. Opened over another
  * dialog (the card panel), it closes when that one does, and what was typed goes to `late`. Tab
  * stays in the dialog, and focus goes back where it was when it closes (or to `fallback()` when that
- * is gone). Answers whether the board has the text.
+ * is gone). `maxLength` is the board's limit for the text, so the box takes no more; `inputMode`
+ * picks the keyboard. Answers whether the board has the text.
  */
 export function ask(
   message: string,
   initial: string,
-  options: { okLabel: string; busy: string; placeholder?: string; fallback?: () => HTMLElement | null | undefined; late?: (text: string, answer: string | Unconfirmed) => void },
+  options: { okLabel: string; busy: string; placeholder?: string; maxLength: number; inputMode?: "numeric"; fallback?: () => HTMLElement | null | undefined; late?: (text: string, answer: string | Unconfirmed) => void },
   submit: (value: string) => Promise<string | null | Unconfirmed> | string | null,
 ): Promise<boolean> {
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -258,7 +263,7 @@ export function ask(
   const openerKey = opener?.dataset.keep;
   const openerNow = () => (usable(opener) ? opener : [...document.querySelectorAll<HTMLElement>("[data-keep]")].find((each) => each.dataset.keep === openerKey && usable(each)));
   return new Promise((resolve) => {
-    const input = el("input", { value: initial, placeholder: options.placeholder ?? "", "aria-label": message });
+    const input = el("input", { value: initial, placeholder: options.placeholder ?? "", "aria-label": message, maxlength: String(options.maxLength), ...(options.inputMode && { inputmode: options.inputMode }) });
     const error = el("div", { class: "field-error", role: "alert", hidden: true });
     const status = el("div", { class: "prompt-status", role: "status" });
     const ok = el("button", { class: "text-btn primary", type: "button" }, [options.okLabel]);

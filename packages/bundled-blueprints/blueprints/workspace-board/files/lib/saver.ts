@@ -17,7 +17,12 @@
  * What a save answers: done, refused (why), in conflict with someone else's edit (theirs, as of
  * `revision`), or not answered (why), with the way to send that same edit again.
  */
-export type SaveAnswer = { ok: true } | { refused: string } | { conflict: string | null; revision: number } | { unconfirmed: string; retry(): Promise<SaveAnswer> };
+export type SaveAnswer =
+  | { ok: true }
+  | { refused: string }
+  | { conflict: string | null; revision: number }
+  /** Not answered: `retry` sends the same edit again; `onSettled` is told its answer if it comes another way. */
+  | { unconfirmed: string; retry(): Promise<SaveAnswer>; onSettled(listener: (answer: SaveAnswer) => void): void };
 
 /** What a field does with what is typed before it is sent. */
 export type Prepared =
@@ -155,9 +160,22 @@ export class FieldSaver {
     this.#held = null;
     const answer = held && held.value === value && held.was === was ? await held.retry() : await this.#options.send(value, was);
     if (this.#dropped) return;
+    this.#take(answer, value, was, typed);
+  }
+
+  // What the field does with the answer to saving `value` over `was`.
+  #take(answer: SaveAnswer, value: string, was: string, typed: number): void {
     if ("unconfirmed" in answer) {
       this.error = answer.unconfirmed;
-      this.#held = { value, was, retry: answer.retry };
+      const held = { value, was, retry: answer.retry };
+      this.#held = held;
+      // Answered after all (its change event, or a snapshot that lists it): that is its answer, so
+      // saving the same text after a refusal is a new edit, never the refused one sent again.
+      answer.onSettled((settled) => {
+        if (this.#held !== held || this.#dropped) return;
+        this.#held = null;
+        this.#take(settled, value, was, typed);
+      });
     } else if ("refused" in answer) this.error = answer.refused;
     else if ("conflict" in answer) {
       this.error = null;

@@ -15,7 +15,7 @@ import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import { type App, type MenuEntry, type Outcome, closeMenu, iconButton, isUnconfirmed, keeping, labelChip, personAvatar, showMenu } from "./app.ts";
 import { ICONS } from "./icons.ts";
 import { focusIn, openModal } from "./modal.ts";
-import { columnOf, stateName } from "./model.ts";
+import { LIMITS, columnOf, stateName } from "./model.ts";
 import { CATEGORY_NAMES, LABEL_COLORS } from "./palette.ts";
 import type { BoardOp, Category, LabelColor } from "./protocol.ts";
 import { FieldSaver, type Prepared, type SaveAnswer } from "./saver.ts";
@@ -79,7 +79,7 @@ function redrawer(body: HTMLElement, draw: () => void): () => void {
 // way to send it again under its id.
 function answerOf(outcome: Outcome): SaveAnswer {
   if (typeof outcome === "string") return { refused: outcome };
-  if (isUnconfirmed(outcome)) return { unconfirmed: outcome.unconfirmed, retry: async () => answerOf(await outcome.retry()) };
+  if (isUnconfirmed(outcome)) return { unconfirmed: outcome.unconfirmed, retry: async () => answerOf(await outcome.retry()), onSettled: (listener) => outcome.onSettled((settled) => listener(answerOf(settled))) };
   return { ok: true };
 }
 
@@ -252,11 +252,13 @@ export function openSettings(app: App, onClose: () => void, opener: HTMLElement 
       category.addEventListener("change", () => void app.edit([{ op: "updateState", id: state.id, category: category.value as Category }]));
       const live = () => app.state.meta.states.some((each) => each.id === state.id);
       const name = saverFor(`state-name:${state.id}`, state.name, `The name of ${state.name}`, live, (value) => saved(app, [{ op: "updateState", id: state.id, name: value }]));
+      // Its box is text, not type=number: a number box the browser cannot read gives "" (badInput),
+      // which would read as "no limit"; as text, what was typed is what is checked here.
       const limit = saverFor(`state-limit:${state.id}`, state.wipLimit === null ? "" : String(state.wipLimit), `The WIP limit of ${state.name}`, live, (value) => saved(app, [{ op: "updateState", id: state.id, wipLimit: value === "" ? null : Number(value) }]), (typed) => {
         const text = typed.trim();
         if (text === "") return { value: "" };
         const value = Number(text);
-        return Number.isInteger(value) && value >= 1 && value <= 999 ? { value: String(value) } : { invalid: "A WIP limit is a whole number from 1 to 999." };
+        return Number.isInteger(value) && value >= 1 && value <= LIMITS.wipLimit ? { value: String(value) } : { invalid: `A WIP limit is a whole number from 1 to ${LIMITS.wipLimit}.` };
       });
       const remove = keyed(iconButton("icon-btn", `Delete ${state.name}`, ICONS.trash, (event) => {
         if (meta.states.length === 1) return app.toast("A board needs at least one state.");
@@ -267,9 +269,9 @@ export function openSettings(app: App, onClose: () => void, opener: HTMLElement 
         ], `Delete ${state.name}`);
       }), `state-delete:${state.id}`);
       return el("div", { class: "row-edit" }, [
-        savingInput(name, `state-name:${state.id}`, `Name of ${state.name}`, 40),
+        savingInput(name, `state-name:${state.id}`, `Name of ${state.name}`, LIMITS.stateName),
         category,
-        savingInput(limit, `state-limit:${state.id}`, `WIP limit of ${state.name}`, 3, { class: "field narrow", type: "number", min: "1", max: "999", placeholder: "No limit" }),
+        savingInput(limit, `state-limit:${state.id}`, `WIP limit of ${state.name}`, String(LIMITS.wipLimit).length, { class: "field narrow", inputmode: "numeric", placeholder: "No limit" }),
         keyed(iconButton("icon-btn", `Move ${state.name} left`, ICONS.left, () => index > 0 && void moveState(state.id, { before: meta.states[index - 1].id })), `state-left:${state.id}`),
         keyed(iconButton("icon-btn", `Move ${state.name} right`, ICONS.right, () => index < meta.states.length - 1 && void moveState(state.id, { after: meta.states[index + 1].id })), `state-right:${state.id}`),
         remove,
@@ -297,7 +299,7 @@ export function openSettings(app: App, onClose: () => void, opener: HTMLElement 
       const name = saverFor(`label-name:${label.id}`, label.name, `The name of ${label.name}`, () => app.state.meta.labels.some((each) => each.id === label.id), (value) => saved(app, [{ op: "updateLabel", id: label.id, name: value }]));
       return el("div", { class: "row-edit" }, [
         swatch,
-        savingInput(name, `label-name:${label.id}`, `Name of ${label.name}`, 40),
+        savingInput(name, `label-name:${label.id}`, `Name of ${label.name}`, LIMITS.labelName),
         labelChip(label),
         el("span", { class: "empty-note", style: { flex: "0 0 64px", textAlign: "right" } }, [`${used} card${used === 1 ? "" : "s"}`]),
         keyed(iconButton("icon-btn", `Delete ${label.name}`, ICONS.trash, () => {
@@ -326,13 +328,13 @@ export function openSettings(app: App, onClose: () => void, opener: HTMLElement 
       const name = saverFor(`person-name:${person.id}`, person.name, `The name of ${person.name}`, () => app.state.meta.people.some((each) => each.id === person.id), (value) => saved(app, [{ op: "updatePerson", id: person.id, name: value }]));
       return el("div", { class: "row-edit" }, [
         personAvatar(person, "lg"),
-        savingInput(name, `person-name:${person.id}`, `Name of ${person.name}`, 60),
+        savingInput(name, `person-name:${person.id}`, `Name of ${person.name}`, LIMITS.personName),
         el("span", { class: "empty-note", style: { flex: "0 0 80px", textAlign: "right" } }, [`${assigned} open card${assigned === 1 ? "" : "s"}`]),
         keyed(iconButton("icon-btn", `Remove ${person.name}`, ICONS.trash, () => void app.edit([{ op: "removePerson", id: person.id }])), `person-remove:${person.id}`),
       ]);
     });
     const busy = adding.has("person");
-    const nameBox = el("input", { class: "field", placeholder: "Name", "aria-label": "New person's name", maxlength: "60", value: kept.newPerson, readonly: busy, "data-keep": "new-person" });
+    const nameBox = el("input", { class: "field", placeholder: "Name", "aria-label": "New person's name", maxlength: String(LIMITS.personName), value: kept.newPerson, readonly: busy, "data-keep": "new-person" });
     if (kept.newPersonRefused) nameBox.setAttribute("aria-invalid", "true");
     nameBox.addEventListener("input", () => {
       kept.newPerson = nameBox.value;
