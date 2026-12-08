@@ -3,6 +3,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import {
   SUGGESTED_MODELS, modelKind, type AdminModel, type GatewayModel, type GatewayModelMode,
 } from "@gadgets/workshop-shared/api";
+import type { ImageModelBinding } from "../../workshop-backend/src/image-model-binding.js";
 import { ADMIN_USERNAME, startHarness, type Harness } from "../src/harness.js";
 import { SCRIPTED_MODEL_ID, scriptedChatCompletions } from "../src/mock-model.js";
 import { NetworkInterceptor } from "../src/network-interceptor.js";
@@ -493,8 +494,7 @@ it("an image model makes images only while the admin has it, and its provider, o
     expect(ids(await api.listModels("image"))).toEqual([IMAGE_MODEL]);
     expect(ids(await api.listModels())).not.toContain(IMAGE_MODEL);
     using binding = await ws.newAiModelGatekeeper(IMAGE_MODEL);
-    using session = await binding.openSession() as
-        unknown as RpcStub<{ generate(request: { prompt: string }): unknown }>;
+    using session = await binding.openSession() as unknown as RpcStub<ImageModelBinding>;
     expect(await session.generate({ prompt: "A red apple" })).toEqual(IMAGE);
     expect(imageRequests).toBe(1);
 

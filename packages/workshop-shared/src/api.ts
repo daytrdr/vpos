@@ -2509,7 +2509,8 @@ export interface AdminApi {
    * Off takes the provider's models out of the deployment's and deletes nothing: their modes and
    * settings, and the models added under the provider, are kept for when it is back on. It stops
    * neither a model a user already added under the provider nor a gadget model binding already
-   * minted for one of its models, which setUserModelsEnabled(false) does.
+   * minted for one of its models, which setUserModelsEnabled(false) does. A binding to an image
+   * model is the exception: the deployment pays for each image, so it stops at its next call.
    */
   setGatewayProviderEnabled(provider: AiModelProvider, enabled: boolean): Promise<void>;
 
