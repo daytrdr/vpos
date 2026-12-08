@@ -12324,6 +12324,14 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
       record.output = output;
     }
     this.impl.storage.gadgets.put(record);
+
+    // Mark gadget as non-provisional (it has code, so it should appear in the gadget list).
+    // (A write, so deliberately not retried -- a reset can't distinguish "never applied" from
+    // "applied, response lost".)
+    await owner().setWorkspaceLastActive(this.ctx.id.toString(), new Date(), undefined);
+
+    // Recorded last, once the owner's account lists the workspace: a failure above leaves a
+    // workspace its owner cannot see, whose gadget is then not counted either.
     this.impl.recordGadgetAnalytics({
       event_name: "workpiece_created",
       user_id: ownerId,
@@ -12331,11 +12339,6 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
       source: "blueprint",
       output_id: output?.id,
     });
-
-    // Mark gadget as non-provisional (it has code, so it should appear in the gadget list).
-    // (A write, so deliberately not retried -- a reset can't distinguish "never applied" from
-    // "applied, response lost".)
-    await owner().setWorkspaceLastActive(this.ctx.id.toString(), new Date(), undefined);
   }
 
   async startGatekeeperSession(

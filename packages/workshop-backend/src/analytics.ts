@@ -106,8 +106,8 @@ export type ProductAnalyticsGadgetInput =
       workpiece_id: number;
       /** Whether it was created directly, from a blueprint, or by merging a chat's changes. */
       source: "direct" | "blueprint" | "chat";
-      /** The output format the gadget produces (BlueprintOutput.id), if it declares one.
-       * recordAnalytics() drops one shaped like a blueprint's id (isRandomBlueprintId()). */
+      /** The output format the gadget produces (BlueprintOutput.id), if it declares one. Counted
+       * by the activity report alone (see toActivityCount), and not sent to Pipelines. */
       output_id?: string;
     }
   | {
@@ -140,14 +140,6 @@ export function recordAnalytics(
     ctx: ExecutionContext | DurableObjectState,
     env: Cloudflare.Env,
     event: ProductAnalyticsInput): void {
-  // A format its blueprint does not declare is grouped under the blueprint's id
-  // (defaultOutputFormatId()), which is a link to the blueprint's code: no sink below receives
-  // it, so such a gadget is counted with no format.
-  if (event.event_name === "workpiece_created" && event.output_id !== undefined &&
-      isRandomBlueprintId(event.output_id)) {
-    let { output_id: _, ...rest } = event;
-    event = rest;
-  }
   sendProductAnalytics(ctx, env, event);
   recordActivity(toActivityMetric(event));
   countActivity(ctx, event);
@@ -184,7 +176,11 @@ export function toActivityCount(event: ProductAnalyticsInput, at: Date): Activit
   let kind = activityKind(event);
   if (kind === null || event.user_id === undefined) return null;
   let count: ActivityCount = { account: event.user_id, kind, at };
-  if (event.event_name === "workpiece_created" && event.output_id !== undefined) {
+  // A format its blueprint does not declare is grouped under the blueprint's id
+  // (defaultOutputFormatId()), which is a link to the blueprint's code: such a gadget is counted
+  // with no format.
+  if (event.event_name === "workpiece_created" && event.output_id !== undefined &&
+      !isRandomBlueprintId(event.output_id)) {
     count.output = event.output_id;
   }
   return count;
@@ -230,9 +226,10 @@ function sendProductAnalytics(
       return;
     }
 
-    // Pull the common fields up to columns; everything else becomes properties.
-    let { event_name, user_id, gadget_id, ...properties } =
-        event as ProductAnalyticsInput & { user_id?: string; gadget_id?: string };
+    // Pull the common fields up to columns; everything else becomes properties, except a created
+    // gadget's output format, which is the activity report's alone.
+    let { event_name, user_id, gadget_id, output_id: _, ...properties } = event as
+        ProductAnalyticsInput & { user_id?: string; gadget_id?: string; output_id?: string };
 
     let record: ProductAnalyticsRecord = {
       event_id: crypto.randomUUID(),

@@ -241,6 +241,8 @@ it("counts no workspace from a blueprint whose code cannot be read, and so is ne
       counts => counts.chatStarted === before.chatStarted + 1);
   expect(after.workspaceCreated).toBe(before.workspaceCreated);
   expect(after.gadgetCreated).toBe(before.gadgetCreated);
+  // The new workspace was opened before its setup failed, and an open is counted as it happens.
+  expect(after.workspaceOpened).toBe(before.workspaceOpened + 1);
 });
 
 it("counts a workspace from a blueprint whose binding setup then fails", async () => {

@@ -194,7 +194,7 @@ describe("a format named by a blueprint's id", () => {
     }
   });
 
-  it("reaches neither Pipelines nor the activity count, and the gadget is counted as no format",
+  it("is not counted, the gadget being counted as no format, and no format reaches Pipelines",
       () => {
     const sent: { properties: Record<string, unknown> }[] = [];
     const analyticsEnv = { PRODUCT_ANALYTICS: { send: vi.fn(async (records: typeof sent) => {
@@ -207,7 +207,9 @@ describe("a format named by a blueprint's id", () => {
     recordAnalytics(ctx, analyticsEnv, { ...CASES.workpiece_created[0], output_id: "workflow" });
 
     expect(JSON.stringify(sent)).not.toContain(secret);
-    expect(sent.map(record => record.properties.output_id)).toEqual([undefined, "workflow"]);
+    // The format is the report's alone: the Pipelines record is as it was before the report.
+    const properties = { gadget_owner_user_id: OWNER, workpiece_id: 4, source: "chat" };
+    expect(sent.map(record => record.properties)).toEqual([properties, properties]);
     expect(JSON.stringify(countActivity.mock.calls)).not.toContain(secret);
     expect(countActivity.mock.calls).toEqual([
       [{ account: USER, kind: "gadgetCreated", at: expect.any(Date) }],
