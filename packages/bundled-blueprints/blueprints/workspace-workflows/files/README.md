@@ -49,8 +49,15 @@ passing each step's output to the steps after it.
    (`{ node, field, problem }`: a name no step has, a connection or custom
    step the gadget lacks, an expression that does not parse, an empty
    condition, prompt or task, arguments that are not a JSON array), whichever
-   edit caused it. Fix them: `run()` refuses, running nothing, while a step
-   it would reach has one, and names each. `run()` starts a run and answers
+   edit caused it. Fix them. `run()` refuses, running nothing, when one is
+   sure to stop the run, and names only those: a step the run is sure to
+   reach (one connected from the trigger through steps with one way out;
+   after a condition or an approval the way is not known), that has no
+   `continueOnError`, and whose setting cannot be read or names a connection
+   or custom step the gadget lacks. A name no step has is not one of them,
+   since an arm of `? :`, `??`, `||` or `&&` the run does not take is never
+   read: `problems` lists everything, so fix what it lists all the same.
+   `run()` starts a run and answers
    when the run finishes or has to wait; read the result with
    `getRun(run.id)`: each step's status, error, and whole output.
 5. **Fix a failed step in the same run.** Steps before the failure may have
@@ -59,8 +66,9 @@ passing each step's output to the steps after it.
    works the step's settings out, as the step now stands, from the run's
    outputs, and answers `{ settings, problems }`, running nothing. Then
    `retryRun(run.id, run.retries ?? 0)` carries the same run on in the
-   workflow as it now is: each step that succeeded keeps its output, unless
-   it or a step before it was changed, and every other step runs. To run a
+   workflow as it now is: a retry keeps the steps up to the first one that
+   changed, in the order the run takes them, and runs the rest again. So a
+   kept step's output is what a new run would have made. To run a
    step again although it succeeded (to try a changed prompt on the same
    input), pass `retryRun(run.id, run.retries ?? 0, { from: "summary" })`:
    that step and everything after it run again; this works on a run that
@@ -68,8 +76,8 @@ passing each step's output to the steps after it.
    call is refused if the run was retried by someone else since: read the
    run again, since it may have stopped at another step.
    A retry runs again every step it does not keep: the step the run stopped
-   at, and any step that changed or comes after `from`, even one that
-   succeeded. When that is a `call`, `agent` or `code` step, find out first
+   at, the first that changed or `from`, and every step after it, even one
+   that succeeded. When that is a `call`, `agent` or `code` step, find out first
    whether it did its work all the same, or the email is sent or the record
    made a second time: a step can fail
    after acting (it timed out, its answer was too large, the run was
@@ -199,10 +207,12 @@ An approval's `show` setting ("Show the reviewer") is JSON whose strings are
 templates, like a `set` step's `value`: `{{ draft }}`, or
 `{"subject": "{{ draft.subject }}", "cover": "{{ art.image }}"}`. It is worked
 out when the step asks, and a step whose `show` cannot be worked out fails
-then. The editor shows it beside the message, images as images, and
-`(await getRun(id)).reviews[nodeId]` gives it for an approval that is waiting
-or was decided; a step that shows nothing has no entry. The step's `input`
-preview is `{ message, show }`.
+then. What it worked out is kept: the editor shows it beside the message,
+images as images, and `(await getRun(id)).reviews[nodeId]` gives it, as the
+reviewer saw it, for an approval that is waiting or was decided, until the
+step asks again. A step that shows nothing has no entry, and nor does one
+that asked before reviews were kept. The step's `input` preview is
+`{ message, show }`.
 
 ## Expressions
 
@@ -273,7 +283,9 @@ images 32,000,000 between them; a step that hands on more fails, saying so.
 A reference counts as 40 characters toward the output's 256 KB. A later step
 reads the reference, not the image: `{{ art.image }}` passes the `asset:`
 text on, which shows as the image in the editor but means nothing to a
-connection. An image is deleted once no kept run refers to it.
+connection. A reference handed on as it came, in a run's input say, stands
+for an image only while that image is kept; one to no image is text. An
+image is deleted once no kept run refers to it.
 
 ## API
 
@@ -325,19 +337,26 @@ Running:
   showed, with its `born`, so a trigger put in that one's place meanwhile is
   not started instead. `sender` is kept on the run: an editor follows the
   run that carries the name it gave, not one started elsewhere meanwhile.
-  Refused, with nothing run, while a step the trigger leads to has a
-  problem; a hook's delivery is never refused for one, and its run fails at
-  the step.
-- `retryRun(id, retries, { from? }?)` — carries a finished run on in the
-  workflow as it now is: a step keeps its output if it succeeded and neither
-  it, its connections in, nor any step before it changed since the run ran
-  it, and every other step the run reaches runs. `from` runs that step again
-  with everything after it. `retries` is the run's `retries` as read, 0 when
-  it has none. Refused when the run has been retried since, is in progress
-  or waiting, started from a trigger since removed, renamed or replaced, or
-  succeeded and would run nothing again; when `from` is the trigger or a
-  step the run does not reach; and, with nothing run, when a step it would
-  run has a problem.
+  Refused, with nothing run, when a problem is sure to stop the run (see How
+  agents should build a workflow, 4: the refusal names only those, and
+  `problems` lists every one); a hook's delivery is never refused for one,
+  and its run fails at the step.
+- `retryRun(id, retries, { from?, revision? }?)` — carries a finished run on
+  in the workflow as it now is: a retry keeps the steps up to the first one
+  that changed, in the order the run takes them, and runs the rest again. A
+  step counts as unchanged when it is the same step (by `born`), with the
+  same kind, settings, `continueOnError` and connections into it, in the
+  same place in that order, and it succeeded; one a branch skipped stays
+  skipped. `from` ends what is kept at that step. `retries` is the run's
+  `retries` as read, 0 when it has none; `revision`, when given, is the
+  workflow's revision the retry was planned against. Refused when the run
+  has been retried since, the workflow has changed since `revision`, the run
+  is in progress or waiting, started from a trigger since removed, renamed
+  or replaced, or succeeded and would run nothing again; when `from` is the
+  trigger, a step the run does not reach or one on a branch it did not
+  take; and, with nothing run, when a problem is sure to stop a step it
+  would run. Should storage refuse the write that keeps the retry, the call
+  fails and the run is as it was.
 - `cancelRun(id)`, `decide(runId, nodeId, { approved, comment?, attempt })`,
   `clearRuns()`.
   A waiting approval's `wait.attempt` names that asking, and `decide` takes
@@ -505,12 +524,15 @@ output. What it returns is the step's output, and must be plain JSON data.
 - A run and the outputs of the steps that finished since its last write go to
   storage in one `put` (`#saveRun`). Keep it one: a restart between two
   writes must never find a step's output without the state that says the
-  step finished, or the other way round. The run's `images:` list and, after
-  a retry, its new graph and the deletes of the outputs it dropped
-  (`#retried`) go with that write, never before it.
-- An image is written before any output that refers to it, and deleted only
-  by `#sweep`, which keeps every image a kept run's `images:` list or a hold
-  names (see "Images" in `server.js`).
+  step finished, or the other way round. The run's `images:` list, an
+  approval's review as it asks, and after a retry its new graph go with that
+  write, never before it. A retry is made on a copy of the run, which
+  becomes the run once that write lands; what it dropped is deleted only
+  then, and until then is not read, as the run's record no longer names it.
+- An image is written, its `image:` record marked written last, before
+  anything refers to it, and deleted only by `#sweep`, which keeps every
+  image a kept run's `images:` list or a hold names (see "Images" in
+  `server.js`).
 - `problemsIn` (`lib/graph`) and the step panel say the same of a setting:
   change their messages together.
 - A run's first write is what starts it. A run that write did not keep is
@@ -529,5 +551,6 @@ output. What it returns is the step's output, and must be plain JSON data.
   `firings:<hook key>:<kind>` (the named deliveries of that kind already
   run for that hook, newest first), `purge` (runs
   dropped from the history whose records are still being deleted),
-  `images:<runId>` (the images its outputs refer to), `image:<hash>` (how
-  many parts the image is kept in) and `imagepart:<hash>:<n>`.
+  `images:<runId>` (the images its outputs and reviews refer to),
+  `review:<runId>:<nodeId>` (what an approval showed its reviewer),
+  `image:<hash>` (`{ parts, written }`) and `imagepart:<hash>:<n>`.
