@@ -27,9 +27,11 @@ const RowHeader = ({ className = '', ...props }: Omit<ComponentProps<'th'>, 'sco
 // The kinds the people table gives a column each.
 const TABLE_KINDS = ['signIn', 'workspaceCreated', 'chatStarted', 'messageSent', 'gadgetCreated'] as const
 
-// The answer to one load of the report, for the load it answered (see `load` below).
+// The answer to one load of the report, for the load it answered (see `load` below) and the
+// capability it was asked of: a new `admin` is a different server's answer to come, so what the
+// old one said is not current. (The stub is a field of the answer, never the state itself.)
 // `unsupported` is a server that predates the report, which a retry cannot cure.
-type Answer = { load: number } & (
+type Answer = { load: number; admin: RpcStub<AdminApi> } & (
   { report: AdminActivityReport } | { failed: 'error' | 'unsupported' })
 
 type AdminActivityPanelProps = {
@@ -236,20 +238,20 @@ export const AdminActivityPanel = ({ admin, formats }: AdminActivityPanelProps) 
     let current = true
     // The most people the report lists, in one request: it has no next page.
     admin.getActivityReport({ days, limit: ADMIN_LIST_MAX_LIMIT }).then(
-      (report) => { if (current) setAnswer({ load, report }) },
+      (report) => { if (current) setAnswer({ load, admin, report }) },
       (err: unknown) => {
         if (!current) return
         const unsupported = isUnknownMethodError(err, 'getActivityReport')
         if (!unsupported) logRpcFailure('Failed to load the activity report:', err)
-        setAnswer({ load, failed: unsupported ? 'unsupported' : 'error' })
+        setAnswer({ load, admin, failed: unsupported ? 'unsupported' : 'error' })
       },
     )
     return () => { current = false }
   }, [admin, days, load])
 
-  // A report shown stays, dimmed, until the load that replaces it answers.
+  // A report shown stays, dimmed, until the load that replaces it answers, from the same `admin`.
   const report = answer !== null && 'report' in answer ? answer.report : null
-  const busy = answer?.load !== load
+  const busy = answer?.load !== load || answer.admin !== admin
   const failed = answer !== null && 'failed' in answer && !busy ? answer.failed : null
   const reload = () => setRange((shown) => ({ ...shown, load: shown.load + 1 }))
 
