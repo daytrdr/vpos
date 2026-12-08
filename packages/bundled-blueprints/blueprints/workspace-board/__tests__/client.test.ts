@@ -448,7 +448,11 @@ describe("the card panel", () => {
     const due = $<HTMLInputElement>('input[aria-label="Due date"]')!;
     due.value = "2026-07-01";
     due.dispatchEvent(new Event("input", { bubbles: true }));
+    // Saved once the box is left, not on change.
     due.dispatchEvent(new Event("change", { bubbles: true }));
+    await tick();
+    expect(fake.card("Plan").due).toBeNull();
+    due.dispatchEvent(new FocusEvent("blur"));
     await tick();
     expect(fake.card("Plan")).toMatchObject({ labels: [L.feature], due: "2026-07-01" });
     $$<HTMLButtonElement>(".panel-foot button").find((each) => each.textContent?.includes("Archive"))!.click();

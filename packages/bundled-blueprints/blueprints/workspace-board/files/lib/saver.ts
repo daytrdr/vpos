@@ -11,7 +11,9 @@
 // field is typed in, saved again or put back. A save the board did not answer is held as it was
 // sent: the text stays, marked, and saving the same text again sends that same edit again under its
 // id (`retry`), never a new one; typing something else makes the next save a new edit, which
-// replaces it. The board showing the held text settles it.
+// replaces it. The board showing the held text settles it. From the first keystroke until the field
+// is saved, its base stays what the board had then: someone else's edit meanwhile changes neither
+// the text nor what the save is compared with, so it comes back as a conflict, never merged.
 
 /**
  * What a save answers: done, refused (why), in conflict with someone else's edit (theirs, as of
@@ -57,6 +59,8 @@ export class FieldSaver {
   // Keystrokes, and how many of them the board has (saved, or given up for its text).
   #typed = 0;
   #settled = 0;
+  // Everything the field did: keystrokes, saves sent, answers taken (see `activity`).
+  #activity = 0;
   #chain: Promise<void> = Promise.resolve();
   #dropped = false;
   readonly #options: SaverOptions;
@@ -81,6 +85,14 @@ export class FieldSaver {
     return this.dirty || this.conflict !== null || this.error !== null;
   }
 
+  /**
+   * Counts what the field did -- keystrokes, saves sent, answers taken -- so that a caller can see
+   * whether waiting on it changed anything (see `settle`).
+   */
+  get activity(): number {
+    return this.#activity;
+  }
+
   /** The saves sent and not yet answered, as one promise. */
   get saving(): Promise<void> {
     return this.#chain;
@@ -89,6 +101,7 @@ export class FieldSaver {
   /** The person typed `text` into the box. */
   input(text: string): void {
     this.#typed++;
+    this.#activity++;
     this.text = text;
     this.error = null;
   }
@@ -107,6 +120,7 @@ export class FieldSaver {
 
   /** Put the board's text back and give up what was typed (Escape, "Use theirs" with `theirs`, discarding). */
   revert(theirs?: string): void {
+    this.#activity++;
     this.#settled = this.#typed;
     this.#held = null;
     this.error = null;
@@ -136,6 +150,7 @@ export class FieldSaver {
     if (against === undefined && this.conflict) return;
     const prepared = this.#options.prepare?.(this.text) ?? { value: this.text };
     if ("invalid" in prepared) {
+      this.#activity++;
       this.error = prepared.invalid;
       this.#options.changed?.();
       return;
@@ -158,6 +173,7 @@ export class FieldSaver {
     // again under its id; anything else is a new edit, which replaces it.
     const held = this.#held;
     this.#held = null;
+    this.#activity++;
     const answer = held && held.value === value && held.was === was ? await held.retry() : await this.#options.send(value, was);
     if (this.#dropped) return;
     this.#take(answer, value, was, typed);
@@ -165,6 +181,7 @@ export class FieldSaver {
 
   // What the field does with the answer to saving `value` over `was`.
   #take(answer: SaveAnswer, value: string, was: string, typed: number): void {
+    this.#activity++;
     if ("unconfirmed" in answer) {
       this.error = answer.unconfirmed;
       const held = { value, was, retry: answer.retry };
@@ -187,6 +204,7 @@ export class FieldSaver {
   // The board has `value`: it is the base the next save is compared with, and the box shows it
   // unless it was typed in since the save went.
   #taken(value: string, typed: number): void {
+    this.#activity++;
     this.base = value;
     this.error = null;
     this.conflict = null;
@@ -194,5 +212,30 @@ export class FieldSaver {
       this.#settled = typed;
       this.text = value;
     }
+  }
+}
+
+/** How `settle` ended: everything is saved, a field needs the person, or waiting changed nothing. */
+export type Settled = "saved" | "stuck" | "stalled";
+
+/**
+ * Saves `fields` for a way out: waits for the saves on their way, sends with `flush` what is still
+ * typed, and goes round again until none is. It ends by construction: "saved" once nothing is typed
+ * that the board does not have; "stuck" when `stop()` says so or a field needs the person (refused,
+ * unanswered, in conflict, or not sendable as typed); and "stalled" after a round in which no field
+ * did anything (`activity`), since then nothing will change by itself. `closed` ends the wait early.
+ */
+export async function settle(fields: readonly FieldSaver[], flush: () => Promise<unknown>, stop: () => boolean, closed: Promise<unknown>): Promise<Settled> {
+  const stuck = () => stop() || fields.some((field) => field.conflict !== null || field.error !== null);
+  const activity = () => fields.reduce((sum, field) => sum + field.activity, 0);
+  for (;;) {
+    const before = activity();
+    if (stuck()) return "stuck";
+    await Promise.race([Promise.all(fields.map((field) => field.saving)), closed]);
+    if (stuck()) return "stuck";
+    if (!fields.some((field) => field.dirty)) return "saved";
+    await Promise.race([flush(), closed]);
+    if (stuck()) return "stuck";
+    if (activity() === before) return "stalled";
   }
 }

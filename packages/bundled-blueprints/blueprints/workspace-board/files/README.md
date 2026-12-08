@@ -463,10 +463,10 @@ or shorten descriptions to make room.
   them allowed and leading zeros too (`007` is 7), and nothing else; they are
   text boxes with no maxlength, since a number box the browser cannot read
   gives an empty value and a length cap turns a pasted `1000` into `100`. The
-  due date sends only what the person entered, when they commit it (a whole
-  date entered, or the box left): a whole date is saved, an emptied box saves
-  no due date, and a date only partly there is marked and sends nothing.
-  Clear saves no due date whatever the box holds.
+  due date saves when you leave its box (or press Enter in it, or close the
+  card), and only what you entered: a whole date is saved, an emptied box
+  saves no due date, and a date only partly there is marked and sends
+  nothing. Clear saves no due date whatever the box holds.
 - Every move says everything the person saw: a card's names its column and
   the card beside the place it was dropped, a column's the column beside
   it, both by id (`state` is sent even within a column). A move whose
@@ -505,12 +505,19 @@ or shorten descriptions to make room.
   board had is saved too. A field the person has not typed in sends nothing,
   whatever focus does, and shows the board's value even while it has focus;
   one they typed in keeps their entry through a redraw, and someone else's
-  change under it is a conflict to choose from. A save the board did not
+  change under it is a conflict to choose from: what a save is compared with
+  is the board's value when the person first typed. A save the board did not
   answer is held, and sent again under its id only by Try again (or another
   save of the same entry). The card panel's ways out (close, archive, another card
   or panel) wait for its saves; while they wait its fields are read-only,
   and after a moment it says so and offers "Discard changes and close",
-  the only thing besides deleting the card that gives typed text up.
+  the only thing besides deleting the card that gives typed text up. The
+  wait ends by construction (`settle` in `lib/saver.ts`): once everything is
+  saved; when a field needs the person (refused, unanswered, in conflict, or
+  a due date only partly there), and then the panel stays open saying why,
+  with "Discard changes and close"; or after a round in which no field did
+  anything, when it stays open the same way. The panel's notice sits between its body and its foot, so that
+  showing it moves nothing in the body, a button being pressed included.
 - A redraw gives focus back by `data-keep` (what a control is and the id it
   acts on, such as `restore:card-3` or `aging:card-3`, chart marks
   included); when that control is gone, disabled or hidden, focus goes to

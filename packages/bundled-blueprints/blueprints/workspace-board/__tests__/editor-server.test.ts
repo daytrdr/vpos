@@ -366,7 +366,7 @@ describe("the due date, on the field saver (regression)", () => {
     board.control.failEdits = 3;
     due.focus();
     type(due, "2027-05-01");
-    change(due);
+    blur(due);
     await tick(10_000);
     expect($(".notice")?.textContent).toContain("Your due date is not confirmed.");
     expect(due.value).toBe("2027-05-01");
@@ -423,5 +423,173 @@ describe("the due date, on the field saver (regression)", () => {
     expect(await saved()).toBeNull();
     expect(due.value).toBe("");
     expect(due.hasAttribute("aria-invalid")).toBe(false);
+  });
+
+  // A box whose parts are only partly filled: the browser reads it as "" with bad input.
+  function partly(due: HTMLInputElement) {
+    let partial = false;
+    Object.defineProperty(due, "validity", { get: () => ({ badInput: partial }) });
+    return (on: boolean) => {
+      partial = on;
+      if (on) due.value = "";
+      due.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+  }
+  const panelOpen = () => $(".panel") !== null;
+
+  it("Escape on a date only partly there: stays open, marked, offering to keep editing or discard; Escape again does the same", async () => {
+    const { board, due, saved } = await withDue("2027-02-09");
+    const set = partly(due);
+    due.focus();
+    set(true);
+    key(due, "Escape");
+    await tick(1_000);
+    expect(panelOpen()).toBe(true);
+    expect($(".notice")?.textContent).toContain("Your due date is not a whole date, so it was not saved.");
+    expect(due.getAttribute("aria-invalid")).toBe("true");
+    expect(due.readOnly).toBe(false);
+    expect(document.activeElement?.textContent).toBe("Keep editing");
+    key(document.activeElement!, "Escape");
+    await tick(1_000);
+    expect(panelOpen()).toBe(true);
+    expect(board.control.sent).toEqual([]);
+    button("Keep editing").click();
+    expect(document.activeElement).toBe(due);
+    // Finished, then Escape: saved and closed.
+    set(false);
+    type(due, "2027-02-20");
+    key(due, "Escape");
+    await tick(1_000);
+    expect(panelOpen()).toBe(false);
+    expect(await saved()).toBe("2027-02-20");
+  });
+
+  it("Escape after leaving a date only partly there, and Discard: closes, the board's date kept", async () => {
+    const { board, due, saved } = await withDue("2027-02-09");
+    const set = partly(due);
+    due.focus();
+    set(true);
+    blur(due);
+    await tick(1_000);
+    expect($(".notice")?.textContent).toContain("not a whole date");
+    key($('[role="dialog"]')!, "Escape");
+    await tick(1_000);
+    expect(panelOpen()).toBe(true);
+    button("Discard changes and close").click();
+    await tick(1_000);
+    expect(panelOpen()).toBe(false);
+    expect(board.control.sent).toEqual([]);
+    expect(await saved()).toBe("2027-02-09");
+  });
+
+  it("a date retyped while someone else saves one: no date in between is sent, and the person chooses", async () => {
+    const { board, due, saved } = await withDue("2027-02-09");
+    const id = (await board.board()).cards[0].id;
+    due.focus();
+    // Chromium fires input and change at the whole date a part passes through (the 2 of 28).
+    key(due, "2");
+    type(due, "2027-02-02");
+    change(due);
+    await tick(1_000);
+    expect(board.control.sent).toEqual([]);
+    await board.other([{ op: "updateCard", id, due: "2027-04-02" }]);
+    await tick();
+    expect(due.value).toBe("2027-02-02");
+    key(due, "8");
+    type(due, "2027-02-28");
+    change(due);
+    blur(due);
+    await tick(1_000);
+    expect(await saved()).toBe("2027-04-02");
+    expect($(".notice")?.textContent).toContain("Someone else changed the due date while you were editing.");
+    expect($(".notice")?.textContent).toContain('Theirs: "2027-04-02"');
+    expect(due.value).toBe("2027-02-28");
+    button("Keep mine").click();
+    await tick(1_000);
+    expect(await saved()).toBe("2027-02-28");
+  });
+
+  it("someone else's date before the first key: the person edits what the box shows, and it saves", async () => {
+    const { board, due, saved } = await withDue("2027-02-09");
+    const id = (await board.board()).cards[0].id;
+    due.focus();
+    await board.other([{ op: "updateCard", id, due: "2027-04-02" }]);
+    await tick();
+    expect(due.value).toBe("2027-04-02");
+    key(due, "2");
+    type(due, "2027-04-28");
+    blur(due);
+    await tick(1_000);
+    expect(await saved()).toBe("2027-04-28");
+    expect($(".notice")?.hidden).toBe(true);
+  });
+
+  it("a key that changes nothing yet still keeps the board's date out of the box", async () => {
+    const { board, due } = await withDue("2027-02-09");
+    const id = (await board.board()).cards[0].id;
+    due.focus();
+    key(due, "0");
+    await board.other([{ op: "updateCard", id, due: "2027-04-02" }]);
+    await tick();
+    expect(due.value).toBe("2027-02-09");
+    // Left as it was: nothing to send, and the box takes the board's date.
+    blur(due);
+    await tick(1_000);
+    expect(board.control.sent).toEqual([]);
+    expect(due.value).toBe("2027-04-02");
+  });
+
+  it("Enter in the box saves what it holds, and keeps focus there", async () => {
+    const { due, saved } = await withDue("2027-02-09");
+    due.focus();
+    type(due, "2027-03-03");
+    key(due, "Enter");
+    await tick(1_000);
+    expect(await saved()).toBe("2027-03-03");
+    expect(document.activeElement).toBe(due);
+    expect($(".panel")).not.toBeNull();
+  });
+
+  it("Clear from a held save: a new edit, no due date; from a date only partly there with no date saved: nothing to send", async () => {
+    const { board, due, saved } = await withDue("2027-02-09");
+    board.control.failEdits = 3;
+    due.focus();
+    type(due, "2027-05-01");
+    blur(due);
+    await tick(10_000);
+    expect($(".notice")?.textContent).toContain("Your due date is not confirmed.");
+    const held = new Set(board.control.sent.map((each) => each.senderId));
+    const clear = $<HTMLButtonElement>('button[aria-label="Clear the due date"]')!;
+    clear.click();
+    await tick(1_000);
+    expect(await saved()).toBeNull();
+    expect(board.control.sent.at(-1)!.senderId).not.toBe([...held][0]);
+    expect($(".notice")?.hidden).toBe(true);
+    expect(document.activeElement).toBe(due);
+    // No date saved, a partial one typed, then Clear: the box is empty and unmarked, nothing sent.
+    const sent = board.control.sent.length;
+    const set = partly(due);
+    set(true);
+    blur(due);
+    await tick(1_000);
+    expect(due.getAttribute("aria-invalid")).toBe("true");
+    set(false);
+    clear.click();
+    await tick(1_000);
+    expect(due.hasAttribute("aria-invalid")).toBe(false);
+    expect(board.control.sent).toHaveLength(sent);
+    expect($(".notice")?.hidden).toBe(true);
+  });
+
+  it("the card deleted while its date is being typed: closes, says the date was not saved, sends nothing", async () => {
+    const { board, due } = await withDue("2027-02-09");
+    const id = (await board.board()).cards[0].id;
+    due.focus();
+    type(due, "2027-07-07");
+    await board.other([{ op: "deleteCard", id }]);
+    await tick(1_000);
+    expect(panelOpen()).toBe(false);
+    expect($(".toast")?.textContent).toBe("That card was deleted. The due date you entered, 2027-07-07, was not saved.");
+    expect(board.control.sent).toEqual([]);
   });
 });

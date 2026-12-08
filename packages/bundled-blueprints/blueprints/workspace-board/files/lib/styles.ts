@@ -324,6 +324,9 @@ textarea.field { height: auto; padding: 8px 9px; resize: vertical; line-height: 
 .notice { padding: 10px 12px; border-radius: 10px; background: var(--accent-soft); margin-bottom: 12px; font-size: 12.5px; }
 .notice .row { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .notice.bad { background: var(--bad-soft); }
+/* The card panel's notice sits between its body and its foot: showing it shortens the body from below and moves nothing in it. */
+.panel > .notice { flex: 0 0 auto; max-height: 45%; overflow-y: auto; margin: 0; border-radius: 0; border-top: 1px solid var(--line); padding: 10px 16px; }
+.icon-btn.idle { opacity: .45; }
 .field-error { color: var(--bad); font-size: 12px; }
 [aria-invalid="true"] { box-shadow: inset 0 0 0 1.5px var(--bad); }
 .stranded-list { position: absolute; left: 16px; bottom: 14px; z-index: 21; width: min(460px, calc(100% - 32px)); max-height: calc(100% - 28px); overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 8px; }
