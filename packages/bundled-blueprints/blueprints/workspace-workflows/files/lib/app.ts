@@ -9,6 +9,7 @@ import type {
   Graph,
   GraphOp,
   NodeKind,
+  Problem,
   Run,
   RunDetail,
   StepState,
@@ -18,6 +19,7 @@ import type {
 } from "./protocol.ts";
 import type { Point, View } from "./geometry.ts";
 import { fieldApplies, kindSpec } from "./graph.ts";
+import type { ImageStore } from "./value-view.ts";
 
 /** What is selected on the canvas. */
 export type Selection = { type: "node"; id: string } | { type: "edge"; id: string };
@@ -28,6 +30,11 @@ export interface AppState {
   /** Most recent first. */
   runs: Run[];
   surroundings: Surroundings;
+  /**
+   * Every problem in the workflow's settings as it stands: the latest the server reported, in a
+   * snapshot, a `surroundings` event or the answer to an edit.
+   */
+  problems: Problem[];
   selection: Selection | null;
   view: View;
   /** The run whose progress is marked on the canvas, if one is. */
@@ -51,6 +58,13 @@ export interface App {
   readonly gadget: GadgetStub;
   readonly host: GadgetHost;
   readonly clientId: string;
+  /** The images steps' outputs refer to, fetched once for every part that shows them. */
+  readonly images: ImageStore;
+  /**
+   * What has been typed as the comment on each asking of an approval (see `askingKey`): kept
+   * across redraws, and the same in the step panel and in the review.
+   */
+  readonly comments: Map<string, string>;
   /** Sends edits and takes the workflow they leave. A refusal is shown and answers null. */
   edit(ops: GraphOp[]): Promise<EditResult | null>;
   /**
@@ -71,6 +85,13 @@ export interface App {
   addStep(kind: NodeKind, from?: ConnectFrom): Promise<void>;
   removeSelection(): void;
   startRun(trigger?: string): void;
+  /**
+   * Opens the review of step `node` of run `run` (the viewed run when not given), which waits
+   * for approval: views the run, selects the step and opens the review over everything.
+   */
+  openReview(node: string, run?: string): void;
+  /** Shows an image, a `data:` URL, as large as the frame allows. */
+  showImage(src: string, alt: string): void;
   toast(message: string): void;
   /** Redraws every part from the state. */
   refresh(): void;
@@ -79,6 +100,30 @@ export interface App {
 /** The run being viewed, when it is among the kept ones. */
 export function viewedRun(state: AppState): Run | undefined {
   return state.viewingRun === null ? undefined : state.runs.find((run) => run.id === state.viewingRun);
+}
+
+/** The step of `run` that waits for a person's approval, if one does. */
+export function askingStep(run: Run): string | undefined {
+  if (run.status !== "waiting") return undefined;
+  return Object.keys(run.steps).find((id) => run.steps[id].status === "waiting" && run.steps[id].wait?.kind === "approval");
+}
+
+/** Names one asking of an approval: the run, the step, and the wait's `attempt`. */
+export function askingKey(run: string, node: string, attempt: string): string {
+  return JSON.stringify([run, node, attempt]);
+}
+
+/**
+ * The viewed run's detail, when it was fetched since step `id` of `run` last changed: what it
+ * holds of the step (its whole output, its review) is then of the step as `run` has it, not of an
+ * earlier attempt at it that the run was retried past.
+ */
+export function detailOf(state: AppState, run: Run, id: string): RunDetail | undefined {
+  const detail = state.runDetail;
+  if (detail?.id !== run.id) return undefined;
+  const fetched = detail.steps[id], now = run.steps[id];
+  const same = fetched?.status === now?.status && fetched?.finishedAt === now?.finishedAt && fetched?.wait?.attempt === now?.wait?.attempt;
+  return same ? detail : undefined;
 }
 
 const NOTHING: Graph = { nodes: [], edges: [] };

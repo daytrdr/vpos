@@ -1,0 +1,166 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createImageStore, sameValue, valueView } from "../files/lib/value-view.ts";
+import type { JsonValue } from "../files/lib/protocol.ts";
+
+const REF = (n: number) => `asset:${n.toString(16).padStart(32, "0")}`;
+const PNG = "data:image/png;base64,iVBORw0KGgo=";
+const SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><script>alert(1)</script><rect width="4" height="4"/></svg>';
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+// A value drawn into the page, over a gadget whose assets are `assets` (a missing one fails).
+function draw(value: JsonValue, assets: Record<string, string> = {}, large = false) {
+  const getAsset = vi.fn(async (ref: string) => {
+    if (!(ref in assets)) throw new Error("No such asset.");
+    return assets[ref];
+  });
+  const showImage = vi.fn();
+  const view = valueView(value, { images: createImageStore({ getAsset }), showImage }, { large, label: "Make the ads" });
+  document.body.append(view);
+  return { view, getAsset, showImage };
+}
+
+const images = () => Array.from(document.querySelectorAll<HTMLImageElement>(".vv img"));
+const buttonSaying = (text: string) => Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find((each) => each.textContent === text);
+
+afterEach(() => {
+  document.body.replaceChildren();
+});
+
+describe("a value as a person reads it", () => {
+  it("shows text as text, wrapped, and a long text shortened with a way to see all of it", () => {
+    draw("<b>Bold</b>\nsecond line");
+    expect(document.querySelector(".vv-text")!.textContent).toBe("<b>Bold</b>\nsecond line");
+    expect(document.querySelector(".vv b")).toBeNull();
+    // Plain text has nothing else to show it as.
+    expect(buttonSaying("Show JSON")).toBeUndefined();
+
+    document.body.replaceChildren();
+    draw("x".repeat(1_000));
+    expect(document.querySelector(".vv-text")!.textContent).toHaveLength(601);
+    buttonSaying("Show all 1,000 characters")!.click();
+    expect(document.querySelector(".vv-text")!.textContent).toHaveLength(1_000);
+    expect(buttonSaying("Show less")!.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("shows an object's keys over their values, a list as a list, and its JSON on asking", () => {
+    draw({ headline: "Fly cheap", variants: ["A", "B"], meta: { deep: { deeper: { deepest: 1 } } } });
+    expect(Array.from(document.querySelectorAll(".vv-body > .vv-obj > dt"), (each) => each.textContent)).toEqual(["headline", "variants", "meta"]);
+    expect(Array.from(document.querySelectorAll(".vv-list li"), (each) => each.textContent)).toEqual(["A", "B"]);
+    // A couple of levels down, what is left is JSON.
+    expect(document.querySelector(".vv-text.code")!.textContent).toBe(JSON.stringify({ deepest: 1 }, null, 2));
+
+    const toggle = buttonSaying("Show JSON")!;
+    toggle.click();
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(document.querySelector(".vv-obj")).toBeNull();
+    expect(document.querySelector(".vv-body")!.textContent).toBe(JSON.stringify({ headline: "Fly cheap", variants: ["A", "B"], meta: { deep: { deeper: { deepest: 1 } } } }, null, 2));
+    buttonSaying("Show formatted")!.click();
+    expect(document.querySelector(".vv-obj")).not.toBeNull();
+  });
+
+  it("draws only so many items of a long list until asked for more", () => {
+    draw({ rows: Array.from({ length: 50 }, (_, i) => i) });
+    expect(document.querySelectorAll(".vv-list > li:not(.vv-rest)")).toHaveLength(12);
+    buttonSaying("Show 38 more")!.click();
+    expect(document.querySelectorAll(".vv-list > li:not(.vv-rest)")).toHaveLength(24);
+  });
+
+  it("shows an image the server keeps once it has fetched it, named by the key it is under", async () => {
+    const { getAsset, showImage } = draw({ hero_image: REF(1), caption: "https://example.com/a.png" }, { [REF(1)]: PNG });
+    expect(document.querySelector(".vv-img")!.textContent).toBe("Loading image…");
+    await flush();
+    expect(getAsset).toHaveBeenCalledWith(REF(1));
+    expect(images().map((each) => [each.src, each.alt])).toEqual([[PNG, "hero image"]]);
+    // An address is text: the frame shows no image from the network.
+    expect(Array.from(document.querySelectorAll(".vv-text"), (each) => each.textContent)).toContain("https://example.com/a.png");
+
+    const opener = document.querySelector<HTMLButtonElement>(".vv-img")!;
+    expect(opener.getAttribute("aria-label")).toBe("hero image: show larger");
+    opener.click();
+    expect(showImage).toHaveBeenCalledWith(PNG, "hero image");
+  });
+
+  it("says so when an image cannot be had, and shows nothing but a data URL as one", async () => {
+    draw({ missing: REF(1), wrong: REF(2) }, { [REF(2)]: "javascript:alert(1)" });
+    await flush();
+    expect(images()).toHaveLength(0);
+    expect(Array.from(document.querySelectorAll(".note.bad"), (each) => each.textContent)).toEqual([
+      "missing: the image could not be loaded.",
+      "wrong: the image could not be loaded.",
+    ]);
+  });
+
+  it("shows SVG markup only as an image, never as markup in the page", async () => {
+    draw({ logo: SVG });
+    await flush();
+    expect(document.querySelector(".vv svg, .vv script")).toBeNull();
+    const [image] = images();
+    expect(image.alt).toBe("logo");
+    expect(image.src.startsWith("data:image/svg+xml;charset=utf-8,")).toBe(true);
+    expect(decodeURIComponent(image.src.slice(image.src.indexOf(",") + 1))).toBe(SVG);
+  });
+
+  it("shows a list of images as a gallery, an image block among them, and fetches only the first few until asked", async () => {
+    const refs = Array.from({ length: 9 }, (_, i) => REF(i + 1));
+    const assets = Object.fromEntries(refs.map((ref) => [ref, PNG]));
+    const items: JsonValue[] = [{ type: "image", mimeType: "image/png", image: refs[0] }, ...refs.slice(1)];
+    const { getAsset } = draw({ images: items }, assets);
+    await flush();
+    expect(document.querySelectorAll(".vv-gallery .vv-img")).toHaveLength(6);
+    expect(images().map((each) => each.alt)).toEqual(["images 1", "images 2", "images 3", "images 4", "images 5", "images 6"]);
+    expect(getAsset).toHaveBeenCalledTimes(6);
+    buttonSaying("Show 3 more")!.click();
+    await flush();
+    expect(images()).toHaveLength(9);
+    expect(getAsset).toHaveBeenCalledTimes(9);
+  });
+
+  it("leaves images past the first few to be loaded one by one when they are not a gallery", async () => {
+    const value = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`shot_${i + 1}`, REF(i + 1)]));
+    const { getAsset } = draw(value, Object.fromEntries(Object.values(value).map((ref) => [ref, PNG])));
+    await flush();
+    expect(getAsset).toHaveBeenCalledTimes(6);
+    buttonSaying("Load image: shot 8")!.click();
+    await flush();
+    expect(getAsset).toHaveBeenLastCalledWith(REF(8));
+    expect(images().map((each) => each.alt)).toContain("shot 8");
+  });
+});
+
+describe("the image store", () => {
+  it("fetches an image once while kept, a few at a time, and again after a failure", async () => {
+    let fail = true;
+    const getAsset = vi.fn(async (ref: string) => {
+      if (ref === REF(99) && fail) throw new Error("Not now.");
+      return PNG;
+    });
+    const store = createImageStore({ getAsset });
+    await expect(store.get(REF(99))).rejects.toThrow("Not now.");
+    fail = false;
+    await expect(store.get(REF(99))).resolves.toBe(PNG);
+    await store.get(REF(99));
+    expect(getAsset).toHaveBeenCalledTimes(2);
+
+    // Ten asked for at once are fetched three at a time.
+    getAsset.mockClear();
+    const answers: (() => void)[] = [];
+    getAsset.mockImplementation(() => new Promise((resolve) => answers.push(() => resolve(PNG))));
+    const all = Promise.all(Array.from({ length: 10 }, (_, i) => store.get(REF(i))));
+    expect(getAsset).toHaveBeenCalledTimes(3);
+    while (answers.length) {
+      answers.shift()!();
+      await flush();
+    }
+    await all;
+    expect(getAsset).toHaveBeenCalledTimes(10);
+  });
+});
+
+describe("sameValue", () => {
+  it("tells values apart by what they hold", () => {
+    expect(sameValue({ a: [1] }, { a: [1] })).toBe(true);
+    expect(sameValue({ a: [1] }, { a: [2] })).toBe(false);
+    expect(sameValue(undefined, null)).toBe(false);
+  });
+});

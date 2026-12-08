@@ -5,11 +5,12 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { GraphOp, JsonValue, Run, ScheduleState, StepState, WorkflowNode } from "./protocol.ts";
-import { type App, bornOf as bornIn, duration, selectedNode, viewedRun, visibleFields } from "./app.ts";
+import { type App, askingKey, bornOf as bornIn, detailOf, duration, inRun, selectedNode, viewedRun, visibleFields } from "./app.ts";
 import { type FieldSpec, MAX_SETTING_CHARS, checkNodeId, isTrigger, kindSpec, upstreamOf } from "./graph.ts";
 import { checkExpression, checkJson, checkTemplate, referencedNames } from "./expr.ts";
 import { nodeSize } from "./geometry.ts";
 import { KIND_ICONS, UI_ICONS } from "./icons.ts";
+import { sameValue, valueView } from "./value-view.ts";
 
 /** The step panel, as the editor's shell holds it. */
 export interface StepPanel {
@@ -109,10 +110,6 @@ function fitRows(area: HTMLTextAreaElement): void {
   area.rows = Math.max(2, Math.min(12, area.value.split("\n").length));
 }
 
-function pretty(value: JsonValue): string {
-  return typeof value === "string" ? value : JSON.stringify(value, null, 2);
-}
-
 export function createStepPanel(app: App): StepPanel {
   const head = el("div", { class: "panel-head" });
   const body = el("div", { class: "panel-body" });
@@ -123,6 +120,10 @@ export function createStepPanel(app: App): StepPanel {
   let shape = "";
   let wired = "";
   let controls = new Map<string, Control>();
+  // Where the editor shows the problems the server reported with the step's settings: under each
+  // setting shown, and together at the top for the others (see `showProblems`).
+  let reported = new Map<string, HTMLElement>();
+  let others = el("div");
   // The changes not yet saved, by node id, and the ones being saved now. A change stays a draft
   // until the server has taken it: a save that fails puts it back, under whatever was typed since.
   let drafts = new Map<string, Draft>();
@@ -549,8 +550,21 @@ export function createStepPanel(app: App): StepPanel {
     });
 
     for (const field of visibleFields(node)) controls.set(field.key, fieldControl(node, field, known, insertable));
+    reported = new Map();
+    for (const field of visibleFields(node)) {
+      const box = el("div", { class: "problem msg", role: "status", "data-reported": "", hidden: true });
+      const { element: control } = controls.get(field.key)!;
+      control.append(box);
+      // What the server said is of the setting as saved: changed, it may no longer be so.
+      const changed = () => { box.hidden = true; };
+      control.addEventListener("input", changed);
+      control.addEventListener("change", changed);
+      reported.set(field.key, box);
+    }
+    others = el("div", { class: "note bad msg", role: "status", hidden: true });
 
     const parts: (HTMLElement | null | false)[] = [
+      others,
       controls.get("#title")!.element,
       ...visibleFields(node).map((field) => controls.get(field.key)!.element),
     ];
@@ -647,12 +661,39 @@ export function createStepPanel(app: App): StepPanel {
     for (const field of visibleFields(node)) {
       controls.get(field.key)?.show(draft && field.key in draft.config ? draft.config[field.key] : node.config[field.key], dropped.includes(field.key));
     }
+    showProblems(node, draft?.config ?? {});
+  }
+
+  // The problems the server reported with `node`'s settings as saved, where a control's own check
+  // does not show one already (a connection the gadget lacks, say), and none of a setting being
+  // changed, which they may no longer be true of.
+  function showProblems(node: WorkflowNode, unsaved: Record<string, unknown>): void {
+    const mine = app.state.problems.filter((each) => each.node === node.id);
+    for (const [key, box] of reported) {
+      const own = controls.get(key)?.element.querySelector(".problem:not([data-reported]):not([hidden])");
+      const said = own || key in unsaved ? "" : mine.filter((each) => each.field === key).map((each) => each.problem).join("\n");
+      box.textContent = said;
+      box.hidden = !said;
+    }
+    const rest = mine.filter((each) => !reported.has(each.field)).map((each) => each.problem).join("\n");
+    others.textContent = rest;
+    others.hidden = !rest;
   }
 
   /* ── A step in a run ──────────────────────────────────────────────────── */
 
-  function buildRunStep(node: WorkflowNode, run: Run, step: StepState | undefined): void {
-    const parts: (HTMLElement | null)[] = [];
+  // The comment box of the waiting approval shown, if one is, and the asking it is for (see
+  // `askingKey`): it shows what was typed for that asking, here or in the review.
+  let commentBox: { box: HTMLTextAreaElement; key: string } | null = null;
+  // What the panel last drew of the run's detail, and a count that moves on when that changes. The
+  // detail is fetched again on each of the run's events, and redrawn only when it says something
+  // new, so that the place read to stays.
+  let seen: { whole: JsonValue | undefined; review: JsonValue | undefined } = { whole: undefined, review: undefined };
+  let seenCount = 0;
+
+  function buildRunStep(node: WorkflowNode, run: Run, step: StepState | undefined, whole: JsonValue | undefined, review: JsonValue | undefined): void {
+    commentBox = null;
+    const parts: (HTMLElement | null | false)[] = [];
     if (!step) {
       parts.push(el("div", { class: "note", text: "This run has not reached this step." }));
     } else {
@@ -662,19 +703,36 @@ export function createStepPanel(app: App): StepPanel {
         took && el("span", { class: "help", text: took }),
         step.continued && el("span", { class: "help", text: "The run carried on." }),
       ]));
-      if (step.error) parts.push(el("div", { class: "note bad", text: step.error }));
+      if (step.error) parts.push(el("div", { class: "note bad msg", text: step.error }));
+      parts.push(runAgainFrom(node, run));
 
+      const shown = (label: string, value: JsonValue) => el("div", { class: "field" }, [el("div", { class: "label", text: label }), valueView(value, app, { label: node.title })]);
       if (step.status === "waiting" && step.wait?.kind === "approval") {
         const { attempt } = step.wait;
+        const key = askingKey(run.id, node.id, attempt);
         const comment = el("textarea", { class: "in", rows: "2", placeholder: "Add a comment (optional)", "aria-label": "Comment" });
+        comment.value = app.comments.get(key) ?? "";
+        comment.addEventListener("input", () => app.comments.set(key, comment.value));
+        commentBox = { box: comment, key };
         const decide = (approved: boolean) => async () => {
           approve.disabled = reject.disabled = true;
           // The answer is to what is asked here: not to the same step asked again in a retry.
-          await app.attempt(() => app.gadget.decide(run.id, node.id, { approved, comment: comment.value, attempt }));
+          if (await app.attempt(() => app.gadget.decide(run.id, node.id, { approved, comment: comment.value, attempt }))) app.comments.delete(key);
+          // Refused, the toast says why, and the step may be decided yet.
+          else approve.disabled = reject.disabled = false;
         };
         const approve = el("button", { class: "btn primary grow", type: "button", text: "Approve", onclick: decide(true) });
         const reject = el("button", { class: "btn grow", type: "button", text: "Reject", onclick: decide(false) });
-        parts.push(el("div", { class: "note warn", text: step.wait.message }), comment, el("div", { class: "row" }, [approve, reject]));
+        const open = el("button", { class: "btn", type: "button", "data-review-open": "", html: icon(UI_ICONS.expand) });
+        open.append("Open review");
+        open.addEventListener("click", () => app.openReview(node.id, run.id));
+        parts.push(
+          el("div", { class: "note warn msg", text: step.wait.message }),
+          review !== undefined && shown("Shown for review", review),
+          el("div", { class: "row" }, [open]),
+          comment,
+          el("div", { class: "row" }, [approve, reject]),
+        );
       }
       if (step.status === "waiting" && step.wait?.kind === "agent") {
         const token = step.wait.chatToken;
@@ -684,10 +742,17 @@ export function createStepPanel(app: App): StepPanel {
         parts.push(el("div", { class: "note warn", text: "An agent is working on this step. The run carries on when it reports its result." }), open && el("div", { class: "row" }, [open]));
       }
 
+      // A decided approval says how it was decided, and keeps what was put before the reviewer.
+      const decision = node.kind === "approval" && whole && typeof whole === "object" && !Array.isArray(whole) && typeof whole.approved === "boolean" ? whole : null;
+      if (decision) {
+        const said = typeof decision.comment === "string" && decision.comment.trim() ? `: ${decision.comment}` : "";
+        parts.push(el("div", { class: "note msg", text: `${decision.approved ? "Approved" : "Rejected"}${said}` }));
+      }
+      if (step.status !== "waiting" && review !== undefined) parts.push(shown("What was reviewed", review));
+
       if (step.input !== undefined) parts.push(el("div", { class: "field" }, [el("div", { class: "label", text: "Input" }), el("pre", { class: "pre", text: step.input })]));
-      const whole = app.state.runDetail?.id === run.id ? app.state.runDetail.outputs[node.id] : undefined;
-      const output = whole !== undefined ? pretty(whole) : step.output;
-      if (output !== undefined) parts.push(el("div", { class: "field" }, [el("div", { class: "label", text: "Output" }), el("pre", { class: "pre", text: output })]));
+      if (whole !== undefined && !decision) parts.push(shown("Output", whole));
+      else if (whole === undefined && step.output !== undefined) parts.push(el("div", { class: "field" }, [el("div", { class: "label", text: "Output" }), el("pre", { class: "pre", text: step.output })]));
     }
     body.replaceChildren(...parts.filter((part): part is HTMLElement => !!part));
 
@@ -695,6 +760,34 @@ export function createStepPanel(app: App): StepPanel {
     edit.addEventListener("click", () => app.viewRun(null));
     foot.replaceChildren(edit);
     foot.hidden = false;
+  }
+
+  // Whether `node` of the finished `run` can be run again from: a step, not a trigger, that the
+  // workflow still has (see `inRun`), since the run carries on with the workflow as it is now.
+  const canRunAgainFrom = (node: WorkflowNode, run: Run): boolean =>
+    (run.status === "succeeded" || run.status === "failed" || run.status === "cancelled") && !isTrigger(node.kind) && inRun(app.state, run, node.id);
+
+  // "Run again from this step": the run takes up the workflow as it is now, keeps what the steps
+  // before this one produced, and runs this one and those after it again -- to try a step that was
+  // fixed without running the whole workflow again.
+  function runAgainFrom(node: WorkflowNode, run: Run): HTMLElement | null {
+    if (!canRunAgainFrom(node, run)) return null;
+    const again = el("button", { class: "btn", type: "button", html: icon(UI_ICONS.retry) });
+    again.append("Run again from this step");
+    again.addEventListener("click", async () => {
+      again.disabled = true;
+      // What was typed is part of the workflow the run takes up, so it is saved first.
+      const saved = await flush();
+      // The run as it stands now: the gadget refuses a retry of it as it was before another.
+      const latest = app.state.runs.find((each) => each.id === run.id) ?? run;
+      const done = saved && await app.attempt(() => app.gadget.retryRun(run.id, latest.retries ?? 0, { from: node.id }));
+      if (!done) again.disabled = false;
+    });
+    const changed = run.revision !== app.state.workflow.revision ? " The run takes up the workflow as it is now, with the changes made since." : "";
+    return el("div", { class: "field" }, [
+      el("div", { class: "row" }, [again]),
+      el("div", { class: "help", text: `This step and the steps after it run again, on what the steps before it already produced.${changed}` }),
+    ]);
   }
 
   /* ── Drawing ──────────────────────────────────────────────────────────── */
@@ -712,11 +805,19 @@ export function createStepPanel(app: App): StepPanel {
     const spec = kindSpec(node.kind);
     const run = viewedRun(state);
     const step = run?.steps[node.id];
-    const whole = run && state.runDetail?.id === run.id ? state.runDetail.outputs[node.id] : undefined;
+    // The run's whole output of the step, and what the step put before its reviewer, once fetched
+    // for the step as it stands (not an earlier attempt at it).
+    const detail = run && detailOf(state, run, node.id);
+    const whole = detail && Object.hasOwn(detail.outputs, node.id) ? detail.outputs[node.id] : undefined;
+    const review = detail && Object.hasOwn(detail.reviews, node.id) ? detail.reviews[node.id] : undefined;
+    if (!sameValue(whole, seen.whole) || !sameValue(review, seen.review)) {
+      seen = { whole, review };
+      seenCount++;
+    }
     // Everything a rebuild would draw differently. A value typed in is not among them: that is
     // put into the control it belongs to.
     const next = run
-      ? JSON.stringify(["run", run.id, node.id, node.kind, node.title, step ?? null, whole !== undefined])
+      ? JSON.stringify(["run", run.id, run.status, run.revision === state.workflow.revision, canRunAgainFrom(node, run), node.id, node.kind, node.title, step ?? null, seenCount])
       : JSON.stringify([
         "edit",
         node.id,
@@ -724,7 +825,8 @@ export function createStepPanel(app: App): StepPanel {
         bornOf(node.id),
         node.kind,
         visibleFields(node).map((field) => field.key),
-        state.surroundings,
+        // (Not the problems, which are shown in place: see `showProblems`.)
+        [state.surroundings.bindings, state.surroundings.customSteps, state.surroundings.schedules],
         state.workflow.nodes.map((each) => each.id),
         upstreamOf(state.workflow, node.id),
       ]);
@@ -737,6 +839,7 @@ export function createStepPanel(app: App): StepPanel {
     // replacement, or, when the control went with what it did (a removed connection's button),
     // to the one it names instead.
     const focused = wires.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset : undefined;
+    const commenting = commentBox && document.activeElement === commentBox.box ? commentBox : null;
     const rewired = next !== shape || wiring !== wired;
     wired = wiring;
     if (next !== shape) {
@@ -748,8 +851,16 @@ export function createStepPanel(app: App): StepPanel {
         el("div", { class: "panel-title", text: run ? node.title : spec.label }),
         close,
       );
-      if (run) buildRunStep(node, run, step);
+      if (run) buildRunStep(node, run, step, whole, review);
       else buildEditor(node);
+      // A comment being typed is typed on in the comment box that replaced its box, when that is for the same asking.
+      if (commenting && commentBox?.key === commenting.key) {
+        commentBox.box.focus();
+        commentBox.box.setSelectionRange(commentBox.box.value.length, commentBox.box.value.length);
+      }
+    } else if (run && commentBox && document.activeElement !== commentBox.box) {
+      // What was typed in the review meanwhile.
+      commentBox.box.value = app.comments.get(commentBox.key) ?? "";
     }
     if (!run && rewired) {
       buildConnections(node);
