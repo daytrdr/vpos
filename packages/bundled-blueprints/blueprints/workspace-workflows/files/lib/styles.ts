@@ -341,6 +341,8 @@ textarea.in.code, input.in.code { font-family: var(--font-mono); font-size: 12px
 .s-cancelled, .s-skipped, .s-pending { --tone: var(--muted); }
 
 .run-list { display: flex; flex-direction: column; gap: 2px; margin: -6px; }
+.run-row { display: flex; align-items: center; gap: 6px; padding-right: 6px; }
+.run-row .run-item { flex: 1 1 auto; min-width: 0; }
 .run-item {
   width: 100%; padding: 9px 10px; border: 0; border-radius: 9px; cursor: pointer;
   display: flex; gap: 10px; align-items: flex-start; text-align: left; background: transparent;
@@ -381,13 +383,70 @@ textarea.in.code, input.in.code { font-family: var(--font-mono); font-size: 12px
   background: var(--tip-bg); color: var(--tip-text); box-shadow: var(--shadow-pop);
 }
 
+/* ── A value, as a step's output or a review shows it ──────────────────── */
+.vv { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.vv-tools { display: flex; justify-content: flex-end; }
+.vv-body { min-width: 0; }
+.vv-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.vv-text.code { padding: 9px 10px; border-radius: 8px; background: var(--field); font: 12px/1.45 var(--font-mono); max-height: 360px; overflow: auto; }
+.vv-none { color: var(--muted); font-style: italic; }
+.vv-long { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.vv-more {
+  padding: 0; border: 0; background: none; cursor: pointer;
+  color: var(--accent); font-size: 12px; font-weight: 600; text-decoration: underline; text-underline-offset: 2px;
+}
+.vv-obj { margin: 0; display: flex; flex-direction: column; gap: 3px; }
+.vv-obj dt { font-size: 12px; font-weight: 600; color: var(--text-2); }
+.vv-obj dt:not(:first-child) { margin-top: 7px; }
+.vv-obj dd { margin: 0; min-width: 0; }
+.vv-obj .vv-obj, .vv-list .vv-obj { padding-left: 10px; box-shadow: inset 2px 0 0 var(--line); }
+.vv-list { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
+.vv-rest { list-style: none; }
+.vv-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; align-items: start; }
+.vv.large .vv-gallery { grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 10px; }
+.vv-img {
+  display: grid; place-items: center; min-height: 64px; width: 100%; max-width: 100%; padding: 0;
+  border: 0; border-radius: 8px; overflow: hidden; cursor: zoom-in;
+  background: var(--field); color: var(--muted); font-size: 12px;
+}
+.vv-img:disabled { cursor: default; }
+.vv-img img { display: block; max-width: 100%; max-height: 220px; object-fit: contain; }
+.vv.large .vv-img img { max-height: min(480px, 60vh); }
+.vv-img.vv-ask { padding: 10px; cursor: pointer; color: var(--text-2); overflow-wrap: anywhere; }
+.vv-wait { padding: 10px; }
+
+/* ── Dialogs: the review, and an image shown large ─────────────────────── */
+dialog {
+  padding: 0; border: 0; border-radius: 14px;
+  background: var(--bg); color: var(--text); box-shadow: var(--shadow-pop);
+}
+dialog::backdrop { background: rgba(12,12,16,0.5); overflow: hidden; overscroll-behavior: contain; }
+dialog:modal { overscroll-behavior: contain; }
+.review { width: min(760px, calc(100vw - 24px)); max-height: calc(100vh - 24px); }
+.review[open] { display: flex; flex-direction: column; }
+.review-head { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 10px 8px 10px 18px; box-shadow: 0 1px 0 var(--line); }
+.review-title { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.review-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 14px; }
+.review-message { font-size: 14px; }
+.review-foot { flex: 0 0 auto; padding: 12px 18px 16px; display: flex; flex-direction: column; gap: 8px; box-shadow: 0 -1px 0 var(--line); }
+.viewer { max-width: calc(100vw - 24px); max-height: calc(100vh - 24px); }
+.viewer[open] { display: flex; flex-direction: column; }
+.viewer-head { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 14px; }
+.viewer-title { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.viewer-body { min-height: 0; overflow: auto; padding: 0 12px 12px; }
+.viewer-img { display: block; max-width: 100%; max-height: calc(100vh - 100px); margin: 0 auto; object-fit: contain; }
+@media (max-width: 760px) {
+  .review { width: calc(100vw - 16px); max-height: calc(100vh - 16px); }
+  .review-body, .review-foot { padding-left: 14px; padding-right: 14px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
 
 /* Printing shows the graph alone, on white. */
 @media print {
-  .bar, .panel, .banner, .hint, .toast, .menu, .edge-del, .port { display: none !important; }
+  .bar, .panel, .banner, .hint, .toast, .menu, .edge-del, .port, dialog { display: none !important; }
   html, body { height: auto; overflow: visible; background: #fff; }
   #root, .body { position: static; display: block; }
   .stage { overflow: visible; background: #fff; min-height: 90vh; }

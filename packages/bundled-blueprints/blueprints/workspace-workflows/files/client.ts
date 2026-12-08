@@ -9,14 +9,16 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { EditResult, GadgetHost, GadgetStub, GraphOp, NodeKind, Run, Snapshot, Workflow, WorkflowEvent } from "./lib/protocol.ts";
-import { type App, type AppState, type ConnectFrom, type Selection, bornOf, inRun, selectedNode, selectedNow, shownGraph, viewedRun } from "./lib/app.ts";
+import { type App, type AppState, type ConnectFrom, type Selection, askingStep, bornOf, inRun, selectedNode, selectedNow, shownGraph, viewedRun } from "./lib/app.ts";
 import { createCanvas } from "./lib/canvas.ts";
 import { KINDS, isTrigger, kindSpec, pickTrigger, rerunOnRetry } from "./lib/graph.ts";
 import { type Point, autoLayout, nodeBox, placeNear, toScreen } from "./lib/geometry.ts";
 import { KIND_ICONS, UI_ICONS } from "./lib/icons.ts";
+import { createReview } from "./lib/review.ts";
 import { createRunsPanel, describeRun } from "./lib/runs-panel.ts";
 import { createStepPanel } from "./lib/step-panel.ts";
 import { APP_CSS } from "./lib/styles.ts";
+import { createImageStore, createImageViewer } from "./lib/value-view.ts";
 
 /** How often the editor asks the server whether it is still subscribed and up to date. */
 const HEARTBEAT_MS = 20_000;
@@ -104,6 +106,8 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     gadget,
     host,
     clientId,
+    images: createImageStore(gadget),
+    comments: new Map(),
     edit,
     only,
     attempt,
@@ -115,6 +119,8 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     addStep,
     removeSelection,
     startRun,
+    openReview,
+    showImage: (src, alt) => viewer.show(src, alt),
     toast,
     refresh,
   };
@@ -122,8 +128,10 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   const canvas = createCanvas(app);
   const stepPanel = createStepPanel(app);
   const runsPanel = createRunsPanel(app);
+  const review = createReview(app);
+  const viewer = createImageViewer();
   canvas.element.append(banner, hint);
-  const root = el("div", { id: "root" }, [bar, el("div", { class: "body" }, [canvas.element, stepPanel.element, runsPanel.element]), toastBox]);
+  const root = el("div", { id: "root" }, [bar, el("div", { class: "body" }, [canvas.element, stepPanel.element, runsPanel.element]), toastBox, review.element, viewer.element]);
   document.body.append(root);
 
   /* ── Drawing ──────────────────────────────────────────────────────────── */
@@ -132,6 +140,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     canvas.render();
     stepPanel.render();
     runsPanel.render();
+    review.render();
 
     const waiting = state.runs.filter((run) => run.status === "waiting").length;
     runsCount.textContent = String(waiting);
@@ -162,13 +171,17 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
         }
         const cancel = (run.status === "running" || run.status === "waiting") && button("tb labeled", "Stop this run", UI_ICONS.stop, "Stop");
         if (cancel) cancel.addEventListener("click", () => void attempt(() => gadget.cancelRun(run.id)));
+        // The run waits for someone to look at what a step made and decide: the way to that, in view.
+        const asking = askingStep(run);
+        const decide = asking !== undefined && button("tb labeled primary", "Review the approval this run waits for", UI_ICONS.check, "Review");
+        if (decide) decide.addEventListener("click", () => openReview(asking!, run.id));
         const close = button("tb", "Back to editing", UI_ICONS.close);
         close.addEventListener("click", () => viewRun(null));
         delete banner.dataset.asking;
         banner.replaceChildren(
           el("span", { class: `pill s-${run.status}`, text: describeRun(run).split(" · ")[0] }),
           el("span", { class: "what", text: describeRun(run).split(" · ").slice(1).join(" · ") + (stale ? " · the workflow has changed since" : "") }),
-          ...[retry, cancel, close].filter((each) => each !== false),
+          ...[decide, retry, cancel, close].filter((each) => each !== false),
         );
       }
     }
@@ -465,6 +478,14 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     reveal(id);
   }
 
+  function openReview(node: string, run = state.viewingRun): void {
+    if (run === null) return;
+    if (state.viewingRun !== run) viewRun(run);
+    // The step under review is shown in the run, its panel open beside it once the review closes.
+    select({ type: "node", id: node });
+    review.open(run, node);
+  }
+
   function removeSelection(): void {
     const { selection } = state;
     // A viewed run's steps are named as they were then: the workflow's may differ.
@@ -618,6 +639,9 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     if (mine) {
       awaited = null;
       viewRun(mine.id);
+    } else if (state.viewingRun !== null) {
+      // The viewed run may have moved on while this page was not told: its detail is fetched again.
+      void loadRunDetail(state.viewingRun);
     }
     // A new snapshot may come from a restarted object, whose count starts again.
     seq = snapshot.seq;

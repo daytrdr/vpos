@@ -8,6 +8,18 @@ type EventBody = { [K in WorkflowEvent["type"]]: Omit<Extract<WorkflowEvent, { t
 
 const unused = async (): Promise<never> => { throw new Error("The test does not expect this call."); };
 
+// jsdom has no modal dialogs: enough of one for the editor's, opened and closed as a browser does
+// it, which tells of the closing a moment later.
+HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
+  this.setAttribute("open", "");
+  this.querySelector<HTMLElement>("[autofocus]")?.focus();
+};
+HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
+  if (!this.open) return;
+  this.removeAttribute("open");
+  queueMicrotask(() => this.dispatchEvent(new Event("close")));
+};
+
 // The editor over a gadget that keeps its workflow in memory and applies edits with the real graph
 // rules, so what the editor draws after an edit is what a real gadget would have answered. jsdom
 // lays nothing out, so these pin the wiring -- what a gesture asks of the gadget, and what an
@@ -1724,6 +1736,171 @@ describe("the step an action is for", () => {
     run.click();
     await tick();
     expect(ran).toHaveBeenCalledTimes(1);
+  });
+});
+
+const PNG = "data:image/png;base64,iVBORw0KGgo=";
+const ASSET = `asset:${"a".repeat(32)}`;
+const reviewDialog = () => $<HTMLDialogElement>("dialog.review")!;
+// The review's own button that says `text`: the page under the review is inert in a browser.
+const inReview = (text: string) => Array.from(reviewDialog().querySelectorAll("button")).find((each) => each.textContent === text)!;
+const pressEscape = (dialog: HTMLDialogElement) => {
+  dialog.dispatchEvent(new Event("cancel"));
+  dialog.close();
+};
+
+// The run of `openWaitingReview`, its "review" step asking under `attempt`.
+const askedAt = (attempt: string): Run => ({
+  id: "r1",
+  trigger: "start",
+  status: "waiting",
+  startedAt: Date.now(),
+  revision: 2,
+  steps: { start: { status: "succeeded" }, review: { status: "waiting", wait: { kind: "approval", message: "Ship these?\nAll three of them.", attempt } } },
+});
+
+// A workflow whose "review" step asks for approval of what it shows, with a run of it waiting
+// there under attempt `a1`, not yet viewed.
+async function openWaitingReview() {
+  const fake = fakeGadget();
+  fake.commit([
+    { op: "addNode", node: { id: "review", kind: "approval", title: "Check the ads" } },
+    { op: "addEdge", from: "start", to: "review" },
+  ]);
+  const opened = await open(fake);
+  opened.state.reviews.r1 = { review: { headline: "Fly cheap", banner: ASSET } };
+  const getAsset = vi.spyOn(opened.gadget, "getAsset").mockResolvedValue(PNG);
+  opened.addRun(askedAt("a1"));
+  return { ...opened, asked: askedAt, getAsset };
+}
+
+describe("reviewing an approval", () => {
+  it("opens from the step's panel, shows what the step shows, and answers the asking it was opened for", async () => {
+    const { gadget, asked, addRun, getAsset } = await openWaitingReview();
+    await viewTheRun();
+    tap("review");
+    await tick();
+    // The panel shows it too, compactly, with its question as written.
+    const panel = $('.panel[aria-label="Step"]')!;
+    expect(panel.querySelector(".msg")!.textContent).toBe("Ship these?\nAll three of them.");
+    expect(panel.querySelector(".vv img")!.getAttribute("alt")).toBe("banner");
+    typeInto('.panel textarea[aria-label="Comment"]', "Lovely");
+
+    buttonSaying("Open review").click();
+    await tick();
+    const dialog = reviewDialog();
+    expect(dialog.open).toBe(true);
+    expect(dialog.getAttribute("aria-labelledby")).toBe("review-title");
+    expect($("#review-title")!.textContent).toBe("Check the ads");
+    expect(dialog.querySelector(".review-message")!.textContent).toBe("Ship these?\nAll three of them.");
+    expect(Array.from(dialog.querySelectorAll(".vv-obj > dt"), (each) => each.textContent)).toEqual(["headline", "banner"]);
+    expect(dialog.querySelector<HTMLImageElement>(".vv img")!.src).toBe(PNG);
+    expect(getAsset).toHaveBeenCalledTimes(1);
+    // What was typed in the panel is the comment here.
+    expect($<HTMLTextAreaElement>("#review-comment")!.value).toBe("Lovely");
+    expect(document.activeElement).toBe($("#review-comment"));
+
+    const decided = vi.spyOn(gadget, "decide").mockImplementation(async () => {
+      const done: Run = { ...asked("a1"), status: "succeeded", finishedAt: Date.now(), steps: { start: { status: "succeeded" }, review: { status: "succeeded", port: "approved", finishedAt: 5 } } };
+      addRun(done);
+      return done;
+    });
+    inReview("Approve").click();
+    await tick();
+    expect(decided).toHaveBeenCalledWith("r1", "review", { approved: true, comment: "Lovely", attempt: "a1" });
+    expect(dialog.open).toBe(false);
+    // Closed by its own decision, it says nothing of having been closed.
+    expect(toastText()).toBeNull();
+  });
+
+  it("opens from the run's row in the Runs panel, showing the run and the step", async () => {
+    await openWaitingReview();
+    $('button[title="Runs"]')!.click();
+    buttonSaying("Review").click();
+    await tick();
+    expect(reviewDialog().open).toBe(true);
+    expect($('.node[data-id="review"]')!.classList.contains("selected")).toBe(true);
+    expect($(".banner")!.hidden).toBe(false);
+    // Escape closes it without deciding, and the step's panel is open beside the run.
+    pressEscape(reviewDialog());
+    await tick();
+    expect(reviewDialog().open).toBe(false);
+    expect(visible('.panel[aria-label="Step"]')).toHaveLength(1);
+    expect(toastText()).toBeNull();
+    // The banner offers it again while the run waits.
+    $<HTMLElement>('.banner button[title="Review the approval this run waits for"]')!.click();
+    expect(reviewDialog().open).toBe(true);
+  });
+
+  it("closes, saying why, when the step is asked again under another attempt or decided elsewhere", async () => {
+    const { gadget, asked, addRun } = await openWaitingReview();
+    const decided = vi.spyOn(gadget, "decide");
+    await viewTheRun();
+    tap("review");
+    buttonSaying("Open review").click();
+    await tick();
+    // Stopped and retried elsewhere: the step asks again, perhaps of something else.
+    addRun(asked("a2"));
+    await tick();
+    expect(reviewDialog().open).toBe(false);
+    expect(toastText()).toBe("The run was retried and asks for this approval again. Open the review again to see what it asks now.");
+    expect(decided).not.toHaveBeenCalled();
+
+    // Opened again, it answers the new asking.
+    buttonSaying("Open review").click();
+    await tick();
+    addRun({ ...asked("a2"), status: "running", steps: { start: { status: "succeeded" }, review: { status: "succeeded", finishedAt: 9 } } });
+    await tick();
+    expect(reviewDialog().open).toBe(false);
+    expect(toastText()).toBe("This approval was decided elsewhere.");
+  });
+
+  it("says inside the review why a decision was refused, and keeps it open", async () => {
+    const { gadget } = await openWaitingReview();
+    vi.spyOn(gadget, "decide").mockRejectedValue(new Error("This approval was asked again since."));
+    await viewTheRun();
+    tap("review");
+    buttonSaying("Open review").click();
+    inReview("Reject").click();
+    await tick();
+    expect(reviewDialog().open).toBe(true);
+    expect(reviewDialog().querySelector("[role=alert]")!.textContent).toBe("This approval was asked again since.");
+    expect(inReview("Reject").disabled).toBe(false);
+  });
+
+  it("keeps what was reviewed, and how it was decided, in the step's panel", async () => {
+    const { asked, addRun, state } = await openWaitingReview();
+    await viewTheRun();
+    tap("review");
+    state.outputs.r1 = { start: {}, review: { approved: false, comment: "Too loud" } };
+    addRun({ ...asked("a1"), status: "succeeded", finishedAt: 9, steps: { start: { status: "succeeded" }, review: { status: "succeeded", port: "rejected", finishedAt: 9 } } });
+    await tick();
+    const panel = $('.panel[aria-label="Step"]')!;
+    expect(panel.textContent).toContain("Rejected: Too loud");
+    expect(panel.textContent).toContain("What was reviewed");
+    expect(panel.querySelector(".vv img")!.getAttribute("alt")).toBe("banner");
+  });
+});
+
+describe("a step's output", () => {
+  it("is drawn from the run's whole output, its images opened large", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "make", kind: "set", title: "Make the ads" } }, { op: "addEdge", from: "start", to: "make" }]);
+    const { addRun, state, workflow, gadget } = await open(fake);
+    vi.spyOn(gadget, "getAsset").mockResolvedValue(PNG);
+    state.outputs.r1 = { start: {}, make: { copy: "Fly cheap", shots: [ASSET] } };
+    addRun(earlierRun(workflow(), { steps: { start: { status: "succeeded" }, make: { status: "succeeded", output: "{\"copy\":…" } } }));
+    await viewTheRun();
+    tap("make");
+    await tick();
+    const panel = $('.panel[aria-label="Step"]')!;
+    expect(panel.querySelector(".pre")).toBeNull();
+    expect(panel.querySelector(".vv-obj")!.textContent).toContain("Fly cheap");
+    panel.querySelector<HTMLButtonElement>(".vv-img")!.click();
+    const viewer = $<HTMLDialogElement>("dialog.viewer")!;
+    expect(viewer.open).toBe(true);
+    expect(viewer.querySelector("img")!.getAttribute("alt")).toBe("shots 1");
+    expect(viewer.querySelector("img")!.getAttribute("src")).toBe(PNG);
   });
 });
 

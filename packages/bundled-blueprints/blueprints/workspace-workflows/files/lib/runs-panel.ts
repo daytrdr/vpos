@@ -3,7 +3,7 @@
 
 import { el, icon, relativeTime } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { Run } from "./protocol.ts";
-import { type App, duration, inRun } from "./app.ts";
+import { type App, askingStep, duration, inRun } from "./app.ts";
 import { UI_ICONS } from "./icons.ts";
 
 /** The runs panel, as the editor's shell holds it. */
@@ -62,7 +62,13 @@ export function createRunsPanel(app: App): RunsPanel {
         ]),
       ]);
       item.addEventListener("click", () => app.viewRun(state.viewingRun === run.id ? null : run.id));
-      return item;
+      // A run that waits for someone's approval offers the review beside it (not inside the row's
+      // button, which cannot hold another).
+      const asking = askingStep(run);
+      if (asking === undefined) return item;
+      const review = el("button", { class: "btn primary", type: "button", text: "Review", "aria-label": `Review the approval this run of ${trigger?.title ?? run.trigger} waits for` });
+      review.addEventListener("click", () => app.openReview(asking, run.id));
+      return el("div", { class: "run-row" }, [item, review]);
     }));
   }
 
