@@ -67,8 +67,10 @@ passing each step's output to the steps after it.
    outputs, and answers `{ settings, problems }`, running nothing. Then
    `retryRun(run.id, run.retries ?? 0)` carries the same run on in the
    workflow as it now is: a retry keeps the steps up to the first one that
-   changed, in the order the run takes them, and runs the rest again. So a
-   kept step's output is what a new run would have made. To run a
+   changed, in the order the run takes them, and runs the rest again. A step
+   that reads a step since removed counts as changed, and so does a custom
+   step once any step is added or removed. So a kept step's output is what a
+   new run would have made. To run a
    step again although it succeeded (to try a changed prompt on the same
    input), pass `retryRun(run.id, run.retries ?? 0, { from: "summary" })`:
    that step and everything after it run again; this works on a run that
@@ -211,8 +213,11 @@ then. What it worked out is kept: the editor shows it beside the message,
 images as images, and `(await getRun(id)).reviews[nodeId]` gives it, as the
 reviewer saw it, for an approval that is waiting or was decided, until the
 step asks again. A step that shows nothing has no entry, and nor does one
-that asked before reviews were kept. The step's `input` preview is
-`{ message, show }`.
+that asked before reviews were kept. `reviews` holds at most 1,000,000
+characters (as JSON) in all: waiting approvals come first, then decided
+ones, each in the order of the run's graph, and a review that would not fit
+is left out, so with several large reviews an earlier decided one may be
+missing. The step's `input` preview is `{ message, show }`.
 
 ## Expressions
 
@@ -346,8 +351,11 @@ Running:
   that changed, in the order the run takes them, and runs the rest again. A
   step counts as unchanged when it is the same step (by `born`), with the
   same kind, settings, `continueOnError` and connections into it, in the
-  same place in that order, and it succeeded; one a branch skipped stays
-  skipped. `from` ends what is kept at that step. `retries` is the run's
+  same place in that order, it succeeded, and it reads nothing it could not
+  read now: every name its settings read is a step's still (even in an arm
+  of an expression it did not take), and for a `code` step, which is handed
+  every step's name, the workflow's steps are the same ones. One a branch
+  skipped stays skipped. `from` ends what is kept at that step. `retries` is the run's
   `retries` as read, 0 when it has none; `revision`, when given, is the
   workflow's revision the retry was planned against. Refused when the run
   has been retried since, the workflow has changed since `revision`, the run

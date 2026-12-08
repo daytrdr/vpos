@@ -827,6 +827,16 @@ describe("problemsIn", () => {
     expect(problemsIn(graph, around)).toEqual([]);
   });
 
+  // A string is a string: only one that is a single {{ expression }} may become a list.
+  it("finds arguments that are a string of text, or text around an expression", () => {
+    const graph = graphOf([
+      { kind: "call", id: "a", config: { binding: "SLACK", method: "post", args: '"literal"' } },
+      { kind: "call", id: "b", config: { binding: "SLACK", method: "post", args: '"items: {{ trigger.args }}"' } },
+      { kind: "call", id: "c", config: { binding: "SLACK", method: "post", args: '" {{ trigger.args }}"' } },
+    ]);
+    expect(problemsIn(graph, around).map(({ node, field }) => `${node}.${field}`)).toEqual(["a.args", "b.args", "c.args"]);
+  });
+
   // A workflow kept before "Show the reviewer" was added has no such setting: it shows nothing.
   it("reads a setting a stored step lacks as its default", () => {
     const graph = graphOf([{ kind: "approval", id: "review" }]);

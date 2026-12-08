@@ -341,9 +341,12 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   #asking = new Map<string, Map<string, JsonValue | undefined>>();
   // The images each kept run's outputs and reviews refer to, by hash, as storage has them (see "Images").
   #images = new Map<string, Set<string>>();
-  // The images lifted out of what is being handed on, or found kept, by whoever did: a run's id,
-  // or a key of a start not yet a run. And the images being written, with their writes.
+  // The images reserved from the sweep by whoever is handing something on that refers to them, or
+  // is writing or looking for them: a run's id, or a key of a start not yet a run. A reservation
+  // says nothing of whether the image is there: of those, `#found` has the images each found
+  // whole, written by it or marked written. And the images being written, with their writes.
   #held = new Map<string, Set<string>>();
+  #found = new Map<string, Set<string>>();
   #imageWrites = new Map<string, Promise<void>>();
   // Whether an image may have been left with nothing referring to it since the last sweep.
   #sweepDue = true;
@@ -764,12 +767,12 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       const asked = asking.filter((entry): entry is [string, JsonValue] => entry[1] !== undefined);
       const graph = first?.graph ?? (retry && state.graph);
       // The images now referred to: worked out again from every output and review a retry kept.
-      // A reference counts only once it is known to be to a kept image -- the run's list names it
-      // already, or it is held since it was found kept (#lift) -- and one to nothing is text.
+      // A reference counts only once it is known to be to a whole image -- the run's list names it
+      // already, or it was found whole and is held since (#lift) -- and any other is text.
       const had = this.#images.get(run.id) ?? new Set<string>();
       const named = retry ? assetsIn([...Object.values(state.outputs), ...retry.kept]) : new Set([...had, ...assetsIn(outputs.map((nodeId) => state.outputs[nodeId]))]);
       for (const hash of assetsIn(asked.map(([, review]) => review))) named.add(hash);
-      const has = new Set([...named].filter((hash) => had.has(hash) || this.#isHeld(hash)));
+      const has = new Set([...named].filter((hash) => had.has(hash) || this.#isFound(hash)));
       const images = has.size === had.size && [...has].every((hash) => had.has(hash)) ? undefined : has;
       // Until the write lands, storage may hold either, so both are kept from the sweep.
       if (images) this.#images.set(run.id, new Set([...had, ...has]));
@@ -1190,8 +1193,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
           const spawned = await withTimeout(spawner.spawnAgent(title, { types: AGENT_TYPES, mainType: "WorkflowStepAgent" }), "The agent spawner");
           const agent = spawned.getAgent();
           try {
-            const [started, chatToken] = await Promise.all([agent.runStep(task, done), spawned.getChatToken()]);
-            release(started);
+            // What runStep answers is released as it comes, whatever becomes of the chat token.
+            const [, chatToken] = await Promise.all([agent.runStep(task, done).then(release), spawned.getChatToken()]);
             // An agent may answer before runStep returns, and there is then nothing to wait for.
             const early = this.#early.get(key);
             if (early && "error" in early) throw early.error;
@@ -1246,22 +1249,24 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   // `images:<id>`, written with its outputs and reviews, lists the images they refer to, and
   // `#images` holds those lists. What keeps a reference from dangling:
   //
-  // - An image is written, its record marked written last, before anything that refers to it. A
-  //   reference handed on as it came (in a run's input, say) counts only once its image is found
-  //   so marked; one to no image is text, which no list names.
-  // - From before it is written or looked for until the run's write refers to it, an image is
-  //   held (`#held`), by the run or by the start of one.
-  // - A sweep deletes only an image that neither a kept run's list nor a hold names, decided with
-  //   nothing awaited between that and the deletes being issued. One held after that is looked
-  //   for after the deletes, so it is not found and is written again.
+  // - An image is written, its record marked written last, before anything that refers to it.
+  //   Only an image found whole (`#found`) is counted in a run's list: one this lift wrote to the
+  //   end, or one marked written when it looked. A reference to anything else is text, which no
+  //   list names, and every reference handed on as it came is looked for again.
+  // - From before an image is written or looked for until the run's write refers to it, it is
+  //   reserved (`#held`) by the run or by the start of one. A reservation whose write failed, or
+  //   whose image was not found, is let go of then, and the sweep is due.
+  // - A sweep deletes only an image that neither a kept run's list nor a reservation names,
+  //   decided with nothing awaited between that and the deletes being issued. One reserved after
+  //   that is looked for after the deletes, so it is not found, and is written again.
   // - A run's list is replaced only once the write that holds it lands, and until then both lists
   //   count; it goes when the run's records are purged.
   //
-  // An image whose run was never kept, or whose write a restart cut off, is named by no list, and
-  // a sweep deletes it: one follows a run that left an image no run's, and every start.
+  // An image whose run was never kept, or whose write failed or a restart cut off, is named by no
+  // list, and a sweep deletes it: one follows a run that left an image no run's, and every start.
 
-  // `value` with its images kept and replaced by references, for a step to hand on, held for
-  // `holder` until its run's write refers to them, as are the kept images it refers to already.
+  // `value` with its images kept and replaced by references, for a step to hand on, reserved for
+  // `holder` until its run's write refers to them, as are the whole images it refers to already.
   // A value too large whatever its images is left as it is, for the engine to refuse as it
   // refuses any output too large.
   async #lift(value: unknown, holder: string): Promise<unknown> {
@@ -1273,37 +1278,40 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       throw error;
     }
     const lifted = await liftImages(json);
-    let held = this.#held.get(holder);
-    if (!held) this.#held.set(holder, (held = new Set()));
-    for (const [hash, dataUrl] of lifted.images) await this.#keepImage(hash, dataUrl, held);
-    // The references it held already: held before they are looked for, all in one read, and let
-    // go of again when they are to no image (or to one whose write under way fails).
-    const named = [...assetsIn([json])].filter((hash) => !held.has(hash));
+    // What this lift wrote to the end, or found written: refused here should a write fail.
+    for (const [hash, dataUrl] of lifted.images) await this.#keepImage(hash, dataUrl, holder);
+    // Each reference it came with is looked for, however `holder` held it before: reserved
+    // first, all read at once, and let go of unless the image is whole (or its write under way
+    // lands).
+    const named = [...assetsIn([json])].filter((hash) => !lifted.images.has(hash));
     const writing = named.map((hash) => this.#imageWrites.get(hash));
-    for (const hash of named) held.add(hash);
+    for (const hash of named) this.#reserve(holder, hash);
     const records = await this.#getMany<StoredImage>(named.map((hash) => IMAGE_PREFIX + hash));
     for (const [at, hash] of named.entries()) {
       const write = writing[at];
-      const kept = write ? await write.then(() => true, () => false) : records.get(IMAGE_PREFIX + hash)?.written === true;
-      if (!kept) held.delete(hash);
+      const whole = write ? await write.then(() => true, () => false) : records.get(IMAGE_PREFIX + hash)?.written === true;
+      if (whole) this.#find(holder, hash);
+      else this.#unreserve(holder, hash);
     }
     return lifted.value;
   }
 
-  // Holds the image `hash` in `held`, and writes it unless it is written already.
-  async #keepImage(hash: string, dataUrl: string, held: Set<string>): Promise<void> {
-    held.add(hash);
-    if (await this.#written(hash)) return;
-    // A write of it begun meanwhile is joined, and fails this one should it fail.
-    await (this.#imageWrites.get(hash) ?? this.#writeImage(hash, dataUrl));
-  }
-
-  // Whether the image `hash` is kept whole: a write of it under way is waited for, and counts
-  // only once it has landed.
-  async #written(hash: string): Promise<boolean> {
-    const writing = this.#imageWrites.get(hash);
-    if (writing) return writing.then(() => true, () => false);
-    return (await this.ctx.storage.get<StoredImage>(IMAGE_PREFIX + hash))?.written === true;
+  // Reserves the image `hash` for `holder`, and writes it unless it is written already: a write
+  // of it under way is waited for, and should that one fail, this writes it. Should this one
+  // fail, the reservation is let go of, and the failure is the caller's.
+  async #keepImage(hash: string, dataUrl: string, holder: string): Promise<void> {
+    this.#reserve(holder, hash);
+    try {
+      const writing = this.#imageWrites.get(hash);
+      const landed = writing !== undefined && (await writing.then(() => true, () => false));
+      if (!landed && (await this.ctx.storage.get<StoredImage>(IMAGE_PREFIX + hash))?.written !== true) {
+        await (this.#imageWrites.get(hash) ?? this.#writeImage(hash, dataUrl));
+      }
+      this.#find(holder, hash);
+    } catch (error) {
+      this.#unreserve(holder, hash);
+      throw error;
+    }
   }
 
   #writeImage(hash: string, dataUrl: string): Promise<void> {
@@ -1326,15 +1334,35 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     return write;
   }
 
-  #isHeld(hash: string): boolean {
-    return [...this.#held.values()].some((hashes) => hashes.has(hash));
+  #reserve(holder: string, hash: string): void {
+    let held = this.#held.get(holder);
+    if (!held) this.#held.set(holder, (held = new Set()));
+    held.add(hash);
   }
 
-  // Lets go of what `holder` held. What no kept run's list names is then no one's: the next sweep
-  // looks for it, its write having failed or the run that was to keep it not having been kept.
+  #find(holder: string, hash: string): void {
+    let found = this.#found.get(holder);
+    if (!found) this.#found.set(holder, (found = new Set()));
+    found.add(hash);
+  }
+
+  // Lets go of `holder`'s reservation of an image that is not whole, which may now be no one's.
+  #unreserve(holder: string, hash: string): void {
+    this.#held.get(holder)?.delete(hash);
+    this.#found.get(holder)?.delete(hash);
+    this.#sweepDue = true;
+  }
+
+  #isFound(hash: string): boolean {
+    return [...this.#found.values()].some((hashes) => hashes.has(hash));
+  }
+
+  // Lets go of what `holder` reserved. What no kept run's list names is then no one's: the next
+  // sweep looks for it, its write having failed or the run that was to keep it not having been kept.
   #letGo(holder: string): void {
     const held = this.#held.get(holder);
     this.#held.delete(holder);
+    this.#found.delete(holder);
     if (held && [...held].some((hash) => ![...this.#images.values()].some((hashes) => hashes.has(hash)))) this.#sweepDue = true;
   }
 

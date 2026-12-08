@@ -882,9 +882,17 @@ export function checkTemplate(text: string): string | null {
 
 /* ── JSON settings ──────────────────────────────────────────────────────── */
 
+/**
+ * Whether `text` is exactly one `{{ expression }}` and nothing else: a `json` setting's string that
+ * is takes the expression's value, with its type (see `renderJson`). Never throws.
+ */
+export function isSoleExpression(text: string): boolean {
+  return text.startsWith("{{") && templateEnd(text, 0) === text.length;
+}
+
 /** The expression when `text` is exactly one `{{ expression }}` and nothing else, or null. */
 function soleExpression(text: string, offset: number): AstNode | null {
-  if (!text.startsWith("{{") || templateEnd(text, 0) !== text.length) return null;
+  if (!isSoleExpression(text)) return null;
   return parse(text.slice(2, -2), offset + 2);
 }
 

@@ -898,6 +898,49 @@ describe("what a retried run's steps read", () => {
   });
 });
 
+// What a step reads is the names in its scope as well as the outputs before it: a kept step reads
+// none it could not read in the workflow as it is now.
+// start → a → b, and a step `optional` connected to nothing, which a reads by name.
+const withOptional = () =>
+  graphOf(
+    [
+      { kind: "manual" },
+      { kind: "set", id: "a", y: 100, config: { value: "\"{{ get(optional, 'foo', 'fallback') }}\"" } },
+      { kind: "set", id: "b", y: 200 },
+      { kind: "set", id: "optional", x: 400 },
+    ],
+    [["start", "a"], ["a", "b"]],
+  );
+
+describe("what a retried run's steps read by name", () => {
+
+  it("runs again a step that reads a name no step has any more", async () => {
+    const state = begin(withOptional());
+    await advance(state, new FakeHost());
+    const removed = structuredClone(state.graph);
+    removed.nodes = removed.nodes.filter((node) => node.id !== "optional");
+    expect(retry(state, removed, { from: "b" }).plan).toEqual({ keep: ["start"], rerun: ["a", "b"] });
+  });
+
+  it("runs again a custom step once a step is added or removed anywhere, as its scope has every name", async () => {
+    const graph = graphOf([{ kind: "manual" }, { kind: "code", id: "custom", y: 100, config: { step: "echo" } }, { kind: "set", id: "after", y: 200 }], [["start", "custom"], ["custom", "after"]]);
+    const state = begin(graph);
+    await advance(state, new FakeHost());
+    const added = structuredClone(state.graph);
+    added.nodes.push({ id: "elsewhere", kind: "set", title: "Elsewhere", x: 900, y: 900, config: { value: "{}" } });
+    expect(retry(state, added, { born: { elsewhere: 8 } }).plan).toEqual({ keep: ["start"], rerun: ["custom", "after"] });
+  });
+
+  it("keeps steps that read by expressions alone when a step is added after them", async () => {
+    const state = begin(linear());
+    await advance(state, new FakeHost());
+    const added = structuredClone(state.graph);
+    added.nodes.push({ id: "d", kind: "set", title: "D", x: 0, y: 400, config: { value: '"{{ c }}"' } });
+    added.edges.push({ id: "e-d", from: "c", port: "out", to: "d" });
+    expect(retry(state, added, { born: { d: 8 } }).plan).toEqual({ keep: ["start", "a", "b", "c"], rerun: ["d"] });
+  });
+});
+
 /** A run of `retryable()` that took the true branch and succeeded, with the plan a retry makes in `graph`. */
 async function planned(change: (graph: Graph) => void, options: { from?: string; born?: Record<string, number> } = {}) {
   const state = begin(retryable());

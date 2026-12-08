@@ -2417,6 +2417,26 @@ describe("retrying on the workflow as it now stands", () => {
     expect((await gadget.getRun(run.id)).outputs).toMatchObject({ a: "two", b: "two seen" });
   });
 
+  // The reviewer's case: a step read a step connected to nothing by name, which is since removed.
+  it("runs again a step that reads a step since removed, though the retry is from after it", async () => {
+    const { gadget } = await open();
+    await gadget.setWorkflow({
+      nodes: [
+        { ...start(), x: 0, y: 0 },
+        { id: "a", kind: "set", x: 300, y: 0, config: { value: "\"{{ get(optional, 'foo', 'fallback') }}\"" } },
+        { id: "b", kind: "set", x: 600, y: 0 },
+        { id: "optional", kind: "set", x: 300, y: 300 },
+      ],
+      edges: [{ from: "start", to: "a" }, { from: "a", to: "b" }],
+    });
+    const run = await gadget.run();
+    expect((await gadget.getRun(run.id)).outputs.a).toBe("fallback");
+    await gadget.removeNode("optional");
+
+    const retried = await gadget.retryRun(run.id, 0, { from: "b" });
+    expect(retried.steps.a).toMatchObject({ status: "failed", error: expect.stringMatching(/optional/) });
+  });
+
   it("refuses a retry planned against another revision of the workflow", async () => {
     const { gadget, env } = await open();
     env.SLACK.postMessage.mockRejectedValueOnce(new Error("down"));
@@ -2578,6 +2598,55 @@ describe("images", () => {
     await expect(second.gadget.getAsset(refOf(large))).rejects.toThrow(/There is no image/);
     expect(await second.gadget.getAsset(refOf(PNG))).toBe(PNG);
     expect((await second.gadget.getRun(kept.id)).outputs.start).toEqual({ photo: refOf(PNG) });
+  });
+
+  // The reviewer's case: a step's image write failed, and the run carried on; a later step hands
+  // on that image's reference. The image is not whole, so the reference is text: not counted, and
+  // what the failed write left is deleted.
+  it("does not count an image whose write failed, though a later step hands on its reference", async () => {
+    const { gadget, env, storage, stored } = await open();
+    env.SLACK.postMessage.mockResolvedValueOnce({ cover: PNG } as never);
+    await gadget.setWorkflow(chain(
+      start(),
+      { id: "make", kind: "call", continueOnError: true, config: { binding: "SLACK", method: "postMessage", args: "[]" } },
+      { id: "pass", kind: "set", config: { value: JSON.stringify(refOf(PNG)) } },
+    ));
+    storage.fail = (op, keys) => {
+      if (op === "put" && keys.some((key) => key.startsWith("imagepart:"))) throw new Error("Storage refused the write.");
+    };
+    const run = await gadget.run();
+    storage.fail = undefined;
+
+    expect(run.steps.make).toMatchObject({ status: "failed", continued: true, error: "Storage refused the write." });
+    expect((await gadget.getRun(run.id)).outputs.pass).toBe(refOf(PNG));
+    expect(stored.get(`images:${run.id}`)).toBeUndefined();
+    expect(imageKeys(stored)).toEqual([]);
+    await expect(gadget.getAsset(refOf(PNG))).rejects.toThrow(/There is no image/);
+  });
+
+  // Two runs keep the same image at once, and the write the second waited on fails: the second
+  // writes it itself, rather than failing with the first or counting an image that is not there.
+  it("writes an image itself when the write of it it waited on failed", async () => {
+    const { gadget, storage, stored } = await open();
+    await gadget.setWorkflow(chain(start()));
+    const held = Promise.withResolvers<void>();
+    let gated = false;
+    storage.gate = (keys) => {
+      if (gated || !keys.some((key) => key.startsWith("imagepart:"))) return;
+      gated = true;
+      return held.promise;
+    };
+    const first = gadget.run({ input: { photo: PNG } });
+    await vi.waitFor(() => expect(gated).toBe(true));
+    const second = gadget.run({ input: { photo: PNG } });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    held.reject(new Error("Storage refused the write."));
+
+    await expect(first).rejects.toThrow("Storage refused the write.");
+    const run = await second;
+    expect(run.status).toBe("succeeded");
+    expect(stored.get(`images:${run.id}`)).toEqual([refOf(PNG).slice(6)]);
+    expect(await gadget.getAsset(refOf(PNG))).toBe(PNG);
   });
 
   // A reference to no image is text: it is not counted among the run's images, and an image
@@ -2783,6 +2852,23 @@ describe("releasing what an agent step was handed", () => {
     expect(run.status).toBe("waiting");
     expect(disposed.toSorted()).toEqual(["agent", "result", "spawned"]);
     expect(released).toEqual([{ type: "agentDone", run: run.id, node: "research", attempt: expect.any(String) }]);
+  });
+
+  // runStep answered, and the chat token never came: what runStep answered is released all the same.
+  it("releases what runStep answered though the chat token was refused", async () => {
+    const { gadget, env, runStep } = await open();
+    const disposed: string[] = [];
+    runStep.mockImplementationOnce(async () => Object.assign({}, { [Symbol.dispose]: () => disposed.push("result") }) as never);
+    env.AGENTS.spawnAgent.mockImplementationOnce(async () => ({
+      getAgent: () => ({ runStep }),
+      getChatToken: async () => {
+        throw new Error("No token today");
+      },
+    }));
+    await gadget.setWorkflow(agentFlow());
+    const run = await gadget.run();
+    expect(run.steps.research).toMatchObject({ status: "failed", error: "No token today" });
+    await vi.waitFor(() => expect(disposed).toEqual(["result"]));
   });
 
   it("releases its completion stub when the agent cannot be started", async () => {

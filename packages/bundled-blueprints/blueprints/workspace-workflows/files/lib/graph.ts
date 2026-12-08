@@ -17,7 +17,7 @@ import type {
   WorkflowEdge,
   WorkflowNode,
 } from "./protocol.ts";
-import { checkExpression, checkJson, checkTemplate, referencedNames, renameInJson, renameInTemplate } from "./expr.ts";
+import { checkExpression, checkJson, checkTemplate, isSoleExpression, referencedNames, renameInJson, renameInTemplate } from "./expr.ts";
 
 /* ── Kinds ──────────────────────────────────────────────────────────────── */
 
@@ -622,10 +622,11 @@ function requirement(node: WorkflowNode, field: FieldSpec, value: string | numbe
   if (node.kind === "call" && field.key === "args") {
     const listed = "The arguments must be a JSON array, one item per argument: [] for none.";
     if (!text.trim()) return listed;
-    // Judged only as plain JSON: one {{ expression }}, the whole setting or a string, may be a list.
+    // Judged only as plain JSON: one {{ expression }}, the whole setting or a string that is
+    // nothing else, may be a list; any other string is a string.
     try {
       const parsed: unknown = JSON.parse(text);
-      if (!Array.isArray(parsed) && typeof parsed !== "string") return listed;
+      if (!Array.isArray(parsed) && !(typeof parsed === "string" && isSoleExpression(parsed))) return listed;
     } catch {
       // One {{ expression }} for the whole setting, or what `settingProblem` found wrong.
     }
@@ -785,10 +786,14 @@ function sameSettings(a: WorkflowNode, b: WorkflowNode): boolean {
  * last executed (see `RetryPlan`): a retry keeps the steps up to the first one that changed, in the
  * order the run takes them, and runs the rest again. Walking both orders from the trigger, a step
  * is kept while it is the step the run took at that place, still the same (by `now.born`, with the
- * same kind, settings, `continueOnError` and connections into it) and passed; one a branch skipped
- * again, and had skipped, stays so. The first that is not, or is `from`, ends what is kept, and
- * every step after it is decided anew. So a kept step's result is what a run of `now` would have
- * made: every step before it handed on what it did then, whatever its settings or code read. The
+ * same kind, settings, `continueOnError` and connections into it), passed, and reads nothing it
+ * could not read now: no setting's text has a problem in `now` (as `settingProblem` finds it, so a
+ * name no step has any more ends what is kept, even in an arm the step did not take), and a `code`
+ * step, which is handed every step's name, sees the same names in both. (What else `problemsIn`
+ * finds of a step is in its settings alone, which a step that passed met.) One a branch skipped again,
+ * and had skipped, stays so. The first that is not, or is `from`, ends what is kept, and every step
+ * after it is decided anew. So a kept step's result is what a run of `now` would have made: every
+ * step before it handed on what it did then, and it read the same names. The
  * trigger's output, the run's input, is always kept; the trigger has to be the same step. Refused
  * for a run still in progress or waiting. Unchanged and without `from`, a failed or cancelled run
  * runs again from the step it stopped at, those `rerunOnRetry` names: nothing after it had begun.
@@ -816,9 +821,19 @@ export function retryPlan(run: Run, was: Graph, now: Workflow, from?: string): R
     };
   }
   const ran = runOrder(was, run.trigger);
+  // A step reads names as well as outputs: those its settings read must all be there still, and a
+  // custom step is handed every step's name (its scope), so those must be the same.
+  const known = new Set(["trigger", "run", ...after.keys()]);
+  const readsAll = (node: WorkflowNode): boolean =>
+    kindSpec(node.kind).fields.every((field) => {
+      const value = node.config[field.key] ?? field.default;
+      return !fieldApplies(field, node.config) || typeof value !== "string" || settingProblem(field, value, known) === null;
+    });
+  const sameNames = [...before.keys()].sort().join("\n") === [...after.keys()].sort().join("\n");
   const unchanged = (id: string): boolean => {
     const old = before.get(id)!, node = after.get(id)!;
-    return same(id) && sameSettings(old, node) && !!old.continueOnError === !!node.continueOnError && inputsOf(was, id) === inputsOf(now, id);
+    return same(id) && sameSettings(old, node) && !!old.continueOnError === !!node.continueOnError && inputsOf(was, id) === inputsOf(now, id) &&
+      readsAll(node) && (node.kind !== "code" || sameNames);
   };
   const stepOf = (id: string): StepState | undefined => (Object.hasOwn(run.steps, id) ? run.steps[id] : undefined);
   const reached = new Set(order);
