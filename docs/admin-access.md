@@ -235,7 +235,8 @@ directory's one read for this, `usersOfAccounts()`: at most `ADMIN_LIST_MAX_LIMI
 refuses more), each looked up by its primary key in that table alone, answered in order with the
 user or null. An account reports it when it next tells the directory of a session start (at most
 hourly) or of a profile change, and every sync carries it, so the name kept there follows the
-profile.
+profile. The name is clamped as it is copied, since a `users` row an earlier release wrote holds
+its name whole.
 
 A person active before their account has reported is listed by that id alone, with no `user`, and
 the Activity tab shows them as an unnamed account. Their counts are theirs all along, and they are
@@ -1045,8 +1046,9 @@ Unit suites, in `packages/workshop-backend/__tests__/`:
   reported them (a stale sync's included), in order, with null for one not reported; an account
   that is not an object id refused at a sync, writing nothing; more than `ADMIN_LIST_MAX_LIMIT`
   refused; names clamped, with no account recorded for an id one character over the bound, which
-  is left unnamed while the rest are named; and accounts named from their own table with the
-  users' table emptied, a rename included.
+  is left unnamed while the rest are named; a name an earlier release stored whole clamped for the
+  account at either revision order; and accounts named from their own table with the users' table
+  emptied, a rename included.
 - `admin-activity.test.ts`: the activity report's store: counts per kind and UTC day with every day
   listed, the split at UTC midnight, each person counted once over a window, an event dated after
   today, the retention (an event dropped on arrival, stored rows pruned in batches and never
