@@ -6,8 +6,8 @@
 // the next.
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
-import type { JsonValue } from "./protocol.ts";
-import { type App, askingKey, detailOf, shownGraph } from "./app.ts";
+import type { JsonValue, Run } from "./protocol.ts";
+import { type App, askingKey, detailOf, reviewShown, shownGraph } from "./app.ts";
 import { UI_ICONS } from "./icons.ts";
 import { sameValue, valueView } from "./value-view.ts";
 
@@ -27,6 +27,42 @@ interface Asking {
   attempt: string;
 }
 
+/**
+ * What keeps an approval from being decided before its reviewer has seen what it shows (see
+ * `reviewShown`), to put beside its Approve and Reject, as element `id`: why they wait, and when
+ * what it shows failed to load, a way to ask for it again and a way to decide without it, which
+ * is said in so many words. Approve and Reject are marked as waiting, and described by it. Null
+ * when there is nothing to say.
+ */
+export function reviewGate(app: App, run: Run, node: string, id: string, buttons: HTMLButtonElement[]): HTMLElement | null {
+  const now = reviewShown(app, run, node);
+  const waiting = now === "loading" || now === "failed";
+  for (const button of buttons) {
+    if (waiting) {
+      button.setAttribute("aria-disabled", "true");
+      button.setAttribute("aria-describedby", id);
+    } else {
+      button.removeAttribute("aria-disabled");
+      button.removeAttribute("aria-describedby");
+    }
+  }
+  if (now === "shown") return null;
+  if (now === "loading") return el("div", { class: "help", id, text: "Approve and Reject wait until what this step shows has loaded." });
+  if (now === "unseen") return el("div", { class: "note warn", id, text: "You are deciding without seeing what this step shows." });
+  const again = el("button", { class: "btn", type: "button", "data-focus": "review-reload", "data-fallback": "approve", text: "Try again" });
+  again.addEventListener("click", () => app.reloadRun());
+  const unseen = el("button", { class: "btn", type: "button", "data-focus": "review-unseen", "data-fallback": "approve", text: "Decide without seeing it" });
+  unseen.addEventListener("click", () => {
+    const wait = run.steps[node]?.wait;
+    if (wait?.kind === "approval") app.unseen.add(askingKey(run.id, node, wait.attempt));
+    app.refresh();
+  });
+  return el("div", { class: "note bad", id }, [
+    el("div", { text: "What this step shows could not be loaded. Approve and Reject wait for it." }),
+    el("div", { class: "row" }, [again, unseen]),
+  ]);
+}
+
 export function createReview(app: App): Review {
   const title = el("h1", { class: "review-title", id: "review-title" });
   const close = el("button", { class: "tb", type: "button", title: "Close without deciding", "aria-label": "Close without deciding", html: icon(UI_ICONS.close) });
@@ -36,6 +72,8 @@ export function createReview(app: App): Review {
   const problem = el("div", { class: "problem", role: "alert", hidden: true });
   const approve = el("button", { class: "btn primary grow", type: "button", text: "Approve" });
   const reject = el("button", { class: "btn grow", type: "button", text: "Reject" });
+  // What keeps Approve and Reject waiting, if anything does (see `reviewGate`).
+  const gate = el("div", { class: "review-gate" });
   const element = el("dialog", { class: "review", "aria-labelledby": "review-title" }, [
     el("div", { class: "review-head" }, [title, close]),
     el("div", { class: "review-body" }, [message, shown]),
@@ -43,6 +81,7 @@ export function createReview(app: App): Review {
       el("label", { class: "label", for: "review-comment", text: "Comment" }),
       comment,
       problem,
+      gate,
       el("div", { class: "row" }, [approve, reject]),
     ]),
   ]);
@@ -50,8 +89,10 @@ export function createReview(app: App): Review {
   let asking: Asking | null = null;
   // While a decision made here is on its way: the run moving on meanwhile is its doing.
   let deciding = false;
-  // What the review shows, as drawn, and whether it had been fetched then.
-  let drawn: { value: JsonValue | undefined; loaded: boolean } | null = null;
+  // What the review shows, as drawn, and how far it had come then (see `reviewShown`).
+  let drawn: { value: JsonValue | undefined; shown: string } | null = null;
+  // The same, for what keeps Approve and Reject waiting.
+  let gated: string | null = null;
   // The step the review was last for: the focus may go back to it once the review has closed.
   let lastNode: string | null = null;
 
@@ -86,13 +127,21 @@ export function createReview(app: App): Review {
     const node = shownGraph(state).nodes.find((each) => each.id === asking!.node);
     title.textContent = node?.title ?? asking!.node;
     message.textContent = said;
+    const now = reviewShown(app, run, asking!.node);
+    if (gated !== now) {
+      gated = now;
+      // The focus, on a control that went with the reason for it, goes to Approve.
+      const had = gate.contains(document.activeElement);
+      gate.replaceChildren(...[reviewGate(app, run, asking!.node, "review-gate", [approve, reject])].filter((each) => each !== null));
+      if (had && !gate.contains(document.activeElement)) approve.focus();
+    }
     const detail = detailOf(state, run, asking!.node);
     const value = detail && Object.hasOwn(detail.reviews, asking!.node) ? detail.reviews[asking!.node] : undefined;
-    if (drawn && drawn.loaded === !!detail && sameValue(drawn.value, value)) return;
-    drawn = { value, loaded: !!detail };
+    if (drawn && drawn.shown === now && sameValue(drawn.value, value)) return;
+    drawn = { value, shown: now };
     shown.replaceChildren(
       !detail
-        ? el("div", { class: "help", text: "Loading what this step shows…" })
+        ? el("div", { class: "help", text: now === "loading" ? "Loading what this step shows…" : "What this step shows could not be loaded." })
         : value === undefined
           ? el("div", { class: "help", text: "This step shows nothing beside its question." })
           : valueView(value, app, { large: true, label: title.textContent }),
@@ -121,6 +170,7 @@ export function createReview(app: App): Review {
     if (element.open) finish();
     asking = { run, node, attempt: wait.attempt };
     drawn = null;
+    gated = null;
     comment.value = app.comments.get(askingKey(run, node, wait.attempt)) ?? "";
     problem.hidden = true;
     approve.disabled = reject.disabled = false;
@@ -130,7 +180,11 @@ export function createReview(app: App): Review {
 
   async function decide(approved: boolean): Promise<void> {
     const asked = asking;
-    if (!asked || deciding) return;
+    const run = app.state.runs.find((each) => each.id === asked?.run);
+    if (!asked || !run || deciding) return;
+    // Not before what is decided on has been seen, or the reviewer chose not to see it.
+    const now = reviewShown(app, run, asked.node);
+    if (now === "loading" || now === "failed") return;
     deciding = true;
     approve.disabled = reject.disabled = true;
     problem.hidden = true;
@@ -166,6 +220,8 @@ export function createReview(app: App): Review {
     const node = asking?.node ?? lastNode;
     asking = null;
     drawn = null;
+    gated = null;
+    gate.replaceChildren();
     // What it showed goes with it: its images can be megabytes.
     shown.replaceChildren();
     // The step panel shows what was typed here.

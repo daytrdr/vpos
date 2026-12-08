@@ -18,7 +18,7 @@ import type {
   WorkflowNode,
 } from "./protocol.ts";
 import type { Point, View } from "./geometry.ts";
-import { fieldApplies, kindSpec, rerunOnRetry, retryPlan } from "./graph.ts";
+import { fieldApplies, kindSpec, retryPlan } from "./graph.ts";
 import type { ImageStore } from "./value-view.ts";
 
 /** What is selected on the canvas. */
@@ -41,6 +41,11 @@ export interface AppState {
   viewingRun: string | null;
   /** That run's graph and whole outputs, once loaded. */
   runDetail: RunDetail | null;
+  /**
+   * Whether the last fetch of that detail failed, and none is on its way since: what it was to
+   * bring may then not come without asking for it again.
+   */
+  runDetailFailed: boolean;
   /** Which side panel is open. */
   panel: "none" | "step" | "runs";
 }
@@ -65,6 +70,11 @@ export interface App {
    * across redraws, and the same in the step panel and in the review.
    */
   readonly comments: Map<string, string>;
+  /**
+   * The askings of an approval (see `askingKey`) the reviewer chose to decide without seeing what
+   * they show, which failed to load (see `reviewShown`).
+   */
+  readonly unseen: Set<string>;
   /** Sends edits and takes the workflow they leave. A refusal is shown and answers null. */
   edit(ops: GraphOp[]): Promise<EditResult | null>;
   /**
@@ -128,40 +138,67 @@ export function detailOf(state: AppState, run: Run, id: string): RunDetail | und
   return same ? detail : undefined;
 }
 
-/** Which steps a retry runs again, or why the gadget refuses it (see `planRetry`). */
-export type RetryAgain = { rerun: string[] } | { refused: string };
+/** A step that acted in a run: its name and its title as the run had them. */
+export interface Acted {
+  id: string;
+  title: string;
+}
+
+/**
+ * A retry as the gadget would make it (see `planRetry`): the steps it keeps and those it runs
+ * again, and the steps that acted in the run and would act again. Or why the gadget refuses it.
+ */
+export type RetryAgain = { keep: string[]; rerun: string[]; acted: Acted[] } | { refused: string };
+
+// The kinds of step that act outside the workflow: on a connection, through an agent, in custom code.
+const ACTS = new Set<string>(["call", "agent", "code"]);
 
 /**
  * How a retry of `run` (from step `from`, when given) would carry it on in the workflow as it is
  * now, as the gadget plans it (`retryPlan`); null while that cannot be told here. The plan needs
- * the graph the run last executed, which comes with the run's detail, once that is of the run as
- * it now stands. A failed or cancelled run of the workflow as it stands needs no graph: it
- * carries on from where it stopped (`rerunOnRetry`), which the run itself says.
+ * the graph the run last executed: the one its detail brings, once that is of the run as it now
+ * stands, or the workflow itself while the run executed the workflow as it stands.
+ *
+ * A retry would repeat an action when a step that acted in the run -- one of those kinds, in the
+ * run's own graph, that the run had begun (whatever its status says now: one can fail after
+ * acting) -- is not among those kept, and the retry runs a step of those kinds. Those steps are
+ * `acted`. This is cautious: a step renamed since is not kept under its old name, and counts,
+ * and so does one removed, while another that acts runs again.
  */
 export function planRetry(state: AppState, run: Run, from?: string): RetryAgain | null {
   const detail = state.runDetail;
-  if (detail?.id === run.id && detail.revision === run.revision && (detail.retries ?? 0) === (run.retries ?? 0)) {
-    return retryPlan(run, detail.graph, state.workflow, from);
-  }
-  const unchanged = run.revision === state.workflow.revision;
-  return from === undefined && unchanged && (run.status === "failed" || run.status === "cancelled") ? { rerun: rerunOnRetry(run) } : null;
-}
-
-/**
- * The titles of the steps among `rerun` that may already have acted outside the workflow -- on a
- * connection, through an agent, in custom code -- and would do it again: steps of those kinds that
- * `run` had begun (whatever their status says now: one can fail after acting). A step the run
- * never began has done nothing yet.
- */
-export function actedBefore(state: AppState, run: Run, rerun: string[]): string[] {
+  const was = detail?.id === run.id && detail.revision === run.revision && (detail.retries ?? 0) === (run.retries ?? 0)
+    ? detail.graph
+    : run.revision === state.workflow.revision ? state.workflow : null;
+  if (!was) return null;
+  const plan = retryPlan(run, was, state.workflow, from);
+  if ("refused" in plan) return plan;
+  const acts = plan.rerun.some((id) => state.workflow.nodes.some((node) => node.id === id && ACTS.has(node.kind)));
   const begun = (id: string): boolean => {
     const step = Object.hasOwn(run.steps, id) ? run.steps[id] : undefined;
     return !!step && step.status !== "pending" && (step.status !== "skipped" || step.finishedAt !== undefined);
   };
-  return rerun.filter(begun).flatMap((id) => {
-    const node = state.workflow.nodes.find((each) => each.id === id);
-    return node && (node.kind === "call" || node.kind === "agent" || node.kind === "code") ? [node.title || id] : [];
-  });
+  const acted = acts ? was.nodes.filter((node) => ACTS.has(node.kind) && begun(node.id) && !plan.keep.includes(node.id)) : [];
+  return { keep: plan.keep, rerun: plan.rerun, acted: acted.map((node) => ({ id: node.id, title: node.title || node.id })) };
+}
+
+/** Steps' titles, quoted, as a list for a sentence: “A”, “B” and “C”. */
+export function titled(steps: Acted[]): string {
+  return new Intl.ListFormat("en").format(steps.map((step) => `“${step.title}”`));
+}
+
+/**
+ * How far the review of step `node` of `run`, which waits for approval, has come: what it shows
+ * is here ("shown"), on its way ("loading"), or failed to load ("failed"), or the reviewer chose
+ * to decide without it ("unseen"). Only "shown" and "unseen" may be decided on. What it shows is
+ * in the run's detail fetched since the step was asked this time (see `detailOf`); a step that
+ * shows nothing has nothing there, and is "shown" then too.
+ */
+export function reviewShown(app: Pick<App, "state" | "unseen">, run: Run, node: string): "shown" | "loading" | "failed" | "unseen" {
+  if (detailOf(app.state, run, node)) return "shown";
+  if (!app.state.runDetailFailed) return "loading";
+  const wait = run.steps[node]?.wait;
+  return wait?.kind === "approval" && app.unseen.has(askingKey(run.id, node, wait.attempt)) ? "unseen" : "failed";
 }
 
 const NOTHING: Graph = { nodes: [], edges: [] };

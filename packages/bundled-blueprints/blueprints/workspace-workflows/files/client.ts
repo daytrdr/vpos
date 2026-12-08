@@ -9,7 +9,7 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { EditResult, GadgetHost, GadgetStub, GraphOp, NodeKind, Run, Snapshot, Workflow, WorkflowEvent } from "./lib/protocol.ts";
-import { type App, type AppState, type ConnectFrom, type RetryAgain, type Selection, actedBefore, askingStep, bornOf, inRun, planRetry, selectedNode, selectedNow, shownGraph, viewedRun } from "./lib/app.ts";
+import { type Acted, type App, type AppState, type ConnectFrom, type RetryAgain, type Selection, askingStep, bornOf, inRun, planRetry, selectedNode, selectedNow, shownGraph, titled, viewedRun } from "./lib/app.ts";
 import { createCanvas } from "./lib/canvas.ts";
 import { KINDS, isTrigger, kindSpec, pickTrigger } from "./lib/graph.ts";
 import { type Point, autoLayout, nodeBox, placeNear, toScreen } from "./lib/geometry.ts";
@@ -43,8 +43,8 @@ function button(className: string, title: string, paths: string, label?: string)
 interface RetryAsked {
   /** The failure it would carry on from, and how (see `retryKey`). */
   key: string;
-  /** The title of a step it would run again that may have acted already. */
-  step: string;
+  /** The steps that acted in the run, and would act again (see `planRetry`). */
+  acted: Acted[];
   /** When it was asked. */
   at: number;
   /** The run's `retries` and the workflow's revision when it was asked: the retry asked about. */
@@ -68,6 +68,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     view: { scale: 1, x: 0, y: 0 },
     viewingRun: null,
     runDetail: null,
+    runDetailFailed: false,
     panel: "none",
   };
   let stopped = false;
@@ -122,6 +123,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     clientId,
     images: createImageStore(gadget),
     comments: new Map(),
+    unseen: new Set(),
     edit,
     only,
     attempt,
@@ -164,6 +166,9 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     runsButton.classList.toggle("on", state.panel === "runs");
 
     const run = viewedRun(state);
+    // The banner's control that has the focus: a redraw that replaces it gives the focus to its
+    // replacement, or, when it went with what it did, to the control in its place (see the end).
+    const focused = banner.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.control : undefined;
     banner.hidden = !run;
     if (run) {
       const stale = run.revision !== state.workflow.revision;
@@ -173,25 +178,44 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
       // retried too once the workflow has changed: the steps changed since run again. Not when
       // the plan says nothing would, which the gadget would refuse.
       const retriable = run.status === "failed" || run.status === "cancelled" || (run.status === "succeeded" && stale && !(plan && "rerun" in plan && !plan.rerun.length));
-      // What is asked is asked of one failure: the run failing again, there or elsewhere, is another.
-      if (retryAsked && (!retriable || retryAsked.key !== retryKey(run, plan))) retryAsked = null;
+      // What is asked is asked of one failure: the run failing again, there or elsewhere, is
+      // another. A question taken away is said to be, since it may be just about to be answered.
+      if (retryAsked && (!retriable || retryAsked.key !== retryKey(run, plan))) {
+        retryAsked = null;
+        toast("The question about retrying was withdrawn: the run or the workflow changed. Look at the run again before retrying.");
+      }
       if (retryAsked) askRetry(run, retryAsked);
       else {
-        const retry = retriable && retryButton(run, stale, plan);
-        const cancel = (run.status === "running" || run.status === "waiting") && button("tb labeled", "Stop this run", UI_ICONS.stop, "Stop");
-        if (cancel) cancel.addEventListener("click", () => void attempt(() => gadget.cancelRun(run.id)));
-        // The run waits for someone to look at what a step made and decide: the way to that, in view.
+        // The controls are drawn again only when what they would do changed, so that they stay
+        // put under the pointer and the focus.
         const asking = askingStep(run);
-        const decide = asking !== undefined && button("tb labeled primary", "Review the approval this run waits for", UI_ICONS.check, "Review");
-        if (decide) decide.addEventListener("click", () => openReview(asking!, run.id));
-        const close = button("tb", "Back to editing", UI_ICONS.close);
-        close.addEventListener("click", () => viewRun(null));
-        delete banner.dataset.asking;
-        banner.replaceChildren(
-          el("span", { class: `pill s-${run.status}`, text: describeRun(run).split(" · ")[0] }),
-          el("span", { class: "what", text: describeRun(run).split(" · ").slice(1).join(" · ") + (stale ? " · the workflow has changed since" : "") }),
-          ...[decide, retry, cancel, close].filter((each) => each !== false),
-        );
+        const controls = JSON.stringify([run.id, run.status, run.retries ?? 0, run.finishedAt, state.workflow.revision, retriable, plan, asking]);
+        if (banner.dataset.controls !== controls) {
+          delete banner.dataset.asking;
+          banner.dataset.controls = controls;
+          const retry = retriable && retryButton(run, stale, plan);
+          const cancel = (run.status === "running" || run.status === "waiting") && button("tb labeled", "Stop this run", UI_ICONS.stop, "Stop");
+          if (cancel) cancel.addEventListener("click", () => void attempt(() => gadget.cancelRun(run.id)));
+          // The run waits for someone to look at what a step made and decide: the way to that, in view.
+          const decide = asking !== undefined && button("tb labeled primary", "Review the approval this run waits for", UI_ICONS.check, "Review");
+          if (decide) decide.addEventListener("click", () => openReview(asking, run.id));
+          const close = button("tb", "Back to editing", UI_ICONS.close);
+          close.addEventListener("click", () => viewRun(null));
+          for (const [control, name] of [[decide, "review"], [retry, "retry"], [cancel, "stop"], [close, "close"]] as const) {
+            if (control) control.dataset.control = name;
+          }
+          banner.replaceChildren(el("span", { class: "pill" }), el("span", { class: "what" }), ...[decide, retry, cancel, close].filter((each) => each !== false));
+        }
+        // When the run started reads differently as time goes by.
+        const said = describeRun(run).split(" · ");
+        const pill = banner.querySelector(".pill")!;
+        pill.className = `pill s-${run.status}`;
+        pill.textContent = said[0];
+        banner.querySelector(".what")!.textContent = said.slice(1).join(" · ") + (stale ? " · the workflow has changed since" : "");
+      }
+      if (focused !== undefined && !banner.contains(document.activeElement)) {
+        const control = (name: string) => banner.querySelector<HTMLElement>(`[data-control="${name}"]`);
+        (control(focused) ?? control("retry") ?? control("close"))?.focus();
       }
     }
     banner.classList.toggle("asking", !!run && !!retryAsked);
@@ -225,13 +249,12 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     const asked = { retries: run.retries ?? 0, revision: state.workflow.revision };
     retry.addEventListener("click", () => {
       if (!plan) {
-        reloadRun();
-        return toast("Working out which steps a retry would run again. Try again in a moment.");
+        toast("Working out which steps a retry would run again. Try again in a moment.");
+        return reloadRun();
       }
       if ("refused" in plan) return toast(plan.refused);
-      const again = actedBefore(state, run, plan.rerun)[0];
-      if (again === undefined) void attempt(() => gadget.retryRun(run.id, asked.retries, { revision: asked.revision }));
-      else retryAsked = { key: retryKey(run, plan), step: again, at: Date.now(), ...asked };
+      if (!plan.acted.length) void attempt(() => gadget.retryRun(run.id, asked.retries, { revision: asked.revision }));
+      else retryAsked = { key: retryKey(run, plan), acted: plan.acted, at: Date.now(), ...asked };
       refresh();
     });
     return retry;
@@ -248,14 +271,18 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   function askRetry(run: Run, asked: RetryAsked): void {
     if (banner.dataset.asking === asked.key) return;
     banner.dataset.asking = asked.key;
+    delete banner.dataset.controls;
     const keep = button("tb labeled", "Leave the run as it is", UI_ICONS.close, "Don't retry");
+    keep.dataset.control = "keep";
     keep.addEventListener("click", () => {
       retryAsked = null;
       refresh();
       // The focus goes back to where the question came from.
-      banner.querySelector<HTMLElement>("button")?.focus();
+      banner.querySelector<HTMLElement>('[data-control="retry"]')?.focus();
     });
-    const go = button("tb labeled", "Retry, running the step again", UI_ICONS.retry, "Run it again");
+    const one = asked.acted.length === 1;
+    const go = button("tb labeled", one ? "Retry, running the step again" : "Retry, running the steps again", UI_ICONS.retry, "Run it again");
+    go.dataset.control = "go";
     go.addEventListener("click", () => {
       // Not by the second click of a double click on Retry, which lands before this can be read.
       if (Date.now() - asked.at < RETRY_CONFIRM_MS || retryAsked !== asked) return;
@@ -266,7 +293,8 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
       void attempt(() => gadget.retryRun(run.id, asked.retries, { revision: asked.revision }));
       refresh();
     });
-    banner.replaceChildren(el("span", { class: "what", role: "alert", text: `“${asked.step}” may already have done what it does. A retry runs it again.` }), keep, go);
+    const text = `${titled(asked.acted)} may already have done what ${one ? "it does" : "they do"}. A retry runs ${one ? "it" : "them"} again.`;
+    banner.replaceChildren(el("span", { class: "what", role: "alert", text }), keep, go);
     // The button pressed is gone: the focus goes to the answer that changes nothing.
     keep.focus();
   }
@@ -352,7 +380,10 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   }
 
   function reloadRun(): void {
-    if (state.viewingRun !== null && !detailLoading) void loadRunDetail(state.viewingRun);
+    if (state.viewingRun === null || detailLoading) return;
+    void loadRunDetail(state.viewingRun);
+    // What waits for it says it is on its way again.
+    refresh();
   }
 
   // A viewed run's whole outputs: fetched when it is picked, and again as it moves on.
@@ -364,6 +395,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
       return;
     }
     detailLoading = true;
+    state.runDetailFailed = false;
     try {
       const detail = await gadget.getRun(id);
       if (state.viewingRun === id) {
@@ -376,6 +408,10 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
       if (state.viewingRun === id && !state.runDetail && !shownGraph(state).nodes.length) {
         toast("This run could not be loaded. Try again in a moment.");
         viewRun(null);
+      } else if (state.viewingRun === id && !detailStale) {
+        // What waits for the detail (a review) says so, and offers to ask again.
+        state.runDetailFailed = true;
+        refresh();
       }
     } finally {
       detailLoading = false;
@@ -477,6 +513,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     if (selection && id !== state.viewingRun && !(selection.type === "node" && bornOf(state.workflow, selection.id) !== undefined && runs.every((run) => run && inRun(state, run, selection.id)))) deselect();
     state.viewingRun = id;
     state.runDetail = null;
+    state.runDetailFailed = false;
     retryAsked = null;
     refresh();
     if (id !== null) void loadRunDetail(id);
@@ -486,6 +523,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   function leaveLostRun(): void {
     state.viewingRun = null;
     state.runDetail = null;
+    state.runDetailFailed = false;
     deselect();
   }
 
