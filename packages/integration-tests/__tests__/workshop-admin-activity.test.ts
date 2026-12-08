@@ -2,7 +2,7 @@ import type { RpcStub } from "capnweb";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import type {
   AdminActivityCounts, AdminActivityPerson, AdminActivityReport, AdminApi, AuthenticatedApi,
-  WorkpieceId,
+  GadgetClient, Overseer, WorkpieceId,
 } from "@gadgets/workshop-shared/api";
 import { diffFiles } from "@gadgets/workshop-shared/code-change";
 import { ADMIN_USERNAME, startHarness, type Harness } from "../src/harness.js";
@@ -59,6 +59,32 @@ const headOf = (workpieces: WorkpieceRecorder, gadgetId: WorkpieceId, after?: st
     return summary?.type === "gadget" && summary.commitId !== undefined &&
         summary.commitId !== after ? summary.commitId : null;
   });
+
+/**
+ * New gadgets in `ws`, one per entry of `files` (title, which in capitals is its binding name, to
+ * the text of its one file), each with its file accepted from a chat, so that it has code to
+ * publish.
+ */
+async function seededGadgets(stack: DisposableStack, ws: RpcStub<Overseer>,
+    files: Record<string, string>): Promise<RpcStub<GadgetClient>[]> {
+  const workpieces = new WorkpieceRecorder();
+  stack.use(await ws.subscribeToWorkpieces(stack.use(stubFor(workpieces))));
+  await workpieces.loaded;
+  const gadgets = Object.keys(files)
+      .map(title => stack.use(ws.createGadget(title, undefined, title.toUpperCase())));
+  const ids = await Promise.all(gadgets.map(gadget => gadget.getId()));
+  const empty = await Promise.all(ids.map(id => headOf(workpieces, id)));
+  const chatId = await ws.newChat("Seed", null);
+  await ws.submitCodeChange(chatId, {
+    generation: 0, revision: 0, clientId: "seed", seq: 1,
+    pins: ids.map((gadgetId, i) => ({ gadgetId, baseCommit: empty[i]! })),
+    change: diffFiles(new Map(ids.map(id => [id, new Map()])), new Map(
+        Object.values(files).map((text, i) => [ids[i]!, new Map([["file.txt", text]])]))),
+  });
+  expect(await ws.mergeChanges(chatId)).toEqual({ outcome: "merged" });
+  await Promise.all(ids.map((id, i) => headOf(workpieces, id, empty[i])));
+  return gadgets;
+}
 
 /** The report's gadgets created, by output format. */
 function outputs(report: AdminActivityReport): Map<string | null, number> {
@@ -146,27 +172,8 @@ it("counts a format its blueprint does not declare without naming it, and its id
   // Two gadgets with code: one published as a blueprint that declares no format, and one the
   // blueprint is then proposed to.
   const ws = stack.use(await user.newWorkspace());
-  const workpieces = new WorkpieceRecorder();
-  stack.use(await ws.subscribeToWorkpieces(stack.use(stubFor(workpieces))));
-  await workpieces.loaded;
-  const source = stack.use(ws.createGadget("Recipes", undefined, "RECIPES"));
-  const other = stack.use(ws.createGadget("Other", undefined, "OTHER"));
-  const [sourceId, otherId] = [await source.getId(), await other.getId()];
-  const [sourceEmpty, otherEmpty] =
-      [await headOf(workpieces, sourceId), await headOf(workpieces, otherId)];
-  const seedChatId = await ws.newChat("Seed", null);
-  await ws.submitCodeChange(seedChatId, {
-    generation: 0, revision: 0, clientId: "seed", seq: 1,
-    pins: [{ gadgetId: sourceId, baseCommit: sourceEmpty },
-           { gadgetId: otherId, baseCommit: otherEmpty }],
-    change: diffFiles(new Map([[sourceId, new Map()], [otherId, new Map()]]), new Map([
-      [sourceId, new Map([["recipes.txt", "Soup.\n"]])],
-      [otherId, new Map([["other.txt", "Other.\n"]])],
-    ])),
-  });
-  expect(await ws.mergeChanges(seedChatId)).toEqual({ outcome: "merged" });
-  await headOf(workpieces, sourceId, sourceEmpty);
-  await headOf(workpieces, otherId, otherEmpty);
+  const [source, other] =
+      await seededGadgets(stack, ws, { Recipes: "Soup.\n", Other: "Other.\n" });
   const { id: blueprintId } = await source.createBlueprint("Recipes", "Declares no format");
   expect(blueprintId).toMatch(/^[0-9a-f]{32}$/);
   await waitFor("the blueprint to be published",
@@ -207,7 +214,36 @@ it("counts a format its blueprint does not declare without naming it, and its id
   expect((outputs(report).get(null) ?? 0) - (outputs(before).get(null) ?? 0)).toBe(1);
 });
 
-it("counts a workspace from a blueprint whose setup then fails", async () => {
+it("counts no workspace from a blueprint whose code cannot be read, and so is never the owner's",
+    async () => {
+  using stack = new DisposableStack();
+  const [name] = nextUsernames("activityinit");
+  const user: RpcStub<AuthenticatedApi> =
+      stack.use(await signUp(stack.use(connect(harness.url)), name!));
+  const ws = stack.use(await user.newWorkspace());
+  const [source] = await seededGadgets(stack, ws, { Lost: "Lost.\n" });
+  const { id: blueprintId } = await source!.createBlueprint("Lost", "Its code goes missing");
+
+  // Its code is gone from the bucket, so the new workspace never receives it.
+  const bucket = (await harness.server.getWorker("workshop-backend").getEnv()).BLUEPRINT_CONTENT;
+  const stored = await bucket.list({ prefix: `${blueprintId}/` });
+  expect(stored.objects.length).toBeGreaterThan(0);
+  for (const object of stored.objects) await bucket.delete(object.key);
+
+  const before = await countsOf(name!, "the seeding to be counted",
+      counts => counts.gadgetCreated === 1 && counts.changesMerged === 1);
+  const listed = (await user.listWorkspaces()).length;
+  await expect(user.newWorkspaceFromBlueprint(blueprintId, {})).rejects.toThrow();
+  expect(await user.listWorkspaces()).toHaveLength(listed);
+  // A chat after it, so that anything the failure counted has landed when this has.
+  await ws.newChat("After the failure", null);
+  const after = await countsOf(name!, "the chat after the failure to be counted",
+      counts => counts.chatStarted === before.chatStarted + 1);
+  expect(after.workspaceCreated).toBe(before.workspaceCreated);
+  expect(after.gadgetCreated).toBe(before.gadgetCreated);
+});
+
+it("counts a workspace from a blueprint whose binding setup then fails", async () => {
   using stack = new DisposableStack();
   const [name] = nextUsernames("activitysetup");
   const user: RpcStub<AuthenticatedApi> =
@@ -219,8 +255,8 @@ it("counts a workspace from a blueprint whose setup then fails", async () => {
   const workflow = formats.find(format => format.output.id === "workflow");
   if (workflow === undefined) throw new Error("The Workflow output format is not installed");
 
-  // A binding the blueprint does not have fails its setup after the workspace and its gadget
-  // exist; both stay, and both are counted.
+  // A binding the blueprint does not have fails its setup after the workspace holds the
+  // blueprint's code and its gadget; both stay, and both are counted.
   await expect(user.newWorkspaceFromBlueprint(workflow.blueprintId,
       { missing: { type: "aiModel", modelId: "none" } })).rejects.toThrow("Unknown binding name");
   const counts = await countsOf(name!, "the workspace to be counted",

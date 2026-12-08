@@ -306,13 +306,13 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
 
   /**
    * The activity report (AdminActivityReport) for the last `days` UTC days of this object's
-   * clock, today included, with the people most active in it: at most `limit`, most active first,
-   * and fewer once their ids and names would pass a million characters, as listUsers()'s pages
-   * are. There is no next page: the ranking would be read afresh for it, and a person whose
-   * activity rose, or aged out, in between would be skipped or listed twice. Each person is named
-   * through the account their Durable Object id reported (see syncUser()), with their display name
-   * clamped. `days` and `limit` are validated by the caller (see adminAuditStatsDays() and
-   * adminListLimit()).
+   * clock, today included, with the people most active in it: at most `limit`, most active first.
+   * There is no next page: the ranking would be read afresh for it, and a person whose activity
+   * rose, or aged out, in between would be skipped or listed twice. Each person is named through
+   * the account their Durable Object id reported (see syncUser()), with their display name
+   * clamped, while their ids and names together stay within a million characters, as
+   * listUsers()'s pages do; one past that is listed by account alone. `days` and `limit` are
+   * validated by the caller (see adminAuditStatsDays() and adminListLimit()).
    */
   activityReport(options: { days: number; limit: number }): AdminActivityReport {
     const { days, limit } = options;
@@ -359,19 +359,20 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
          LEFT JOIN user_accounts ON user_accounts.account = ranked.account
          LEFT JOIN users ON users.id = user_accounts.id
        ORDER BY ranked.total DESC, ranked.account LIMIT ?`, ...range, limit)) {
-      const person: AdminActivityPerson = {
+      const user = row.id === null ? undefined : { id: row.id, name: clamp(row.name ?? row.id) };
+      // Only names are bounded: an account id is 64 characters, and there are at most `limit`.
+      // A person whose id and name do not fit what is left is listed by account alone, so that
+      // one long id cannot hide everyone after it, as there is no next page to list them on.
+      const named = user !== undefined &&
+          text + user.id.length + user.name.length <= MAX_PAGE_TEXT_LENGTH;
+      people.push({
         account: row.account,
-        ...row.id !== null && { user: { id: row.id, name: clamp(row.name ?? row.id) } },
+        ...named && { user },
         total: row.total,
         counts: noActivity(),
         lastActiveDay: utcDayKey(new Date(row.last_day * DAY_MS)),
-      };
-      const length = person.account.length +
-          (person.user ? person.user.id.length + person.user.name.length : 0);
-      // Never none while any remain, as collectPage() bounds a page.
-      if (people.length > 0 && text + length > MAX_PAGE_TEXT_LENGTH) break;
-      people.push(person);
-      text += length;
+      });
+      if (named) text += user.id.length + user.name.length;
     }
     if (people.length > 0) {
       const byAccount = new Map(people.map(person => [person.account, person]));

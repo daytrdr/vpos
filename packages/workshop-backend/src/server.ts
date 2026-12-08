@@ -576,15 +576,6 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     // 2. Create new Overseer DO (same as newWorkspace()).
     let id = this.overseers.newUniqueId().toString();
     await this.#user.newWorkspace(id, kvRecord.metadata.title);
-    // Recorded as soon as the workspace is the user's, as newWorkspace() records it: a setup step
-    // below that fails leaves the workspace, and the gadget it may already hold, in place.
-    recordAnalytics(this.ctx, this.env, {
-      event_name: "gadget_created",
-      user_id: this.#userId.toString(),
-      gadget_id: id,
-      blueprint_id: blueprintId,
-      source: "blueprint",
-    });
     let overseerResult = await this.#openWorkspaceInternal(id);
 
     // 3. Initialize from the blueprint's code. The Overseer reads it for itself, as the version
@@ -593,6 +584,16 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     await overseerDo.initializeFromBlueprint(blueprintId, kvRecord.metadata,
         deploymentOutputForBlueprint(await readAdminConfig(this.env), blueprintId,
             sanitizeBlueprintOutput(kvRecord.metadata.output)));
+    // Recorded once the workspace holds the blueprint's code, from which point it is the owner's
+    // to open: a binding below that fails leaves it, and its gadget, in place, while a failed
+    // initialization above leaves no workspace the owner can see, and records nothing.
+    recordAnalytics(this.ctx, this.env, {
+      event_name: "gadget_created",
+      user_id: this.#userId.toString(),
+      gadget_id: id,
+      blueprint_id: blueprintId,
+      source: "blueprint",
+    });
 
     // 4. Create gatekeepers from assignments and bind them into the workspace's (only) gadget.
     let metadata = await overseerResult.getMetadata();

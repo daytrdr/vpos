@@ -285,21 +285,49 @@ describe("UserDirectoryDurableObject activity report: people", () => {
     expect(withCursor.people).toEqual(top.people);
   });
 
-  it("clamps names and stops once the people's ids and names would pass a million characters",
-      async () => {
+  it("clamps names, and lists by account alone whoever's id and name would pass a million " +
+      "characters, and goes on", async () => {
     const stub = directory("bounds");
     const longId = "u".repeat(600_000);
-    const [first, second] = [account("a"), account("b")];
+    const [first, second, third] = [account("a"), account("b"), account("c")];
     await stub.syncUser({ id: longId, name: "n".repeat(MAX_DIRECTORY_TEXT_LENGTH + 50) }, 0,
         { account: first });
     await stub.syncUser({ id: `${longId}2`, name: "Second" }, 0, { account: second });
-    await stub.countActivity(count(first, "signIn"));
-    await stub.countActivity(count(first, "signIn"));
-    await stub.countActivity(count(second, "signIn"));
+    await stub.syncUser({ id: "third", name: "Third" }, 0, { account: third });
+    for (const [who, times] of [[first, 3], [second, 2], [third, 1]] as const) {
+      for (let i = 0; i < times; i++) await stub.countActivity(count(who, "signIn"));
+    }
 
     const report = await stub.activityReport({ days: 1, limit: 50 });
-    expect(report.people).toHaveLength(1);
+    expect(report.activeUsers).toBe(3);
+    expect(report.people.map(person => [person.account, person.user?.id.length ?? null]))
+        .toEqual([[first, 600_000], [second, null], [third, 5]]);
     expect(report.people[0].user?.name).toBe("n".repeat(MAX_DIRECTORY_TEXT_LENGTH));
-    expect(report.activeUsers).toBe(2);
+    // Listed without a name, but with everything else.
+    expect(report.people[1]).toMatchObject({ total: 2, counts: counts({ signIn: 2 }) });
   });
+
+  // The most active person alone at the bound: their id and name exactly fill it, or pass it by
+  // one, which leaves them unnamed and still lists the rest.
+  for (const over of [0, 1]) {
+    it(`names the most active person whose id and name come to the bound${over ? ", plus one," : ""} ` +
+        `${over ? "by account alone" : "in full"}, and lists the rest`, async () => {
+      const stub = directory(`first-row-${over}`);
+      const [first, second, third] = [account("a"), account("b"), account("c")];
+      await stub.syncUser({ id: "i".repeat(1_000_000 - 4 + over), name: "Name" }, 0,
+          { account: first });
+      await stub.syncUser({ id: "second", name: "Second" }, 0, { account: second });
+      await stub.syncUser({ id: "third", name: "Third" }, 0, { account: third });
+      for (const [who, times] of [[first, 3], [second, 2], [third, 1]] as const) {
+        for (let i = 0; i < times; i++) await stub.countActivity(count(who, "signIn"));
+      }
+
+      const { people } = await stub.activityReport({ days: 1, limit: 50 });
+      expect(people.map(person => person.account)).toEqual([first, second, third]);
+      expect(people[0].user === undefined).toBe(over === 1);
+      // Nothing is left of the bound for the others once the first is named in full.
+      expect(people.slice(1).map(person => person.user?.id ?? null))
+          .toEqual(over ? ["second", "third"] : [null, null]);
+    });
+  }
 });
