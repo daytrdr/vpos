@@ -394,30 +394,34 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
 
   function reloadRun(): void {
     // A fetch on its way that has not been waited on too long is answer enough.
-    if (state.viewingRun === null || (detailFetch?.id === state.viewingRun && !detailFetch.late)) return;
+    if (state.viewingRun === null || detailFetches.has(state.viewingRun)) return;
     void loadRunDetail(state.viewingRun);
     // What waits for it says it is on its way again.
     refresh();
   }
 
-  // A viewed run's whole outputs: fetched when it is picked, and again as it moves on. One fetch
-  // at a time for a run, and its answer taken only while it is the latest asked for and its run
-  // is the one viewed: one for another run, or one waited on past `DETAIL_PATIENCE_MS` and asked
-  // for again, is let be. `again` when the run moved on while it was on its way: it is made again.
-  let detailFetch: { id: string; again: boolean; late: boolean } | null = null;
+  // A viewed run's whole outputs: fetched when it is picked, and again as it moves on. The fetches
+  // on their way, by run: one at a time for a run, each until it is answered or has been waited on
+  // past `DETAIL_PATIENCE_MS`. An answer is taken only from the latest fetch for its run, and only
+  // while that run is viewed. A run viewed again while its fetch is on its way waits for that one;
+  // made again once answered (`again`) if the run moved on meanwhile (`run` is the run as it was).
+  const detailFetches = new Map<string, { run: Run | undefined; again: boolean }>();
   async function loadRunDetail(id: string): Promise<void> {
-    if (detailFetch?.id === id && !detailFetch.late) {
-      detailFetch.again = true;
+    const run = state.runs.find((each) => each.id === id);
+    const pending = detailFetches.get(id);
+    if (pending) {
+      if (pending.run !== run) pending.again = true;
       return;
     }
-    const fetch = { id, again: false, late: false };
-    detailFetch = fetch;
+    const fetch = { run, again: false };
+    detailFetches.set(id, fetch);
     state.runDetailFailed = false;
-    const current = () => detailFetch === fetch && state.viewingRun === id;
+    const current = () => detailFetches.get(id) === fetch && state.viewingRun === id;
     // Waited on too long, it counts as failed for what waits for it, which offers to ask again.
     const patience = setTimeout(() => {
-      fetch.late = true;
-      if (!current()) return;
+      const viewed = current();
+      detailFetches.delete(id);
+      if (!viewed) return;
       state.runDetailFailed = true;
       refresh();
     }, DETAIL_PATIENCE_MS);
@@ -441,8 +445,8 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
       }
     } finally {
       clearTimeout(patience);
-      if (detailFetch === fetch) {
-        detailFetch = null;
+      if (detailFetches.get(id) === fetch) {
+        detailFetches.delete(id);
         if (fetch.again && state.viewingRun === id) void loadRunDetail(id);
       }
     }

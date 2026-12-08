@@ -1882,6 +1882,7 @@ const reviewDialog = () => $<HTMLDialogElement>("dialog.review")!;
 // The review's own button that says `text`: the page under the review is inert in a browser.
 // The images drawn so far, as the browser tells of each once it has made it out (jsdom does not).
 const showImages = () => document.querySelectorAll(".vv img").forEach((each) => each.dispatchEvent(new Event("load")));
+const runItem = (index: number) => document.querySelectorAll<HTMLElement>(".run-item")[index];
 const inPanel = (text: string) => Array.from(document.querySelectorAll<HTMLButtonElement>('.panel[aria-label="Step"] button')).find((each) => each.textContent === text)!;
 const inReview = (text: string) => Array.from(reviewDialog().querySelectorAll("button")).find((each) => each.textContent === text)!;
 const pressEscape = (dialog: HTMLDialogElement) => {
@@ -2194,6 +2195,84 @@ describe("reviewing an approval", () => {
     expect($("#review-gate")!.textContent).toContain("What this step shows could not be loaded.");
     expect(inReview("Try again")).toBeTruthy();
     expect(inReview("Decide without seeing it")).toBeTruthy();
+  });
+
+  it("shows every field of an image block put up for review, beside its picture, in the panel and the review", async () => {
+    const { state } = await openWaitingReview();
+    state.reviews.r1 = { review: { type: "image", mimeType: "image/png", image: ASSET, data: `${ASSET}:base64`, caption: "Internal draft. Do not publish." } };
+    await viewTheRun();
+    tap("review");
+    await tick();
+    const panel = $('.panel[aria-label="Step"]')!;
+    expect(Array.from(panel.querySelectorAll(".vv-block dt"), (each) => each.textContent)).toEqual(["caption"]);
+    expect(panel.querySelector(".vv-block dd")!.textContent).toBe("Internal draft. Do not publish.");
+    inPanel("Open review").click();
+    await tick();
+    expect(Array.from(reviewDialog().querySelectorAll(".vv-block dt"), (each) => each.textContent)).toEqual(["caption"]);
+    expect(reviewDialog().querySelector(".vv-block dd")!.textContent).toBe("Internal draft. Do not publish.");
+    expect(reviewDialog().querySelectorAll(".vv img")).toHaveLength(1);
+  });
+
+  it("says to show the review formatted to see its images, while it is shown as JSON", async () => {
+    await openWaitingReview();
+    await viewTheRun();
+    tap("review");
+    inPanel("Open review").click();
+    await tick();
+    showImages();
+    expect($("#review-gate")).toBeNull();
+    inReview("Show JSON").click();
+    expect($("#review-gate")!.textContent).toBe("1 image not shown, as this is the JSON: press “Show formatted” to see it, or decide without it.");
+    expect(inReview("Approve").hasAttribute("aria-disabled")).toBe(false);
+  });
+
+  it("does not take a detail fetched before a step began waiting as what it shows", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "first", kind: "approval", title: "First look" } },
+      { op: "addNode", node: { id: "second", kind: "approval", title: "Second look" } },
+      { op: "addEdge", from: "start", to: "first" },
+      { op: "addEdge", from: "first", to: "second" },
+    ]);
+    const { gadget, addRun, workflow } = await open(fake);
+    const waitingAt = (step: "first" | "second"): Run => earlierRun(workflow(), {
+      status: "waiting",
+      steps: {
+        start: { status: "succeeded" },
+        first: step === "first" ? { status: "waiting", wait: { kind: "approval", message: "First?", attempt: "x1" } } : { status: "succeeded", port: "approved", finishedAt: 5 },
+        ...(step === "second" && { second: { status: "waiting", wait: { kind: "approval", message: "Second?", attempt: "x2" } } }),
+      },
+    });
+    addRun(waitingAt("first"));
+    await viewTheRun();
+    // The first is decided elsewhere and the second asks; its detail is still on its way.
+    vi.spyOn(gadget, "getRun").mockImplementation(() => new Promise(() => {}));
+    addRun(waitingAt("second"));
+    await tick();
+    tap("second");
+    expect($("#panel-review-gate")!.textContent).toBe("Approve and Reject wait until what this step shows has loaded.");
+    expect(inPanel("Approve").getAttribute("aria-disabled")).toBe("true");
+  });
+
+  it("waits for the fetch on its way for a run viewed again, rather than ask for it twice", async () => {
+    const { gadget, addRun } = await openWaitingReview();
+    const real = gadget.getRun.bind(gadget);
+    const loaded = vi.spyOn(gadget, "getRun").mockImplementation((id) => (id === "r1" ? new Promise(() => {}) : real(id)));
+    addRun({ ...askedAt("b1"), id: "r2" });
+    $('button[title="Runs"]')!.click();
+    runItem(1).click();
+    await tick();
+    runItem(0).click();
+    await tick();
+    runItem(1).click();
+    await tick();
+    expect(loaded.mock.calls.filter(([id]) => id === "r1")).toHaveLength(1);
+    // Past the time it is given, it is asked for afresh.
+    await tick(15_000);
+    runItem(0).click();
+    runItem(1).click();
+    await tick();
+    expect(loaded.mock.calls.filter(([id]) => id === "r1")).toHaveLength(2);
   });
 
   it("keeps what was reviewed, and how it was decided, in the step's panel", async () => {

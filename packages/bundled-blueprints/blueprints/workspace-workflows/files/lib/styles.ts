@@ -402,6 +402,7 @@ textarea.in.code, input.in.code { font-family: var(--font-mono); font-size: 12px
 .vv-obj .vv-obj, .vv-list .vv-obj { padding-left: 10px; box-shadow: inset 2px 0 0 var(--line); }
 .vv-list { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
 .vv-rest { list-style: none; }
+.vv-block { display: flex; flex-direction: column; gap: 6px; }
 .vv-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; align-items: start; }
 .vv.large .vv-gallery { grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 10px; }
 .vv-img {
