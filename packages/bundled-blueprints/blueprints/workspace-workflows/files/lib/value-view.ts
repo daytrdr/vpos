@@ -6,6 +6,9 @@
 // Outputs can be large -- 256 KB of JSON, dozens of images -- so the work is bounded: only so many
 // items, keys and levels are drawn, long text is shortened, and only so many images are fetched
 // until the person asks for more. The whole of it is always there as JSON.
+//
+// What a reviewer decides on must have been seen, so a drawing says how its images are coming
+// along (see `ImageProgress`): which are still loading, which failed, and which it has not started.
 
 import { el } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { GadgetStub, JsonValue } from "./protocol.ts";
@@ -29,7 +32,31 @@ export interface ValueOptions {
   large?: boolean;
   /** What the value is, for an image's alt text when no key names it: a step's title. */
   label?: string;
+  /**
+   * Told how the drawing's images are coming along: once it is drawn, and whenever that changes
+   * (an image shows, fails, or is asked for), each time with the drawing as it is then.
+   */
+  onImages?: (images: ImageProgress) => void;
 }
+
+/** How the images of one drawing of a value are coming along (see `ValueOptions.onImages`). */
+export interface ImageProgress {
+  /** Started, and neither shown nor failed yet: being fetched, or decoded. */
+  loading: number;
+  /** Not fetched, not decoded, or not there within `IMAGE_PATIENCE_MS`. */
+  failed: number;
+  /** Not started: behind "Load image" or "Show N more", or in a part drawn as JSON. */
+  unshown: number;
+  /** Fetches the failed ones again, in their places. */
+  retry(): void;
+}
+
+/**
+ * How long an image may take to be fetched and decoded before it counts as failed: one that never
+ * arrives is then said to have failed, and can be asked for again, rather than keep a reviewer
+ * waiting on it for good.
+ */
+export const IMAGE_PATIENCE_MS = 15_000;
 
 /** How many images the store keeps: each can be a megabyte or more. */
 const KEPT_IMAGES = 32;
@@ -129,6 +156,22 @@ function words(key: string): string {
   return key.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").trim().toLowerCase();
 }
 
+/**
+ * How many images `value` holds where a drawing would find them: an image string, an image block,
+ * or either within its objects and lists. (Walked without recursion: a value may be nested
+ * deeper than the stack goes.)
+ */
+function imagesIn(value: JsonValue): number {
+  let found = 0;
+  const left: JsonValue[] = [value];
+  while (left.length) {
+    const each = left.pop()!;
+    if (imageOf(each) !== null) found++;
+    else if (each && typeof each === "object") for (const item of Array.isArray(each) ? each : Object.values(each)) left.push(item);
+  }
+  return found;
+}
+
 /** Alt text for an image found at `path` in a value: named by the key it sits under, and its place in a list. */
 function altFor(path: (string | number)[], label: string | undefined): string {
   let index: number | undefined;
@@ -173,16 +216,35 @@ export function valueView(value: JsonValue, host: ValueHost, options: ValueOptio
   const limits = options.large ? LIMITS.large : LIMITS.compact;
   const plain = typeof value !== "object" || value === null;
   // Plain text has no other form to show: its JSON says the same, quoted.
-  if (plain && imageOf(value) === null) return el("div", { class: "vv" }, [scalar(value, limits)]);
+  if (plain && imageOf(value) === null) {
+    options.onImages?.({ loading: 0, failed: 0, unshown: 0, retry: () => {} });
+    return el("div", { class: "vv" }, [scalar(value, limits)]);
+  }
 
   const shown = el("div", { class: "vv-body" });
   const toggle = el("button", { class: "vv-more vv-toggle", type: "button", "aria-pressed": "false", text: "Show JSON" });
   let raw = false;
+  let tally: Tally | null = null;
   const draw = () => {
+    // The images of the drawing replaced are no longer shown, whatever becomes of them.
+    if (tally) tally.live = false;
+    const counted: Tally = tally = { loading: 0, failed: 0, unshown: 0, retries: new Set(), live: false, changed: () => {} };
     const json = raw ? jsonOf(value) : null;
-    shown.replaceChildren(!raw ? formatted(value, host, limits, options.label) : json === null ? unshown() : textView(json, limits, true));
+    // As JSON, no image is shown.
+    if (raw) counted.unshown = imagesIn(value);
+    shown.replaceChildren(!raw ? formatted(value, host, limits, counted, options.label) : json === null ? unshown() : textView(json, limits, true));
     toggle.textContent = raw ? "Show formatted" : "Show JSON";
     toggle.setAttribute("aria-pressed", String(raw));
+    counted.live = true;
+    counted.changed = () => {
+      if (counted.live) {
+        options.onImages?.({ loading: counted.loading, failed: counted.failed, unshown: counted.unshown, retry: () => {
+          for (const retry of [...counted.retries]) retry();
+          counted.changed();
+        } });
+      }
+    };
+    counted.changed();
   };
   toggle.addEventListener("click", () => {
     raw = !raw;
@@ -225,7 +287,7 @@ function scalar(value: JsonValue, limits: Limits): HTMLElement {
  * `value` as headings, lists and images, within the drawing's limits: past them, or past a couple
  * of levels, what is left is JSON.
  */
-function formatted(value: JsonValue, host: ValueHost, limits: Limits, label?: string): HTMLElement {
+function formatted(value: JsonValue, host: ValueHost, limits: Limits, tally: Tally, label?: string): HTMLElement {
   let elements = limits.elements;
   let images = 0;
 
@@ -236,31 +298,70 @@ function formatted(value: JsonValue, host: ValueHost, limits: Limits, label?: st
     // Past the first few images, each waits for the person to ask: they can be large.
     if (!asked && images++ >= limits.images) {
       const ask = el("button", { class: "vv-img vv-ask", type: "button", text: `Load image: ${alt}` });
-      ask.addEventListener("click", () => ask.replaceWith(load(source, alt)));
+      tally.unshown++;
+      ask.addEventListener("click", () => {
+        tally.unshown--;
+        ask.replaceWith(load(source, alt));
+        tally.changed();
+      });
       return ask;
     }
     return load(source, alt);
   }
 
+  // Shown once it has been fetched and the browser has made it out (its `load`); else a note,
+  // not a button that shows nothing larger, which can be asked for again (see `Tally.retries`).
   function load(source: string, alt: string): HTMLElement {
     const frame = el("button", { class: "vv-img", type: "button", title: "Show larger", "aria-label": `${alt}, loading`, disabled: true }, [
       el("span", { class: "vv-wait", text: "Loading image…" }),
     ]);
-    // An image that cannot be had, or that the browser cannot make out, is a note, not a button
-    // that shows nothing larger.
-    const failed = () => frame.replaceWith(el("div", { class: "note bad", text: `${alt}: the image could not be loaded.` }));
+    tally.loading++;
+    let settled = false;
+    const settle = (shown: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(patience);
+      tally.loading--;
+      if (!shown) {
+        const note = el("div", { class: "note bad", text: `${alt}: the image could not be loaded.` });
+        const retry = () => {
+          tally.retries.delete(retry);
+          tally.failed--;
+          note.replaceWith(load(source, alt));
+        };
+        tally.failed++;
+        tally.retries.add(retry);
+        frame.replaceWith(note);
+      }
+      tally.changed();
+    };
+    const patience = setTimeout(() => settle(false), IMAGE_PATIENCE_MS);
     sourceOf(source, host).then(
       (url) => {
+        if (settled) return;
         const picture = el("img", { src: url, alt, decoding: "async" });
-        picture.addEventListener("error", failed);
+        picture.addEventListener("load", () => settle(true));
+        picture.addEventListener("error", () => settle(false));
         frame.replaceChildren(picture);
         frame.setAttribute("aria-label", `${alt}: show larger`);
         frame.disabled = false;
         frame.addEventListener("click", () => host.showImage(url, alt));
       },
-      failed,
+      () => settle(false),
     );
     return frame;
+  }
+
+  // A button that shows more of what was left out, whose images were not started.
+  function more(text: string, left: JsonValue[], next: () => Node[], wrap?: (button: HTMLButtonElement) => HTMLElement): HTMLElement {
+    const count = left.reduce<number>((sum, each) => sum + imagesIn(each), 0);
+    tally.unshown += count;
+    return moreButton(text, () => {
+      tally.unshown -= count;
+      const drawn = next();
+      tally.changed();
+      return drawn;
+    }, wrap);
   }
 
   // One part that cannot be drawn is a note in its place, and the rest is drawn around it.
@@ -281,6 +382,7 @@ function formatted(value: JsonValue, host: ValueHost, limits: Limits, label?: st
     }
     // Deep, or past what one drawing builds: the rest as JSON, which is one element whatever its size.
     if (depth > MAX_DEPTH || elements <= 0) {
+      tally.unshown += imagesIn(each);
       const json = jsonOf(each);
       return json === null ? unshown() : textView(json, limits, true);
     }
@@ -295,7 +397,9 @@ function formatted(value: JsonValue, host: ValueHost, limits: Limits, label?: st
         el("dd", {}, [draw(each[key], [...path, key], depth + 1)]),
       ]);
       const rest = keys.length - from - limits.keys;
-      return rest > 0 ? [...shown, moreButton(`Show ${rest} more`, () => rows(from + limits.keys), (button) => el("dd", { class: "vv-rest" }, [button]))] : shown;
+      if (rest <= 0) return shown;
+      const left = keys.slice(from + limits.keys).map((key) => each[key]);
+      return [...shown, more(`Show ${rest} more`, left, () => rows(from + limits.keys), (button) => el("dd", { class: "vv-rest" }, [button]))];
     };
     box.append(...rows(0));
     return box;
@@ -314,13 +418,26 @@ function formatted(value: JsonValue, host: ValueHost, limits: Limits, label?: st
       });
       const rest = items.length - from - step;
       if (rest <= 0) return shown;
-      return [...shown, moreButton(`Show ${rest} more`, () => rows(from + step), gallery ? undefined : (button) => el("li", { class: "vv-rest" }, [button]))];
+      return [...shown, more(`Show ${rest} more`, items.slice(from + step), () => rows(from + step), gallery ? undefined : (button) => el("li", { class: "vv-rest" }, [button]))];
     };
     box.append(...rows(0));
     return box;
   }
 
   return draw(value, [], 0);
+}
+
+/** How the images of one drawing are coming along, as it counts them (see `ImageProgress`). */
+interface Tally {
+  loading: number;
+  failed: number;
+  unshown: number;
+  /** One for each failed image: draws it again, loading, in place of its note. */
+  retries: Set<() => void>;
+  /** Whether the drawing is the one shown, whose changes are told. */
+  live: boolean;
+  /** Tells `ValueOptions.onImages` how they are coming along now. */
+  changed: () => void;
 }
 
 /** The dialog an image is shown large in, as the editor holds it. */

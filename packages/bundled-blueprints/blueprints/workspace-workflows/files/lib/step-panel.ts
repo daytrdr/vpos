@@ -10,8 +10,8 @@ import { type FieldSpec, MAX_SETTING_CHARS, checkNodeId, isTrigger, kindSpec, se
 import { checkExpression, checkJson, checkTemplate, referencedNames } from "./expr.ts";
 import { nodeSize } from "./geometry.ts";
 import { KIND_ICONS, UI_ICONS } from "./icons.ts";
-import { reviewGate } from "./review.ts";
-import { sameValue, valueView } from "./value-view.ts";
+import { gateKey, reviewBlocks, reviewGate } from "./review.ts";
+import { type ImageProgress, sameValue, valueView } from "./value-view.ts";
 
 /** The step panel, as the editor's shell holds it. */
 export interface StepPanel {
@@ -123,6 +123,11 @@ export function createStepPanel(app: App): StepPanel {
   let failed = false;
   // The revision of the workflow the last save here left.
   let savedAt = 0;
+  // How many times the run's step has been drawn: what an earlier drawing is still told of its
+  // images is no longer about what is shown. And what draws again what keeps its approval from
+  // being decided, while it shows one (see `reviewGate`).
+  let drawings = 0;
+  let regate: (() => void) | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   // How many times a change has been let go unsaved (see `letGo`): an action that waits for what
   // was typed to be saved does not go ahead when that happened while it waited.
@@ -709,7 +714,7 @@ export function createStepPanel(app: App): StepPanel {
         commentBox = { box: comment, key };
         const decide = (approved: boolean) => async () => {
           // Not before what is decided on has been seen, or the reviewer chose not to see it.
-          if (approve.getAttribute("aria-disabled") === "true") return;
+          if (reviewBlocks(app, viewedRun(app.state) ?? run, node.id, images)) return;
           approve.disabled = reject.disabled = true;
           // The answer is to what is asked here: not to the same step asked again in a retry.
           if (await app.attempt(() => app.gadget.decide(run.id, node.id, { approved, comment: comment.value, attempt }))) app.comments.delete(key);
@@ -718,14 +723,39 @@ export function createStepPanel(app: App): StepPanel {
         };
         const approve = el("button", { class: "btn primary grow", type: "button", "data-focus": "approve", text: "Approve", onclick: decide(true) });
         const reject = el("button", { class: "btn grow", type: "button", "data-focus": "reject", text: "Reject", onclick: decide(false) });
-        // Drawn again as how far the review has come changes (see `render`), and the panel with it.
-        const gate = reviewGate(app, run, node.id, "panel-review-gate", [approve, reject]);
+        // Drawn again as how far the review has come changes: its detail (see `render`) and the
+        // images of what it shows.
+        const mine = drawings;
+        let images: ImageProgress | null = null;
+        let gated: string | null = null;
+        const gate = el("div");
+        const regateHere = () => {
+          const latest = viewedRun(app.state);
+          if (mine !== drawings || latest?.id !== run.id) return;
+          const key = gateKey(app, latest, node.id, images);
+          if (gated === key) return;
+          gated = key;
+          const had = gate.contains(document.activeElement);
+          gate.replaceChildren(...[reviewGate(app, latest, node.id, "panel-review-gate", [approve, reject], images)].filter((each) => each !== null));
+          if (had && !gate.contains(document.activeElement)) approve.focus();
+        };
+        regate = regateHere;
+        const onImages = (progress: ImageProgress) => {
+          if (mine !== drawings) return;
+          images = progress;
+          regateHere();
+        };
+        const looked = review !== undefined && el("div", { class: "field" }, [
+          el("div", { class: "label", text: "Shown for review" }),
+          valueView(review, app, { label: node.title, onImages }),
+        ]);
+        regateHere();
         const open = el("button", { class: "btn", type: "button", "data-review-open": "", "data-focus": "review-open", html: icon(UI_ICONS.expand) });
         open.append("Open review");
         open.addEventListener("click", () => app.openReview(node.id, run.id));
         parts.push(
           el("div", { class: "note warn msg", text: step.wait.message }),
-          review !== undefined && shown("Shown for review", review),
+          looked,
           el("div", { class: "row" }, [open]),
           comment,
           gate,
@@ -812,6 +842,10 @@ export function createStepPanel(app: App): StepPanel {
       const latest = app.state.runs.find((each) => each.id === run.id) ?? run;
       const now = revision === shown || (latest.retries ?? 0) !== retries ? plan : planRetry(app.state, run, node.id);
       const warned = new Set(acted.map((step) => step.id));
+      if (saved && !now) {
+        again.disabled = false;
+        return app.toast("Working out which steps would run again. Try again in a moment.");
+      }
       if (saved && !(now && "acted" in now && now.acted.every((step) => warned.has(step.id)))) {
         again.disabled = false;
         return app.toast("What was saved changes which steps run again. Look at what the step says now, and press again.");
@@ -889,6 +923,8 @@ export function createStepPanel(app: App): StepPanel {
         el("div", { class: "panel-title", text: run ? node.title : spec.label }),
         close,
       );
+      drawings++;
+      regate = null;
       if (run) buildRunStep(node, run, step, whole, review);
       else buildEditor(node);
       // A comment being typed is typed on in the comment box that replaced its box, when that is for the same asking.
@@ -904,6 +940,8 @@ export function createStepPanel(app: App): StepPanel {
       // What was typed in the review meanwhile.
       commentBox.box.value = app.comments.get(commentBox.key) ?? "";
     }
+    // What keeps a decision waiting may change without the step's drawing (a choice made in the review).
+    if (run) regate?.();
     if (!run && rewired) {
       buildConnections(node);
       if (focused) {

@@ -8,7 +8,9 @@
  * - SVG markup, which is short enough to stay as the text it is.
  *
  * The gadget's frame can show an image only from a `data:` URL, and the gadget has no access to
- * the network, so an `https:` address is never an image here: it is text.
+ * the network, so an `https:` address is never an image here: it is text. So is a base64 data URL
+ * whose payload is percent-encoded (`%3D` for its padding): a browser would decode it, but no
+ * tool hands images on so, and it stays the text it is rather than be read two ways.
  */
 
 /** What an asset reference starts with. */
@@ -21,8 +23,6 @@ const IMAGE_TYPE = /^image\/(?:png|jpeg|gif|webp|avif|svg\+xml)$/i;
 const IMAGE_DATA_URL = /^data:image\/(?:png|jpeg|gif|webp|avif|svg\+xml)(?:;[\w.+-]+=[^;,]*)*(;base64)?,/i;
 // Base64 text, as a browser decodes it: its alphabet, with ASCII whitespace let through.
 const BASE64_TEXT = /^[A-Za-z0-9+/\t\n\f\r ]*$/;
-// What ends base64 text: its `=` padding, and any whitespace among it.
-const BASE64_END = /[=\t\n\f\r ]*$/;
 const ASCII_SPACES = /[\t\n\f\r ]+/g;
 /** How much of a long base64 payload's head and tail is checked for its alphabet (see `isBase64`). */
 const BASE64_CHECKED = 256;
@@ -76,13 +76,12 @@ function significant(text: string): number {
  * as such.
  */
 function isBase64(text: string): boolean {
-  // (Not `trimEnd`, which takes away whitespace the decoder does not.)
+  // Its end: the `=` padding and the whitespace around and among it, however much of that there
+  // is, read back from the end (linear in that alone).
   let stop = text.length;
-  while (stop > 0 && " \t\n\f\r".includes(text[stop - 1])) stop--;
-  const trimmed = text.slice(0, stop);
-  const end = BASE64_END.exec(trimmed.slice(-BASE64_CHECKED))![0];
-  const padding = significant(end);
-  const body = trimmed.slice(0, trimmed.length - end.length);
+  let padding = 0;
+  for (; stop > 0 && padding <= 2 && " \t\n\f\r=".includes(text[stop - 1]); stop--) if (text[stop - 1] === "=") padding++;
+  const body = text.slice(0, stop);
   const length = significant(body);
   if (length === 0 || padding > 2 || (padding > 0 ? (length + padding) % 4 !== 0 : length % 4 === 1)) return false;
   return body.length <= 2 * BASE64_CHECKED

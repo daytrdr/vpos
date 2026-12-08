@@ -8,8 +8,8 @@
 // `App` defined in app.ts.
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
-import type { EditResult, GadgetHost, GadgetStub, GraphOp, NodeKind, Run, Snapshot, Workflow, WorkflowEvent } from "./lib/protocol.ts";
-import { type Acted, type App, type AppState, type ConnectFrom, type RetryAgain, type Selection, askingStep, bornOf, inRun, planRetry, selectedNode, selectedNow, shownGraph, titled, viewedRun } from "./lib/app.ts";
+import type { ActedStep, EditResult, GadgetHost, GadgetStub, GraphOp, NodeKind, Run, Snapshot, Workflow, WorkflowEvent } from "./lib/protocol.ts";
+import { type App, type AppState, type ConnectFrom, type RetryAgain, type Selection, askingStep, bornOf, inRun, planRetry, selectedNode, selectedNow, shownGraph, titled, viewedRun } from "./lib/app.ts";
 import { createCanvas } from "./lib/canvas.ts";
 import { KINDS, isTrigger, kindSpec, pickTrigger } from "./lib/graph.ts";
 import { type Point, autoLayout, nodeBox, placeNear, toScreen } from "./lib/geometry.ts";
@@ -44,13 +44,20 @@ interface RetryAsked {
   /** The failure it would carry on from, and how (see `retryKey`). */
   key: string;
   /** The steps that acted in the run, and would act again (see `planRetry`). */
-  acted: Acted[];
+  acted: ActedStep[];
   /** When it was asked. */
   at: number;
   /** The run's `retries` and the workflow's revision when it was asked: the retry asked about. */
   retries: number;
   revision: number;
 }
+
+/**
+ * How long a run's detail may take to arrive before what waits for it (a review) counts it as
+ * failed, and offers to ask for it again or to decide without it. Long enough for a slow
+ * connection to bring a large run; short enough that a lost request does not hold a reviewer.
+ */
+const DETAIL_PATIENCE_MS = 15_000;
 
 /** The running editor: `stop` ends its timers and listeners. */
 export interface Editor {
@@ -245,16 +252,21 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
       retry.title = "Working out which steps a retry would run again…";
       retry.setAttribute("aria-label", retry.title);
     }
-    // The retry the button is for: the run as shown, and the workflow as it is now.
+    // The retry the button is for: the run as shown, and the workflow as it is now. Asked for
+    // once: a second click before the run has moved on would only be refused.
     const asked = { retries: run.retries ?? 0, revision: state.workflow.revision };
+    let sent = false;
     retry.addEventListener("click", () => {
+      if (sent) return;
       if (!plan) {
         toast("Working out which steps a retry would run again. Try again in a moment.");
         return reloadRun();
       }
       if ("refused" in plan) return toast(plan.refused);
-      if (!plan.acted.length) void attempt(() => gadget.retryRun(run.id, asked.retries, { revision: asked.revision }));
-      else retryAsked = { key: retryKey(run, plan), acted: plan.acted, at: Date.now(), ...asked };
+      if (!plan.acted.length) {
+        sent = true;
+        void attempt(() => gadget.retryRun(run.id, asked.retries, { revision: asked.revision })).then((done) => { sent = done !== null; });
+      } else retryAsked = { key: retryKey(run, plan), acted: plan.acted, at: Date.now(), ...asked };
       refresh();
     });
     return retry;
@@ -380,44 +392,57 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   }
 
   function reloadRun(): void {
-    if (state.viewingRun === null || detailLoading) return;
+    // A fetch on its way that has not been waited on too long is answer enough.
+    if (state.viewingRun === null || (detailFetch?.id === state.viewingRun && !detailFetch.late)) return;
     void loadRunDetail(state.viewingRun);
     // What waits for it says it is on its way again.
     refresh();
   }
 
-  // A viewed run's whole outputs: fetched when it is picked, and again as it moves on.
-  let detailLoading = false;
-  let detailStale = false;
+  // A viewed run's whole outputs: fetched when it is picked, and again as it moves on. One fetch
+  // at a time for a run, and its answer taken only while it is the latest asked for and its run
+  // is the one viewed: one for another run, or one waited on past `DETAIL_PATIENCE_MS` and asked
+  // for again, is let be. `again` when the run moved on while it was on its way: it is made again.
+  let detailFetch: { id: string; again: boolean; late: boolean } | null = null;
   async function loadRunDetail(id: string): Promise<void> {
-    if (detailLoading) {
-      detailStale = true;
+    if (detailFetch?.id === id && !detailFetch.late) {
+      detailFetch.again = true;
       return;
     }
-    detailLoading = true;
+    const fetch = { id, again: false, late: false };
+    detailFetch = fetch;
     state.runDetailFailed = false;
+    const current = () => detailFetch === fetch && state.viewingRun === id;
+    // Waited on too long, it counts as failed for what waits for it, which offers to ask again.
+    const patience = setTimeout(() => {
+      fetch.late = true;
+      if (!current()) return;
+      state.runDetailFailed = true;
+      refresh();
+    }, DETAIL_PATIENCE_MS);
     try {
       const detail = await gadget.getRun(id);
-      if (state.viewingRun === id) {
+      if (current()) {
         // The canvas changes over to the run's graph, which may differ from the workflow's now.
         state.runDetail = detail;
+        state.runDetailFailed = false;
         refresh();
       }
     } catch {
       // The previews the run already carries stay on show, when there are steps to show them on.
-      if (state.viewingRun === id && !state.runDetail && !shownGraph(state).nodes.length) {
+      if (current() && !state.runDetail && !shownGraph(state).nodes.length) {
         toast("This run could not be loaded. Try again in a moment.");
         viewRun(null);
-      } else if (state.viewingRun === id && !detailStale) {
+      } else if (current() && !fetch.again) {
         // What waits for the detail (a review) says so, and offers to ask again.
         state.runDetailFailed = true;
         refresh();
       }
     } finally {
-      detailLoading = false;
-      if (detailStale) {
-        detailStale = false;
-        if (state.viewingRun !== null) void loadRunDetail(state.viewingRun);
+      clearTimeout(patience);
+      if (detailFetch === fetch) {
+        detailFetch = null;
+        if (fetch.again && state.viewingRun === id) void loadRunDetail(id);
       }
     }
   }
@@ -519,8 +544,12 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     if (id !== null) void loadRunDetail(id);
   }
 
-  // The viewed run is gone, and with it what told its steps from the workflow's.
+  // The viewed run is gone, and with it what told its steps from the workflow's, and any question
+  // about retrying it. That is said, and the focus, on the banner that goes with it, goes to Runs.
   function leaveLostRun(): void {
+    toast(retryAsked ? "The run was cleared, so the question about retrying it was withdrawn." : "The run being shown was cleared.");
+    retryAsked = null;
+    if (banner.contains(document.activeElement)) runsButton.focus();
     state.viewingRun = null;
     state.runDetail = null;
     state.runDetailFailed = false;
