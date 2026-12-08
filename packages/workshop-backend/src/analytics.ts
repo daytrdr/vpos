@@ -9,8 +9,8 @@ const logger = createWorkshopLogger("workshop.analytics");
 export type ProductAnalyticsConnectionType = "gatekeeper" | "ai_model" | "agent_spawner";
 
 // The record written to Pipelines stream. Each event is also recorded as an `activity/v1` metric
-// (see toActivityMetric), and counted toward the admin activity report in the user directory (see
-// toActivityCount).
+// (see toActivityMetric), and counted toward the admin activity report in
+// AdminActivityDurableObject (see toActivityCount).
 //
 // Events:
 // - account_created: an account was created.

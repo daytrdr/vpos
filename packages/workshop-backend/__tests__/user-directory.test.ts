@@ -513,7 +513,24 @@ describe("UserDirectoryDurableObject.usersOfAccounts", () => {
     expect(await stub.usersOfAccounts([first, second, third])).toEqual([
       user(longest, "n".repeat(MAX_DIRECTORY_TEXT_LENGTH)), null, user("third", "Third"),
     ]);
-    expect(await stored(stub, "SELECT account FROM user_accounts ORDER BY account"))
+    expect(await stored(stub, "SELECT account FROM account_users ORDER BY account"))
         .toEqual([{ account: first }, { account: third }]);
+  });
+
+  it("names an account from its own row, reading nothing of the users' table", async () => {
+    const stub = directory("account-own-row");
+    const [ada, grace] = [account("a"), account("b")];
+    await stub.syncUser(user("ada", "Ada"), 0, { account: ada });
+    await stub.syncUser(user("grace", "Grace"), 0, { account: grace });
+    // A renamed profile reaches the account's row with the sync that carries it.
+    await stub.syncUser(user("grace", "Grace Hopper"), 1, { account: grace });
+    // A user whose id is kept whole in the users' table, where a lookup of someone else could
+    // read it. With that table emptied, the accounts are named all the same.
+    await stub.syncUser(user("z".repeat(50_000), "Long"), 0, { account: account("c") });
+    await stored(stub, "DELETE FROM users");
+
+    expect(await stub.usersOfAccounts([ada, grace, account("c")])).toEqual([
+      user("ada", "Ada"), user("grace", "Grace Hopper"), null,
+    ]);
   });
 });

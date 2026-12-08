@@ -152,11 +152,14 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
     ) STRICT`);
     ctx.storage.sql.exec(
       "CREATE INDEX IF NOT EXISTS workspaces_by_owner ON workspaces (owner_id, id)");
-    // Which canonical user id each account's Durable Object id belongs to, as the account reported
-    // (UserDirectoryActivity.account).
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS user_accounts (
+    // Who each account's Durable Object id belongs to, as the account reported
+    // (UserDirectoryActivity.account): the user's id and name, copied here so that naming an
+    // account (usersOfAccounts()) reads this table alone, whose keys and values are all bounded.
+    // `users` is keyed by ids kept whole, and a lookup in it can read a long one of someone else's.
+    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS account_users (
       account TEXT PRIMARY KEY,
-      id TEXT NOT NULL
+      id TEXT NOT NULL,
+      name TEXT NOT NULL
     ) STRICT`);
   }
 
@@ -171,9 +174,11 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
    * profile is, from the newest revision only. A replay of that revision sets it again: the
    * directory of an earlier release took the revision and ignored `blocked`.
    * `activity.account` records which account's Durable Object the id belongs to, whatever `rev`
-   * is, for the activity report; anything but a Durable Object id is refused before any write.
-   * It is not recorded for an id longer than MAX_DIRECTORY_TEXT_LENGTH characters, so that
-   * usersOfAccounts() never has a long id to read: the report lists such an account unnamed.
+   * is, for the activity report, with the name the directory has for the id once this sync is
+   * applied; anything but a Durable Object id is refused before any write. Every sync of a user
+   * DO carries it, so the name kept for the account follows the profile. It is not recorded for
+   * an id longer than MAX_DIRECTORY_TEXT_LENGTH characters, so that usersOfAccounts() never has
+   * a long id to read: the report lists such an account unnamed.
    * @returns true, which that earlier directory did not: a user DO takes any other answer to
    * mean the directory has yet to be told.
    */
@@ -189,8 +194,9 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
          rev = excluded.rev
        WHERE excluded.rev > users.rev`,
       record.id, name, `${clamp(record.id)}\n${name}`.toLowerCase(), rev);
-    const newest = this.ctx.storage.sql.exec<{ rev: number }>(
-      "SELECT rev FROM users WHERE id = ?", record.id).one().rev === rev;
+    const listed = this.ctx.storage.sql.exec<{ rev: number; name: string }>(
+      "SELECT rev, name FROM users WHERE id = ?", record.id).one();
+    const newest = listed.rev === rev;
     if (newest) {
       this.ctx.storage.sql.exec(
         blocked ? "INSERT OR IGNORE INTO blocked_users (id) VALUES (?)"
@@ -208,9 +214,9 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
     }
     if (activity?.account !== undefined && record.id.length <= MAX_DIRECTORY_TEXT_LENGTH) {
       this.ctx.storage.sql.exec(
-        `INSERT INTO user_accounts (account, id) VALUES (?, ?)
-         ON CONFLICT (account) DO UPDATE SET id = excluded.id`,
-        activity.account, record.id);
+        `INSERT INTO account_users (account, id, name) VALUES (?, ?, ?)
+         ON CONFLICT (account) DO UPDATE SET id = excluded.id, name = excluded.name`,
+        activity.account, record.id, listed.name);
     }
     return true;
   }
@@ -219,21 +225,19 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
    * Who each of `accounts` (Durable Object ids, as the activity report ranks them, most active
    * first) is, as listUsers() lists them, or null for one the directory cannot name: one whose
    * account has not reported itself yet (UserDirectoryActivity.account), or whose canonical id is
-   * longer than MAX_DIRECTORY_TEXT_LENGTH characters, which syncUser() records for no account. So
-   * every id and name read and returned is at most that long, and the work is bounded by the
-   * number of accounts: one primary-key lookup each. Throws for more than ADMIN_LIST_MAX_LIMIT
-   * accounts.
+   * longer than MAX_DIRECTORY_TEXT_LENGTH characters, which syncUser() records for no account.
+   * Each is one primary-key lookup in the accounts' own table, where every key, id and name is at
+   * most that long, so the work is bounded by the number of accounts whatever ids the directory
+   * holds. Throws for more than ADMIN_LIST_MAX_LIMIT accounts.
    */
   usersOfAccounts(accounts: string[]): (UserDirectoryRecord | null)[] {
     if (accounts.length > ADMIN_LIST_MAX_LIMIT) {
       throw new RangeError(`At most ${ADMIN_LIST_MAX_LIMIT} accounts can be named at once.`);
     }
     return accounts.map(account => {
-      const row = this.ctx.storage.sql.exec<{ id: string; name: string | null }>(
-        `SELECT user_accounts.id AS id, users.name AS name FROM user_accounts
-           LEFT JOIN users ON users.id = user_accounts.id
-         WHERE user_accounts.account = ?`, account).toArray()[0];
-      return row === undefined ? null : { id: row.id, name: clamp(row.name ?? row.id) };
+      const [user] = this.ctx.storage.sql.exec<UserDirectoryRecord>(
+        "SELECT id, name FROM account_users WHERE account = ?", account).toArray();
+      return user ?? null;
     });
   }
 
