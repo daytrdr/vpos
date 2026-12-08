@@ -1860,16 +1860,21 @@ describe("DecisionModelGatekeeper.startSession", () => {
   });
 });
 
-// An image model binding is revoked as the others are. Its model is hidden until an admin
-// enables it, which is about what pickers offer: a binding made for it runs in either mode.
+// An image model's standing is read on every call (every call spends), so an admin disabling
+// the model stops a session a gadget already holds. It starts disabled: nothing is made until an
+// admin turns it on, and Hidden only keeps it out of pickers.
 describe("ImageModelGatekeeper.startSession", () => {
   const IMAGE_MODEL = "gpt-image-2.6-sunburst";
-  function startSession(modelModes: AdminConfig["modelModes"]) {
-    const admin = { ...DEFAULT_ADMIN_CONFIG, modelModes };
+  const DISABLED = new Error(
+      'The "GPT Image 2.6 Sunburst" model is disabled on this deployment by an administrator.');
+  let modelModes: AdminConfig["modelModes"];
+  function startSession() {
     const gatekeeper = Object.create(ImageModelGatekeeper.prototype) as ImageModelGatekeeper;
     Object.assign(gatekeeper, {
       env: env({
-        BLUEPRINTS: { get: async () => serializeAdminConfig(admin) } as unknown as KVNamespace,
+        BLUEPRINTS: {
+          get: async () => serializeAdminConfig({ ...DEFAULT_ADMIN_CONFIG, modelModes }),
+        } as unknown as KVNamespace,
       }),
       ctx: { props: {
         displayName: "Images",
@@ -1879,16 +1884,38 @@ describe("ImageModelGatekeeper.startSession", () => {
     });
     return gatekeeper.startSession(undefined as never);
   }
+  beforeEach(() => {
+    vi.stubGlobal("fetch", async () => Response.json({ data: [{ b64_json: "/9j/4AAQ" }] }));
+  });
+  afterEach(() => vi.unstubAllGlobals());
 
-  it.each([
-    ["left hidden", {}], ["enabled", { [IMAGE_MODEL]: "enabled" }],
-  ] as const)("starts a session for an image model the admin %s", async (_, modelModes) => {
-    expect((await startSession(modelModes)).generate).toBeTypeOf("function");
+  it.each(["enabled", "hidden"] as const)("makes an image once the admin sets the model %s",
+      async mode => {
+    modelModes = { [IMAGE_MODEL]: mode };
+    expect((await (await startSession()).generate({ prompt: "A red apple" })).data)
+        .toBe("/9j/4AAQ");
   });
 
-  it("refuses an image model the admin disabled", async () => {
-    await expect(startSession({ [IMAGE_MODEL]: "disabled" })).rejects.toThrow(new Error(
-        'The "GPT Image 2.6 Sunburst" model is disabled on this deployment by an administrator.'));
+  it.each([
+    ["left alone", {}], ["disabled", { [IMAGE_MODEL]: "disabled" }],
+  ] as const)("makes nothing with a model the admin %s", async (_, modes) => {
+    modelModes = modes;
+    await expect((await startSession()).generate({ prompt: "A red apple" }))
+        .rejects.toThrow(DISABLED);
+  });
+
+  it("stops a session that was open when the admin disabled the model", async () => {
+    modelModes = { [IMAGE_MODEL]: "enabled" };
+    const session = await startSession();
+    await session.generate({ prompt: "A red apple" });
+
+    modelModes = { [IMAGE_MODEL]: "disabled" };
+    await expect(session.generate({ prompt: "A red apple" })).rejects.toThrow(DISABLED);
+  });
+
+  it("reports no historical subresources", async () => {
+    const gatekeeper = Object.create(ImageModelGatekeeper.prototype) as ImageModelGatekeeper;
+    expect(await gatekeeper.getHistoricalSubresources()).toEqual([]);
   });
 });
 
@@ -2514,12 +2541,26 @@ describe("getImageModel routing", () => {
     expect(JSON.parse(request.body)).toEqual({ ...DEFAULTS, prompt: "A red apple" });
   });
 
+  // As directAuth() does for a language model.
+  it("sends no key for a blank token, and lets an extra header replace the key", async () => {
+    const direct = (config: Partial<AiModelConfig>) => getImageModel(
+        env({ CF_AI_GATEWAY: undefined }), { ...IMAGE_CONFIG, ...config }, INITIATOR);
+
+    await direct({ apiToken: "", extraHeaders: { "x-proxy-key": "proxy-key" } })({ prompt: "A" });
+    expect(capturedRequests[0].headers.has("authorization")).toBe(false);
+    expect(capturedRequests[0].headers.get("x-proxy-key")).toBe("proxy-key");
+
+    await direct({ extraHeaders: { Authorization: "Basic proxy" } })({ prompt: "A" });
+    expect(capturedRequests[1].headers.get("authorization")).toBe("Basic proxy");
+  });
+
   it("asks for the shape, quality and format a request names", async () => {
+    respond = () => Response.json({ created: 1, data: [{ b64_json: "iVBORw0KGgo=" }] });
     const generate = getImageModel(env({ CF_AI_GATEWAY: undefined }),
         { ...IMAGE_CONFIG, apiUrl: "https://proxy.example/v1/" }, INITIATOR);
 
     expect(await generate({ prompt: "A poster", shape: "portrait", quality: "high", format: "png" }))
-        .toEqual({ type: "image", mimeType: "image/png", data: "/9j/4AAQ" });
+        .toEqual({ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" });
     expect(capturedRequests[0].url).toBe("https://proxy.example/v1/images/generations");
     expect(JSON.parse(capturedRequests[0].body)).toEqual({
       ...DEFAULTS, prompt: "A poster", size: "1024x1536", quality: "high", output_format: "png",
@@ -2559,26 +2600,55 @@ describe("getImageModel routing", () => {
     expect(JSON.parse(request.headers.get("cf-aig-metadata")!)).toEqual(GATEWAY_METADATA);
   });
 
-  it("rejects with OpenAI's message when it refuses the prompt", async () => {
-    respond = () => Response.json({ error: {
-      message: "Your request was rejected by the safety system.", code: "moderation_blocked",
-    } }, { status: 400 });
-    const generate = getImageModel(env(), IMAGE_CONFIG, GADGET_INITIATOR, METADATA_CONTEXT);
-
-    await expect(generate({ prompt: "Something refused" }))
-        .rejects.toThrow(new Error("Your request was rejected by the safety system."));
-  });
-
+  // What a provider says can repeat the prompt or a credential, and what is thrown here reaches
+  // the gadget and the error reporter, so every failure is told in this function's own words.
   it.each([
+    ["a refused prompt",
+     () => Response.json({ error: {
+       message: "Your prompt 'Something refused' was rejected.", code: "moderation_blocked",
+     } }, { status: 400 }),
+     "The image model refused this prompt as against its content policy."],
+    ["another error of the provider's",
+     () => Response.json({ error: {
+       message: "Incorrect API key provided: sk-secret.", code: "invalid_api_key",
+     } }, { status: 401 }),
+     "The image request failed with status 401."],
     ["an answer that is not JSON", () => new Response("<html>Bad gateway</html>", { status: 502 }),
      "The image request failed with status 502."],
     ["an answer with no image in it", () => Response.json({ created: 1, data: [] }),
-     "The image request failed with status 200."],
-  ])("rejects with the status for %s", async (_, answer, message) => {
+     "The image model answered without an image."],
+    ["an answer whose image is empty", () => Response.json({ data: [{ b64_json: "" }] }),
+     "The image model answered without an image."],
+    ["a request that never arrives", () => { throw new TypeError("fetch failed: sk-secret"); },
+     "The image request could not be sent."],
+  ])("rejects in its own words for %s", async (_, answer, message) => {
     respond = answer;
     const generate = getImageModel(env(), IMAGE_CONFIG, GADGET_INITIATOR, METADATA_CONTEXT);
 
-    await expect(generate({ prompt: "A red apple" })).rejects.toThrow(new Error(message));
+    await expect(generate({ prompt: "Something refused" })).rejects.toThrow(new Error(message));
+  });
+
+  it("gives up on a model that takes too long", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("fetch", (_: RequestInfo | URL, init?: RequestInit) =>
+          new Promise<Response>((_, reject) => init!.signal!.addEventListener(
+              "abort", () => reject(init!.signal!.reason))));
+      vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), ms);
+        return controller.signal;
+      });
+      const generate = getImageModel(env(), IMAGE_CONFIG, GADGET_INITIATOR, METADATA_CONTEXT);
+
+      const failure = expect(generate({ prompt: "A red apple" }))
+          .rejects.toThrow(new Error("The image model took too long to answer."));
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await failure;
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
   });
 
   it("refuses a provider with no image models", () => {

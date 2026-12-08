@@ -1275,7 +1275,8 @@ const IMAGE_TIMEOUT_MS = 5 * 60_000;
  * Resolve an image model config (see modelKind()) to an ImageModel, which asks OpenAI's Images
  * API for one image. It routes as getModel() routes OpenAI's language models: through the
  * platform's AI Gateway when one is configured, with the key the gateway holds, and otherwise
- * directly to the config's URL with the config's own key.
+ * directly to the config's URL with the config's own key. A failure is reported in words of this
+ * function's own, never the provider's, which could repeat a prompt or a credential.
  */
 export function getImageModel(env: Cloudflare.Env, config: AiModelConfig,
                               initiator: AiChatAuthorInfo,
@@ -1283,10 +1284,9 @@ export function getImageModel(env: Cloudflare.Env, config: AiModelConfig,
   if (config.provider !== "openai") {
     throw new Error(`Provider "${config.provider}" has no image models.`);
   }
-  let baseUrl = stripTrailingSlashes(config.apiUrl ?? "https://api.openai.com/v1");
-  let headers: Record<string, string> =
-      { authorization: `Bearer ${config.apiToken}`, ...config.extraHeaders };
+  let baseUrl: string;
   let send: FetchFunction = fetch;
+  const headers = new Headers({ "content-type": "application/json" });
   const gwConfig = getAiGatewayConfig(env);
   if (gwConfig) {
     // The gateway's own routes and auth, as getModelViaGateway() gives a language model.
@@ -1294,40 +1294,52 @@ export function getImageModel(env: Cloudflare.Env, config: AiModelConfig,
     baseUrl = binding
         ? `https://workers-binding.ai/ai-gateway/gateways/${gwConfig.gateway}/openai`
         : `https://gateway.ai.cloudflare.com/v1/${gwConfig.accountId}/${gwConfig.gateway}/openai`;
-    headers = {
-      "cf-aig-authorization":
-          `Bearer ${binding ? CLOUDFLARE_GATEWAY_BINDING_AUTH_SENTINEL : gwConfig.apiToken}`,
-      "cf-aig-metadata": JSON.stringify(buildMetadata(initiator, metadataContext)),
-    };
+    headers.set("cf-aig-authorization",
+        `Bearer ${binding ? CLOUDFLARE_GATEWAY_BINDING_AUTH_SENTINEL : gwConfig.apiToken}`);
+    headers.set("cf-aig-metadata", JSON.stringify(buildMetadata(initiator, metadataContext)));
     if (binding) send = bindingFetch(binding);
+  } else {
+    // As directAuth(): a blank token sends no key, for a proxy that authenticates through the
+    // extra headers, which override.
+    baseUrl = stripTrailingSlashes(config.apiUrl ?? "https://api.openai.com/v1");
+    if (config.apiToken !== "") headers.set("authorization", `Bearer ${config.apiToken}`);
+    for (const [name, value] of Object.entries(config.extraHeaders ?? {})) headers.set(name, value);
   }
   return async request => {
     const format = request.format ?? "jpeg";
-    const response = await send(`${baseUrl}/images/generations`, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...headers },
-      body: JSON.stringify({
-        model: config.model,
-        prompt: request.prompt,
-        n: 1,
-        size: IMAGE_SIZES[request.shape ?? "square"],
-        quality: request.quality ?? "medium",
-        output_format: format,
-      }),
-      signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS),
-    });
-    // Either an image or OpenAI's error, whose message says what it refused; a body that is
-    // neither (a gateway's error page, say) leaves only the status to report.
-    const body = await response.json<{
-      data?: { b64_json?: unknown }[], error?: { message?: unknown },
-    }>().catch(() => undefined);
-    const data = body?.data?.[0]?.b64_json;
-    if (!response.ok || typeof data !== "string") {
-      const message = body?.error?.message;
-      throw new Error(typeof message === "string" && message !== ""
-          ? message : `The image request failed with status ${response.status}.`);
+    const signal = AbortSignal.timeout(IMAGE_TIMEOUT_MS);
+    let response: Response | undefined;
+    let body: { data?: { b64_json?: unknown }[], error?: { code?: unknown } } | undefined;
+    try {
+      response = await send(`${baseUrl}/images/generations`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: config.model,
+          prompt: request.prompt,
+          n: 1,
+          size: IMAGE_SIZES[request.shape ?? "square"],
+          quality: request.quality ?? "medium",
+          output_format: format,
+        }),
+        signal,
+      });
+      body = await response.json();
+    } catch {
+      if (signal.aborted) throw new Error("The image model took too long to answer.");
+      if (!response) throw new Error("The image request could not be sent.");
+      // An answer that is not JSON (a gateway's error page, say) has only its status to report.
     }
-    return { type: "image", mimeType: `image/${format}`, data };
+    const data = body?.data?.[0]?.b64_json;
+    if (response.ok && typeof data === "string" && data !== "") {
+      return { type: "image", mimeType: `image/${format}`, data };
+    }
+    if (body?.error?.code === "moderation_blocked") {
+      throw new Error("The image model refused this prompt as against its content policy.");
+    }
+    throw new Error(response.ok
+        ? "The image model answered without an image."
+        : `The image request failed with status ${response.status}.`);
   };
 }
 
@@ -1534,9 +1546,7 @@ export class ImageModelGatekeeper
 
   async startSession(approvalQueue: RpcStub<ApprovalQueue>)
       : Promise<ImageModelBinding> {
-    let { initiator, metadata } = this.ctx.props;
-    let config = await bindingConfig(this.env, this.ctx.props);
-    return new ImageModelBindingImpl(getImageModel(this.env, config, initiator, metadata));
+    return new ImageModelBindingImpl(this.env, this.ctx.props);
   }
 
   applyAction(action: number): Promise<void> {
@@ -1558,15 +1568,24 @@ export class ImageModelGatekeeper
   async removeObserver(_id: string): Promise<void> {
     // No observer state is tracked (see addObserver). Idempotent no-op.
   }
+
+  async getHistoricalSubresources(): Promise<string[]> {
+    // No read through an image model was ever restricted to its observers (see addObserver).
+    return [];
+  }
 }
 
 @validateRpc()
 class ImageModelBindingImpl extends RpcTarget implements ImageModelBinding {
-  constructor(private model: ImageModel) {
+  constructor(private env: Cloudflare.Env, private props: AiModelGatekeeperProps) {
     super();
   }
 
   async generate(request: ImageRequest): Promise<GeneratedImage> {
-    return await this.model(request);
+    // The model's standing is read on every call, not once for the session: every call spends,
+    // and a session that is kept open would otherwise outlast an admin disabling the model.
+    let config = await bindingConfig(this.env, this.props);
+    let { initiator, metadata } = this.props;
+    return await getImageModel(this.env, config, initiator, metadata)(request);
   }
 }

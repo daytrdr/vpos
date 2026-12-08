@@ -261,7 +261,7 @@ export class GatewayModels {
       for (let [id, model] of Object.entries(SUGGESTED_MODELS[provider])) {
         add({ provider, id, name: model.name,
               ...(model.description && { description: model.description }), ...tokenLimits(model) },
-            model.hidden ? "hidden" : "enabled", false);
+            model.disabled ? "disabled" : model.hidden ? "hidden" : "enabled", false);
       }
       if (!ADDABLE_PROVIDERS.has(provider)) continue;
       this.addableProviders.push(provider);

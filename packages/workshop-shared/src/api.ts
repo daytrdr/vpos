@@ -3949,6 +3949,13 @@ type SuggestedModel = {
    */
   hidden?: true;
 
+  /**
+   * Makes the model's default mode 'disabled' rather than 'enabled' (see GatewayModelMode): an AI
+   * Gateway deployment runs it nowhere until its admin enables it. Set on models whose requests
+   * cost enough that offering them is the admin's decision.
+   */
+  disabled?: true;
+
   /** The model's kind; absent means `"language"`. */
   kind?: ModelKind;
 };
@@ -4041,12 +4048,12 @@ const SUGGESTED_MODEL_CATALOG = {
       compactionInputBudget: 272000,
       hidden: true,
     },
-    // Hidden, so that a deployment offers it only once its admin enables it: one image costs what
-    // many text requests do, and nothing caps what a gadget's binding spends. Its window is its
-    // prompt's limit, which OpenAI states in characters: a prompt holds no more tokens than that.
+    // Disabled until a deployment's admin enables it: one image costs what many text requests
+    // do, and nothing caps what a gadget's binding spends. Its window is its prompt's limit, which
+    // OpenAI states in characters: a prompt holds no more tokens than that.
     "gpt-image-2.6-sunburst": {
       name: "GPT Image 2.6 Sunburst", description: "Makes images from a description",
-      contextWindow: 32000, kind: "image", hidden: true,
+      contextWindow: 32000, kind: "image", disabled: true,
     },
   },
   "google": {

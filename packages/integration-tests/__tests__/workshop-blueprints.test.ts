@@ -1187,7 +1187,14 @@ it.concurrent("a gadget's image model binding makes an image", async () => {
     error: { code: "moderation_blocked", message: "Your request was rejected by the safety system." },
   }, { status: 400 }));
   await expect(facet.generate({ prompt: "Something refused" }))
-      .rejects.toThrow("Your request was rejected by the safety system.");
+      .rejects.toThrow("The image model refused this prompt as against its content policy.");
+  // A high-quality image is megabytes of base64, and reaches the gadget whole.
+  const large = "QUJD".repeat(1_000_000);
+  imageResponses.push(Response.json({ created: 1, data: [{ b64_json: large }] }));
+  const made = await facet.generate({ prompt: "A poster", quality: "high", format: "png" }) as
+      { mimeType: string, data: string };
+  expect(made.mimeType).toBe("image/png");
+  expect(made.data === large).toBe(true);
   // A request the binding's types don't allow is refused before any is sent: no response is
   // queued, so one that reached the network would fail the unmocked-calls check.
   await expect(facet.generate({ prompt: "A red apple", shape: "round" })).rejects.toThrow();

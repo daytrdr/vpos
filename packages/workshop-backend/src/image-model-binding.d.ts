@@ -2,7 +2,8 @@
 export interface ImageModelBinding {
   /**
    * Make one image. This can take minutes at high quality, and every image made is billed.
-   * Throws if the model refuses the prompt or the request fails.
+   * Throws, saying which in a sentence, if the model refuses the prompt, takes more than five
+   * minutes, or the request fails.
    */
   generate(request: ImageRequest): Promise<GeneratedImage>;
 }
