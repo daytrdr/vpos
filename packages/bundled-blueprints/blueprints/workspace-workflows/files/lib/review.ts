@@ -56,7 +56,11 @@ function gateOf(app: App, run: Run, node: string, images: ImageProgress | null):
   if (!images) return null;
   const { loading, failed, unshown } = images;
   if (loading) return { blocks: true, tone: "help", text: `Approve and Reject wait until ${imagesText(loading)} ${loading === 1 ? "has" : "have"} loaded.` };
-  const left = unshown ? ` ${imagesText(unshown)} not loaded yet: load ${unshown === 1 ? "it" : "them"} above, or decide without ${unshown === 1 ? "it" : "them"}.` : "";
+  const them = unshown === 1 ? "it" : "them";
+  // Shown as JSON, its images are to be seen by showing it formatted, not by controls it hides.
+  const left = !unshown ? "" : images.asJson
+    ? ` ${imagesText(unshown)} not shown, as this is the JSON: press “Show formatted” to see ${them}, or decide without ${them}.`
+    : ` ${imagesText(unshown)} not loaded yet: load ${them} above, or decide without ${them}.`;
   if (failed && !choseUnseen(app, run, node, "images")) {
     const text = `${imagesText(failed)} could not be loaded. Approve and Reject wait for ${failed === 1 ? "it" : "them"}.${left}`;
     return { blocks: true, tone: "bad", text, retry: images.retry, unseen: "images" };

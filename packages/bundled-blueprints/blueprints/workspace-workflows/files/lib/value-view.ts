@@ -12,7 +12,7 @@
 
 import { el } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { GadgetStub, JsonValue } from "./protocol.ts";
-import { isAssetRef, isImage, isImageDataUrl, isSvgMarkup, svgDataUrl } from "./images.ts";
+import { BASE64_SUFFIX, isAssetRef, isBase64Ref, isImage, isImageDataUrl, isSvgMarkup, svgDataUrl } from "./images.ts";
 
 /** The images the server keeps, fetched once and kept for a while (see `createImageStore`). */
 export interface ImageStore {
@@ -52,6 +52,8 @@ export interface ImageProgress {
   failed: number;
   /** Not started: behind "Load image" or "Show N more", or in a part drawn as JSON. */
   unshown: number;
+  /** Whether the whole value is shown as JSON ("Show JSON"), whose images are all `unshown`. */
+  asJson: boolean;
   /** Fetches the failed ones again, in their places. */
   retry(): void;
 }
@@ -182,6 +184,18 @@ function imageOf(value: JsonValue): string | null {
   return null;
 }
 
+/**
+ * The fields of an image block (see `imageOf`) besides those that only say again what its picture
+ * is -- `type`, `image`, `mimeType`, and a `data` that stands for the same image's base64 text
+ * (`isBase64Ref`) -- in its order: drawn with the picture, never left out. None for an image string.
+ */
+function besides(value: JsonValue): [string, JsonValue][] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  const same = `${String(value.image)}${BASE64_SUFFIX}`;
+  return Object.entries(value).filter(([key, field]) =>
+    key !== "type" && key !== "image" && key !== "mimeType" && !(key === "data" && isBase64Ref(field) && field === same));
+}
+
 /** A key as words, for alt text: `hero_image` and `heroImage` are "hero image". */
 function words(key: string): string {
   return key.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").trim().toLowerCase();
@@ -197,7 +211,10 @@ function imagesIn(value: JsonValue): number {
   const left: JsonValue[] = [value];
   while (left.length) {
     const each = left.pop()!;
-    if (imageOf(each) !== null) found++;
+    if (imageOf(each) !== null) {
+      found++;
+      for (const [, field] of besides(each)) left.push(field);
+    }
     else if (each && typeof each === "object") for (const item of Array.isArray(each) ? each : Object.values(each)) left.push(item);
   }
   return found;
@@ -248,7 +265,7 @@ export function valueView(value: JsonValue, host: ValueHost, options: ValueOptio
   const plain = typeof value !== "object" || value === null;
   // Plain text has no other form to show: its JSON says the same, quoted.
   if (plain && imageOf(value) === null) {
-    options.onImages?.({ loading: 0, failed: 0, unshown: 0, retry: () => {} });
+    options.onImages?.({ loading: 0, failed: 0, unshown: 0, asJson: false, retry: () => {} });
     return el("div", { class: "vv" }, [scalar(value, limits)]);
   }
 
@@ -269,7 +286,7 @@ export function valueView(value: JsonValue, host: ValueHost, options: ValueOptio
     counted.live = true;
     counted.changed = () => {
       if (counted.live) {
-        options.onImages?.({ loading: counted.loading, failed: counted.failed, unshown: counted.unshown, retry: () => {
+        options.onImages?.({ loading: counted.loading, failed: counted.failed, unshown: counted.unshown, asJson: raw, retry: () => {
           for (const retry of [...counted.retries]) retry();
           counted.changed();
         } });
@@ -411,7 +428,10 @@ function formatted(value: JsonValue, host: ValueHost, limits: Limits, tally: Tal
 
   function drawn(each: JsonValue, path: (string | number)[], depth: number): HTMLElement {
     const found = imageOf(each);
-    if (found !== null) return image(found, path);
+    // An image block's other fields are drawn with its picture, as any object's are.
+    const rest = found === null ? [] : besides(each);
+    if (found !== null && !rest.length) return image(found, path);
+    if (found !== null) return el("div", { class: "vv-block" }, [image(found, path), fields(rest, path, depth)]);
     if (typeof each !== "object" || each === null) {
       elements--;
       return scalar(each, limits);
@@ -424,27 +444,32 @@ function formatted(value: JsonValue, host: ValueHost, limits: Limits, tally: Tal
     }
     elements--;
     if (Array.isArray(each)) return list(each, path, depth);
-    const keys = Object.keys(each);
-    if (!keys.length) return el("div", { class: "vv-text vv-none", text: "Nothing" });
+    const entries = Object.entries(each);
+    if (!entries.length) return el("div", { class: "vv-text vv-none", text: "Nothing" });
+    return fields(entries, path, depth);
+  }
+
+  // An object's fields, each key over its value.
+  function fields(entries: [string, JsonValue][], path: (string | number)[], depth: number): HTMLElement {
     const box = el("dl", { class: "vv-obj" });
     const rows = (from: number): Node[] => {
-      const shown = keys.slice(from, from + limits.keys).flatMap((key) => [
+      const shown = entries.slice(from, from + limits.keys).flatMap(([key, field]) => [
         el("dt", { text: key }),
-        el("dd", {}, [draw(each[key], [...path, key], depth + 1)]),
+        el("dd", {}, [draw(field, [...path, key], depth + 1)]),
       ]);
-      const rest = keys.length - from - limits.keys;
+      const rest = entries.length - from - limits.keys;
       if (rest <= 0) return shown;
-      const left = keys.slice(from + limits.keys).map((key) => each[key]);
+      const left = entries.slice(from + limits.keys).map(([, field]) => field);
       return [...shown, more(`Show ${rest} more`, left, () => rows(from + limits.keys), (button) => el("dd", { class: "vv-rest" }, [button]))];
     };
     box.append(...rows(0));
     return box;
   }
 
-  // A list of images is a gallery; any other list, a numbered list.
+  // A list of images, and nothing else, is a gallery; any other list, a numbered list.
   function list(items: JsonValue[], path: (string | number)[], depth: number): HTMLElement {
     if (!items.length) return el("div", { class: "vv-text vv-none", text: "Empty list" });
-    const gallery = items.every((item) => imageOf(item) !== null);
+    const gallery = items.every((item) => imageOf(item) !== null && !besides(item).length);
     const box = el(gallery ? "div" : "ol", { class: gallery ? "vv-gallery" : "vv-list" });
     const step = gallery ? limits.images : limits.items;
     const rows = (from: number): Node[] => {

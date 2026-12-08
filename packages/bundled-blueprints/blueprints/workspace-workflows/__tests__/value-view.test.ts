@@ -159,7 +159,7 @@ function drawTold(value: JsonValue, getAsset: (ref: string) => Promise<string>) 
     onImages: (progress) => { last = progress; },
   });
   document.body.append(view);
-  return { now: () => ({ loading: last.loading, failed: last.failed, unshown: last.unshown }), retry: () => last.retry() };
+  return { now: () => ({ loading: last.loading, failed: last.failed, unshown: last.unshown }), asJson: () => last.asJson, retry: () => last.retry() };
 }
 
 describe("how a drawing's images are coming along", () => {
@@ -202,9 +202,26 @@ describe("how a drawing's images are coming along", () => {
     }
   });
 
+  it("draws an image block's other fields with its picture, counting the images among them", async () => {
+    const { now } = drawTold({ type: "image", mimeType: "image/png", image: REF(1), data: `${REF(1)}:base64`, caption: "Draft", thumb: REF(2) }, async () => PNG);
+    expect(now()).toEqual({ loading: 2, failed: 0, unshown: 0 });
+    // What only says again what the picture is is left out; all else is there.
+    expect(Array.from(document.querySelectorAll(".vv-block > .vv-obj > dt"), (each) => each.textContent)).toEqual(["caption", "thumb"]);
+    await flush();
+    expect(images().map((each) => each.alt)).toEqual(["Image", "thumb"]);
+
+    // A `data` that is anything but the same image's base64 reference is shown, and a list of
+    // such blocks is no gallery, which would leave it out.
+    document.body.replaceChildren();
+    drawTold([{ type: "image", image: REF(1), data: `${REF(2)}:base64` }, { type: "image", image: REF(1) }], async () => PNG);
+    expect(document.querySelector(".vv-gallery")).toBeNull();
+    expect(Array.from(document.querySelectorAll(".vv-obj > dt"), (each) => each.textContent)).toEqual(["data"]);
+    expect(document.querySelector(".vv-obj > dd")!.textContent).toBe(`${REF(2)}:base64`);
+  });
+
   it("counts the images it has not started: past the first few, in what is not shown yet, and as JSON", async () => {
     const refs = Array.from({ length: 9 }, (_, i) => REF(i + 1));
-    const { now } = drawTold({ gallery: refs, more: { shot: REF(20) }, deep: { deeper: { deepest: [REF(30)] } } }, async () => PNG);
+    const { now, asJson } = drawTold({ gallery: refs, more: { shot: REF(20) }, deep: { deeper: { deepest: [REF(30)] } } }, async () => PNG);
     // Six of the gallery's nine; "shot", past the first six, waits to be asked for; the deepest is JSON.
     expect(now()).toEqual({ loading: 6, failed: 0, unshown: 5 });
     buttonSaying("Show 3 more")!.click();
@@ -213,6 +230,7 @@ describe("how a drawing's images are coming along", () => {
     expect(now()).toEqual({ loading: 10, failed: 0, unshown: 1 });
     buttonSaying("Show JSON")!.click();
     expect(now()).toEqual({ loading: 0, failed: 0, unshown: 11 });
+    expect(asJson()).toBe(true);
   });
 });
 
