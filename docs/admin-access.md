@@ -142,7 +142,7 @@ by `toActivityCount()` in `analytics.ts`:
 | `signIn` | `user_authenticated` from a password or a sign-in provider | Each sign-in. |
 | `session` | `user_authenticated` from a stored session or Cloudflare Access | Each authentication, which a client normally makes once per connection (a page load, a reconnect, each `cf-os api` batch), so a visit rather than a person. Access signs a person in on every connection, so its sign-ins land here. |
 | `workspaceCreated` | `gadget_created` | Blank, from a blueprint (a format in the New menu among them), or by an external message. One from a blueprint is counted once it holds the blueprint's code and the owner's account lists it (`initializeFromBlueprint()`, whose last step is the listing), from which point the person can open it: a binding that then cannot be assigned still counts it, as the workspace stays, while an initialization that fails at any step (the blueprint's code cannot be read, say) counts neither the workspace nor its gadget, as the person never receives them. |
-| `workspaceOpened` | `gadget_opened` | Each open of a workspace, owned or shared. Creating a workspace opens it, so each one created counts an open as well, and so does one whose setup from a blueprint then fails: the open happened, before the setup did. |
+| `workspaceOpened` | `gadget_opened` | Each open of a workspace, owned or shared. Creating a blank workspace, or one from a blueprint, opens it, so each of those counts an open as well, and so does one whose setup from a blueprint then fails: the open happened, before the setup did. A workspace an external message creates is not opened until a person opens it, and counts none until then. |
 | `workspaceDeleted` | `gadget_deleted` | |
 | `chatStarted` | `gadget_interaction` `chat_started` | A new chat. |
 | `messageSent` | `gadget_interaction` `chat_message_sent` | Each message a person sends, a steer and the one a chat starts with included: a new chat records `chat_started` and then `chat_message_sent`. A chat opened with no message of the person's (a blueprint update proposal) counts none. |
@@ -238,13 +238,15 @@ A person active before their account has reported is listed by that id alone, wi
 the Activity tab shows them as an unnamed account. Their counts are theirs all along, and they are
 named once the account reports.
 
-A person is also listed by account alone when the report's names are full: the people's canonical
-ids and display names together are bounded to a million characters, as the directory's listings
-are, in `usersOfAccounts()`, since the names are what that read returns, and a canonical id is kept whole, so it can be long. With no next page, stopping there would
-leave out everyone after the long one for good, so instead the person whose id and name do not fit
-what is left is listed with no `user`, and the list goes on: an account id is 64 characters, and
-there are at most `ADMIN_LIST_MAX_LIMIT` people, so the accounts need no bound of their own. The tab
-says, under the table, why an account may be unnamed whenever one is.
+A person is also listed by account alone when their canonical id is longer than
+`MAX_DIRECTORY_TEXT_LENGTH` characters. An id has no length limit of its own (sign-up accepts one
+of hundreds of thousands of characters), and the directory keeps ids whole, so naming 200 such
+people would have it read every one of those ids while search and syncs wait. `syncUser()`
+therefore records no account for an id over the bound, and `usersOfAccounts()` never has a long id
+to read: every id and name it returns is at most `MAX_DIRECTORY_TEXT_LENGTH` characters, and there
+are at most `ADMIN_LIST_MAX_LIMIT` of them, so the answer needs no budget of its own. Such a person
+is still listed by `listUsers()`, whose pages are bounded by their text. The tab says, under the
+table, why an account may be unnamed whenever one is.
 
 ### The write path
 
@@ -279,11 +281,11 @@ Counting is invisible to the person counted:
   table therefore grows with what people do and no faster: days × active accounts × kinds, and
   formats only for gadgets created.
 - **The response**: the people listed are the most active, `limit` of them (1 to
-  `ADMIN_LIST_MAX_LIMIT`, 50 by default) or all when fewer were active. Their ids and names
-  together stay within a million characters; one who would pass that is listed by account alone
+  `ADMIN_LIST_MAX_LIMIT`, 50 by default) or all when fewer were active. Each id and name is at
+  most `MAX_DIRECTORY_TEXT_LENGTH` characters; a person with a longer id is listed by account alone
   (see [Naming people](#naming-people)). There is no next page: `activeUsers` says how many
   were active in all, and the people past the limit are left out. A cursor over a ranking read afresh
-  for each page would skip or repeat a person whose activity moved them between pages. Names are clamped to `MAX_DIRECTORY_TEXT_LENGTH`; ids are kept whole.
+  for each page would skip or repeat a person whose activity moved them between pages. Names are clamped to `MAX_DIRECTORY_TEXT_LENGTH`.
   `gadgetsByOutput` lists at most 50 formats of at most 40 characters, and the rest of
   `totals.gadgetCreated` is spread over formats it does not list.
 
@@ -1033,8 +1035,8 @@ Unit suites, in `packages/workshop-backend/__tests__/`:
 - `user-directory.test.ts` also covers `usersOfAccounts()`: accounts named by the user whose object
   reported them (a stale sync's included), in order, with null for one not reported; an account
   that is not an object id refused at a sync, writing nothing; more than `ADMIN_LIST_MAX_LIMIT`
-  refused; and names bounded by their text: one whose id and name do not fit is left unnamed and
-  the rest are still named, the first included at the bound and one past it.
+  refused; and names clamped, with no account recorded for an id one character over the bound,
+  which is left unnamed while the rest are named.
 - `admin-activity.test.ts`: the activity report's store: counts per kind and UTC day with every day
   listed, the split at UTC midnight, each person counted once over a window, an event dated after
   today, the retention (an event dropped on arrival, stored rows pruned in batches and never
