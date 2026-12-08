@@ -203,7 +203,7 @@ const PersonRow = ({ person }: { person: AdminActivityPerson }) => (
         : (
           <>
             {/* No name, as the directory has not learned whose account it is yet, or as the
-                report's names are full (see AdminActivityPerson.user). */}
+                person's id is too long to list (see AdminActivityPerson.user). */}
             <span className="block text-sm text-kumo-default">Unnamed account</span>
             <span className="block break-all font-mono text-xs text-kumo-subtle" title="The account’s internal id">
               {person.account}

@@ -262,7 +262,8 @@ describe('AdminActivityPanel', () => {
 
   it('says why an account is unnamed only when one is', async () => {
     await render()
-    expect(section('People').textContent).toContain('An unnamed account is listed by its internal id')
+    expect(section('People').textContent).toContain('An unnamed account is listed by its internal id: ' +
+      'the directory hasn’t yet learned whose it is, or its user id is too long to list here.')
     await render(Object.assign(fakeAdmin(), {
       getActivityReport: vi.fn<AdminApi['getActivityReport']>(async () =>
         testReport({ activeUsers: 1, people: [ADA] })),
