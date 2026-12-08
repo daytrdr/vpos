@@ -209,6 +209,11 @@ export interface RetryOptions {
    * workflow's later steps on what the earlier ones already produced.
    */
   from?: string;
+  /**
+   * The workflow revision the caller planned the retry against: refused when the workflow has
+   * changed since, so that a retry never runs steps its caller did not see it would.
+   */
+  revision?: number;
 }
 
 /**
