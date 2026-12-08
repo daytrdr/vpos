@@ -825,14 +825,15 @@ export function retryPlan(run: Run, was: Graph, now: Workflow, from?: string): R
   }
   const ran = runOrder(was, run.trigger);
   // A step reads names as well as outputs: those its settings read must all be there still, and a
-  // custom step is handed every step's name (its scope), so those must be the same.
+  // custom step is handed every step's name (its scope) in the order the workflow lists them, so
+  // those must be the same, in the same order.
   const known = new Set(["trigger", "run", ...after.keys()]);
   const readsAll = (node: WorkflowNode): boolean =>
     kindSpec(node.kind).fields.every((field) => {
       const value = node.config[field.key] ?? field.default;
       return !fieldApplies(field, node.config) || typeof value !== "string" || settingProblem(field, value, known) === null;
     });
-  const sameNames = [...before.keys()].sort().join("\n") === [...after.keys()].sort().join("\n");
+  const sameNames = [...before.keys()].join("\n") === [...after.keys()].join("\n");
   const unchanged = (id: string): boolean => {
     const old = before.get(id)!, node = after.get(id)!;
     return same(id) && sameSettings(old, node) && !!old.continueOnError === !!node.continueOnError && inputsOf(was, id) === inputsOf(now, id) &&

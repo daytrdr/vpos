@@ -128,7 +128,7 @@ describe("a value as a person reads it", () => {
   it("shows a list of images as a gallery, an image block among them, and fetches only the first few until asked", async () => {
     const refs = Array.from({ length: 9 }, (_, i) => REF(i + 1));
     const assets = Object.fromEntries(refs.map((ref) => [ref, PNG]));
-    const items: JsonValue[] = [{ type: "image", mimeType: "image/png", image: refs[0] }, ...refs.slice(1)];
+    const items: JsonValue[] = [{ type: "image", mimeType: "image/png", image: refs[0], data: `${refs[0]}:base64` }, ...refs.slice(1)];
     const { getAsset } = draw({ images: items }, assets);
     await flush();
     expect(document.querySelectorAll(".vv-gallery .vv-img")).toHaveLength(6);
@@ -210,13 +210,28 @@ describe("how a drawing's images are coming along", () => {
     await flush();
     expect(images().map((each) => each.alt)).toEqual(["Image", "thumb"]);
 
-    // A `data` that is anything but the same image's base64 reference is shown, and a list of
-    // such blocks is no gallery, which would leave it out.
+    // A `data` that is anything but the same image's base64 reference is shown -- as the image it
+    // stands for -- and a list of such blocks is no gallery, which would leave it out.
     document.body.replaceChildren();
-    drawTold([{ type: "image", image: REF(1), data: `${REF(2)}:base64` }, { type: "image", image: REF(1) }], async () => PNG);
+    const other = drawTold([{ type: "image", image: REF(1), data: `${REF(2)}:base64` }, { type: "image", image: REF(1) }], async () => PNG);
     expect(document.querySelector(".vv-gallery")).toBeNull();
     expect(Array.from(document.querySelectorAll(".vv-obj > dt"), (each) => each.textContent)).toEqual(["data"]);
-    expect(document.querySelector(".vv-obj > dd")!.textContent).toBe(`${REF(2)}:base64`);
+    expect(other.now()).toEqual({ loading: 3, failed: 0, unshown: 0 });
+    await flush();
+    expect(images().map((each) => each.alt)).toContain("data");
+  });
+
+  it("shows a base64 reference standing alone as the image it stands for, and a type someone wrote beside a picture", async () => {
+    const { now } = drawTold({ shot: `${REF(1)}:base64` }, async () => PNG);
+    expect(now()).toEqual({ loading: 1, failed: 0, unshown: 0 });
+    await flush();
+    expect(images().map((each) => each.alt)).toEqual(["shot"]);
+
+    // Only a block the gadget kept an image out of has a type known to be the picture's.
+    document.body.replaceChildren();
+    drawTold({ type: "image", image: REF(1), mimeType: "image/jpeg" }, async () => PNG);
+    expect(Array.from(document.querySelectorAll(".vv-block > .vv-obj > dt"), (each) => each.textContent)).toEqual(["mimeType"]);
+    expect(document.querySelector(".vv-block > .vv-obj > dd")!.textContent).toBe("image/jpeg");
   });
 
   it("counts the images it has not started: past the first few, in what is not shown yet, and as JSON", async () => {

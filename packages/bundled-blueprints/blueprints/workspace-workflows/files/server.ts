@@ -1273,12 +1273,9 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         const step = Object.hasOwn(CUSTOM_STEPS, name) ? CUSTOM_STEPS[name] : undefined;
         if (!step) throw new Error(noSuchCustomStep(name, Object.keys(CUSTOM_STEPS)));
         const input = renderJson(String(config.input), scope);
-        // In one order, by name, whatever the graph's: a retry keeps this step's output while the
-        // workflow has the same steps (retryPlan), however it lists them, so code that reads the
-        // order must read the same one. `trigger` and `run` come last.
-        const names = Object.keys(scope).filter((key) => key !== "trigger" && key !== "run").sort();
-        const ordered: Scope = Object.fromEntries([...names, "trigger", "run"].map((key) => [key, scope[key]]));
-        const output = await withTimeout(step.run(await this.#handOut(input), { env: this.env, run: { id: run.id, trigger: run.trigger }, scope: ordered }), `The custom step "${name}"`);
+        // The scope goes as it is, its names in the order the workflow lists its steps: a retry
+        // keeps this step's output only while that order is the same (retryPlan).
+        const output = await withTimeout(step.run(await this.#handOut(input), { env: this.env, run: { id: run.id, trigger: run.trigger }, scope }), `The custom step "${name}"`);
         return { output, input };
       }
       default:

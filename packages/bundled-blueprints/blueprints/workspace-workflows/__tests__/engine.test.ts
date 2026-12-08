@@ -1012,6 +1012,15 @@ describe("what a retried run's steps read by name", () => {
     expect(retry(state, added, { born: { elsewhere: 8 } }).plan).toEqual({ keep: ["start"], rerun: ["custom", "after"] });
   });
 
+  it("runs again a custom step once the workflow lists the same steps in another order, as its scope is in that order", async () => {
+    const graph = graphOf([{ kind: "manual" }, { kind: "set", id: "aside", y: 900 }, { kind: "code", id: "custom", y: 100, config: { step: "echo" } }], [["start", "custom"]]);
+    const state = begin(graph);
+    await advance(state, new FakeHost());
+    const moved = structuredClone(state.graph);
+    moved.nodes.push(...moved.nodes.splice(1, 1));
+    expect(retry(state, moved).plan).toEqual({ keep: ["start"], rerun: ["custom"] });
+  });
+
   it("keeps steps that read by expressions alone when a step is added after them", async () => {
     const state = begin(linear());
     await advance(state, new FakeHost());

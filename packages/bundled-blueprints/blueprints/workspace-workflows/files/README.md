@@ -291,8 +291,10 @@ from the outputs, and the output holds a reference in its place: the string
 `image` holds the reference, and `data` the base64 reference, the reference
 followed by `:base64`, which stands for the base64 text the block had.
 `getAsset(ref)` gives the image back as a `data:` URL. A block kept so, handed
-on again (by a `set` step, say), stays as it is. SVG markup stays the text it
-is, and bytes are kept as `"[N bytes]"`.
+on again (by a `set` step, say), stays as it is, and so does a block that
+already has an `image` field of its own: that one is left whole, its data the
+text it is. SVG markup stays the text it is, and bytes are kept as
+`"[N bytes]"`.
 
 One image may be 8,000,000 characters as a `data:` URL, and one output's
 images 32,000,000 between them; a step that hands on more fails, saying so.
@@ -308,8 +310,11 @@ answered with goes on as the block it was, `{ type: "image", mimeType, data }`
 with its other keys and without `image`. A step may hand out 32,000,000
 characters of images that way, each time one is handed out counted, and
 fails before it calls anything when there are more. The step's `input`
-preview shows the references. Text that only holds a reference inside it
-(`"see {{ art.image }}"`) stays text, and so do a custom step's `scope` and
+preview shows the references. A base64 reference inside longer text handed
+out that way becomes the base64 text there too, so
+`"data:{{ art.mimeType }};base64,{{ art.data }}"` is the image's `data:` URL.
+Text that only holds a plain reference inside it (`"see {{ art.image }}"`)
+stays text, and so do a custom step's `scope` and
 the prompts of `ai` and `agent` steps, which are text: an agent or a model
 cannot be handed an image this way, only the `asset:` text. A reference of
 either form handed on as it came, in a run's input say, stands for an image
@@ -551,10 +556,9 @@ export const CUSTOM_STEPS = {
 `run(input, { env, run, scope })` gets the step's `input` setting, with the
 images it refers to as `data:` URLs (see Images), the gadget's connections,
 the run's `id` and `trigger`, and every earlier step's output in `scope`, by
-the steps' names in order by name, then `trigger` and `run`, whatever order
-the workflow lists its steps in: a retry keeps a `code` step's output while
-the workflow has the same steps, so its code must not depend on their order
-in the graph. What it returns is the step's output, and must be plain JSON
+the steps' names in the order the workflow lists them, then `trigger` and
+`run`: a retry keeps a `code` step's output only while the workflow lists the
+same steps in the same order. What it returns is the step's output, and must be plain JSON
 data.
 
 ## Changing this gadget's code

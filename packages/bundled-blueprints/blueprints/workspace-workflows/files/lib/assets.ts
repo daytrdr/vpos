@@ -23,9 +23,13 @@ export interface ImageBlock {
   mimeType: string;
 }
 
-/** Whether `value` is an MCP image block of a type a browser shows, whose data reads as base64. */
+/**
+ * Whether `value` is an MCP image block of a type a browser shows, whose data reads as base64. One
+ * that has an `image` of its own is not: that is where the reference would go, and what it holds
+ * there is its to keep, so it stays as it is, its data the text it is.
+ */
 export function isImageBlock(value: unknown): value is ImageBlock {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  if (typeof value !== "object" || value === null || Array.isArray(value) || Object.hasOwn(value, "image")) return false;
   const { type, data, mimeType } = value as Partial<Record<string, unknown>>;
   if (type !== "image" || typeof data !== "string" || typeof mimeType !== "string") return false;
   // Judged as the `data:` URL it is kept as, so that what is kept is what `getAsset` may hand out.
@@ -101,6 +105,7 @@ function isLiftedBlock(value: { [key: string]: JsonValue }): boolean {
 }
 
 const BASE64_DATA_URL = /^data:[^;,]+(?:;[^;,]*)*;base64,/i;
+const BASE64_REFS = /asset:[0-9a-f]{32}:base64/g;
 
 /**
  * `value` with the images it refers to handed out whole, for a step to hand outside the workflow (a
@@ -108,9 +113,11 @@ const BASE64_DATA_URL = /^data:[^;,]+(?:;[^;,]*)*;base64,/i;
  * that is exactly a reference to an image `read` finds becomes the image's `data:` URL, one that is
  * exactly a base64 reference becomes the image's base64 text alone, and a lifted MCP image block
  * goes out as it came in, `{ type: "image", mimeType, data }` with its other keys, without
- * `image`. Anything else stays as it is: a reference `read` does not find, a base64 reference to
- * an image that is not base64, and text with a reference inside it. Throws, saying so, once what
- * is handed out of images comes to more than MAX_IMAGES_CHARS, each time one is handed out
+ * `image`. A base64 reference inside longer text becomes the base64 text there too: a setting that
+ * builds a `data:` URL around a block's `data` builds the one it did before the data was kept
+ * apart. Anything else stays as it is: a reference `read` does not find, a base64 reference to an
+ * image that is not base64, and text with a plain reference inside it. Throws, saying so, once
+ * what is handed out of images comes to more than MAX_IMAGES_CHARS, each time one is handed out
  * counted; `read` is asked once for each image.
  */
 export async function handOutImages(value: JsonValue, read: (hash: string) => Promise<string | undefined>): Promise<JsonValue> {
@@ -134,9 +141,19 @@ export async function handOutImages(value: JsonValue, read: (hash: string) => Pr
   };
   const walk = async (each: JsonValue): Promise<JsonValue> => {
     if (typeof each === "string") {
-      if (refHash(each) === undefined) return each;
-      const out = await image(each);
-      return out === undefined ? each : spend(out);
+      if (refHash(each) !== undefined) {
+        const out = await image(each);
+        return out === undefined ? each : spend(out);
+      }
+      // The base64 references within the text, each replaced where it stands.
+      const within = each.includes(ASSET_REF) ? each.match(BASE64_REFS) : null;
+      if (!within) return each;
+      const texts = new Map<string, string>();
+      for (const ref of new Set(within)) {
+        const out = await image(ref);
+        if (out !== undefined) texts.set(ref, out);
+      }
+      return each.replace(BASE64_REFS, (ref) => (texts.has(ref) ? spend(texts.get(ref)!) : ref));
     }
     if (typeof each !== "object" || each === null) return each;
     if (Array.isArray(each)) {

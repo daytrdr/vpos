@@ -175,10 +175,13 @@ function jsonOf(value: JsonValue): string | null {
 const unshown = (): HTMLElement => el("div", { class: "vv-text vv-none", text: "This part could not be shown." });
 
 /**
- * The image `value` is, when it is one: an image string, or an image block as an MCP tool answers
- * with one (`{ type: "image", mimeType, image }`).
+ * The image `value` is, when it is one: an image string, a base64 reference standing alone (the
+ * image whose base64 text it stands for), or an image block as an MCP tool answers with one
+ * (`{ type: "image", mimeType, image }`).
  */
 function imageOf(value: JsonValue): string | null {
+  const alone: unknown = value;
+  if (isBase64Ref(alone)) return alone.slice(0, -BASE64_SUFFIX.length);
   if (isImage(value)) return value;
   if (value && typeof value === "object" && !Array.isArray(value) && value.type === "image" && isImage(value.image)) return value.image;
   return null;
@@ -186,14 +189,16 @@ function imageOf(value: JsonValue): string | null {
 
 /**
  * The fields of an image block (see `imageOf`) besides those that only say again what its picture
- * is -- `type`, `image`, `mimeType`, and a `data` that stands for the same image's base64 text
- * (`isBase64Ref`) -- in its order: drawn with the picture, never left out. None for an image string.
+ * is, in its order: drawn with the picture, never left out. Those are `type` and `image`, and, in
+ * a block the gadget kept an image out of -- its `data` stands for the same image's base64 text
+ * (`isBase64Ref`) -- that `data` and the `mimeType` the image was kept under. In any other block
+ * a `mimeType` is what someone wrote there, and may not be the picture's: it is shown. None for an
+ * image string.
  */
 function besides(value: JsonValue): [string, JsonValue][] {
   if (!value || typeof value !== "object" || Array.isArray(value)) return [];
-  const same = `${String(value.image)}${BASE64_SUFFIX}`;
-  return Object.entries(value).filter(([key, field]) =>
-    key !== "type" && key !== "image" && key !== "mimeType" && !(key === "data" && isBase64Ref(field) && field === same));
+  const kept = isBase64Ref(value.data) && value.data === `${String(value.image)}${BASE64_SUFFIX}`;
+  return Object.entries(value).filter(([key]) => key !== "type" && key !== "image" && !(kept && (key === "data" || key === "mimeType")));
 }
 
 /** A key as words, for alt text: `hero_image` and `heroImage` are "hero image". */

@@ -773,16 +773,16 @@ describe("running", () => {
     expect((await gadget.getRun(run.id)).outputs.code).toEqual({ who: "Ada" });
   });
 
-  // A retry keeps a custom step while the workflow has the same steps, in whatever order the graph
-  // lists them: so its code is handed them in one order, by name, whatever the graph's.
-  it("hands a custom step the names in its scope in order by name", async () => {
+  // Code written to read its scope in order reads the order the workflow lists its steps in, as
+  // it always has; a retry keeps a custom step only while that order is the same (retryPlan).
+  it("hands a custom step the names in its scope in the order the workflow lists them", async () => {
     const { gadget } = await open();
     const probe = vi.fn(async (_input: unknown, context: { scope: Record<string, unknown> }) => Object.keys(context.scope));
     CUSTOM_STEPS.probe = { description: "", run: probe as never };
     try {
       await gadget.setWorkflow(chain(start(), { id: "zeta", kind: "set", config: { value: "1" } }, { id: "alpha", kind: "set", config: { value: "2" } }, { id: "code", kind: "code", config: { step: "probe", input: "{}" } }));
       const run = await gadget.run();
-      expect((await gadget.getRun(run.id)).outputs.code).toEqual(["alpha", "code", "start", "zeta", "trigger", "run"]);
+      expect((await gadget.getRun(run.id)).outputs.code).toEqual(["start", "zeta", "alpha", "code", "trigger", "run"]);
     } finally {
       delete CUSTOM_STEPS.probe;
     }
