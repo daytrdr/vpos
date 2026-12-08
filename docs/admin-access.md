@@ -140,7 +140,7 @@ by `toActivityCount()` in `analytics.ts`:
 | `accountCreated` | `account_created` | Each account created, by any means. |
 | `signIn` | `user_authenticated` from a password or a sign-in provider | Each sign-in. |
 | `session` | `user_authenticated` from a stored session or Cloudflare Access | Each authentication, which a client normally makes once per connection (a page load, a reconnect, each `cf-os api` batch), so a visit rather than a person. Access signs a person in on every connection, so its sign-ins land here. |
-| `workspaceCreated` | `gadget_created` | Blank, from a blueprint (a format in the New menu among them), or by an external message. One from a blueprint is counted once it is the person's, so a setup step that then fails (a binding that cannot be assigned, say) still counts it: the workspace stays. |
+| `workspaceCreated` | `gadget_created` | Blank, from a blueprint (a format in the New menu among them), or by an external message. One from a blueprint is counted once it holds the blueprint's code (`initializeFromBlueprint()`), from which point the person can open it: a binding that then cannot be assigned still counts it, as the workspace stays, while an initialization that fails (the blueprint's code cannot be read, say) counts nothing, as the person never receives the workspace. |
 | `workspaceOpened` | `gadget_opened` | Each open of a workspace, owned or shared. |
 | `workspaceDeleted` | `gadget_deleted` | |
 | `chatStarted` | `gadget_interaction` `chat_started` | A new chat. |
@@ -164,6 +164,14 @@ A gadget's output format is the `BlueprintOutput.id` it inherited from its bluep
 instantiation records the event once it has set the gadget's output, which it used to record
 before.
 
+The format ids the report repeats are therefore text a blueprint's author published in the
+blueprint's metadata (`BlueprintOutput.id`, or an admin's override of it), bounded to 40 characters
+where the metadata is read and again by the table. They are the author's words, as a workspace
+title in the unrecorded `listWorkspaces()` is its member's: the report bounds them and repeats them,
+and cannot stop an author publishing something they should not have, an id that is itself a secret
+among them. What the report must not do is publish an id the deployment made on the author's
+behalf, and there is one such id:
+
 A format whose blueprint declares no output of its own, promoted by an admin who then names it, has
 an id made from the blueprint's: `defaultOutputFormatId()` uses the blueprint's id itself, as it is
 40 characters or fewer. A blueprint's id is a link to its code (anyone holding it can fetch the
@@ -180,6 +188,15 @@ it would need a separate, non-secret id, which formats do not have.
 optional Pipelines stream and Analytics Engine dataset, neither of which a deployment can read
 back. It now also sends each event's count to the directory (`countActivity()`), so the report
 adds no call site.
+
+The events' own payloads are as they were. In particular `gadget_created`, `blueprint_created` and
+`blueprint_imported` carry the blueprint's id to the Pipelines stream, as they always have: that
+stream is the operator's own, and optional, and its payload is not the report's to change. The
+report adds no new way for such an id to leave; the one place it would have (the format id above)
+is withheld. A blueprint instantiation records `gadget_created` once the workspace holds the
+blueprint's code, so one whose initialization fails emits nothing, as before this report; one whose
+binding setup fails after that now emits it, for a workspace that does exist, where it emitted
+nothing before.
 
 The counts live in the directory, in a table of their own (`activity`): one row per UTC day,
 account, kind and output format, holding a count and nothing finer than the day. The argument for keeping
@@ -199,8 +216,16 @@ the report joins a column and wakes no account. An account reports it when it ne
 directory of a session start (at most hourly) or of a profile change.
 
 A person active before their account has reported is listed by that id alone, with no `user`, and
-the Activity tab shows them as not yet in the directory. Their counts are theirs all along, and they
-are named once the account reports.
+the Activity tab shows them as an unnamed account. Their counts are theirs all along, and they are
+named once the account reports.
+
+A person is also listed by account alone when the report's names are full: the people's canonical
+ids and display names together are bounded to a million characters, as the directory's listings
+are, and a canonical id is kept whole, so it can be long. With no next page, stopping there would
+leave out everyone after the long one for good, so instead the person whose id and name do not fit
+what is left is listed with no `user`, and the list goes on: an account id is 64 characters, and
+there are at most `ADMIN_LIST_MAX_LIMIT` people, so the accounts need no bound of their own. The tab
+says, under the table, why an account may be unnamed whenever one is.
 
 ### The write path
 
@@ -233,9 +258,10 @@ Counting is invisible to the person counted:
   older rows are deleted at the first call each day and on every call after until none remain. The
   table therefore grows with what people do and no faster: days × active accounts × kinds, and
   formats only for gadgets created.
-- **The response**: the people listed are the most active, at most `limit` (1 to
-  `ADMIN_LIST_MAX_LIMIT`, 50 by default), fewer if their ids and names would pass a million
-  characters, as the directory's listings stop. There is no next page: `activeUsers` says how many
+- **The response**: the people listed are the most active, `limit` of them (1 to
+  `ADMIN_LIST_MAX_LIMIT`, 50 by default) or all when fewer were active. Their ids and names
+  together stay within a million characters; one who would pass that is listed by account alone
+  (see [Naming people](#naming-people)). There is no next page: `activeUsers` says how many
   were active in all, and the people past the limit are left out. A cursor over a ranking read afresh
   for each page would skip or repeat a person whose activity moved them between pages. Names are clamped to `MAX_DIRECTORY_TEXT_LENGTH`; ids are kept whole.
   `gadgetsByOutput` lists at most 50 formats of at most 40 characters, and the rest of
@@ -273,7 +299,9 @@ its promoted formats (their plural, with the deployment's overrides), "Apps" for
 and the id itself for a format the deployment does not offer; every kind's total; and the most
 active people, as many as the report lists (`ADMIN_LIST_MAX_LIMIT`, asked for once), saying "Showing
 the 200 most active of 431" when more were active. The daily table's columns are the series the
-chart offers. A backend older than the admin audit log offers neither this tab nor the Audit tab. A
+chart offers. In every table the first cell of a row (the day, the format, the kind of activity,
+the person) is its row header (`<th scope="row">`), so a screen reader names the row while reading
+down a column of figures. A backend older than the admin audit log offers neither this tab nor the Audit tab. A
 backend older than the report refuses `getActivityReport` as capnweb refuses any method its target
 lacks (a `TypeError` "'getActivityReport' is not a function."), which `isUnknownMethodError()` in
 `rpcErrors.ts` recognises; the tab then says the server does not have the report yet, with no Retry,
@@ -987,7 +1015,9 @@ Unit suites, in `packages/workshop-backend/__tests__/`:
   never counted), output formats (kept only for a gadget created, trimmed, bounded and listed at most
   `MAX_ADMIN_ACTIVITY_OUTPUTS`), refused kinds and accounts writing nothing, the identity join with
   an account not yet reported, each person's last day active and no finer time kept, the most active
-  people up to the limit with no next page, and a list bounded by its text.
+  people up to the limit with no next page, and names bounded by their text: one whose id and name
+  do not fit is listed by account alone and the list goes on, the first row included at the bound
+  and one past it.
 - `analytics.test.ts`: what every event counts toward the report, sign-ins told from sessions, every
   interaction, a gadget's format carried, a format named by a blueprint's id reaching neither sink
   (and `isRandomBlueprintId()` accepting every id `randomBlueprintId()` mints), and the count sent unawaited and dropped, never thrown,
@@ -1002,8 +1032,10 @@ Integration suites, in `packages/integration-tests/__tests__/`:
   workspace from the bundled Workflow format) counted under the person's name, each kind exactly,
   with the gadgets by format; a chat started with a message counting the message, and a blueprint
   update proposal's chat counting neither; a format its blueprint does not declare counted without a
-  name, its blueprint's id nowhere in the report; and a workspace from a blueprint whose setup then
-  fails (a binding that cannot be assigned) still counted.
+  name, its blueprint's id nowhere in the report; a workspace from a blueprint whose binding setup
+  then fails (a binding that cannot be assigned) still counted, with its gadget; and one whose
+  initialization fails (its code deleted from the bucket) counted as nothing, and never in the
+  owner's list.
 - `workshop-admin-inspection.test.ts`: every admin method this surface adds refused to a non-admin;
   the directory; an inspection recorded apart from the workspace and absent from the owner's
   `listActions()` and `subscribeToActions()`; what the view withholds of what the owner reads, and
