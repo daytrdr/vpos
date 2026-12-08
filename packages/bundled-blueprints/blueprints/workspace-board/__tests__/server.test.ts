@@ -243,20 +243,20 @@ describe("reports for an agent", () => {
 });
 
 describe("open editors", () => {
-  it("tell every subscriber what changed, numbered, with who sent it", async () => {
+  it("tell every subscriber what changed, numbered by revision, with who sent it", async () => {
     const { gadget } = await open();
     const a = subscriber();
     const b = subscriber();
     const snapshot = await gadget.subscribe(a.fn, { clientId: "ca", name: "Ann" });
     await gadget.subscribe(b.fn, { clientId: "cb", name: "Bo" });
-    expect(snapshot.seq).toBe(0);
+    expect(snapshot.meta.revision).toBe(0);
     const result = await gadget.applyOps([{ op: "addCard", card: { id: "k1", title: "Hello" } }], "ca");
     await gadget.updateLabel("bug", { name: "Defect" });
     for (const sub of [a, b]) {
       const [first, second] = sub.changes();
-      expect(first).toMatchObject({ seq: 1, revision: 1, senderId: "ca", removed: [], cards: [expect.objectContaining({ id: "k1", title: "Hello" })] });
+      expect(first).toMatchObject({ revision: 1, senderId: "ca", removed: [], cards: [expect.objectContaining({ id: "k1", title: "Hello" })] });
       expect(first.meta?.order.backlog).toEqual(["k1"]);
-      expect(second).toMatchObject({ seq: 2, cards: [] });
+      expect(second).toMatchObject({ revision: 2, cards: [] });
       expect(second.meta?.labels[0].name).toBe("Defect");
     }
     expect(result.change).toEqual(a.changes()[0]);
@@ -284,10 +284,10 @@ describe("open editors", () => {
   it("answers a heartbeat with whether the editor is still subscribed", async () => {
     const { gadget } = await open();
     const a = subscriber();
-    expect(await gadget.heartbeat("ca")).toEqual({ revision: 0, seq: 0, subscribed: false });
+    expect(await gadget.heartbeat("ca")).toEqual({ revision: 0, subscribed: false });
     await gadget.subscribe(a.fn, { clientId: "ca" });
     await gadget.addCard({ title: "x" });
-    expect(await gadget.heartbeat("ca")).toEqual({ revision: 1, seq: 1, subscribed: true });
+    expect(await gadget.heartbeat("ca")).toEqual({ revision: 1, subscribed: true });
     a.breakIt();
     expect((await gadget.heartbeat("ca")).subscribed).toBe(false);
   });
@@ -304,6 +304,53 @@ describe("open editors", () => {
   });
 });
 
+describe("identity in storage", () => {
+  it("stores a card deleted and added again under the same id in one batch, and tells editors it changed", async () => {
+    const { gadget, stored } = await open();
+    await gadget.addCard({ id: "k1", title: "First" });
+    const sub = subscriber();
+    await gadget.subscribe(sub.fn, { clientId: "a" });
+    const { change } = await gadget.applyOps([{ op: "deleteCard", id: "k1" }, { op: "addCard", card: { id: "k1", title: "Second" } }]);
+    expect(change?.removed).toEqual([]);
+    expect(change?.cards.map((card) => card.title)).toEqual(["Second"]);
+    expect(sub.changes().at(-1)?.removed).toEqual([]);
+    const again = await open(stored);
+    expect((await again.gadget.getCard("k1")).title).toBe("Second");
+    expect((await again.gadget.getBoard()).columns[0].cards.map((card) => card.id)).toEqual(["k1"]);
+  });
+
+  it("refuses an id an object already has as a property, and loads what it stored", async () => {
+    const { gadget, stored } = await open();
+    for (const ops of [
+      [{ op: "addState", state: { id: "__proto__", name: "Proto", category: "doing" } }],
+      [{ op: "addCard", card: { id: "__proto__", title: "x" } }],
+      [{ op: "addLabel", label: { id: "constructor", name: "x", color: "red" } }],
+      [{ op: "addPerson", person: { id: "__proto__", name: "x" } }],
+    ]) {
+      await expect(gadget.applyOps(ops as never)).rejects.toThrow(/reserved|state ids are chosen by the board/);
+    }
+    await gadget.addCard({ title: "still fine" });
+    const again = await open(stored);
+    const snapshot = await again.gadget.snapshot();
+    expect(snapshot.meta.states.map((state) => state.id)).toEqual(["backlog", "todo", "doing", "review", "done"]);
+    expect(Object.getPrototypeOf(snapshot.meta.order)).toBe(Object.prototype);
+    expect(snapshot.cards.map((card) => card.title)).toEqual(["still fine"]);
+  });
+
+  it("numbers its events by the board's revision, which a restart keeps", async () => {
+    const { gadget, stored } = await open();
+    await gadget.addCard({ title: "one" });
+    await gadget.addCard({ title: "two" });
+    const again = await open(stored);
+    const sub = subscriber();
+    const snapshot = await again.gadget.subscribe(sub.fn, { clientId: "a" });
+    expect(snapshot.meta.revision).toBe(2);
+    await again.gadget.addCard({ title: "three" });
+    expect(sub.changes().map((change) => change.revision)).toEqual([3]);
+    expect(await again.gadget.heartbeat("a")).toMatchObject({ revision: 3, subscribed: true });
+  });
+});
+
 describe("loading a stored board", () => {
   it("repairs a column naming a card that is not stored and a card no column holds", () => {
     const meta = starterMeta();
@@ -314,6 +361,24 @@ describe("loading a stored board", () => {
     expect(fixed.order.doing).toEqual(["b"]);
     expect(fixed.order.backlog).toEqual(["c"]);
     expect(Object.values(fixed.order).flat()).not.toContain("z");
+  });
+
+  it("gives a board stored without a state count one past the ids it used, and drops ids that are not safe", () => {
+    const meta = starterMeta() as Partial<ReturnType<typeof starterMeta>>;
+    delete meta.nextState;
+    const full = meta as ReturnType<typeof starterMeta>;
+    full.states.push({ id: "s7", name: "QA", category: "doing", wipLimit: null });
+    full.retired.push({ id: "s9", name: "Old", category: "doing" });
+    full.labels.push(JSON.parse('{"id":"__proto__","name":"Bad","color":"red"}'));
+    full.order = JSON.parse('{"todo":["a"],"__proto__":["a"]}');
+    const cards = new Map([["a", storedCard("a", "todo")], ["constructor", storedCard("constructor", "todo")]]);
+    const fixed = repair(full, cards);
+    expect(fixed.nextState).toBe(10);
+    expect(fixed.labels.map((label) => label.id)).toEqual(["bug", "feature", "chore"]);
+    expect(Object.getPrototypeOf(fixed.order)).toBe(Object.prototype);
+    expect(Object.keys(fixed.order)).toEqual(["backlog", "todo", "doing", "review", "done", "s7"]);
+    expect(fixed.order.todo).toEqual(["a"]);
+    expect([...cards.keys()]).toEqual(["a"]);
   });
 
   it("reads more cards than one page of the storage list", async () => {

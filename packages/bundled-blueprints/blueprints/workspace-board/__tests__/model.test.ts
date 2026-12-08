@@ -217,12 +217,14 @@ describe("applyOps", () => {
 
   describe("states", () => {
     it("adds, renames, limits and reorders states, refusing a name already taken", () => {
-      let data = run(fresh(), [{ op: "addState", state: { id: "qa", name: "QA", category: "doing", wipLimit: 3 }, index: 3 }]).data;
-      expect(data.meta.states.map((s) => s.id)).toEqual(["backlog", "todo", "doing", "qa", "review", "done"]);
-      expect(data.meta.order.qa).toEqual([]);
-      data = run(data, [{ op: "updateState", id: "qa", name: "Testing", wipLimit: null }, { op: "moveState", id: "qa", index: 0 }]).data;
-      expect(data.meta.states[0]).toEqual({ id: "qa", name: "Testing", category: "doing", wipLimit: null });
-      expect(() => run(data, [{ op: "updateState", id: "qa", name: "done" }])).toThrow(/already a state named "done"/);
+      const added = run(fresh(), [{ op: "addState", state: { name: "QA", category: "doing", wipLimit: 3 }, index: 3 }]);
+      expect(added.created).toEqual(["s1"]);
+      let data = added.data;
+      expect(data.meta.states.map((s) => s.id)).toEqual(["backlog", "todo", "doing", "s1", "review", "done"]);
+      expect(data.meta.order.s1).toEqual([]);
+      data = run(data, [{ op: "updateState", id: { id: "s1" }, name: "Testing", wipLimit: null }, { op: "moveState", id: "Testing", index: 0 }]).data;
+      expect(data.meta.states[0]).toEqual({ id: "s1", name: "Testing", category: "doing", wipLimit: null });
+      expect(() => run(data, [{ op: "updateState", id: "s1", name: "done" }])).toThrow(/already a state named "done"/);
       expect(() => run(data, [{ op: "addState", state: { name: "BACKLOG", category: "todo" } }])).toThrow(/already a state/);
     });
 
@@ -239,8 +241,10 @@ describe("applyOps", () => {
       expect(after.meta.retired).toEqual([{ id: "review", name: "Review", category: "doing" }]);
       expect(after.meta.order.review).toBeUndefined();
       expect(after.cards.get("a")).toMatchObject({ state: "done", shippedAt: T + 9 });
-      // The id is never reused, so old history keeps meaning the old state.
-      expect(() => run(after, [{ op: "addState", state: { id: "review", name: "Review again", category: "doing" } }])).toThrow(/id "review" is taken/);
+      // The id is never reused, so old history keeps meaning the old state, and never names another.
+      const again = run(after, [{ op: "addState", state: { name: "review", category: "doing" } }]);
+      expect(again.created).toEqual(["s1"]);
+      expect(() => run(again.data, [{ op: "moveCard", id: "a", state: "review" }])).toThrow(/state "review" was deleted/);
     });
 
     it("keeps at least one state", () => {
@@ -333,5 +337,57 @@ describe("reading", () => {
     expect(entryAt(history, 10)!.state).toBe("a");
     expect(entryAt(history, 19)!.state).toBe("a");
     expect(entryAt(history, 25)!.state).toBe("b");
+  });
+});
+
+describe("identity", () => {
+  it("keeps a card deleted and added again under the same id in one batch, as changed and not removed", () => {
+    const result = run(withCards("a", "b"), [{ op: "deleteCard", id: "a" }, { op: "addCard", card: { id: "a", title: "A again" } }]);
+    expect(result.data.cards.get("a")!.title).toBe("A again");
+    expect(result.changed).toEqual(["a"]);
+    expect(result.removed).toEqual([]);
+  });
+
+  it("never takes a reference to a state id that was deleted for another state's name", () => {
+    let data = run(withCards("a"), [{ op: "deleteState", id: "doing" }]).data;
+    data = run(data, [{ op: "addState", state: { name: "Doing", category: "done" } }]).data;
+    // "doing" was the built-in In progress state's id: it names that state or nothing, never the new "Doing".
+    expect(() => run(data, [{ op: "moveCard", id: "a", state: "doing" }])).toThrow(/state "doing" was deleted/);
+    expect(data.cards.get("a")!.shippedAt).toBeNull();
+    // A name that never was an id still finds the state it names.
+    expect(run(data, [{ op: "moveCard", id: "a", state: "DOING" }]).data.cards.get("a")!.shippedAt).toBe(T);
+  });
+
+  it("takes a reference written { id } as an id only, never as a name", () => {
+    const data = withCards("a");
+    expect(() => run(data, [{ op: "moveCard", id: "a", state: { id: "Review" } }])).toThrow(/no state with the id "Review"/);
+    expect(run(data, [{ op: "moveCard", id: "a", state: { id: "review" } }]).data.cards.get("a")!.state).toBe("review");
+    expect(run(data, [{ op: "moveCard", id: "a", state: "Review" }]).data.cards.get("a")!.state).toBe("review");
+  });
+
+  it("takes no state id from a caller, and never gives a state an id another state had", () => {
+    expect(() => parseOps([{ op: "addState", state: { id: "qa", name: "QA", category: "doing" } }])).toThrow(/state ids are chosen by the board/);
+    // Even when the ids it is offered repeat, and after the deleted states it remembers by name are forgotten.
+    let data = fresh();
+    const seen = new Set(data.meta.states.map((state) => state.id));
+    const repeating = { now: T, newId: () => "s1" };
+    for (let n = 0; n < LIMITS.retired + 30; n++) {
+      const added = applyOps(data, parseOps([{ op: "addState", state: { name: `S${n}`, category: "doing" } }]), repeating);
+      const stateId = added.created[0];
+      expect(seen.has(stateId)).toBe(false);
+      seen.add(stateId);
+      data = applyOps(added.data, parseOps([{ op: "deleteState", id: stateId }]), repeating).data;
+    }
+    expect(data.meta.retired).toHaveLength(LIMITS.retired);
+  });
+
+  it.each(["__proto__", "constructor", "toString", "hasOwnProperty"])("refuses %s as the id of a card, label or person", (bad) => {
+    for (const op of [
+      { op: "addCard", card: { id: bad, title: "x" } },
+      { op: "addLabel", label: { id: bad, name: "x", color: "red" } },
+      { op: "addPerson", person: { id: bad, name: "x" } },
+    ]) {
+      expect(() => parseOps([op])).toThrow(/reserved/);
+    }
   });
 });

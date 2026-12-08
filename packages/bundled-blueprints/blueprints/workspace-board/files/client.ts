@@ -4,7 +4,8 @@
 //
 // This file is the shell: the state, the toolbar, presence and identity, and the connection to the
 // gadget's Durable Object. Every edit is an operation (lib/model.ts) applied here at once and sent
-// to the server, whose answer -- and everyone else's edits, as numbered events -- replace this
+// to the server, whose answer -- and everyone else's edits, as events numbered by the board's
+// revision -- replace this
 // page's guess. The parts it assembles are in lib/: the board (board-view.ts), the card panel
 // (card-panel.ts), the settings and archive panels (panels.ts) and the reports (reports-view.ts).
 
@@ -36,6 +37,22 @@ export interface Editor {
 function newId(prefix: string): string {
   const letters = "abcdefghijkmnpqrstuvwxyz23456789";
   return prefix + Array.from(crypto.getRandomValues(new Uint8Array(8)), (byte) => letters[byte % letters.length]).join("");
+}
+
+/** The ids of the states `ops` name, as the editor names them (`{ id }`). */
+function stateIdsIn(ops: BoardOp[]): string[] {
+  const refs = ops.flatMap((op) => {
+    switch (op.op) {
+      case "addCard": return [op.card.state];
+      case "moveCard":
+      case "restoreCard": return [op.state];
+      case "updateState":
+      case "moveState": return [op.id];
+      case "deleteState": return [op.id, op.moveTo];
+      default: return [];
+    }
+  });
+  return refs.flatMap((ref) => (typeof ref === "object" ? [ref.id] : []));
 }
 
 /** Whether the page is being rendered for a browser export (PDF), which is read-only. */
@@ -210,6 +227,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     gadget,
     clientId,
     edit,
+    synced: () => server.meta.revision,
     newId,
     openCard,
     refresh,
@@ -315,15 +333,23 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     state.cards = data.cards;
   }
 
-  async function edit(ops: BoardOp[]): Promise<EditResult | null> {
+  async function edit(ops: BoardOp[], options: { refused?: (reason: string) => string } = {}): Promise<EditResult | null> {
     if (state.readOnly) return null;
+    const refuse = (reason: string) => {
+      toast(options.refused?.(reason) ?? reason);
+      return null;
+    };
     let parsed: BoardOp[];
     try {
       parsed = parseOps(ops);
       applyOps(state, parsed, { now: Date.now(), newId });
     } catch (error) {
-      toast(error instanceof BoardError ? error.message.replace(/^ops\[\d+\] \(\w+\): /, "") : String(error));
-      return null;
+      return refuse(error instanceof BoardError ? error.message.replace(/^ops\[\d+\] \(\w+\): /, "") : String(error));
+    }
+    // A state this page added is named by the id it guessed until the server says which it gave.
+    const known = (meta: BoardData["meta"], id: string) => meta.states.some((each) => each.id === id);
+    if (stateIdsIn(parsed).some((id) => known(state.meta, id) && !known(server.meta, id))) {
+      return refuse("That column is still being saved. Try again in a moment.");
     }
     const entry = { ops: parsed };
     pending.push(entry);
@@ -332,11 +358,12 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     try {
       const result = await gadget.applyOps(parsed, clientId);
       if (result.change) takeChange(result.change);
+      // A conflict reports the board at a revision this page has not seen: it missed an event.
+      else if (result.conflicts.length && result.revision > server.meta.revision) void connect();
       return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      toast(message.replace(/^(BoardError|Error): /, "").replace(/^ops\[\d+\] \(\w+\): /, ""));
-      return null;
+      return refuse(message.replace(/^(BoardError|Error): /, "").replace(/^ops\[\d+\] \(\w+\): /, ""));
     } finally {
       pending.splice(pending.indexOf(entry), 1);
       recompute();
@@ -346,8 +373,8 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
 
   /* ── Events from the server ───────────────────────────────────────────── */
 
-  // The highest `seq` taken, and events that arrived ahead of one still missing.
-  let seq = 0;
+  // Events that arrived ahead of one still missing, by revision. The revision taken is the
+  // server board's (`server.meta.revision`): the board stores it, so it counts on across restarts.
   const held = new Map<number, ChangeEvent>();
   let gapTimer: ReturnType<typeof setTimeout> | undefined;
   let subscribing = false;
@@ -369,24 +396,23 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     }
   }
 
-  // Takes events in `seq` order: one ahead of a missing event waits for it, and if it never comes
-  // the board is read again.
+  // Takes events in revision order: one ahead of a missing event waits for it, and if it never
+  // comes the board is read again.
   function takeChange(event: ChangeEvent): void {
-    if (event.seq <= seq) return;
-    held.set(event.seq, event);
+    if (event.revision <= server.meta.revision) return;
+    held.set(event.revision, event);
     if (subscribing) return;
     drain();
   }
 
   function drain(): void {
     let took = false;
-    for (let next = held.get(seq + 1); next; next = held.get(seq + 1)) {
-      held.delete(seq + 1);
-      seq = next.seq;
+    for (let next = held.get(server.meta.revision + 1); next; next = held.get(server.meta.revision + 1)) {
+      held.delete(next.revision);
       apply(next);
       took = true;
     }
-    for (const key of held.keys()) if (key <= seq) held.delete(key);
+    for (const key of held.keys()) if (key <= server.meta.revision) held.delete(key);
     clearTimeout(gapTimer);
     if (held.size) gapTimer = setTimeout(() => held.size && void connect(), GAP_MS);
     if (took) {
@@ -404,9 +430,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
 
   function takeSnapshot(snapshot: Snapshot): void {
     server = { meta: snapshot.meta, cards: new Map(snapshot.cards.map((card) => [card.id, card])) };
-    // A new snapshot may come from a restarted object, whose count starts again.
-    seq = snapshot.seq;
-    for (const key of held.keys()) if (key <= seq) held.delete(key);
+    for (const key of held.keys()) if (key <= server.meta.revision) held.delete(key);
     recompute();
     refresh();
   }
@@ -447,7 +471,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     if (stopped || connecting || document.hidden) return;
     try {
       const pulse = await gadget.heartbeat(clientId);
-      if (!pulse.subscribed || pulse.seq > seq || pulse.seq < seq) await connect();
+      if (!pulse.subscribed || pulse.revision !== server.meta.revision) await connect();
       sync.hidden = true;
     } catch {
       sync.hidden = false;

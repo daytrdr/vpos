@@ -10,7 +10,7 @@
 import { el, icon, promptInline } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import { type App, type MenuEntry, closeMenu, dueStatus, formatDue, iconButton, labelChip, personAvatar, showMenu } from "./app.ts";
 import { ICONS } from "./icons.ts";
-import { matches } from "./model.ts";
+import { columnOf, matches } from "./model.ts";
 import { CATEGORY_NAMES } from "./palette.ts";
 import type { BoardOp, BoardState, Card, Category, Position } from "./protocol.ts";
 
@@ -52,7 +52,7 @@ export function visible(app: App, card: Card): boolean {
 /** The cards of `stateId` the filter lets through, top first. */
 export function shownIn(app: App, stateId: string): Card[] {
   const { meta, cards } = app.state;
-  return (meta.order[stateId] ?? []).flatMap((id) => {
+  return columnOf(meta, stateId).flatMap((id) => {
     const card = cards.get(id);
     return card && visible(app, card) ? [card] : [];
   });
@@ -88,7 +88,7 @@ export function moveOps(app: App, card: Card, move: "up" | "down" | "top" | "bot
   if (!target || target.id === card.state) return null;
   // Into the other column at the height it had here, among what is shown there.
   const there = shownIn(app, target.id).map((each) => each.id);
-  return { op: "moveCard", id: card.id, state: target.id, ...positionAmong(there, Math.max(0, Math.min(rest.length ? at : 0, there.length))) };
+  return { op: "moveCard", id: card.id, state: { id: target.id }, ...positionAmong(there, Math.max(0, Math.min(rest.length ? at : 0, there.length))) };
 }
 
 export function createBoardView(app: App): BoardView {
@@ -175,7 +175,7 @@ export function createBoardView(app: App): BoardView {
   }
 
   function drawColumn(parts: ColumnParts, state: BoardState): void {
-    const total = (app.state.meta.order[state.id] ?? []).length;
+    const total = columnOf(app.state.meta, state.id).length;
     const shown = shownIn(app, state.id);
     const over = state.wipLimit !== null && total > state.wipLimit;
     parts.dot.className = `cat-dot ${state.category}`;
@@ -285,7 +285,7 @@ export function createBoardView(app: App): BoardView {
         card: {
           id: app.newId("c"),
           title: title.slice(0, 300),
-          state: stateId,
+          state: { id: stateId },
           ...(filter.labels.size && { labels: [...filter.labels] }),
           ...(filter.people.size && { assignees: [...filter.people] }),
         },
@@ -440,7 +440,7 @@ export function createBoardView(app: App): BoardView {
     // In front of the first done state, as in progress: where most added columns go. Its menu changes either.
     const states = app.state.meta.states;
     const firstDone = states.findIndex((state) => state.category === "done");
-    const result = await app.edit([{ op: "addState", state: { id: app.newId("s"), name: name.slice(0, 40), category: "doing" }, index: firstDone < 0 ? states.length : firstDone }]);
+    const result = await app.edit([{ op: "addState", state: { name: name.slice(0, 40), category: "doing" }, index: firstDone < 0 ? states.length : firstDone }]);
     if (result) app.announce(`Added the state "${name}". Its menu sets what it means for the reports.`);
   }
 
@@ -452,14 +452,14 @@ export function createBoardView(app: App): BoardView {
     const holding = (order[stateId] ?? []).length;
     const setCategory = (category: Category) => () => {
       closeMenu();
-      void app.edit([{ op: "updateState", id: stateId, category }]);
+      void app.edit([{ op: "updateState", id: { id: stateId }, category }]);
     };
     const entries: MenuEntry[] = [
       {
         label: "Rename…",
         onSelect: async () => {
           const name = (await promptInline("Rename the state", state.name, { okLabel: "Rename" }))?.trim();
-          if (name && name !== state.name) void app.edit([{ op: "updateState", id: stateId, name: name.slice(0, 40) }]);
+          if (name && name !== state.name) void app.edit([{ op: "updateState", id: { id: stateId }, name: name.slice(0, 40) }]);
         },
       },
       {
@@ -473,14 +473,14 @@ export function createBoardView(app: App): BoardView {
             app.toast("A WIP limit is a whole number from 1 to 999.");
             return;
           }
-          void app.edit([{ op: "updateState", id: stateId, wipLimit: limit }]);
+          void app.edit([{ op: "updateState", id: { id: stateId }, wipLimit: limit }]);
         },
       },
       { title: "Counts in reports as" },
       ...(["todo", "doing", "done"] as const).map((category): MenuEntry => ({ label: CATEGORY_NAMES[category], checked: state.category === category, onSelect: setCategory(category) })),
       { separator: true },
-      { label: "Move left", icon: ICONS.left, disabled: index === 0, onSelect: () => void app.edit([{ op: "moveState", id: stateId, index: index - 1 }]) },
-      { label: "Move right", icon: ICONS.right, disabled: index === states.length - 1, onSelect: () => void app.edit([{ op: "moveState", id: stateId, index: index + 1 }]) },
+      { label: "Move left", icon: ICONS.left, disabled: index === 0, onSelect: () => void app.edit([{ op: "moveState", id: { id: stateId }, index: index - 1 }]) },
+      { label: "Move right", icon: ICONS.right, disabled: index === states.length - 1, onSelect: () => void app.edit([{ op: "moveState", id: { id: stateId }, index: index + 1 }]) },
       { separator: true },
       {
         label: "Delete state…",
@@ -489,7 +489,7 @@ export function createBoardView(app: App): BoardView {
         disabled: states.length === 1,
         onSelect: () => {
           if (!holding) {
-            void app.edit([{ op: "deleteState", id: stateId }]);
+            void app.edit([{ op: "deleteState", id: { id: stateId } }]);
             app.announce(`Deleted the state "${state.name}".`);
             return;
           }
@@ -499,7 +499,7 @@ export function createBoardView(app: App): BoardView {
             ...targets.map((target): MenuEntry => ({
               label: target.name,
               onSelect: () => {
-                void app.edit([{ op: "deleteState", id: stateId, moveTo: target.id }]);
+                void app.edit([{ op: "deleteState", id: { id: stateId }, moveTo: { id: target.id } }]);
                 app.announce(`Deleted "${state.name}" and moved its cards to ${target.name}.`);
               },
             })),
@@ -626,8 +626,9 @@ export function createBoardView(app: App): BoardView {
     drag.target = best.list.dataset.state ?? null;
   }
 
+  // Before the first column, in the order they are on screen, whose middle is right of x.
   function placeColumn(drag: Drag, x: number): void {
-    const others = [...columns.values()].map((parts) => parts.root).filter((each) => each !== drag.source);
+    const others = [...root.children].filter((each): each is HTMLElement => each.classList.contains("column") && each !== drag.source && each !== drag.placeholder);
     const before = others.find((each) => {
       const box = each.getBoundingClientRect();
       return x < box.left + box.width / 2;
@@ -693,12 +694,12 @@ export function createBoardView(app: App): BoardView {
       const before = shownIn(app, card.state).map((each) => each.id).filter((id) => id !== card.id);
       const was = shownIn(app, card.state).findIndex((each) => each.id === card.id);
       if (state === card.state && at === was && before.join() === shown.join()) return null;
-      return { op: "moveCard", id: card.id, ...(state !== card.state && { state }), ...position };
+      return { op: "moveCard", id: card.id, ...(state !== card.state && { state: { id: state } }), ...position };
     }
     const order = [...root.children].flatMap((child) => (child === drag.placeholder ? [drag.id] : (child as HTMLElement).classList.contains("column") && child !== drag.source ? [(child as HTMLElement).dataset.state!] : []));
     const index = order.indexOf(drag.id);
     const current = app.state.meta.states.findIndex((state) => state.id === drag.id);
-    return index < 0 || index === current ? null : { op: "moveState", id: drag.id, index };
+    return index < 0 || index === current ? null : { op: "moveState", id: { id: drag.id }, index };
   }
 
   function onCancel(): void {

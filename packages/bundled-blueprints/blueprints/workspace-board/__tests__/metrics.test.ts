@@ -92,10 +92,10 @@ describe("lead and cycle time", () => {
 
   it("keep the shipping time while a card moves between done states", () => {
     const b = board();
-    b.at(day(0), [{ op: "addState", state: { id: "released", name: "Released", category: "done" } }]);
+    b.at(day(0), [{ op: "addState", state: { name: "Released", category: "done" } }]);
     b.add(day(0), "a", "doing");
     b.move(day(2), "a", "done");
-    b.move(day(5), "a", "released");
+    b.move(day(5), "a", "Released");
     expect(b.card("a").shippedAt).toBe(day(2));
     expect(leadTime(b.card("a"))).toBe(2 * DAY_MS);
   });
@@ -400,6 +400,47 @@ describe("a card's history at its bound", () => {
     const flow = cumulativeFlow(b.data.meta, [card], [card.trimmedUntil! - 1, day(1)]);
     expect(flow.bands.map((band) => band.counts[0]).reduce((sum, n) => sum + n, 0)).toBe(0);
     expect(flow.bands.find((band) => band.id === "done")!.counts[1]).toBe(1);
+  });
+});
+
+describe("time in state past the history's bound", () => {
+  const MIN = 60_000;
+  const meanOf = (rows: Metrics["timeInState"], id: string) => rows.find((row) => row.id === id)?.meanMs ?? 0;
+  const total = (rows: Metrics["timeInState"]) => rows.reduce((sum, row) => sum + row.meanMs, 0);
+
+  it("stays exact when the oldest moves are dropped", () => {
+    const b = board();
+    b.add(day(0), "a", "backlog");
+    // Ten hours in the Backlog, then more quick moves than a card keeps, then shipped.
+    b.move(day(0) + 10 * HOUR, "a", "doing");
+    for (let n = 0; n < LIMITS.history + 20; n++) b.move(day(0) + 10 * HOUR + (n + 1) * MIN, "a", n % 2 ? "doing" : "review");
+    b.move(day(0) + 110 * HOUR, "a", "done");
+    const card = b.card("a");
+    expect(card.trimmedUntil).toBeDefined();
+    const rows = timeInState(b.data.meta, [card]);
+    expect(meanOf(rows, "backlog")).toBe(10 * HOUR);
+    expect(meanOf(rows, "review")).toBe(60 * MIN);
+    expect(meanOf(rows, "doing")).toBe(100 * HOUR - 60 * MIN);
+    expect(total(rows)).toBe(leadTime(card));
+  });
+
+  it("leaves out time after shipping until the card is reopened, dropped moves included", () => {
+    const b = board();
+    b.at(day(0), [{ op: "addState", state: { name: "Released", category: "done" } }]);
+    b.add(day(0), "a", "todo");
+    b.move(day(0) + HOUR, "a", "doing");
+    b.move(day(0) + 2 * HOUR, "a", "done");
+    // Shipped, then moved between two done states more often than a card keeps.
+    for (let n = 0; n < LIMITS.history + 10; n++) b.move(day(0) + 2 * HOUR + (n + 1) * MIN, "a", n % 2 ? "done" : "Released");
+    let rows = timeInState(b.data.meta, [b.card("a")]);
+    expect(b.card("a").trimmedUntil).toBeDefined();
+    expect([meanOf(rows, "todo"), meanOf(rows, "doing"), total(rows)]).toEqual([HOUR, HOUR, 2 * HOUR]);
+    // Reopened and shipped again: everything before the new shipping counts.
+    b.move(day(0) + 5 * HOUR, "a", "doing");
+    b.move(day(0) + 6 * HOUR, "a", "done");
+    rows = timeInState(b.data.meta, [b.card("a")]);
+    expect([meanOf(rows, "todo"), meanOf(rows, "doing"), total(rows)]).toEqual([HOUR, 2 * HOUR, 6 * HOUR]);
+    expect(total(rows)).toBe(leadTime(b.card("a")));
   });
 });
 

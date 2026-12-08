@@ -13,7 +13,12 @@
  */
 export type Category = "todo" | "doing" | "done";
 
-/** A column of the board. */
+/**
+ * A column of the board. Its id is the board's to give: the five a board starts with are
+ * `backlog`, `todo`, `doing`, `review` and `done`, and every state added later is `s1`, `s2` and
+ * so on, never given twice while the board lives, so a card's history always means the state it
+ * recorded.
+ */
 export interface BoardState {
   id: string;
   name: string;
@@ -58,6 +63,18 @@ export interface Transition {
   archived?: true;
 }
 
+/**
+ * Time a card spent in one state, folded together from history entries dropped at the bound (see
+ * `Card.spent`). `cat` is the category the time was recorded under; `afterShip` marks time spent
+ * after the card's current shipping, which counts only once it is reopened.
+ */
+export interface SpentTime {
+  state: string;
+  cat: Category;
+  ms: number;
+  afterShip?: true;
+}
+
 /** A card. */
 export interface Card {
   id: string;
@@ -81,14 +98,18 @@ export interface Card {
   startedAt: number | null;
   /** Server time it last arrived in `done` from outside it, while it is still done; `null` when it is not done. */
   shippedAt: number | null;
-  /** Oldest first; at most `MAX_HISTORY` entries (see `trimmedUntil`). */
+  /** Oldest first; at most `LIMITS.history` entries (see `trimmedUntil` and `spent`). */
   history: Transition[];
   /**
    * Set once the history has been trimmed: entries between the creation and this time were
-   * dropped, so the card's whereabouts in that span are unknown to the flow charts. `createdAt`,
-   * `startedAt` and `shippedAt` are kept on the card and stay exact.
+   * dropped, so where the card was at any moment in that span is unknown to the cumulative flow
+   * and the card's own history list. `createdAt`, `startedAt` and `shippedAt` are kept on the
+   * card, and the time it spent in each state is kept in `spent`, so lead time, cycle time and
+   * time in state stay exact.
    */
   trimmedUntil?: number;
+  /** The time in each state of the dropped entries (and of the creation entry, once trimmed), not archived. */
+  spent?: SpentTime[];
 }
 
 /** Everything about the board but its cards. */
@@ -99,9 +120,11 @@ export interface BoardMeta {
   people: Person[];
   /** The board's cards by state, top first. Archived cards are in none. */
   order: Record<string, string[]>;
-  /** Deleted states, newest last. */
+  /** Deleted states, newest last; the oldest are forgotten past `LIMITS.retired`. */
   retired: RetiredState[];
-  /** Counts accepted edits. */
+  /** The number in the next added state's id (`s` and the number): every number below it was given. */
+  nextState: number;
+  /** Counts accepted edits. Persisted, so it orders the change events across restarts of the object. */
   revision: number;
 }
 
@@ -126,6 +149,13 @@ export interface Position {
   index?: number;
 }
 
+/**
+ * A state as an op names it. A string is the state's id or, failing that, its name (ignoring case),
+ * except that a string that is or ever was a state id is only ever that id. `{ id }` is an id
+ * only. The editor always sends `{ id }`.
+ */
+export type StateRef = string | { id: string };
+
 /** A card as `addCard` takes it. States, labels and people may be named by id or by name. */
 export interface CardInput {
   id?: string;
@@ -135,7 +165,7 @@ export interface CardInput {
   assignees?: string[];
   due?: string | null;
   /** Default: the first not-started state, or the first state. */
-  state?: string;
+  state?: StateRef;
 }
 
 /** What `updateCard` may change. */
@@ -163,14 +193,14 @@ export interface CardPatch {
 export type BoardOp =
   | ({ op: "addCard"; card: CardInput } & Position)
   | ({ op: "updateCard"; id: string } & CardPatch)
-  | ({ op: "moveCard"; id: string; state?: string } & Position)
+  | ({ op: "moveCard"; id: string; state?: StateRef } & Position)
   | { op: "archiveCard"; id: string }
-  | ({ op: "restoreCard"; id: string; state?: string } & Position)
+  | ({ op: "restoreCard"; id: string; state?: StateRef } & Position)
   | { op: "deleteCard"; id: string }
-  | { op: "addState"; state: { id?: string; name: string; category: Category; wipLimit?: number | null }; index?: number }
-  | { op: "updateState"; id: string; name?: string; category?: Category; wipLimit?: number | null }
-  | { op: "moveState"; id: string; index: number }
-  | { op: "deleteState"; id: string; moveTo?: string }
+  | { op: "addState"; state: { name: string; category: Category; wipLimit?: number | null }; index?: number }
+  | { op: "updateState"; id: StateRef; name?: string; category?: Category; wipLimit?: number | null }
+  | { op: "moveState"; id: StateRef; index: number }
+  | { op: "deleteState"; id: StateRef; moveTo?: StateRef }
   | { op: "addLabel"; label: { id?: string; name: string; color: LabelColor } }
   | { op: "updateLabel"; id: string; name?: string; color?: LabelColor }
   | { op: "deleteLabel"; id: string }
@@ -188,14 +218,16 @@ export interface Conflict {
 /** What an edit changed, as the server broadcasts it. */
 export interface ChangeEvent {
   type: "change";
-  /** Numbers the board's events; a gap means one went missing. */
-  seq: number;
+  /**
+   * The board's revision after the edit: one more than the event before it, across restarts of
+   * the object too (it is stored), so a gap means an event went missing.
+   */
   revision: number;
   /** Present when anything but cards changed. */
   meta?: BoardMeta;
   /** Cards created or changed, whole. */
   cards: Card[];
-  /** Cards deleted. */
+  /** Cards deleted. Never one of `cards`: a card deleted and made again in one batch is only in `cards`. */
   removed: string[];
   /** The client id that made the edit, when it gave one. */
   senderId?: string;
@@ -203,7 +235,7 @@ export interface ChangeEvent {
 
 /** What an edit answers. */
 export interface EditResult {
-  /** The board's revision after the edit. */
+  /** The board's revision after the edit; with conflicts, the revision whose text they report. */
   revision: number;
   /** The ids of the cards, states, labels and people the batch created, in op order. */
   created: string[];
@@ -232,19 +264,16 @@ export type BoardEvent = ChangeEvent | { type: "presence"; presence: PresenceMes
 /** The callback an editor subscribes with. */
 export type Subscriber = (event: BoardEvent) => void;
 
-/** What `subscribe` answers. */
+/** What `subscribe` answers: the board as of `meta.revision`, the revision of the last event it already holds. */
 export interface Snapshot {
   meta: BoardMeta;
   /** Every card, archived ones included (the reports read them). */
   cards: Card[];
-  /** The `seq` of the last event the snapshot already holds. */
-  seq: number;
 }
 
 /** What `heartbeat` answers. */
 export interface Pulse {
   revision: number;
-  seq: number;
   subscribed: boolean;
 }
 
@@ -335,7 +364,7 @@ export interface MetricsOptions {
 /* ── The RPC surface ────────────────────────────────────────────────────── */
 
 /** A card as `listCards` and `getBoard` return it: everything but its history. */
-export type CardSummary = Omit<Card, "history" | "trimmedUntil">;
+export type CardSummary = Omit<Card, "history" | "trimmedUntil" | "spent">;
 
 /** What `listCards` filters by. States, labels and people by id or name. */
 export interface CardFilter {
@@ -362,14 +391,14 @@ export interface GadgetStub {
   applyOps(ops: BoardOp[], senderId?: string): Promise<EditResult>;
   addCard(card: CardInput, position?: Position): Promise<EditResult>;
   updateCard(id: string, patch: CardPatch): Promise<EditResult>;
-  moveCard(id: string, state?: string, position?: Position): Promise<EditResult>;
+  moveCard(id: string, state?: StateRef, position?: Position): Promise<EditResult>;
   archiveCard(id: string): Promise<EditResult>;
-  restoreCard(id: string, state?: string): Promise<EditResult>;
+  restoreCard(id: string, state?: StateRef): Promise<EditResult>;
   deleteCard(id: string): Promise<EditResult>;
   addState(state: { name: string; category: Category; wipLimit?: number | null }, index?: number): Promise<EditResult>;
-  updateState(id: string, patch: { name?: string; category?: Category; wipLimit?: number | null }): Promise<EditResult>;
-  moveState(id: string, index: number): Promise<EditResult>;
-  deleteState(id: string, moveTo?: string): Promise<EditResult>;
+  updateState(id: StateRef, patch: { name?: string; category?: Category; wipLimit?: number | null }): Promise<EditResult>;
+  moveState(id: StateRef, index: number): Promise<EditResult>;
+  deleteState(id: StateRef, moveTo?: StateRef): Promise<EditResult>;
   addLabel(label: { name: string; color: LabelColor }): Promise<EditResult>;
   updateLabel(id: string, patch: { name?: string; color?: LabelColor }): Promise<EditResult>;
   deleteLabel(id: string): Promise<EditResult>;

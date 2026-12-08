@@ -1,11 +1,11 @@
 // The side panels beside the board other than a card's: Board settings (states, labels, people)
-// and the archive. Each redraws from the state when the board changes, except while one of its
-// text fields is being typed in, which it redraws after.
+// and the archive. Each redraws from the state when the board changes, keeping focus on the
+// control in use, except while one of its text fields is being typed in, which it redraws after.
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
-import { type App, type MenuEntry, closeMenu, iconButton, labelChip, personAvatar, showMenu } from "./app.ts";
+import { type App, type MenuEntry, closeMenu, iconButton, keeping, labelChip, personAvatar, showMenu } from "./app.ts";
 import { ICONS } from "./icons.ts";
-import { stateName } from "./model.ts";
+import { columnOf, stateName } from "./model.ts";
 import { CATEGORY_NAMES, LABEL_COLORS } from "./palette.ts";
 import type { BoardOp, Category, LabelColor } from "./protocol.ts";
 
@@ -92,25 +92,25 @@ function committingInput(value: string, label: string, max: number, commit: (val
 /* ── Board settings ─────────────────────────────────────────────────────── */
 
 export function openSettings(app: App, onClose: () => void, tab: "states" | "labels" | "people" = "states"): SidePanel {
-  const { body, close, head } = frame("Board settings", onClose);
+  const { panel, body, close, head } = frame("Board settings", onClose);
   let current = tab;
   const tabs = el("div", { class: "seg", role: "tablist", "aria-label": "Settings" });
   head.insertBefore(tabs, head.lastElementChild);
 
-  const draw = () => {
+  const draw = () => keeping(panel, () => {
     tabs.replaceChildren(...(["states", "labels", "people"] as const).map((key) =>
       el("button", { type: "button", role: "tab", "aria-selected": String(current === key), onclick: () => { current = key; draw(); } }, [{ states: "States", labels: "Labels", people: "People" }[key]])));
     body.replaceChildren(...(current === "states" ? states() : current === "labels" ? labels() : people()));
-  };
+  });
   const render = redrawer(body, draw);
 
   function states(): HTMLElement[] {
     const { meta } = app.state;
     const rows = meta.states.map((state, index) => {
-      const holding = (meta.order[state.id] ?? []).length;
+      const holding = columnOf(meta, state.id).length;
       const category = el("select", { class: "field", "aria-label": `What ${state.name} means` });
       for (const cat of ["todo", "doing", "done"] as const) category.append(el("option", { value: cat, selected: cat === state.category }, [CATEGORY_NAMES[cat]]));
-      category.addEventListener("change", () => void app.edit([{ op: "updateState", id: state.id, category: category.value as Category }]));
+      category.addEventListener("change", () => void app.edit([{ op: "updateState", id: { id: state.id }, category: category.value as Category }]));
       const limit = el("input", { class: "field narrow", type: "number", min: "1", max: "999", placeholder: "No limit", value: state.wipLimit === null ? "" : String(state.wipLimit), "aria-label": `WIP limit of ${state.name}` });
       limit.addEventListener("change", () => {
         const text = limit.value.trim();
@@ -120,29 +120,29 @@ export function openSettings(app: App, onClose: () => void, tab: "states" | "lab
           limit.value = state.wipLimit === null ? "" : String(state.wipLimit);
           return;
         }
-        if (value !== state.wipLimit) void app.edit([{ op: "updateState", id: state.id, wipLimit: value }]);
+        if (value !== state.wipLimit) void app.edit([{ op: "updateState", id: { id: state.id }, wipLimit: value }]);
       });
       const remove = iconButton("icon-btn", `Delete ${state.name}`, ICONS.trash, (event) => {
         if (meta.states.length === 1) return app.toast("A board needs at least one state.");
-        if (!holding) return void app.edit([{ op: "deleteState", id: state.id }]);
+        if (!holding) return void app.edit([{ op: "deleteState", id: { id: state.id } }]);
         showMenu(event.currentTarget as HTMLElement, [
           { title: `Move its ${holding} card${holding === 1 ? "" : "s"} to` },
-          ...meta.states.filter((each) => each.id !== state.id).map((target): MenuEntry => ({ label: target.name, onSelect: () => void app.edit([{ op: "deleteState", id: state.id, moveTo: target.id }]) })),
+          ...meta.states.filter((each) => each.id !== state.id).map((target): MenuEntry => ({ label: target.name, onSelect: () => void app.edit([{ op: "deleteState", id: { id: state.id }, moveTo: { id: target.id } }]) })),
         ], `Delete ${state.name}`);
       });
       return el("div", { class: "row-edit" }, [
-        committingInput(state.name, `Name of ${state.name}`, 40, (name) => void app.edit([{ op: "updateState", id: state.id, name }])),
+        committingInput(state.name, `Name of ${state.name}`, 40, (name) => void app.edit([{ op: "updateState", id: { id: state.id }, name }])),
         category,
         limit,
-        iconButton("icon-btn", `Move ${state.name} left`, ICONS.left, () => index > 0 && void app.edit([{ op: "moveState", id: state.id, index: index - 1 }])),
-        iconButton("icon-btn", `Move ${state.name} right`, ICONS.right, () => index < meta.states.length - 1 && void app.edit([{ op: "moveState", id: state.id, index: index + 1 }])),
+        iconButton("icon-btn", `Move ${state.name} left`, ICONS.left, () => index > 0 && void app.edit([{ op: "moveState", id: { id: state.id }, index: index - 1 }])),
+        iconButton("icon-btn", `Move ${state.name} right`, ICONS.right, () => index < meta.states.length - 1 && void app.edit([{ op: "moveState", id: { id: state.id }, index: index + 1 }])),
         remove,
       ]);
     });
     const add = el("button", { class: "btn", type: "button", html: icon(ICONS.plus) }, ["Add state"]);
     add.addEventListener("click", () => {
       const name = uniqueName("New state", meta.states.map((state) => state.name));
-      void app.edit([{ op: "addState", state: { id: app.newId("s"), name, category: "doing" } }]).then(() => {
+      void app.edit([{ op: "addState", state: { name, category: "doing" } }]).then(() => {
         body.querySelector<HTMLInputElement>(".row-edit:last-of-type input")?.select();
       });
     });
@@ -285,7 +285,7 @@ export function openArchive(app: App, onClose: () => void): SidePanel {
     if (archived.length > 300) list.append(el("p", { class: "empty-note" }, [`Showing the 300 most recent of ${archived.length}. Search to find older ones.`]));
   }
 
-  const render = redrawer(list, draw);
+  const render = redrawer(list, () => keeping(list, draw));
   draw();
   search.focus();
   return { kind: "archive", render, close };

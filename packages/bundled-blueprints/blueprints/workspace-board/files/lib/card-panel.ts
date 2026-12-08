@@ -3,11 +3,16 @@
 // Fields that are picked (state, labels, assignees, due date) are sent as they change. Text
 // (title, description) is sent a moment after typing stops, or when the field loses focus, as a
 // compare-and-set against the text it was based on: if someone else changed it meanwhile, nothing
-// is overwritten and the panel asks whether to keep this text or take theirs. While a field is not
-// being edited, it follows the board live.
+// is overwritten and the panel asks whether to keep this text or take theirs. A field's saves go
+// one after another, each based on what the one before saved. While a field is not being edited,
+// it follows the board live.
+//
+// The typed text lives in a draft kept per card for as long as the page is open, not in the panel:
+// text that comes back refused or in conflict after the panel closed is still there, with the
+// question, when the card is opened again, and a toast says so.
 
 import { el, icon, promptInline } from "@gadgets/bundled-blueprints/libraries/ui/client";
-import { type App, avatar, formatMoment, iconButton, personAvatar } from "./app.ts";
+import { type App, avatar, formatMoment, iconButton, keeping, personAvatar } from "./app.ts";
 import { ICONS } from "./icons.ts";
 import { cycleTime, formatDuration, leadTime } from "./metrics.ts";
 import { categoryOf, stateName } from "./model.ts";
@@ -18,6 +23,33 @@ import type { Card, Conflict, Transition } from "./protocol.ts";
 export const TEXT_SAVE_MS = 700;
 
 type TextField = "title" | "description";
+
+const FIELD_NAMES: Record<TextField, string> = { title: "title", description: "description" };
+
+/** A card's typed text, kept while the page is open. */
+interface Draft {
+  /** The text in each box, and the board's text it was based on. */
+  text: Record<TextField, string>;
+  base: Record<TextField, string>;
+  /** A save the server answered with a conflict, with the revision whose text it reports. */
+  conflicts: (Conflict & { revision: number })[];
+  /** Their text, taken from a conflict, shown until the page has the revision it came from. */
+  taken: Partial<Record<TextField, { value: string; revision: number }>>;
+  /** Each field's saves, one after another. */
+  saving: Record<TextField, Promise<void>>;
+  /** The open panel showing the draft, if any. */
+  panel: { render(): void } | null;
+  /** Typing given up (the panel closed without saving): saves still out are ignored. */
+  dropped: boolean;
+}
+
+const drafts = new WeakMap<App, Map<string, Draft>>();
+
+function draftsOf(app: App): Map<string, Draft> {
+  let map = drafts.get(app);
+  if (!map) drafts.set(app, (map = new Map()));
+  return map;
+}
 
 /** The open card panel. */
 export interface CardPanel {
@@ -60,19 +92,32 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
   document.body.append(scrim, panel);
   scrim.addEventListener("click", () => close());
 
-  // The text each field was based on (the board's, when last taken), and the save waiting to go.
-  const base: Record<TextField, string> = { title: "", description: "" };
+  // The draft this card's text is typed into: kept from an earlier panel, or started from the card.
   const fields: Record<TextField, HTMLTextAreaElement> = { title, description };
   const timers: Partial<Record<TextField, ReturnType<typeof setTimeout>>> = {};
-  let conflicts: Conflict[] = [];
+  const opening = app.state.cards.get(cardId);
+  const draft: Draft = draftsOf(app).get(cardId) ?? {
+    text: { title: opening?.title ?? "", description: opening?.description ?? "" },
+    base: { title: opening?.title ?? "", description: opening?.description ?? "" },
+    conflicts: [],
+    taken: {},
+    saving: { title: Promise.resolve(), description: Promise.resolve() },
+    panel: null,
+    dropped: false,
+  };
+  draftsOf(app).set(cardId, draft);
+  draft.panel = { render: () => render() };
+  draft.dropped = false;
+  for (const field of ["title", "description"] as const) fields[field].value = draft.text[field];
   let confirmingDelete = false;
   let closed = false;
 
   const card = (): Card | undefined => app.state.cards.get(cardId);
-  const dirty = (field: TextField) => fields[field].value !== base[field];
+  const dirty = (field: TextField) => draft.text[field] !== draft.base[field];
 
   for (const field of ["title", "description"] as const) {
     fields[field].addEventListener("input", () => {
+      draft.text[field] = fields[field].value;
       if (field === "title") fitTitle();
       clearTimeout(timers[field]);
       timers[field] = setTimeout(() => void save(field), TEXT_SAVE_MS);
@@ -91,40 +136,61 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
     title.style.height = `${title.scrollHeight}px`;
   }
 
-  // `against` is the text the server last reported, when the person chose to replace it.
-  async function save(field: TextField, against?: string): Promise<void> {
+  // Saves `field` once the saves of it already out are answered, so each is based on what the one
+  // before it saved. `against` is the text the server last reported, when the person chose to
+  // replace it.
+  function save(field: TextField, against?: string): Promise<void> {
     clearTimeout(timers[field]);
-    const current = card();
-    if (!current || !dirty(field)) return;
-    let value = fields[field].value;
+    const next = draft.saving[field].then(() => send(field, against));
+    draft.saving[field] = next.catch(() => undefined);
+    return next;
+  }
+
+  async function send(field: TextField, against?: string): Promise<void> {
+    const current = app.state.cards.get(cardId);
+    if (draft.dropped || !current || !dirty(field)) return;
+    // A conflict waits for the person's answer.
+    if (against === undefined && draft.conflicts.some((each) => each.field === field)) return;
+    let value = draft.text[field];
     if (field === "title") {
       value = value.replace(/\s+/g, " ").trim();
       if (!value) {
-        fields.title.value = base.title;
+        draft.text.title = draft.base.title;
+        draft.panel?.render();
         app.toast("A card needs a title.");
         return;
       }
     }
-    const was = against ?? base[field];
-    const sent = fields[field].value;
-    const result = await app.edit([{ op: "updateCard", id: cardId, [field]: value, was: { [field]: was } }]);
-    if (!result || closed) return;
-    if (result.conflicts.length) {
-      conflicts = [...conflicts.filter((each) => each.field !== field), ...result.conflicts.filter((each) => each.field === field)];
-    } else {
-      conflicts = conflicts.filter((each) => each.field !== field);
-      base[field] = value;
+    const was = against ?? draft.base[field];
+    const sent = draft.text[field];
+    const named = `Your ${FIELD_NAMES[field]} of "${current.title}"`;
+    const result = await app.edit([{ op: "updateCard", id: cardId, [field]: value, was: { [field]: was } }], {
+      refused: (reason) => (draft.panel ? reason : `${named} did not save: ${reason} It is kept: open the card to try again.`),
+    });
+    if (draft.dropped) return;
+    if (result?.conflicts.length) {
+      draft.conflicts = [...draft.conflicts.filter((each) => each.field !== field), ...result.conflicts.filter((each) => each.field === field).map((each) => ({ ...each, revision: result.revision }))];
+      if (!draft.panel) app.toast(`${named} did not save: someone else changed it meanwhile. It is kept: open the card to choose.`);
+    } else if (result) {
+      draft.conflicts = draft.conflicts.filter((each) => each.field !== field);
+      draft.base[field] = value;
       // What was typed since this save went stays dirty against what it saved.
-      if (fields[field].value === sent) fields[field].value = value;
+      if (draft.text[field] === sent) draft.text[field] = value;
     }
-    render();
+    settle();
+  }
+
+  // After a save is answered: redraw the open panel, or forget a closed one's draft once nothing is left in it.
+  function settle(): void {
+    if (draft.panel) draft.panel.render();
+    else if (!dirty("title") && !dirty("description") && !draft.conflicts.length && draftsOf(app).get(cardId) === draft) draftsOf(app).delete(cardId);
   }
 
   function drawNotice(): void {
-    const conflict = conflicts[0];
+    const conflict = draft.conflicts[0];
     notice.hidden = !conflict;
     if (!conflict) return;
-    const label = conflict.field === "title" ? "title" : "description";
+    const label = FIELD_NAMES[conflict.field as TextField];
     notice.replaceChildren(
       el("strong", {}, [`Someone else changed the ${label} while you were editing.`]),
       el("div", {}, [`Yours is still in the box. Theirs: "${(conflict.current ?? "").slice(0, 160)}${(conflict.current ?? "").length > 160 ? "…" : ""}"`]),
@@ -134,10 +200,12 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
           class: "btn small",
           type: "button",
           onclick: () => {
-            // The server's text, which this page may not have been told of yet.
-            base[conflict.field as TextField] = conflict.current ?? "";
-            fields[conflict.field as TextField].value = conflict.current ?? "";
-            conflicts = conflicts.filter((each) => each !== conflict);
+            // The server's text, which this page may not have been told of yet: shown until it has.
+            const field = conflict.field as TextField;
+            const theirs = conflict.current ?? "";
+            draft.base[field] = draft.text[field] = theirs;
+            draft.taken[field] = { value: theirs, revision: conflict.revision };
+            draft.conflicts = draft.conflicts.filter((each) => each !== conflict);
             render();
           },
         }, ["Use theirs"]),
@@ -152,18 +220,27 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
       close(false);
       return;
     }
-    const { meta } = app.state;
     heading.textContent = current.archived ? "Archived card" : "Card";
     panel.setAttribute("aria-label", `Card: ${current.title}`);
-    // Text follows the board unless it is being edited; a conflict waits for the person's answer.
+    // Text follows the board unless it is being edited; a conflict waits for the person's answer;
+    // their text taken from a conflict stands until the page has caught up with it.
     for (const field of ["title", "description"] as const) {
-      if (!dirty(field) && !conflicts.some((each) => each.field === field)) {
-        base[field] = current[field];
-        if (fields[field].value !== current[field]) fields[field].value = current[field];
+      const taken = draft.taken[field];
+      if (taken && app.synced() >= taken.revision) delete draft.taken[field];
+      if (!dirty(field) && !draft.conflicts.some((each) => each.field === field)) {
+        draft.base[field] = draft.text[field] = draft.taken[field]?.value ?? current[field];
       }
+      if (fields[field].value !== draft.text[field]) fields[field].value = draft.text[field];
     }
     fitTitle();
-    drawNotice();
+    keeping(panel, () => {
+      drawNotice();
+      drawControls(current);
+    });
+  }
+
+  function drawControls(current: Card): void {
+    const { meta } = app.state;
 
     const viewers = app.viewersOf(cardId);
     presence.replaceChildren(...viewers.map((viewer) => avatar(viewer.name, viewer.color, "sm")));
@@ -173,7 +250,7 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
     const stateSelect = el("select", { class: "field", "aria-label": "State", disabled: current.archived });
     for (const state of meta.states) stateSelect.append(el("option", { value: state.id, selected: state.id === current.state }, [`${state.name} · ${CATEGORY_NAMES[state.category]}`]));
     if (!meta.states.some((state) => state.id === current.state)) stateSelect.append(el("option", { value: current.state, selected: true, disabled: true }, [stateName(meta, current.state)]));
-    stateSelect.addEventListener("change", () => void app.edit([{ op: "moveCard", id: cardId, state: stateSelect.value, at: "bottom" }]));
+    stateSelect.addEventListener("change", () => void app.edit([{ op: "moveCard", id: cardId, state: { id: stateSelect.value }, at: "bottom" }]));
 
     // Labels: every label, pressed when the card carries it.
     const labelRow = meta.labels.map((label) => {
@@ -302,6 +379,12 @@ export function openCardPanel(app: App, cardId: string, onClose: () => void): Ca
     if (closed) return;
     if (saving) void flush();
     closed = true;
+    draft.panel = null;
+    // Closed without saving (the card was archived or deleted, or the page stopped), the typing is
+    // given up; otherwise the draft stays while saves are out or a conflict waits for an answer.
+    if (!saving) draft.dropped = true;
+    const clean = !dirty("title") && !dirty("description") && !draft.conflicts.length;
+    if ((!saving || clean) && draftsOf(app).get(cardId) === draft) draftsOf(app).delete(cardId);
     for (const timer of Object.values(timers)) clearTimeout(timer);
     document.removeEventListener("keydown", onKey);
     scrim.remove();

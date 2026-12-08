@@ -33,8 +33,13 @@ export interface App {
   state: AppState;
   gadget: GadgetStub;
   clientId: string;
-  /** Apply `ops` now and send them; resolves to the server's answer, or `null` when it refused (said in a toast). */
-  edit(ops: BoardOp[]): Promise<EditResult | null>;
+  /**
+   * Apply `ops` now and send them; resolves to the server's answer, or `null` when it refused (said
+   * in a toast, which `refused` may reword at the time).
+   */
+  edit(ops: BoardOp[], options?: { refused?: (reason: string) => string }): Promise<EditResult | null>;
+  /** The board's revision as the server last told this page (without this page's unanswered edits). */
+  synced(): number;
   /** A fresh id for something this page creates. */
   newId(prefix: string): string;
   openCard(id: string): void;
@@ -107,6 +112,43 @@ export function formatDue(due: string, now = Date.now()): string {
 /** A moment as the card panel shows it. */
 export function formatMoment(time: number): string {
   return new Date(time).toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+/* ── Redrawing ──────────────────────────────────────────────────────────── */
+
+const KEPT = "button, input, select, textarea, summary, a[href], [tabindex]";
+
+// What a control is called, to find it again once it has been drawn anew: its `data-keep`, else
+// its kind and its label or text, and which of the controls so called it is.
+function keyOf(element: HTMLElement): string {
+  if (element.dataset.keep !== undefined) return element.dataset.keep;
+  const text = element.tagName === "DETAILS" ? element.querySelector("summary")?.textContent : element.getAttribute("aria-label") ?? element.textContent;
+  return `${element.tagName}|${(text ?? "").trim().slice(0, 80)}`;
+}
+
+function place(container: HTMLElement, element: HTMLElement, selector: string): [string, number] {
+  const key = keyOf(element);
+  return [key, [...container.querySelectorAll<HTMLElement>(selector)].filter((each) => keyOf(each) === key).indexOf(element)];
+}
+
+function find(container: HTMLElement, [key, nth]: [string, number], selector: string): HTMLElement | undefined {
+  return [...container.querySelectorAll<HTMLElement>(selector)].filter((each) => keyOf(each) === key)[nth];
+}
+
+/**
+ * Run `draw`, which draws what is in `container` anew, keeping what the person was using there:
+ * the control that had focus, and which disclosures (`<details>`) were open.
+ */
+export function keeping(container: HTMLElement, draw: () => void): void {
+  const active = document.activeElement;
+  const focused = active instanceof HTMLElement && active !== container && container.contains(active) && active.matches(KEPT) ? place(container, active, KEPT) : null;
+  const open = [...container.querySelectorAll<HTMLDetailsElement>("details")].filter((each) => each.open).map((each) => place(container, each, "details"));
+  draw();
+  for (const spot of open) {
+    const details = find(container, spot, "details") as HTMLDetailsElement | undefined;
+    if (details) details.open = true;
+  }
+  if (focused && !(active as HTMLElement).isConnected) find(container, focused, KEPT)?.focus({ preventScroll: true });
 }
 
 /* ── Menus ──────────────────────────────────────────────────────────────── */

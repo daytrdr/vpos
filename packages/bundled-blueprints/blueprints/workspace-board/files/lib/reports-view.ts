@@ -3,7 +3,7 @@
 // time zone, and drawn as stat tiles and inline SVG charts (lib/charts.ts).
 
 import { el } from "@gadgets/bundled-blueprints/libraries/ui/client";
-import type { App } from "./app.ts";
+import { type App, keeping } from "./app.ts";
 import { PLOT_W, chartFigure, columnPath, countScale, esc, labelEvery, niceScale, rowPath, tickLabel, tipped, valueGrid } from "./charts.ts";
 import { DAY_MS, RANGES, computeMetrics, formatDuration } from "./metrics.ts";
 import { stateName } from "./model.ts";
@@ -56,7 +56,15 @@ function bucketName(bucket: Bucket, kind: "day" | "week"): string {
   return kind === "day" ? dayLabel(bucket.day, true) : `Week of ${dayLabel(bucket.day, true)}`;
 }
 
-const days = (ms: number) => ms / DAY_MS;
+/**
+ * An axis for durations up to `maxMs`, in the unit that suits them: minutes under an hour, hours
+ * under a day, else days; at least one of the unit tall. `of` gives a duration in the axis's unit.
+ */
+function durationAxis(maxMs: number): { scale: { max: number; ticks: number[] }; unit: string; of: (ms: number) => number } {
+  const [size, unit] = maxMs < 3_600_000 ? [60_000, " min"] : maxMs < DAY_MS ? [3_600_000, " h"] : [DAY_MS, " d"];
+  const of = (ms: number) => ms / size;
+  return { scale: niceScale(Math.max(1, of(maxMs))), unit, of };
+}
 
 export function createReportsView(app: App): ReportsView {
   let range: number | null = 30;
@@ -73,6 +81,7 @@ export function createReportsView(app: App): ReportsView {
       el("li", {}, ["Median and 85th percentile: half, and 85%, of the cards shipped in the range took that long or less (nearest rank)."]),
       el("li", {}, ["Times are when the board recorded each move. Days are your local days; ranges end today."]),
       el("li", {}, ["A state's meaning (Not started, In progress, Done) is recorded with each move, so changing it later does not rewrite the past."]),
+      el("li", {}, ["A card keeps its last 100 moves. Past that, it keeps the total time it spent in each state, so lead time, cycle time and time in each state stay exact; what is lost is where it was at each moment before its oldest kept move, so the cumulative flow leaves the card out before then."]),
     ]),
   ]);
   const inner = el("div", { class: "reports-inner" }, [controls, tiles, charts, definitions]);
@@ -92,11 +101,13 @@ export function createReportsView(app: App): ReportsView {
     controls.replaceChildren(seg, labels, el("span", { class: "note" }, [`Days in ${localTimeZone()}`]));
   }
 
+  // Drawn anew on every change, keeping open the tables that were open and focus where it was.
   function render(): void {
-    const focus = document.activeElement;
+    keeping(inner, draw);
+  }
+
+  function draw(): void {
     const metrics = computeMetrics({ meta: app.state.meta, cards: [...app.state.cards.values()], now: Date.now(), days: range, label, timeZone: localTimeZone() });
-    const hadFocusInControls = controls.contains(focus);
-    const pressed = (focus as HTMLElement | null)?.textContent;
     drawControls();
     drawTiles(metrics);
     charts.replaceChildren(
@@ -108,7 +119,6 @@ export function createReportsView(app: App): ReportsView {
       wip(metrics),
       timeInState(metrics),
     );
-    if (hadFocusInControls) [...controls.querySelectorAll<HTMLElement>("button, select")].find((each) => each.tagName === "SELECT" ? focus?.tagName === "SELECT" : each.textContent === pressed)?.focus();
   }
 
   function tile(key: string, value: string, sub: string): HTMLElement {
@@ -189,18 +199,18 @@ export function createReportsView(app: App): ReportsView {
     const points = m.shipped.cards.filter((card) => card.cycleMs !== null);
     const p50 = m.cycleTime.p50;
     const p85 = m.cycleTime.p85;
-    const scale = niceScale(Math.max(...points.map((p) => days(p.cycleMs!)), days(p85 ?? 0), 0.5) * 1.05);
+    const { scale, unit, of } = durationAxis(Math.max(...points.map((p) => p.cycleMs!), p85 ?? 0) * 1.05);
     const span = Math.max(1, m.range.end - m.range.start);
     const xOf = (time: number) => LEFT + 6 + ((time - m.range.start) / span) * (RIGHT - LEFT - 12);
     const yOf = (value: number) => BASE - (value / scale.max) * (BASE - TOP);
     const ticks = [0, 1, 2, 3].map((i) => m.range.start + (span * i) / 3);
     const xAxis = ticks.map((time, i) => `<text x="${xOf(time)}" y="${H - 8}" text-anchor="${i === 0 ? "start" : i === 3 ? "end" : "middle"}">${esc(new Date(time).toLocaleDateString(undefined, { month: "short", day: "numeric" }))}</text>`).join("");
     const dots = points.map((p) => tipped(`${p.title}\nCycle time ${formatDuration(p.cycleMs)} · shipped ${new Date(p.shippedAt).toLocaleDateString()}`,
-      `<circle class="hit" cx="${xOf(p.shippedAt)}" cy="${yOf(days(p.cycleMs!))}" r="9"/><circle class="mark" cx="${xOf(p.shippedAt)}" cy="${yOf(days(p.cycleMs!))}" r="4.5" style="fill:var(--s1);stroke:var(--bg);stroke-width:2"/>`)).join("");
+      `<circle class="hit" cx="${xOf(p.shippedAt)}" cy="${yOf(of(p.cycleMs!))}" r="9"/><circle class="mark" cx="${xOf(p.shippedAt)}" cy="${yOf(of(p.cycleMs!))}" r="4.5" style="fill:var(--s1);stroke:var(--bg);stroke-width:2"/>`)).join("");
     return chartFigure({
       title: "Cycle time",
-      sub: `Each dot is a card shipped in the range: how many days from first In progress to Done. The lines mark the median and the 85th percentile.${m.cycleTime.skipped ? ` ${m.cycleTime.skipped} shipped card${m.cycleTime.skipped === 1 ? " was" : "s were"} never in progress and ${m.cycleTime.skipped === 1 ? "is" : "are"} not shown.` : ""}`,
-      svg: points.length ? svg(valueGrid(scale.ticks, scale.max, LEFT, RIGHT, TOP, BASE, "d") + xAxis + percentileLines(p50, p85, (ms) => yOf(days(ms)), (name, ms) => `${name} ${formatDuration(ms)}`) + dots) : null,
+      sub: `Each dot is a card shipped in the range: how long from first In progress to Done. The lines mark the median and the 85th percentile.${m.cycleTime.skipped ? ` ${m.cycleTime.skipped} shipped card${m.cycleTime.skipped === 1 ? " was" : "s were"} never in progress and ${m.cycleTime.skipped === 1 ? "is" : "are"} not shown.` : ""}`,
+      svg: points.length ? svg(valueGrid(scale.ticks, scale.max, LEFT, RIGHT, TOP, BASE, unit) + xAxis + percentileLines(p50, p85, (ms) => yOf(of(ms)), (name, ms) => `${name} ${formatDuration(ms)}`) + dots) : null,
       empty: "No card that was in progress has shipped in this range.",
       table: { head: ["Card", "Shipped", "Cycle time", "Lead time"], rows: points.map((p) => [p.title, new Date(p.shippedAt).toLocaleDateString(), formatDuration(p.cycleMs), formatDuration(p.leadMs)]) },
     });
@@ -210,7 +220,7 @@ export function createReportsView(app: App): ReportsView {
     const columns = app.state.meta.states.filter((state) => state.category === "doing");
     const p50 = m.cycleTime.p50;
     const p85 = m.cycleTime.p85;
-    const scale = niceScale(Math.max(...m.aging.map((a) => days(a.ageMs)), days(p85 ?? 0), 0.5) * 1.05);
+    const { scale, unit, of } = durationAxis(Math.max(...m.aging.map((a) => a.ageMs), p85 ?? 0) * 1.05);
     const slot = (RIGHT - LEFT) / Math.max(1, columns.length);
     const yOf = (value: number) => BASE - (value / scale.max) * (BASE - TOP);
     const marks = columns.map((state, c) => {
@@ -218,7 +228,7 @@ export function createReportsView(app: App): ReportsView {
       const here = m.aging.filter((a) => a.state === state.id);
       const dots = here.map((a, i) => {
         const x = mid + ((i % 7) - 3) * Math.min(9, slot / 9);
-        const y = yOf(days(a.ageMs));
+        const y = yOf(of(a.ageMs));
         return tipped(`${a.title}\nIn progress for ${formatDuration(a.ageMs)} · now in ${state.name}`,
           `<circle class="hit" cx="${x}" cy="${y}" r="8"/><circle class="mark" cx="${x}" cy="${y}" r="4.5" style="fill:var(--s1);stroke:var(--bg);stroke-width:2"/>`);
       }).join("");
@@ -227,7 +237,7 @@ export function createReportsView(app: App): ReportsView {
     return chartFigure({
       title: "Aging work in progress",
       sub: "Each dot is a card in progress now, by its column: how long since it first started. Above the 85% line, a card is older than most cards ever get.",
-      svg: columns.length && m.aging.length ? svg(valueGrid(scale.ticks, scale.max, LEFT, RIGHT, TOP, BASE, "d") + percentileLines(p50, p85, (ms) => yOf(days(ms)), (name, ms) => `${name} of cards shipped within ${formatDuration(ms)}`) + marks) : null,
+      svg: columns.length && m.aging.length ? svg(valueGrid(scale.ticks, scale.max, LEFT, RIGHT, TOP, BASE, unit) + percentileLines(p50, p85, (ms) => yOf(of(ms)), (name, ms) => `${name} of cards shipped within ${formatDuration(ms)}`) + marks) : null,
       empty: columns.length ? "Nothing is in progress right now." : "No state counts as In progress. Set one in its column menu.",
       table: { head: ["Card", "State", "In progress for"], rows: m.aging.map((a) => [a.title, stateName(app.state.meta, a.state), formatDuration(a.ageMs)]) },
     });
@@ -314,12 +324,12 @@ export function createReportsView(app: App): ReportsView {
     const rowH = 26;
     const labelW = 128;
     const height = TOP + rows.length * rowH + 22;
-    const scale = niceScale(Math.max(0.5, ...rows.map((row) => days(row.meanMs))));
+    const { scale, unit, of } = durationAxis(Math.max(0, ...rows.map((row) => row.meanMs)));
     const right = RIGHT - 56;
     const xOf = (value: number) => labelW + (value / scale.max) * (right - labelW);
     const marks = rows.map((row, r) => {
       const y = TOP + r * rowH;
-      const end = xOf(days(row.meanMs));
+      const end = xOf(of(row.meanMs));
       const bar = rowPath(y + 5, rowH - 10, labelW, Math.max(labelW + 1, end));
       return tipped(`${row.name}\n${formatDuration(row.meanMs)} on average, over ${row.cards} card${row.cards === 1 ? "" : "s"}`,
         `<rect class="hit" x="0" y="${y}" width="${PLOT_W}" height="${rowH}"/>` +
@@ -327,7 +337,7 @@ export function createReportsView(app: App): ReportsView {
         `<path class="mark" d="${bar}" style="fill:var(--s1)"/>` +
         `<text class="ink" x="${Math.max(labelW + 1, end) + 6}" y="${y + rowH / 2 + 4}">${esc(formatDuration(row.meanMs))}</text>`);
     }).join("");
-    const axis = scale.ticks.map((tick) => `<line class="${tick === 0 ? "axis" : "grid"}" x1="${xOf(tick)}" x2="${xOf(tick)}" y1="${TOP - 4}" y2="${height - 20}"/><text x="${xOf(tick)}" y="${height - 6}" text-anchor="middle">${tickLabel(tick)}d</text>`).join("");
+    const axis = scale.ticks.map((tick) => `<line class="${tick === 0 ? "axis" : "grid"}" x1="${xOf(tick)}" x2="${xOf(tick)}" y1="${TOP - 4}" y2="${height - 20}"/><text x="${xOf(tick)}" y="${height - 6}" text-anchor="middle">${esc(tickLabel(tick) + unit)}</text>`).join("");
     return chartFigure({
       title: "Average time in each state",
       sub: "For cards shipped in the range: the average time a card spent in each state before it shipped, over the cards that were there.",

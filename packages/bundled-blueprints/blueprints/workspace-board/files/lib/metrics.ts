@@ -14,7 +14,7 @@
 // - Days are the time zone's calendar days, found with Intl, so a day is 23 or 25 hours across a
 //   daylight-saving change.
 
-import { entryAt } from "./model.ts";
+import { columnOf, entryAt } from "./model.ts";
 import type { BoardMeta, Bucket, Card, Category, DurationStats, FlowBand, Metrics } from "./protocol.ts";
 
 export const DAY_MS = 86_400_000;
@@ -261,7 +261,7 @@ export function computeMetrics(input: MetricsInput): Metrics {
   // Work in progress now, against each column's limit (which counts every card in it).
   const byId = new Map(cards.map((card) => [card.id, card]));
   const wip = meta.states.map((state) => {
-    const ids = meta.order[state.id] ?? [];
+    const ids = columnOf(meta, state.id);
     const count = ids.filter((id) => byId.has(id)).length;
     return {
       id: state.id,
@@ -340,22 +340,31 @@ export function cumulativeFlow(meta: BoardMeta, cards: readonly Card[], ends: re
 
 /**
  * The average time `shipped` cards spent in each state before they shipped, over the cards that
- * spent any time there; time archived, and time a trimmed history no longer accounts for, count
- * nowhere.
+ * spent any time there; time archived counts nowhere. A trimmed history's dropped entries count
+ * through the totals the card kept of them (`Card.spent`).
  */
 export function timeInState(meta: BoardMeta, shipped: readonly Card[]): Metrics["timeInState"] {
-  const totals = new Map<string, { ms: number; cards: number }>();
+  const totals = new Map<string, { ms: number; cards: number; cat: Category }>();
   for (const card of shipped) {
     if (card.shippedAt === null) continue;
-    const perState = new Map<string, number>();
+    const perState = new Map<string, { ms: number; cat: Category }>();
+    const add = (state: string, cat: Category, ms: number) => {
+      const sum = perState.get(state);
+      if (sum) sum.ms += ms;
+      else perState.set(state, { ms, cat });
+    };
+    for (const spent of card.spent ?? []) {
+      if (!spent.afterShip) add(spent.state, spent.cat, spent.ms);
+    }
     card.history.forEach((entry, index) => {
       if (entry.at >= card.shippedAt! || entry.archived) return;
+      // Once trimmed, the creation entry's own time is among the kept totals.
       if (index === 0 && card.trimmedUntil !== undefined) return;
       const until = Math.min(card.history[index + 1]?.at ?? card.shippedAt!, card.shippedAt!);
-      if (until > entry.at) perState.set(entry.state, (perState.get(entry.state) ?? 0) + until - entry.at);
+      if (until > entry.at) add(entry.state, entry.cat, until - entry.at);
     });
-    for (const [state, ms] of perState) {
-      const total = totals.get(state) ?? { ms: 0, cards: 0 };
+    for (const [state, { ms, cat }] of perState) {
+      const total = totals.get(state) ?? { ms: 0, cards: 0, cat };
       total.ms += ms;
       total.cards++;
       totals.set(state, total);
@@ -367,7 +376,7 @@ export function timeInState(meta: BoardMeta, shipped: readonly Card[]): Metrics[
     return total ? [{ id: state.id, name: state.name, category: state.category, cards: total.cards, meanMs: total.ms / total.cards }] : [];
   });
   for (const [id, total] of totals) {
-    if (!rows.some((row) => row.id === id)) rows.push({ id, name: "Deleted state", category: "todo", cards: total.cards, meanMs: total.ms / total.cards });
+    if (!rows.some((row) => row.id === id)) rows.push({ id, name: "Deleted state", category: total.cat, cards: total.cards, meanMs: total.ms / total.cards });
   }
   return rows;
 }

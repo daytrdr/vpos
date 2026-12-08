@@ -7,7 +7,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { MutationQueue, SubscriberRegistry, normalizeCollaborator } from "@gadgets/bundled-blueprints/libraries/sync/server";
 import { boardCsv } from "./lib/csv.ts";
 import { RANGES, calendarFor, computeMetrics } from "./lib/metrics.ts";
-import { BoardError, LIMITS, applyOps, matches, parseOps, starterMeta, summarize } from "./lib/model.ts";
+import { BoardError, LIMITS, applyOps, columnOf, isId, matches, parseOps, starterMeta, summarize } from "./lib/model.ts";
 import type {
   BoardData,
   BoardMeta,
@@ -30,6 +30,7 @@ import type {
   Position,
   Pulse,
   Snapshot,
+  StateRef,
   Subscriber,
 } from "./lib/protocol.ts";
 
@@ -68,23 +69,35 @@ function chunks<T>(items: T[], size: number): T[][] {
 const charsOf = (value: unknown) => JSON.stringify(value).length;
 
 /**
- * Makes a stored board whole again where a write it never finished could have left it inconsistent:
- * a column naming a card that is not stored, or a card on the board that no column holds.
+ * Makes a stored board whole again where a write it never finished could have left it inconsistent
+ * (a column naming a card that is not stored, or a card on the board that no column holds), and
+ * where a board stored by an earlier version lacks what this one keeps: the count state ids are
+ * minted from, and ids that are safe to key an object by (anything else is dropped). `cards` is
+ * the stored cards, from which any with an id that is not safe are dropped too.
  */
 export function repair(meta: BoardMeta, cards: Map<string, Card>): BoardMeta {
   const fixed = structuredClone(meta);
+  for (const id of [...cards.keys()]) if (!isId(id)) cards.delete(id);
+  fixed.states = fixed.states.filter((state) => isId(state.id));
+  if (!fixed.states.length) fixed.states = starterMeta().states;
+  fixed.labels = fixed.labels.filter((label) => isId(label.id));
+  fixed.people = fixed.people.filter((person) => isId(person.id));
+  fixed.retired ??= [];
+  if (!Number.isInteger(fixed.nextState) || fixed.nextState < 1) {
+    const minted = [...fixed.states, ...fixed.retired].map((state) => /^s([1-9]\d{0,8})$/.exec(state.id)?.[1]).filter((n) => n !== undefined).map(Number);
+    fixed.nextState = Math.max(0, ...minted) + 1;
+  }
+  const stored = fixed.order ?? {};
   const placed = new Set<string>();
-  for (const state of fixed.states) {
-    fixed.order[state.id] = (fixed.order[state.id] ?? []).filter((id) => {
+  fixed.order = Object.fromEntries(fixed.states.map((state) => [
+    state.id,
+    (Object.hasOwn(stored, state.id) ? stored[state.id] : []).filter((id) => {
       const card = cards.get(id);
       if (!card || card.archived || card.state !== state.id || placed.has(id)) return false;
       placed.add(id);
       return true;
-    });
-  }
-  for (const key of Object.keys(fixed.order)) {
-    if (!fixed.states.some((state) => state.id === key)) delete fixed.order[key];
-  }
+    }),
+  ]));
   for (const card of cards.values()) {
     if (card.archived || placed.has(card.id)) continue;
     const state = fixed.states.find((each) => each.id === card.state) ?? fixed.states[0];
@@ -107,9 +120,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   // Each card's stored size, and the board's, kept to bound what is stored.
   #sizes = new Map<string, number>();
   #chars = 0;
-  // The editors' subscriptions by client id, and how many events they have been sent.
+  // The editors' subscriptions by client id.
   #editors = new Map<string, Subscriber>();
-  #seq = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -175,7 +187,6 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       this.#chars = chars;
       const change: ChangeEvent = {
         type: "change",
-        seq: ++this.#seq,
         revision,
         ...(result.metaChanged && { meta }),
         cards: result.changed.map((id) => cards.get(id)!),
@@ -203,7 +214,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   }
 
   /** Move a card to `state` (default: its own column), where `position` says (default: the bottom). */
-  moveCard(id: string, state?: string, position?: Position): Promise<EditResult> {
+  moveCard(id: string, state?: StateRef, position?: Position): Promise<EditResult> {
     return this.#edit([{ op: "moveCard", id, ...(state !== undefined && { state }), ...(position ?? {}) }]);
   }
 
@@ -211,7 +222,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     return this.#edit([{ op: "archiveCard", id }]);
   }
 
-  restoreCard(id: string, state?: string): Promise<EditResult> {
+  restoreCard(id: string, state?: StateRef): Promise<EditResult> {
     return this.#edit([{ op: "restoreCard", id, ...(state !== undefined && { state }) }]);
   }
 
@@ -223,15 +234,15 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     return this.#edit([{ op: "addState", state, ...(index !== undefined && { index }) }]);
   }
 
-  updateState(id: string, patch: { name?: string; category?: Category; wipLimit?: number | null }): Promise<EditResult> {
+  updateState(id: StateRef, patch: { name?: string; category?: Category; wipLimit?: number | null }): Promise<EditResult> {
     return this.#edit([{ op: "updateState", ...(patch ?? {}), id }]);
   }
 
-  moveState(id: string, index: number): Promise<EditResult> {
+  moveState(id: StateRef, index: number): Promise<EditResult> {
     return this.#edit([{ op: "moveState", id, index }]);
   }
 
-  deleteState(id: string, moveTo?: string): Promise<EditResult> {
+  deleteState(id: StateRef, moveTo?: StateRef): Promise<EditResult> {
     return this.#edit([{ op: "deleteState", id, ...(moveTo !== undefined && { moveTo }) }]);
   }
 
@@ -263,7 +274,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
 
   /** The board as it stands: everything, archived cards and histories included. */
   async snapshot(): Promise<Snapshot> {
-    return { meta: this.#data.meta, cards: [...this.#data.cards.values()], seq: this.#seq };
+    return { meta: this.#data.meta, cards: [...this.#data.cards.values()] };
   }
 
   /** The columns, labels and people, and each column's cards top first (without their histories). */
@@ -274,7 +285,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       states: meta.states,
       labels: meta.labels,
       people: meta.people,
-      columns: meta.states.map((state) => ({ state: state.id, cards: (meta.order[state.id] ?? []).map((id) => summarize(cards.get(id)!)) })),
+      columns: meta.states.map((state) => ({ state: state.id, cards: columnOf(meta, state.id).map((id) => summarize(cards.get(id)!)) })),
     };
   }
 
@@ -282,7 +293,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   async listCards(filter?: CardFilter): Promise<CardSummary[]> {
     const checked = this.#filter(filter);
     const { meta, cards } = this.#data;
-    const onBoard = meta.states.flatMap((state) => meta.order[state.id] ?? []);
+    const onBoard = meta.states.flatMap((state) => columnOf(meta, state.id));
     const archived = [...cards.values()].filter((card) => card.archived).sort((a, b) => b.updatedAt - a.updatedAt).map((card) => card.id);
     return [...onBoard, ...archived].map((id) => cards.get(id)!).filter((card) => matches(meta, card, checked)).map(summarize);
   }
@@ -350,10 +361,10 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   async describe(): Promise<unknown> {
     const { meta, cards } = this.#data;
     return {
-      states: meta.states.map((state) => ({ ...state, cards: (meta.order[state.id] ?? []).length })),
+      states: meta.states.map((state) => ({ ...state, cards: columnOf(meta, state.id).length })),
       labels: meta.labels,
       people: meta.people,
-      cards: { onBoard: meta.states.reduce((sum, state) => sum + (meta.order[state.id] ?? []).length, 0), total: cards.size },
+      cards: { onBoard: meta.states.reduce((sum, state) => sum + columnOf(meta, state.id).length, 0), total: cards.size },
       categories: {
         todo: "Not started (a backlog or to-do column). Time here counts toward lead time only.",
         doing: "In progress. A card's first arrival in one starts its cycle time.",
@@ -382,7 +393,7 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     }
     const handle = this.subscribers.add(callback, present);
     if (who.clientId) this.#editors.set(who.clientId, handle);
-    // Read in the edits' queue, so that the board and the count of events agree.
+    // Read in the edits' queue, so that the board is as of an event's revision.
     return this.mutations.run(async () => this.snapshot());
   }
 
@@ -403,11 +414,10 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   }
 
   // A function subscriber is not told when the object forgets it (a restart does), so an editor
-  // asks now and then, and subscribes again when the answer is no.
+  // asks now and then, and subscribes again when the answer is no or the board is ahead of it.
   async heartbeat(clientId: string): Promise<Pulse> {
     return {
       revision: this.#data.meta.revision,
-      seq: this.#seq,
       subscribed: this.subscribers.members().some((member) => member.clientId === clientId),
     };
   }

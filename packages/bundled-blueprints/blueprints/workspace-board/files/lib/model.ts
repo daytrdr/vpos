@@ -16,6 +16,8 @@ import type {
   Conflict,
   LabelColor,
   Position,
+  SpentTime,
+  StateRef,
   Transition,
 } from "./protocol.ts";
 
@@ -28,7 +30,7 @@ export const LIMITS = {
   people: 100,
   /** History entries kept per card (see `Card.trimmedUntil`). */
   history: 100,
-  /** Deleted states remembered by name. */
+  /** Deleted states remembered by name (their ids are never given again either way; see `BoardMeta.nextState`). */
   retired: 100,
   /** Operations in one batch. */
   ops: 200,
@@ -51,6 +53,8 @@ export class BoardError extends Error {
 }
 
 const ID = /^[A-Za-z0-9_-]{1,40}$/;
+/** The ids of the states every board starts with. */
+const STARTER_STATES = ["backlog", "todo", "doing", "review", "done"];
 const CATEGORIES: readonly Category[] = ["todo", "doing", "done"];
 
 /* ── The board a new gadget starts with ─────────────────────────────────── */
@@ -74,8 +78,38 @@ export function starterMeta(): BoardMeta {
     people: [],
     order: Object.fromEntries(states.map((state) => [state.id, []])),
     retired: [],
+    nextState: 1,
     revision: 0,
   };
+}
+
+/**
+ * Whether `value` can be an id: 1 to 40 letters, digits, - or _, and not a name every object
+ * answers to (`__proto__`, `constructor`, `toString` and the rest), which anything that keys an
+ * object by id would trip over.
+ */
+export function isId(value: unknown): value is string {
+  return typeof value === "string" && ID.test(value) && !(value in Object.prototype);
+}
+
+/** Whether `key` is, or ever was, the id of a state on this board. Such a string never names a state by name. */
+export function wasStateId(meta: BoardMeta, key: string): boolean {
+  if (STARTER_STATES.includes(key) || meta.states.some((s) => s.id === key) || meta.retired.some((s) => s.id === key)) return true;
+  const minted = /^s([1-9]\d{0,8})$/.exec(key);
+  return minted !== null && Number(minted[1]) < meta.nextState;
+}
+
+/**
+ * The live state `key` names, or why there is none. A string is an id; failing that, unless it is
+ * or ever was a state id, a name (ignoring case). `{ id }` is an id only.
+ */
+export function findState(meta: BoardMeta, key: StateRef): BoardState | string {
+  const stateId = typeof key === "string" ? key : key.id;
+  const found = meta.states.find((s) => s.id === stateId);
+  if (found) return found;
+  if (wasStateId(meta, stateId)) return `state "${stateId}" was deleted.`;
+  if (typeof key !== "string") return `there is no state with the id "${stateId}".`;
+  return meta.states.find((s) => same(s.name, key)) ?? `there is no state "${key}".`;
 }
 
 /* ── Parsing ────────────────────────────────────────────────────────────── */
@@ -116,6 +150,7 @@ function text(value: unknown, where: string, max: number): string {
 
 function id(value: unknown, where: string): string {
   if (typeof value !== "string" || !ID.test(value)) fail(where, "expected an id: 1 to 40 letters, digits, - or _.");
+  if (!isId(value)) fail(where, `"${value}" is reserved; choose another id.`);
   return value;
 }
 
@@ -123,6 +158,12 @@ function id(value: unknown, where: string): string {
 function ref(value: unknown, where: string): string {
   if (typeof value !== "string" || !value.trim() || value.length > LIMITS.ref) fail(where, `expected an id or a name of at most ${LIMITS.ref} characters.`);
   return value;
+}
+
+/** A state named by id or name, or `{ id }`: by id only. */
+function stateRef(value: unknown, where: string): StateRef {
+  if (isObj(value)) return { id: id(shape(value, where, ["id"]).id, `${where}.id`) };
+  return ref(value, where);
 }
 
 function refs(value: unknown, where: string, max: number): string[] {
@@ -200,7 +241,7 @@ export function parseOps(input: unknown): BoardOp[] {
             ...(card.labels !== undefined && { labels: refs(card.labels, `${w}.card.labels`, LIMITS.labelsPerCard) }),
             ...(card.assignees !== undefined && { assignees: refs(card.assignees, `${w}.card.assignees`, LIMITS.assigneesPerCard) }),
             ...(card.due !== undefined && { due: due(card.due, `${w}.card.due`) }),
-            ...(card.state !== undefined && { state: ref(card.state, `${w}.card.state`) }),
+            ...(card.state !== undefined && { state: stateRef(card.state, `${w}.card.state`) }),
           },
           ...position(op, w),
         };
@@ -231,11 +272,11 @@ export function parseOps(input: unknown): BoardOp[] {
       }
       case "moveCard": {
         const op = shape(raw, w, ["op", "id", "state", ...POSITION_KEYS]);
-        return { op: "moveCard", id: id(op.id, `${w}.id`), ...(op.state !== undefined && { state: ref(op.state, `${w}.state`) }), ...position(op, w) };
+        return { op: "moveCard", id: id(op.id, `${w}.id`), ...(op.state !== undefined && { state: stateRef(op.state, `${w}.state`) }), ...position(op, w) };
       }
       case "restoreCard": {
         const op = shape(raw, w, ["op", "id", "state", ...POSITION_KEYS]);
-        return { op: "restoreCard", id: id(op.id, `${w}.id`), ...(op.state !== undefined && { state: ref(op.state, `${w}.state`) }), ...position(op, w) };
+        return { op: "restoreCard", id: id(op.id, `${w}.id`), ...(op.state !== undefined && { state: stateRef(op.state, `${w}.state`) }), ...position(op, w) };
       }
       case "archiveCard":
       case "deleteCard": {
@@ -250,12 +291,12 @@ export function parseOps(input: unknown): BoardOp[] {
       case "addState": {
         const op = shape(raw, w, ["op", "state", "index"]);
         const state = shape(op.state, `${w}.state`, ["id", "name", "category", "wipLimit"]);
+        if (state.id !== undefined) fail(`${w}.state.id`, "state ids are chosen by the board, and never given twice; leave it out and read the new id from the result's `created`.");
         return {
           op: "addState",
           state: {
             name: name(state.name, `${w}.state.name`, LIMITS.stateName),
             category: category(state.category, `${w}.state.category`),
-            ...(state.id !== undefined && { id: id(state.id, `${w}.state.id`) }),
             ...(state.wipLimit !== undefined && { wipLimit: wipLimit(state.wipLimit, `${w}.state.wipLimit`) }),
           },
           ...(op.index !== undefined && { index: index(op.index, `${w}.index`) }),
@@ -265,7 +306,7 @@ export function parseOps(input: unknown): BoardOp[] {
         const op = shape(raw, w, ["op", "id", "name", "category", "wipLimit"]);
         return {
           op: "updateState",
-          id: ref(op.id, `${w}.id`),
+          id: stateRef(op.id, `${w}.id`),
           ...(op.name !== undefined && { name: name(op.name, `${w}.name`, LIMITS.stateName) }),
           ...(op.category !== undefined && { category: category(op.category, `${w}.category`) }),
           ...(op.wipLimit !== undefined && { wipLimit: wipLimit(op.wipLimit, `${w}.wipLimit`) }),
@@ -273,11 +314,11 @@ export function parseOps(input: unknown): BoardOp[] {
       }
       case "moveState": {
         const op = shape(raw, w, ["op", "id", "index"]);
-        return { op: "moveState", id: ref(op.id, `${w}.id`), index: index(op.index, `${w}.index`) };
+        return { op: "moveState", id: stateRef(op.id, `${w}.id`), index: index(op.index, `${w}.index`) };
       }
       case "deleteState": {
         const op = shape(raw, w, ["op", "id", "moveTo"]);
-        return { op: "deleteState", id: ref(op.id, `${w}.id`), ...(op.moveTo !== undefined && { moveTo: ref(op.moveTo, `${w}.moveTo`) }) };
+        return { op: "deleteState", id: stateRef(op.id, `${w}.id`), ...(op.moveTo !== undefined && { moveTo: stateRef(op.moveTo, `${w}.moveTo`) }) };
       }
       case "addLabel": {
         const op = shape(raw, w, ["op", "label"]);
@@ -346,6 +387,11 @@ export function stateName(meta: BoardMeta, stateId: string): string {
   return (meta.states.find((s) => s.id === stateId) ?? meta.retired.find((s) => s.id === stateId))?.name ?? "Deleted state";
 }
 
+/** The cards in `stateId`'s column, top first; none for a state the board does not have. */
+export function columnOf(meta: BoardMeta, stateId: string): string[] {
+  return Object.hasOwn(meta.order, stateId) ? meta.order[stateId] : [];
+}
+
 /** The state a new card goes to when none is named: the first not-started one, else the first. */
 export function defaultState(meta: BoardMeta): BoardState {
   return meta.states.find((s) => s.category === "todo") ?? meta.states[0];
@@ -357,11 +403,13 @@ export function defaultState(meta: BoardMeta): BoardState {
  * `shippedAt` is set when it enters `done` from outside it, kept while it stays done (moving
  * between done states, being archived), and cleared when it leaves. Entries never go back in time,
  * even if the clock does. The oldest entries after the creation go once there are more than
- * `LIMITS.history`.
+ * `LIMITS.history`; the time each spent in its state is folded into `spent` first (the creation
+ * entry's too, the first time), so time in state survives the trimming.
  */
 export function record(card: Card, state: string, cat: Category, archived: boolean, now: number): void {
   const last = card.history[card.history.length - 1];
   const at = last ? Math.max(now, last.at) : now;
+  const shippedBefore = card.shippedAt;
   card.history.push({ at, state, cat, ...(archived && { archived: true as const }) });
   if (cat === "doing" && card.startedAt === null) card.startedAt = at;
   if (cat === "done") {
@@ -369,11 +417,30 @@ export function record(card: Card, state: string, cat: Category, archived: boole
   } else {
     card.shippedAt = null;
   }
+  // Time after a shipping counts once the card is shipped again later, which it now is (or will be).
+  if (card.shippedAt !== shippedBefore && card.spent?.some((each) => each.afterShip)) {
+    const spent = card.spent;
+    card.spent = [];
+    for (const each of spent) addSpent(card.spent, each.state, each.cat, each.ms, false);
+  }
   const excess = card.history.length - LIMITS.history;
   if (excess > 0) {
+    card.spent ??= [];
+    for (let index = card.trimmedUntil === undefined ? 0 : 1; index <= excess; index++) {
+      const entry = card.history[index];
+      const ms = card.history[index + 1].at - entry.at;
+      if (entry.archived || ms <= 0) continue;
+      addSpent(card.spent, entry.state, entry.cat, ms, card.shippedAt !== null && entry.at >= card.shippedAt);
+    }
     card.history.splice(1, excess);
     card.trimmedUntil = card.history[1].at;
   }
+}
+
+function addSpent(spent: SpentTime[], state: string, cat: Category, ms: number, afterShip: boolean): void {
+  const same_ = spent.find((each) => each.state === state && each.cat === cat && !each.afterShip === !afterShip);
+  if (same_) same_.ms += ms;
+  else spent.push({ state, cat, ms, ...(afterShip && { afterShip: true as const }) });
 }
 
 /** Put `cardId` into `list` where `position` says, taking it out of where it was first. */
@@ -409,7 +476,7 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
   const fresh = (prefix: string, taken: (candidate: string) => boolean): string => {
     for (let tries = 0; tries < 50; tries++) {
       const candidate = context.newId(prefix);
-      if (ID.test(candidate) && !taken(candidate)) return candidate;
+      if (isId(candidate) && !taken(candidate)) return candidate;
     }
     throw new BoardError("Could not make a new id.");
   };
@@ -422,12 +489,18 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
     touched.add(cardId);
     return copy;
   };
-  // A state, label or person by id, else by name (names are unique, ignoring case).
+  // A label or person by id, else by name (names are unique, ignoring case).
   const resolve = <T extends { id: string; name: string }>(list: T[], key: string, kind: string, where: string): T => {
     const found = list.find((each) => each.id === key) ?? list.find((each) => same(each.name, key));
     if (!found) throw new BoardError(`${where}: there is no ${kind} "${key}".`);
     return found;
   };
+  const stateOf = (key: StateRef, where: string): BoardState => {
+    const found = findState(meta, key);
+    if (typeof found === "string") throw new BoardError(`${where}: ${found}`);
+    return found;
+  };
+  const column = (stateId: string): string[] => columnOf(meta, stateId);
   const unique = <T extends { id: string; name: string }>(list: T[], wanted: string, self: string | null, kind: string, where: string) => {
     if (list.some((each) => each.id !== self && same(each.name, wanted))) throw new BoardError(`${where}: there is already a ${kind} named "${wanted}".`);
   };
@@ -449,7 +522,7 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
         } else {
           cardId = fresh("c", (candidate) => cards.has(candidate));
         }
-        const state = input.state !== undefined ? resolve(meta.states, input.state, "state", w) : defaultState(meta);
+        const state = input.state !== undefined ? stateOf(input.state, w) : defaultState(meta);
         const labels = [...new Set(labelIds(input.labels ?? [], w))];
         const assignees = [...new Set(personIds(input.assignees ?? [], w))];
         const fresh_: Card = {
@@ -471,7 +544,7 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
         fresh_.createdAt = fresh_.history[0].at;
         cards.set(cardId, fresh_);
         touched.add(cardId);
-        meta.order[state.id] = place(meta.order[state.id] ?? [], cardId, op);
+        meta.order[state.id] = place(column(state.id), cardId, op);
         created.push(cardId);
         break;
       }
@@ -502,19 +575,19 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
       case "moveCard": {
         const c = card(op.id, w);
         if (c.archived) throw new BoardError(`${w}: card "${c.id}" is archived. Restore it first.`);
-        const target = op.state !== undefined ? resolve(meta.states, op.state, "state", w) : resolve(meta.states, c.state, "state", w);
+        const target = op.state !== undefined ? stateOf(op.state, w) : stateOf({ id: c.state }, w);
         if (target.id !== c.state) {
-          meta.order[c.state] = (meta.order[c.state] ?? []).filter((each) => each !== c.id);
+          meta.order[c.state] = column(c.state).filter((each) => each !== c.id);
           record(c, target.id, target.category, false, now);
           c.state = target.id;
         }
-        meta.order[target.id] = place(meta.order[target.id] ?? [], c.id, op);
+        meta.order[target.id] = place(column(target.id), c.id, op);
         break;
       }
       case "archiveCard": {
         const c = card(op.id, w);
         if (c.archived) break;
-        meta.order[c.state] = (meta.order[c.state] ?? []).filter((each) => each !== c.id);
+        meta.order[c.state] = column(c.state).filter((each) => each !== c.id);
         c.archived = true;
         record(c, c.state, lastCat(c), true, now);
         break;
@@ -523,18 +596,18 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
         const c = card(op.id, w);
         if (!c.archived) throw new BoardError(`${w}: card "${c.id}" is not archived.`);
         const target = op.state !== undefined
-          ? resolve(meta.states, op.state, "state", w)
+          ? stateOf(op.state, w)
           : (meta.states.find((s) => s.id === c.state) ?? defaultState(meta));
         c.archived = false;
         c.state = target.id;
         record(c, target.id, target.category, false, now);
-        meta.order[target.id] = place(meta.order[target.id] ?? [], c.id, op);
+        meta.order[target.id] = place(column(target.id), c.id, op);
         break;
       }
       case "deleteCard": {
         const c = cards.get(op.id);
         if (!c) throw new BoardError(`${w}: there is no card "${op.id}".`);
-        if (!c.archived) meta.order[c.state] = (meta.order[c.state] ?? []).filter((each) => each !== c.id);
+        if (!c.archived) meta.order[c.state] = column(c.state).filter((each) => each !== c.id);
         cards.delete(op.id);
         touched.delete(op.id);
         removed.add(op.id);
@@ -543,14 +616,10 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
       case "addState": {
         if (meta.states.length >= LIMITS.states) throw new BoardError(`${w}: a board may have at most ${LIMITS.states} states.`);
         unique(meta.states, op.state.name, null, "state", w);
-        const taken = (candidate: string) => meta.states.some((s) => s.id === candidate) || meta.retired.some((s) => s.id === candidate);
+        // Minted from a count kept with the board, so no state id is ever given twice.
         let stateId: string;
-        if (op.state.id !== undefined) {
-          if (taken(op.state.id)) throw new BoardError(`${w}: the id "${op.state.id}" is taken.`);
-          stateId = op.state.id;
-        } else {
-          stateId = fresh("s", taken);
-        }
+        do stateId = `s${meta.nextState++}`;
+        while (meta.states.some((s) => s.id === stateId) || meta.retired.some((s) => s.id === stateId));
         const state: BoardState = { id: stateId, name: op.state.name, category: op.state.category, wipLimit: op.state.wipLimit ?? null };
         meta.states.splice(Math.min(op.index ?? meta.states.length, meta.states.length), 0, state);
         meta.order[stateId] = [];
@@ -558,7 +627,7 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
         break;
       }
       case "updateState": {
-        const state = resolve(meta.states, op.id, "state", w);
+        const state = stateOf(op.id, w);
         if (op.name !== undefined) {
           unique(meta.states, op.name, state.id, "state", w);
           state.name = op.name;
@@ -568,24 +637,24 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
           state.category = op.category;
           // The cards in it are recorded as having changed meaning now, so they ship (or stop
           // being shipped) at this moment; what they were before stays as it was recorded.
-          for (const cardId of meta.order[state.id] ?? []) record(card(cardId, w), state.id, op.category, false, now);
+          for (const cardId of column(state.id)) record(card(cardId, w), state.id, op.category, false, now);
         }
         break;
       }
       case "moveState": {
-        const state = resolve(meta.states, op.id, "state", w);
+        const state = stateOf(op.id, w);
         const rest = meta.states.filter((s) => s !== state);
         rest.splice(Math.min(op.index, rest.length), 0, state);
         meta.states = rest;
         break;
       }
       case "deleteState": {
-        const state = resolve(meta.states, op.id, "state", w);
+        const state = stateOf(op.id, w);
         if (meta.states.length === 1) throw new BoardError(`${w}: a board needs at least one state.`);
-        const holding = meta.order[state.id] ?? [];
+        const holding = column(state.id);
         let target: BoardState | null = null;
         if (op.moveTo !== undefined) {
-          target = resolve(meta.states, op.moveTo, "state", w);
+          target = stateOf(op.moveTo, w);
           if (target.id === state.id) throw new BoardError(`${w}: cards cannot be moved to the state being deleted.`);
         } else if (holding.length) {
           throw new BoardError(`${w}: "${state.name}" holds ${holding.length} card${holding.length === 1 ? "" : "s"}; say which state they go to with moveTo.`);
@@ -594,7 +663,7 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
           const c = card(cardId, w);
           record(c, target!.id, target!.category, false, now);
           c.state = target!.id;
-          meta.order[target!.id] = place(meta.order[target!.id] ?? [], cardId, { at: "bottom" });
+          meta.order[target!.id] = place(column(target!.id), cardId, { at: "bottom" });
         }
         delete meta.order[state.id];
         meta.states = meta.states.filter((s) => s !== state);
@@ -657,9 +726,11 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
 
   if (conflicts.length) return { data, changed: [], removed: [], metaChanged: false, created: [], conflicts };
 
-  // A card counts as changed only when something about it did; then it was updated now.
+  // A card counts as changed only when something about it did; then it was updated now. A card
+  // deleted and made again in the batch is changed, not removed: the lists are of the end state.
   const changed: string[] = [];
   for (const cardId of touched) {
+    if (!cards.has(cardId)) continue;
     const before = data.cards.get(cardId);
     const after = cards.get(cardId)!;
     if (before && JSON.stringify(before) === JSON.stringify(after)) {
@@ -670,7 +741,7 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
     changed.push(cardId);
   }
   const metaChanged = JSON.stringify(meta) !== JSON.stringify(data.meta);
-  const removedIds = [...removed].filter((each) => data.cards.has(each));
+  const removedIds = [...removed].filter((each) => data.cards.has(each) && !cards.has(each));
   if (!changed.length && !removedIds.length && !metaChanged) return { data, changed, removed: [], metaChanged: false, created, conflicts };
   meta.revision = data.meta.revision + 1;
   return { data: { meta, cards }, changed, removed: removedIds, metaChanged, created, conflicts };
@@ -680,7 +751,7 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
 
 /** A card without its history, as lists show it. */
 export function summarize(card: Card): CardSummary {
-  const { history: _history, trimmedUntil: _trimmed, ...summary } = card;
+  const { history: _history, trimmedUntil: _trimmed, spent: _spent, ...summary } = card;
   return summary;
 }
 
@@ -690,7 +761,8 @@ export function matches(meta: BoardMeta, card: Card, filter: CardFilter): boolea
   if (archived !== "all" && card.archived !== archived) return false;
   const pick = <T extends { id: string; name: string }>(list: T[], key: string | undefined) =>
     key === undefined ? undefined : (list.find((each) => each.id === key) ?? list.find((each) => same(each.name, key)))?.id ?? "\u0000none";
-  const state = pick(meta.states, filter.state);
+  const found = filter.state === undefined ? undefined : findState(meta, filter.state);
+  const state = found === undefined ? undefined : typeof found === "string" ? "\u0000none" : found.id;
   if (state !== undefined && card.state !== state) return false;
   const label = pick(meta.labels, filter.label);
   if (label !== undefined && !card.labels.includes(label)) return false;

@@ -85,8 +85,8 @@ export function chartFigure(spec: ChartSpec): HTMLElement {
     plot,
     tip,
     spec.table.rows.length
-      ? el("details", {}, [
-        el("summary", {}, ["Show the numbers"]),
+      ? el("details", { "data-keep": `numbers:${spec.title}` }, [
+        el("summary", { "data-keep": `numbers-summary:${spec.title}` }, ["Show the numbers"]),
         el("table", {}, [
           el("thead", {}, [el("tr", {}, spec.table.head.map((head) => el("th", { scope: "col" }, [head])))]),
           el("tbody", {}, spec.table.rows.map((row) => el("tr", {}, row.map((cell) => el("td", {}, [String(cell)]))))),

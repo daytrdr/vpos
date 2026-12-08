@@ -18,14 +18,16 @@ const unused = async (): Promise<never> => {
 function fakeGadget() {
   let data: BoardData = { meta: starterMeta(), cards: new Map() };
   let ids = 0;
-  const state = { subscriber: undefined as Subscriber | undefined, seq: 0, subscribes: 0, refuse: null as string | null, sent: [] as BoardOp[][], presence: [] as unknown[] };
+  // `seq` numbers events the way an earlier server did, from 0 again after each restart; the editor
+  // must not trust it. `delay` holds each edit's answer back that long.
+  const state = { subscriber: undefined as Subscriber | undefined, seq: 0, subscribes: 0, refuse: null as string | null, sent: [] as BoardOp[][], presence: [] as unknown[], delay: 0 };
   const emit = (event: BoardEvent) => state.subscriber?.(structuredClone(event));
   // Applies ops as the server does and tells the subscriber; `lost` numbers the change and drops it.
   const commit = (ops: BoardOp[], senderId?: string, lost = false): EditResult => {
     const result = applyOps(data, ops, { now: Date.now(), newId: (prefix) => `${prefix}${++ids}` });
     if (result.conflicts.length) return { revision: data.meta.revision, created: [], conflicts: result.conflicts, change: null };
     data = result.data;
-    const change: ChangeEvent = {
+    const change = {
       type: "change",
       seq: ++state.seq,
       revision: data.meta.revision,
@@ -33,22 +35,23 @@ function fakeGadget() {
       cards: result.changed.map((id) => data.cards.get(id)!),
       removed: result.removed,
       ...(senderId && { senderId }),
-    };
+    } as ChangeEvent;
     if (!lost) emit(change);
     return { revision: data.meta.revision, created: result.created, conflicts: [], change: structuredClone(change) };
   };
-  const snapshot = (): Snapshot => structuredClone({ meta: data.meta, cards: [...data.cards.values()], seq: state.seq });
+  const snapshot = (): Snapshot => structuredClone({ meta: data.meta, cards: [...data.cards.values()], seq: state.seq } as Snapshot);
   const gadget: GadgetStub = {
     subscribe: async (callback) => {
       state.subscriber = callback;
       state.subscribes++;
       return snapshot();
     },
-    heartbeat: async () => ({ revision: data.meta.revision, seq: state.seq, subscribed: state.subscriber !== undefined }),
+    heartbeat: async () => ({ revision: data.meta.revision, seq: state.seq, subscribed: state.subscriber !== undefined }) as Awaited<ReturnType<GadgetStub["heartbeat"]>>,
     setPresence: async (_clientId, presence) => void state.presence.push(presence),
     snapshot: async () => snapshot(),
     applyOps: async (ops, senderId) => {
       state.sent.push(structuredClone(ops));
+      if (state.delay) await new Promise((resolve) => setTimeout(resolve, state.delay));
       if (state.refuse) throw new Error(`BoardError: ${state.refuse}`);
       return commit(ops, senderId);
     },
@@ -75,7 +78,12 @@ function fakeGadget() {
     removePerson: unused,
     exportCsv: unused,
   };
-  return { gadget, state, commit, emit, data: () => data, card: (title: string) => [...data.cards.values()].find((card) => card.title === title)! };
+  // The object restarts: it forgets its subscribers and numbers events from 0 again.
+  const restart = () => {
+    state.subscriber = undefined;
+    state.seq = 0;
+  };
+  return { gadget, state, commit, emit, restart, data: () => data, card: (title: string) => [...data.cards.values()].find((card) => card.title === title)! };
 }
 
 const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
@@ -288,7 +296,7 @@ describe("moving cards", () => {
     await tick();
     expect($(".card.ghost")).toBeNull();
     expect(titlesIn("todo")).toEqual(["X", "A", "Y"]);
-    expect(fake.state.sent.at(-1)).toEqual([{ op: "moveCard", id: fake.card("A").id, state: "todo", before: fake.card("Y").id }]);
+    expect(fake.state.sent.at(-1)).toEqual([{ op: "moveCard", id: fake.card("A").id, state: { id: "todo" }, before: fake.card("Y").id }]);
   });
 
   it("puts a dragged card back when the drag is cancelled with Escape", async () => {
@@ -496,6 +504,159 @@ describe("reports", () => {
     select.value = "feature";
     select.dispatchEvent(new Event("change"));
     expect(tile("Shipped").querySelector(".v")?.textContent).toBe("0");
+  });
+});
+
+describe("review regressions", () => {
+  const box = () => $<HTMLTextAreaElement>('textarea[aria-label="Description"]')!;
+  const button = (text: string) => $$<HTMLButtonElement>("button").find((each) => each.textContent === text)!;
+  const chart = (title: string) => $$<HTMLElement>("figure.chart").find((each) => each.querySelector("h3")?.textContent === title)!;
+
+  it("stays in step when the gadget restarts while an event is held", async () => {
+    const fake = await open();
+    fake.commit([{ op: "addCard", card: { title: "A" } }], "x");
+    fake.commit([{ op: "addCard", card: { title: "B" } }], "x", true);
+    fake.commit([{ op: "addCard", card: { title: "C" } }], "x");
+    expect(titlesIn("backlog")).toEqual(["A"]);
+    fake.restart();
+    // The gap: the board is read again, from the restarted object.
+    await tick(2_000);
+    expect(titlesIn("backlog")).toEqual(["A", "B", "C"]);
+    for (const title of ["D", "E", "F"]) fake.commit([{ op: "addCard", card: { title } }], "x");
+    expect(titlesIn("backlog")).toEqual(["A", "B", "C", "D", "E", "F"]);
+    await tick(20_000);
+    expect(titlesIn("backlog")).toEqual(["A", "B", "C", "D", "E", "F"]);
+  });
+
+  it("sends a field's saves one after another, so typing during a slow save does not conflict with itself", async () => {
+    const fake = await withCard();
+    fake.state.delay = 1_000;
+    type(box(), "Second");
+    await tick(700);
+    type(box(), "Second draft");
+    box().dispatchEvent(new FocusEvent("blur"));
+    await tick(3_000);
+    expect(fake.card("Plan").description).toBe("Second draft");
+    expect($(".notice")?.hidden).toBe(true);
+    expect(fake.state.sent.map((ops) => (ops[0] as { was?: unknown }).was)).toEqual([{ description: "First draft" }, { description: "Second" }]);
+  });
+
+  it("keeps a draft that comes back in conflict after the panel closed, for when the card is opened again", async () => {
+    const fake = await withCard();
+    const id = fake.card("Plan").id;
+    fake.commit([{ op: "updateCard", id, description: "Their draft" }], "other", true);
+    fake.state.delay = 1_000;
+    type(box(), "My draft");
+    key($('[role="dialog"]')!, "Escape");
+    expect($('[role="dialog"]')).toBeNull();
+    await tick(1_000);
+    expect($(".toast")?.textContent).toMatch(/did not save/);
+    cardEl("Plan").click();
+    expect(box().value).toBe("My draft");
+    expect($(".notice")?.textContent).toContain('Theirs: "Their draft"');
+  });
+
+  it("keeps a draft the server refused after the panel closed, and sends it again", async () => {
+    const fake = await withCard();
+    fake.state.refuse = "The board is too large to save this.";
+    type(box(), "Long draft");
+    key($('[role="dialog"]')!, "Escape");
+    await tick();
+    fake.state.refuse = null;
+    cardEl("Plan").click();
+    expect(box().value).toBe("Long draft");
+    box().dispatchEvent(new FocusEvent("blur"));
+    await tick();
+    expect(fake.card("Plan").description).toBe("Long draft");
+  });
+
+  it("takes their text from the conflict when their change never reached this page", async () => {
+    const fake = await withCard();
+    const id = fake.card("Plan").id;
+    fake.commit([{ op: "updateCard", id, description: "Their draft" }], "other", true);
+    type(box(), "My draft");
+    await tick(700);
+    expect($(".notice")?.hidden).toBe(false);
+    button("Use theirs").click();
+    expect(box().value).toBe("Their draft");
+    await tick(3_000);
+    expect(box().value).toBe("Their draft");
+    expect($(".notice")?.hidden).toBe(true);
+    expect(fake.card("Plan").description).toBe("Their draft");
+  });
+
+  it("drops a dragged column where it is on screen after the columns were reordered", async () => {
+    const fake = await open();
+    fake.commit([{ op: "moveState", id: "backlog", index: 3 }], "other");
+    expect($$(".board > .column .col-name").map((each) => each.textContent)).toEqual(["To do", "In progress", "Review", "Backlog", "Done"]);
+    // Columns 300px apart, in the order they are on screen.
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      const column = (this as HTMLElement).closest<HTMLElement>(".column");
+      const left = Math.max(0, $$(".board > .column").indexOf(column!)) * 300;
+      return { left, right: left + 280, top: 0, bottom: 800, width: 280, height: 800, x: left, y: 0, toJSON: () => ({}) };
+    });
+    pointer("pointerdown", $('.column[data-state="done"] .col-head')!, 1220, 20);
+    pointer("pointermove", window, 600, 20);
+    pointer("pointermove", window, 10, 20);
+    pointer("pointerup", window, 10, 20);
+    await tick();
+    expect(fake.state.sent.at(-1)?.[0]).toMatchObject({ op: "moveState", index: 0 });
+    expect(fake.data().meta.states.map((state) => state.id)).toEqual(["done", "todo", "doing", "review", "backlog"]);
+  });
+
+  it("keeps a table open, and focus where it was, when another editor's change redraws the reports", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addCard", card: { title: "Shipped", state: "done" } }]);
+    await open(fake);
+    button("Reports").click();
+    const details = chart("Throughput").querySelector("details")!;
+    details.open = true;
+    details.querySelector("summary")!.focus();
+    expect(document.activeElement).toBe(details.querySelector("summary"));
+    fake.commit([{ op: "addCard", card: { title: "Elsewhere" } }], "other");
+    expect(chart("Throughput").querySelector("details")!.open).toBe(true);
+    expect(document.activeElement).toBe(chart("Throughput").querySelector("summary"));
+    button("90 days").focus();
+    fake.commit([{ op: "addCard", card: { title: "Elsewhere too" } }], "other");
+    expect(document.activeElement?.textContent).toBe("90 days");
+  });
+
+  it("keeps focus on the control in use when another editor's change redraws the card panel", async () => {
+    const fake = await withCard();
+    $<HTMLSelectElement>('select[aria-label="State"]')!.focus();
+    fake.commit([{ op: "updateCard", id: fake.card("Plan").id, labels: ["bug"] }], "other");
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("State");
+    $$<HTMLButtonElement>(".toggle-chip").find((each) => each.textContent?.includes("Feature"))!.focus();
+    fake.commit([{ op: "updateCard", id: fake.card("Plan").id, due: "2026-07-01" }], "other");
+    expect(document.activeElement?.textContent).toContain("Feature");
+  });
+
+  it("keeps focus in the settings panel when another editor's change redraws it", async () => {
+    const fake = await open();
+    $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    $<HTMLSelectElement>('select[aria-label="What To do means"]')!.focus();
+    fake.commit([{ op: "updateState", id: "review", wipLimit: 4 }], "other");
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("What To do means");
+    $$<HTMLButtonElement>('.panel [role="tab"]').find((each) => each.textContent === "Labels")!.click();
+    $<HTMLButtonElement>('button[aria-label^="Colour of Bug"]')!.focus();
+    fake.commit([{ op: "addLabel", label: { name: "Docs", color: "teal" } }], "other");
+    expect(document.activeElement?.getAttribute("aria-label")).toMatch(/^Colour of Bug/);
+  });
+
+  it("measures the time axes in minutes while every time is short", async () => {
+    const fake = fakeGadget();
+    vi.setSystemTime(NOW - 3 * 60_000);
+    fake.commit([{ op: "addCard", card: { title: "Quick", state: "doing" } }, { op: "addCard", card: { title: "Ongoing", state: "doing" } }]);
+    vi.setSystemTime(NOW - 60_000);
+    fake.commit([{ op: "moveCard", id: fake.card("Quick").id, state: "done" }]);
+    vi.setSystemTime(NOW);
+    await open(fake);
+    button("Reports").click();
+    for (const title of ["Cycle time", "Aging work in progress", "Average time in each state"]) {
+      const texts = [...chart(title).querySelectorAll("svg text")].map((each) => each.textContent ?? "");
+      expect(texts, title).toContain("2 min");
+      expect(texts.filter((text) => /^[\d.]+ ?d$/.test(text)), title).toEqual([]);
+    }
   });
 });
 
