@@ -5,7 +5,7 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { GraphOp, JsonValue, Run, ScheduleState, StepState, WorkflowNode } from "./protocol.ts";
-import { type App, askingKey, bornOf as bornIn, detailOf, duration, inRun, selectedNode, viewedRun, visibleFields } from "./app.ts";
+import { type App, type RetryAgain, actedBefore, askingKey, bornOf as bornIn, detailOf, duration, inRun, planRetry, selectedNode, viewedRun, visibleFields } from "./app.ts";
 import { type FieldSpec, MAX_SETTING_CHARS, checkNodeId, isTrigger, kindSpec, settingProblem, upstreamOf } from "./graph.ts";
 import { checkExpression, checkJson, checkTemplate, referencedNames } from "./expr.ts";
 import { nodeSize } from "./geometry.ts";
@@ -120,6 +120,8 @@ export function createStepPanel(app: App): StepPanel {
   // Whether the last save failed. Its drafts are then sent again on the next change, an explicit
   // flush or a reconnect, not on every redraw, so a refusal is shown once rather than on each event.
   let failed = false;
+  // The revision of the workflow the last save here left.
+  let savedAt = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   // How many times a change has been let go unsaved (see `letGo`): an action that waits for what
   // was typed to be saved does not go ahead when that happened while it waited.
@@ -163,7 +165,9 @@ export function createStepPanel(app: App): StepPanel {
       ops.push({ op: "updateNode", id, born: draft.born, patch });
     }
     // One batch: the server takes every step's changes or none of them.
-    const saved = !ops.length || (await app.edit(ops)) !== null;
+    const result = ops.length ? await app.edit(ops) : undefined;
+    const saved = result !== null;
+    if (result) savedAt = result.workflow.revision;
     if (!saved) for (const [id, draft] of sending) drafts.set(id, overlay(draft, drafts.get(id))!);
     sending = new Map();
     failed = !saved;
@@ -750,29 +754,67 @@ export function createStepPanel(app: App): StepPanel {
     foot.hidden = false;
   }
 
-  // Whether `node` of the finished `run` can be run again from: a step, not a trigger, that the
-  // workflow still has (see `inRun`), since the run carries on with the workflow as it is now.
-  const canRunAgainFrom = (node: WorkflowNode, run: Run): boolean =>
-    (run.status === "succeeded" || run.status === "failed" || run.status === "cancelled") && !isTrigger(node.kind) && inRun(app.state, run, node.id);
+  // What running the finished `run` again from `node` would do: the gadget's plan, and the titles
+  // of the steps it would run again that may have acted already (see `actedBefore`); null when it
+  // is not on offer, for a trigger or a step the workflow no longer has (see `inRun`), since the
+  // run carries on with the workflow as it is now. The plan is null until the run's detail is here.
+  function againFrom(node: WorkflowNode, run: Run): { plan: RetryAgain | null; acted: string[] } | null {
+    const finished = run.status === "succeeded" || run.status === "failed" || run.status === "cancelled";
+    if (!finished || isTrigger(node.kind) || !inRun(app.state, run, node.id)) return null;
+    const plan = planRetry(app.state, run, node.id);
+    return { plan, acted: plan && "rerun" in plan ? actedBefore(app.state, run, plan.rerun) : [] };
+  }
 
   // "Run again from this step": the run takes up the workflow as it is now, keeps what the steps
   // before this one produced, and runs this one and those after it again -- to try a step that was
-  // fixed without running the whole workflow again.
+  // fixed without running the whole workflow again. A step among those that acted on a connection
+  // in this run acts again, and the button, saying so, is the go-ahead for that.
   function runAgainFrom(node: WorkflowNode, run: Run): HTMLElement | null {
-    if (!canRunAgainFrom(node, run)) return null;
+    const offer = againFrom(node, run);
+    if (!offer) return null;
+    const { plan, acted } = offer;
+    if (plan && "refused" in plan) return el("div", { class: "field" }, [el("div", { class: "help", text: plan.refused })]);
     const again = el("button", { class: "btn", type: "button", html: icon(UI_ICONS.retry) });
-    again.append("Run again from this step");
+    again.append(acted.length ? "Run again from this step anyway" : "Run again from this step");
+    const warning = acted.length > 0 && el("div", {
+      class: "note warn msg",
+      id: "run-again-warning",
+      text: `${new Intl.ListFormat("en").format(acted.map((title) => `“${title}”`))} already did what ${acted.length > 1 ? "they do" : "it does"} in this run, and will do it again.`,
+    });
+    if (warning) again.setAttribute("aria-describedby", warning.id);
+    if (!plan) {
+      // Which steps would run again is not known before the run's detail is here.
+      again.setAttribute("aria-disabled", "true");
+      again.title = "Working out which steps would run again…";
+    }
     again.addEventListener("click", async () => {
+      if (!plan) {
+        app.reloadRun();
+        return app.toast("Working out which steps would run again. Try again in a moment.");
+      }
+      // The retry is of the run as shown, which the gadget refuses once it has been retried
+      // since; and of the workflow as shown, or as what was typed and is saved first left it.
+      // The gadget refuses that too if the workflow changed otherwise meanwhile.
+      const retries = run.retries ?? 0;
+      const shown = app.state.workflow.revision;
+      const before = savedAt;
       again.disabled = true;
-      // What was typed is part of the workflow the run takes up, so it is saved first.
       const saved = await flush();
-      // The run as it stands now: the gadget refuses a retry of it as it was before another.
+      const revision = savedAt !== before ? savedAt : shown;
+      // What was saved may run again a step that acted, which the button did not say. (Unless the
+      // run has been retried meanwhile: the gadget refuses this retry then, and says so.)
       const latest = app.state.runs.find((each) => each.id === run.id) ?? run;
-      const done = saved && await app.attempt(() => app.gadget.retryRun(run.id, latest.retries ?? 0, { from: node.id }));
+      const now = revision === shown || (latest.retries ?? 0) !== retries ? offer : againFrom(node, run);
+      if (saved && !(now?.plan && "rerun" in now.plan && now.acted.every((title) => acted.includes(title)))) {
+        again.disabled = false;
+        return app.toast("What was saved changes which steps run again. Look at what the step says now, and press again.");
+      }
+      const done = saved && await app.attempt(() => app.gadget.retryRun(run.id, retries, { from: node.id, revision }));
       if (!done) again.disabled = false;
     });
     const changed = run.revision !== app.state.workflow.revision ? " The run takes up the workflow as it is now, with the changes made since." : "";
     return el("div", { class: "field" }, [
+      ...(warning ? [warning] : []),
       el("div", { class: "row" }, [again]),
       el("div", { class: "help", text: `This step and the steps after it run again, on what the steps before it already produced.${changed}` }),
     ]);
@@ -805,7 +847,7 @@ export function createStepPanel(app: App): StepPanel {
     // Everything a rebuild would draw differently. A value typed in is not among them: that is
     // put into the control it belongs to.
     const next = run
-      ? JSON.stringify(["run", run.id, run.status, run.revision === state.workflow.revision, canRunAgainFrom(node, run), node.id, node.kind, node.title, step ?? null, seenCount])
+      ? JSON.stringify(["run", run.id, run.status, run.revision === state.workflow.revision, run.retries ?? 0, againFrom(node, run), node.id, node.kind, node.title, step ?? null, seenCount])
       : JSON.stringify([
         "edit",
         node.id,

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createImageStore, sameValue, valueView } from "../files/lib/value-view.ts";
 import type { JsonValue } from "../files/lib/protocol.ts";
+import { isImageDataUrl, isImageType, svgDataUrl } from "../files/lib/images.ts";
 
 const REF = (n: number) => `asset:${n.toString(16).padStart(32, "0")}`;
 const PNG = "data:image/png;base64,iVBORw0KGgo=";
@@ -91,6 +92,29 @@ describe("a value as a person reads it", () => {
     ]);
   });
 
+  it("says so when the browser cannot make out an image, and offers nothing larger", async () => {
+    draw({ shot: REF(1) }, { [REF(1)]: PNG });
+    await flush();
+    images()[0].dispatchEvent(new Event("error"));
+    expect(images()).toHaveLength(0);
+    expect(document.querySelector(".vv-img")).toBeNull();
+    expect(document.querySelector(".note.bad")!.textContent).toBe("shot: the image could not be loaded.");
+  });
+
+  it("draws the rest of a value when a part of it cannot be drawn", async () => {
+    // Nested deeper than `JSON.stringify` goes.
+    let deep: JsonValue = 1;
+    for (let i = 0; i < 1_000_000; i++) deep = [deep];
+    draw({ fine: "Fine", deep, logo: '<svg xmlns="http://www.w3.org/2000/svg"><text>\uD800</text></svg>' });
+    await flush();
+    expect(Array.from(document.querySelectorAll(".vv-obj > dd"), (each) => each.textContent)).toEqual(["Fine", "This part could not be shown.", ""]);
+    // An unpaired half of a UTF-16 pair is no reason not to show the image.
+    expect(decodeURIComponent(images()[0].src.slice(images()[0].src.indexOf(",") + 1))).toContain("<text>\uFFFD</text>");
+    buttonSaying("Show JSON")!.click();
+    expect(document.querySelector(".vv-body")!.textContent).toBe("This part could not be shown.");
+    expect(sameValue(deep, [deep])).toBe(false);
+  });
+
   it("shows SVG markup only as an image, never as markup in the page", async () => {
     draw({ logo: SVG });
     await flush();
@@ -162,5 +186,39 @@ describe("sameValue", () => {
     expect(sameValue({ a: [1] }, { a: [1] })).toBe(true);
     expect(sameValue({ a: [1] }, { a: [2] })).toBe(false);
     expect(sameValue(undefined, null)).toBe(false);
+  });
+});
+
+describe("telling an image from text", () => {
+  it("takes a data URL as an image only with an image type and a payload, base64 when it says so", () => {
+    expect(isImageDataUrl(PNG)).toBe(true);
+    expect(isImageDataUrl("data:image/png;base64,iVBORw0KGgo")).toBe(true);
+    expect(isImageDataUrl("data:image/png;name=a.png;base64,iVBO\nRw0K==")).toBe(true);
+    expect(isImageDataUrl("data:image/svg+xml;charset=utf-8,%3Csvg%3E")).toBe(true);
+    expect(isImageDataUrl(`data:image/png;base64,${"A".repeat(100_000)}==`)).toBe(true);
+    // Nothing after the head, or no head at all.
+    expect(isImageDataUrl("data:image/png;base64,")).toBe(false);
+    expect(isImageDataUrl("data:image/png;base64,==")).toBe(false);
+    expect(isImageDataUrl("data:image/png,")).toBe(false);
+    expect(isImageDataUrl("data:image/png;")).toBe(false);
+    expect(isImageDataUrl("data:image/png")).toBe(false);
+    // Not base64, where it says it is: at its start, or at its end, as text cut short and run on.
+    expect(isImageDataUrl("data:image/png;base64,<script>")).toBe(false);
+    expect(isImageDataUrl(`data:image/png;base64,${"A".repeat(100_000)}"}], "next": "`)).toBe(false);
+    // A type a browser does not show as an image.
+    expect(isImageDataUrl("data:image/tiff;base64,iVBORw0KGgo=")).toBe(false);
+    expect(isImageDataUrl("data:text/html;base64,PGI+")).toBe(false);
+  });
+
+  it("tells an image type, as an MCP image block names one", () => {
+    expect(isImageType("image/png")).toBe(true);
+    expect(isImageType("image/SVG+XML")).toBe(true);
+    expect(isImageType("image/png;base64,")).toBe(false);
+    expect(isImageType("text/plain")).toBe(false);
+    expect(isImageType(undefined)).toBe(false);
+  });
+
+  it("makes a data URL of any SVG text, a lone half of a UTF-16 pair and all", () => {
+    expect(svgDataUrl(" <svg>\uDC00\uD83D\uDE00</svg> ")).toBe(`data:image/svg+xml;charset=utf-8,${encodeURIComponent("<svg>\uFFFD\uD83D\uDE00</svg>")}`);
   });
 });

@@ -118,7 +118,7 @@ svg { display: block; }
 .tb.labeled { padding: 0 10px 0 8px; font-weight: 500; }
 .tb.primary { background: var(--accent); color: #fff; padding: 0 12px 0 9px; font-weight: 600; }
 .tb.primary:hover { background: var(--accent); color: #fff; filter: brightness(1.06); }
-.tb:disabled { opacity: .5; cursor: default; }
+.tb:disabled, .tb[aria-disabled="true"] { opacity: .5; cursor: default; }
 .tb .count {
   min-width: 17px; height: 17px; padding: 0 5px; border-radius: 9px;
   display: inline-grid; place-items: center;
@@ -311,7 +311,7 @@ textarea.in.code, input.in.code { font-family: var(--font-mono); font-size: 12px
 .btn.primary:hover { background: var(--accent); filter: brightness(1.06); }
 .btn.danger { color: var(--bad); }
 .btn.grow { flex: 1 1 0; }
-.btn:disabled { opacity: .5; cursor: default; }
+.btn:disabled, .btn[aria-disabled="true"] { opacity: .5; cursor: default; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .wires { gap: 12px; }
 .wire-group { display: flex; flex-direction: column; gap: 6px; }

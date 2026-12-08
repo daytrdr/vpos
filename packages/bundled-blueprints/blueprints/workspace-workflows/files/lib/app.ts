@@ -18,7 +18,7 @@ import type {
   WorkflowNode,
 } from "./protocol.ts";
 import type { Point, View } from "./geometry.ts";
-import { fieldApplies, kindSpec } from "./graph.ts";
+import { fieldApplies, kindSpec, rerunOnRetry, retryPlan } from "./graph.ts";
 import type { ImageStore } from "./value-view.ts";
 
 /** What is selected on the canvas. */
@@ -80,6 +80,8 @@ export interface App {
   setView(view: View): void;
   /** Marks a run's progress on the canvas, or stops marking one. */
   viewRun(id: string | null): void;
+  /** Fetches the viewed run's detail again, unless a fetch of it is on its way already. */
+  reloadRun(): void;
   /** Offers the kinds of step at `at` (in the page's coordinates) and adds the one picked. */
   offerSteps(at: Point, from?: ConnectFrom): void;
   addStep(kind: NodeKind, from?: ConnectFrom): Promise<void>;
@@ -124,6 +126,42 @@ export function detailOf(state: AppState, run: Run, id: string): RunDetail | und
   const fetched = detail.steps[id], now = run.steps[id];
   const same = fetched?.status === now?.status && fetched?.finishedAt === now?.finishedAt && fetched?.wait?.attempt === now?.wait?.attempt;
   return same ? detail : undefined;
+}
+
+/** Which steps a retry runs again, or why the gadget refuses it (see `planRetry`). */
+export type RetryAgain = { rerun: string[] } | { refused: string };
+
+/**
+ * How a retry of `run` (from step `from`, when given) would carry it on in the workflow as it is
+ * now, as the gadget plans it (`retryPlan`); null while that cannot be told here. The plan needs
+ * the graph the run last executed, which comes with the run's detail, once that is of the run as
+ * it now stands. A failed or cancelled run of the workflow as it stands needs no graph: it
+ * carries on from where it stopped (`rerunOnRetry`), which the run itself says.
+ */
+export function planRetry(state: AppState, run: Run, from?: string): RetryAgain | null {
+  const detail = state.runDetail;
+  if (detail?.id === run.id && detail.revision === run.revision && (detail.retries ?? 0) === (run.retries ?? 0)) {
+    return retryPlan(run, detail.graph, state.workflow, from);
+  }
+  const unchanged = run.revision === state.workflow.revision;
+  return from === undefined && unchanged && (run.status === "failed" || run.status === "cancelled") ? { rerun: rerunOnRetry(run) } : null;
+}
+
+/**
+ * The titles of the steps among `rerun` that may already have acted outside the workflow -- on a
+ * connection, through an agent, in custom code -- and would do it again: steps of those kinds that
+ * `run` had begun (whatever their status says now: one can fail after acting). A step the run
+ * never began has done nothing yet.
+ */
+export function actedBefore(state: AppState, run: Run, rerun: string[]): string[] {
+  const begun = (id: string): boolean => {
+    const step = Object.hasOwn(run.steps, id) ? run.steps[id] : undefined;
+    return !!step && step.status !== "pending" && (step.status !== "skipped" || step.finishedAt !== undefined);
+  };
+  return rerun.filter(begun).flatMap((id) => {
+    const node = state.workflow.nodes.find((each) => each.id === id);
+    return node && (node.kind === "call" || node.kind === "agent" || node.kind === "code") ? [node.title || id] : [];
+  });
 }
 
 const NOTHING: Graph = { nodes: [], edges: [] };
