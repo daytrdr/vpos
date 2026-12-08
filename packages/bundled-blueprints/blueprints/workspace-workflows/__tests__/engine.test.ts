@@ -326,16 +326,20 @@ describe("startRun and scopeFor", () => {
     });
   });
 
-  // As the step reads them when it runs: what comes at or after it has not run yet.
-  it("reads the steps at and after a step as null, as that step reads them", () => {
+  // As the step reads them when it runs: only what runs before it has run.
+  it("reads only the steps before a step, as that step reads them", () => {
     const state = begin(linear());
     Object.assign(state.outputs, { a: "A", b: "B", c: "C" });
     expect(scopeFor(state, "b")).toMatchObject({ start: { n: 1 }, a: "A", b: null, c: null, trigger: { n: 1 } });
     // In another graph: its names, and the order it runs them in.
     const other = graphOf([{ kind: "manual" }, { kind: "set", id: "c" }, { kind: "set", id: "d" }], [["start", "c"], ["c", "d"]]);
     expect(scopeFor(state, "d", other)).toEqual({ start: { n: 1 }, c: "C", d: null, trigger: { n: 1 }, run: expect.anything() });
-    // A step the graph does not run from the trigger reads everything.
-    expect(scopeFor(state, "nowhere")).toMatchObject({ a: "A", b: "B", c: "C" });
+    // A step the run kept an output of reads null where the graph no longer runs it before.
+    const apart = graphOf([{ kind: "manual" }, { kind: "set", id: "a" }, { kind: "set", id: "c" }], [["start", "c"]]);
+    expect(scopeFor(state, "c", apart)).toEqual({ start: { n: 1 }, a: null, c: null, trigger: { n: 1 }, run: expect.anything() });
+    // Nothing runs before a step the graph does not run from the trigger: only the run's input is there.
+    expect(scopeFor(state, "a", apart)).toEqual({ start: null, a: null, c: null, trigger: { n: 1 }, run: expect.anything() });
+    expect(scopeFor(state, "nowhere")).toMatchObject({ start: null, a: null, b: null, c: null, trigger: { n: 1 } });
   });
 });
 
@@ -838,6 +842,64 @@ describe("prepareRetry", () => {
     host.executed = [];
     await advance(state, host);
     expect(host.executed).toEqual(["b", "c"]);
+  });
+
+  // The reviewer's case: Send acts, a later step fails, Send is removed and the retry fails again,
+  // then Send comes back. Its steps no longer say Send ran, so the run remembers it did.
+  it("remembers a step that acted when a retry forgets it, until one begins it again", async () => {
+    const withSend = graphOf(
+      [{ kind: "manual" }, { kind: "call", id: "send", title: "Send" }, { kind: "set", id: "after", y: 200 }],
+      [["start", "send"], ["send", "after"]],
+    );
+    const withoutSend = graphOf([{ kind: "manual" }, { kind: "set", id: "after", y: 200 }], [["start", "after"]]);
+    const state = begin(withSend);
+    const host = new FakeHost({ after: fails("bad setting") });
+    await advance(state, host);
+    expect(state.run.steps.send.status).toBe("succeeded");
+    expect(state.run).not.toHaveProperty("acted");
+
+    retry(state, withoutSend);
+    expect(state.run.acted).toEqual([{ id: "send", title: "Send" }]);
+    await advance(state, host);
+    expect(state.run.status).toBe("failed");
+    expect(host.last.acted).toEqual([{ id: "send", title: "Send" }]);
+
+    // Send was not in the attempt that forgot it, and is still remembered once it is back.
+    retry(state, withSend);
+    expect(state.run.acted).toEqual([{ id: "send", title: "Send" }]);
+    host.script = {};
+    await advance(state, host);
+    expect(state.run.status).toBe("succeeded");
+    // Begun again: its steps say it ran.
+    expect(state.run).not.toHaveProperty("acted");
+  });
+
+  it("remembers only the kinds that act, as they had begun, and the most recent twenty", async () => {
+    const forked = graphOf(
+      [
+        { kind: "manual" },
+        { kind: "condition", id: "check", config: { expression: "true" } },
+        { kind: "call", id: "yes", title: "Yes" },
+        { kind: "call", id: "no", title: "No", x: 300 },
+        { kind: "set", id: "tidy", y: 300 },
+      ],
+      [["start", "check"], ["check", "yes", "true"], ["check", "no", "false"], ["yes", "tidy"]],
+    );
+    const state = begin(forked);
+    const host = new FakeHost({ check: () => ({ output: true, port: "true" }) });
+    await advance(state, host);
+    expect(state.run.steps.no.status).toBe("skipped");
+    retry(state, graphOf([{ kind: "manual" }]));
+    // "no" was skipped by a branch, and "tidy" does not act outside the workflow.
+    expect(state.run.acted).toEqual([{ id: "yes", title: "Yes" }]);
+
+    const full = begin(forked);
+    await advance(full, host);
+    full.run.acted = Array.from({ length: 20 }, (_, index) => ({ id: `old${index}`, title: `Old ${index}` }));
+    retry(full, graphOf([{ kind: "manual" }]));
+    expect(full.run.acted).toHaveLength(20);
+    expect(full.run.acted![0]).toEqual({ id: "old1", title: "Old 1" });
+    expect(full.run.acted![19]).toEqual({ id: "yes", title: "Yes" });
   });
 });
 

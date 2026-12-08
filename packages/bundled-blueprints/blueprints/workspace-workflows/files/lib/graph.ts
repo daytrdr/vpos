@@ -674,17 +674,20 @@ function checked(graph: Graph, around?: Around, only?: Iterable<string>): (Probl
  * step has, which an arm of an expression the run does not take never reads), on a step that is
  * not `continueOnError`, that the run is sure to reach -- connected from the trigger through steps
  * with one way out, since after a condition or an approval the way the run goes is not known --
- * and, given `among`, one of those. The trigger's own settings are not read by its run.
+ * and, given `among`, one of those. The trigger's own settings are not read by its run. A retry
+ * gives `taken`, the port each branching step it keeps took, by step: the way out of such a step
+ * is known, and only one that runs again leaves it unknown.
  */
-export function stoppingProblems(graph: Graph, around: Around, trigger: string, among?: Iterable<string>): Problem[] {
+export function stoppingProblems(graph: Graph, around: Around, trigger: string, among?: Iterable<string>, taken: Record<string, string> = {}): Problem[] {
   const byId = new Map(graph.nodes.map((node) => [node.id, node]));
   const sure = new Set<string>();
   const next = [trigger];
   while (next.length) {
     const from = byId.get(next.pop()!);
-    if (!from || kindSpec(from.kind).ports.length !== 1) continue;
+    const port = from && Object.hasOwn(taken, from.id) ? taken[from.id] : undefined;
+    if (!from || (port === undefined && kindSpec(from.kind).ports.length !== 1)) continue;
     for (const edge of graph.edges) {
-      if (edge.from !== from.id || sure.has(edge.to) || edge.to === trigger) continue;
+      if (edge.from !== from.id || (port !== undefined && edge.port !== port) || sure.has(edge.to) || edge.to === trigger) continue;
       sure.add(edge.to);
       next.push(edge.to);
     }

@@ -8,9 +8,9 @@
 // leads to. A step that fails ends the run, unless the node is set to continue on error. A step
 // that has to wait (for a person, for an agent) parks the run until `resume`.
 
-import type { Graph, JsonValue, Run, StepCheck, StepState, StepWait, WorkflowNode } from "./protocol.ts";
-import { type FieldType, fieldApplies, kindSpec, passed, runOrder } from "./graph.ts";
-import { evaluate, renderJson, renderTemplate, type Scope } from "./expr.ts";
+import type { Graph, JsonValue, Run, StepCheck, StepState, StepWait, Workflow, WorkflowNode } from "./protocol.ts";
+import { type FieldType, fieldApplies, kindSpec, passed, retryPlan, runOrder } from "./graph.ts";
+import { evaluate, referencedNames, renderJson, renderTemplate, type Scope } from "./expr.ts";
 import { isImageBlock, spendImage } from "./assets.ts";
 import { isImageDataUrl } from "./images.ts";
 
@@ -29,6 +29,12 @@ export const PREVIEW_CHARS = 2_000;
  * history lists every kept run's summary in one reply, so a run of many steps carries less of each.
  */
 export const SUMMARY_CHARS = 50_000;
+
+/** The kinds of step that act outside the workflow: on a connection, through an agent, in custom code. */
+const ACTING_KINDS = new Set(["call", "agent", "code"]);
+
+/** How many forgotten steps that acted a run remembers (`Run.acted`): the most recent. */
+const MAX_ACTED = 20;
 
 /** What running a step came to: its output (and the port it chose), or what it now waits for. */
 export type StepOutcome =
@@ -204,18 +210,23 @@ export function startRun(graph: Graph, trigger: string, input: unknown, revision
 /**
  * What a step's expressions can read: `trigger` (the trigger's output), `run`, and every step of
  * `graph` (the run's own unless another is given) by name -- its output, or null when it has not
- * produced one. With `step`, as that step reads them when it runs: the steps `graph` runs from the
- * run's trigger no earlier than `step` read as null, having not run yet.
+ * produced one. With `step`, as that step reads them when it runs: only the steps `graph` runs
+ * from the run's trigger before `step` are read, and every other name reads as null -- all of
+ * them when `graph` does not run `step` from the trigger -- while `trigger` is the run's input.
  */
 export function scopeFor(state: RunState, step?: string, graph: Graph = state.graph): Scope {
-  const order = step === undefined ? [] : runOrder(graph, state.run.trigger);
-  const at = step === undefined ? -1 : order.indexOf(step);
-  const later = new Set(at < 0 ? [] : order.slice(at));
+  const before = step === undefined ? null : stepsBefore(state, step, graph);
   const scope: Scope = {};
-  for (const node of graph.nodes) scope[node.id] = later.has(node.id) ? null : own(state.outputs, node.id) ?? null;
+  for (const node of graph.nodes) scope[node.id] = before && !before.includes(node.id) ? null : own(state.outputs, node.id) ?? null;
   scope.trigger = own(state.outputs, state.run.trigger) ?? null;
   scope.run = { id: state.run.id, startedAt: new Date(state.run.startedAt).toISOString() };
   return scope;
+}
+
+/** The steps `graph` runs from `state`'s trigger before `step`, in order: none when it does not run `step`. */
+function stepsBefore(state: RunState, step: string, graph: Graph): string[] {
+  const order = runOrder(graph, state.run.trigger);
+  return order.slice(0, Math.max(0, order.indexOf(step)));
 }
 
 /** Whether a connection into `node` is live, so the node runs rather than being skipped. */
@@ -326,6 +337,11 @@ export async function advance(state: RunState, host: EngineHost): Promise<void> 
     const room = hasRoom(state);
     const step: StepState = { status: "running", startedAt: host.now() };
     run.steps[nextId] = step;
+    // Its steps say it began now, and say it again of an attempt that forgets it (prepareRetry).
+    if (run.acted?.some((each) => each.id === nextId)) {
+      run.acted = run.acted.filter((each) => each.id !== nextId);
+      if (!run.acted.length) delete run.acted;
+    }
 
     let outcome: StepOutcome | undefined;
     let failure: unknown;
@@ -400,14 +416,27 @@ export async function resume(state: RunState, host: EngineHost, nodeId: string, 
 /**
  * Makes a finished run ready to carry on in `graph`, the workflow at `revision`, as `retryPlan`
  * decided: the steps in `keep` keep their state and output, and every other step is forgotten, for
- * `advance` to run again or skip anew. Returns the forgotten steps that had kept an output, which
- * is no longer the run's.
+ * `advance` to run again or skip anew. A forgotten step of a kind that acts outside the workflow,
+ * which had begun (in any state but a branch's skip, as `rerunOnRetry` has it), is remembered in
+ * `Run.acted` (the most recent MAX_ACTED), by the name and title it had in the graph the run was
+ * executing, whose kind is judged there too. Returns the forgotten steps that had kept an output,
+ * which is no longer the run's.
  */
 export function prepareRetry(state: RunState, keep: Iterable<string>, graph: Graph, revision: number): string[] {
   const { run } = state;
   if (run.status === "running" || run.status === "waiting") throw new Error("Only a finished run can be retried.");
   const kept = new Set(keep);
   const dropped = Object.keys(run.steps).filter((id) => !kept.has(id) && run.steps[id].output !== undefined);
+  const acted = state.graph.nodes.filter((node) => {
+    const step = own(run.steps, node.id);
+    const begun = !!step && step.status !== "pending" && (step.status !== "skipped" || step.finishedAt !== undefined);
+    return ACTING_KINDS.has(node.kind) && begun && !kept.has(node.id);
+  });
+  if (acted.length) {
+    const forgotten = new Set(acted.map((node) => node.id));
+    const remembered = [...(run.acted ?? []).filter((each) => !forgotten.has(each.id)), ...acted.map((node) => ({ id: node.id, title: node.title || node.id }))];
+    run.acted = remembered.slice(-MAX_ACTED);
+  }
   run.steps = Object.fromEntries(Object.entries(run.steps).filter(([id]) => kept.has(id)));
   for (const id of Object.keys(state.outputs)) {
     if (kept.has(id)) continue;
@@ -424,12 +453,32 @@ export function prepareRetry(state: RunState, keep: Iterable<string>, graph: Gra
 }
 
 /**
+ * Step `node` of `now`, the workflow as it stands, checked against what `state`'s run kept, as
+ * `StepCheck` says: its settings read only the steps `now` runs before it (`scopeFor`), and
+ * `stale` names those of them it reads whose outputs are the run's, but which a retry of the run
+ * in `now` (`retryPlan`) would run again. Custom code may read any step before it, so a `code`
+ * step lists every such one. Nothing runs.
+ */
+export function checkStepIn(state: RunState, node: WorkflowNode, now: Workflow): StepCheck {
+  const check = checkSettings(node, scopeFor(state, node.id, now));
+  const plan = retryPlan(state.run, state.graph, now);
+  const rerun = new Set("refused" in plan ? [] : plan.rerun);
+  const read = new Set<string>();
+  for (const field of kindSpec(node.kind).fields) {
+    if (!fieldApplies(field, node.config) || (field.type !== "template" && field.type !== "json" && field.type !== "expression")) continue;
+    for (const name of referencedNames(String(node.config[field.key] ?? field.default), field.type === "expression", field.type === "json")) read.add(name);
+  }
+  const stale = stepsBefore(state, node.id, now).filter((id) => (node.kind === "code" || read.has(id)) && own(state.outputs, id) !== undefined && rerun.has(id));
+  return { ...check, stale };
+}
+
+/**
  * `node`'s settings as a step reads them in `scope`, by key, without running anything: a template
  * as its text, a `json` setting and an expression as their values, plain JSON as its value, and any
  * other setting as it is. A setting that cannot be worked out is left out, its error a problem.
  */
-export function checkSettings(node: WorkflowNode, scope: Scope): StepCheck {
-  const check: StepCheck = { settings: {}, problems: [] };
+export function checkSettings(node: WorkflowNode, scope: Scope): Omit<StepCheck, "stale"> {
+  const check: Omit<StepCheck, "stale"> = { settings: {}, problems: [] };
   for (const field of kindSpec(node.kind).fields) {
     if (!fieldApplies(field, node.config)) continue;
     // A workflow kept before a setting was added has none: it reads as the setting's default.

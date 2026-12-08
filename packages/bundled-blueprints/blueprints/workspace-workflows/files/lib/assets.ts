@@ -84,6 +84,62 @@ export async function liftImages(value: JsonValue): Promise<{ value: JsonValue; 
   return { value: await walk(value), images };
 }
 
+/** A lifted MCP image block: `{ type: "image", mimeType, image }`, its `image` an asset reference. */
+function isLiftedBlock(value: { [key: string]: JsonValue }): boolean {
+  return value.type === "image" && typeof value.mimeType === "string" && isAssetRef(value.image) && !Object.hasOwn(value, "data");
+}
+
+const BASE64_DATA_URL = /^data:([^;,]+)(?:;[^;,]*)*;base64,/i;
+
+/**
+ * `value` with the images it refers to handed out whole, for a step to hand outside the workflow (a
+ * connection's arguments, a custom step's input), which has no way to read an asset reference: a
+ * string that is exactly a reference to an image `read` finds becomes the image's `data:` URL,
+ * and a lifted MCP image block becomes the block it was, `{ type: "image", mimeType, data }`.
+ * Anything else stays as it is: a reference `read` does not find, and text with one inside it.
+ * Throws, saying so, once the images handed out come to more than MAX_IMAGES_CHARS as `data:`
+ * URLs, each time one is handed out counted; `read` is asked once for each image.
+ */
+export async function handOutImages(value: JsonValue, read: (hash: string) => Promise<string | undefined>): Promise<JsonValue> {
+  const found = new Map<string, Promise<string | undefined>>();
+  let left = MAX_IMAGES_CHARS;
+  const image = async (ref: string): Promise<string | undefined> => {
+    const hash = ref.slice(ASSET_REF.length);
+    if (!found.has(hash)) found.set(hash, read(hash));
+    const dataUrl = await found.get(hash);
+    if (dataUrl === undefined) return undefined;
+    left -= dataUrl.length;
+    if (left < 0) {
+      throw new Error(`The images it would hand on come to more than ${MAX_IMAGES_CHARS.toLocaleString("en-US")} characters between them as data URLs, which is as much as a step may hand on. Hand on fewer or smaller images.`);
+    }
+    return dataUrl;
+  };
+  const walk = async (each: JsonValue): Promise<JsonValue> => {
+    if (typeof each === "string") return isAssetRef(each) ? ((await image(each)) ?? each) : each;
+    if (typeof each !== "object" || each === null) return each;
+    if (Array.isArray(each)) {
+      const items: JsonValue[] = [];
+      for (const item of each) items.push(await walk(item));
+      return items;
+    }
+    const entries: [string, JsonValue][] = [];
+    if (isLiftedBlock(each)) {
+      const dataUrl = await image(each.image as string);
+      const head = dataUrl === undefined ? null : BASE64_DATA_URL.exec(dataUrl);
+      for (const [key, item] of Object.entries(each)) {
+        // A block whose image is not base64 has no `data` to give: its `image` goes as a reference does.
+        if (key === "image") entries.push(head ? ["data", dataUrl!.slice(head[0].length)] : [key, dataUrl ?? item]);
+        else entries.push([key, head && key === "mimeType" ? head[1] : await walk(item)]);
+      }
+    } else {
+      for (const [key, item] of Object.entries(each)) entries.push([key, await walk(item)]);
+    }
+    // fromEntries defines own properties, so a "__proto__" key stays a key.
+    return Object.fromEntries(entries);
+  };
+  return walk(value);
+}
+
 /** The hashes of the images `values` refer to (see `isAssetRef`). */
 export function assetsIn(values: Iterable<JsonValue>): Set<string> {
   const found = new Set<string>();
