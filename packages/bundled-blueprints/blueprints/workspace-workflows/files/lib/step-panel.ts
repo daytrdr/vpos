@@ -123,6 +123,10 @@ export function createStepPanel(app: App): StepPanel {
   let shape = "";
   let wired = "";
   let controls = new Map<string, Control>();
+  // Where the editor shows the problems the server reported with the step's settings: under each
+  // setting shown, and together at the top for the others (see `showProblems`).
+  let reported = new Map<string, HTMLElement>();
+  let others = el("div");
   // The changes not yet saved, by node id, and the ones being saved now. A change stays a draft
   // until the server has taken it: a save that fails puts it back, under whatever was typed since.
   let drafts = new Map<string, Draft>();
@@ -549,8 +553,21 @@ export function createStepPanel(app: App): StepPanel {
     });
 
     for (const field of visibleFields(node)) controls.set(field.key, fieldControl(node, field, known, insertable));
+    reported = new Map();
+    for (const field of visibleFields(node)) {
+      const box = el("div", { class: "problem msg", role: "status", "data-reported": "", hidden: true });
+      const { element: control } = controls.get(field.key)!;
+      control.append(box);
+      // What the server said is of the setting as saved: changed, it may no longer be so.
+      const changed = () => { box.hidden = true; };
+      control.addEventListener("input", changed);
+      control.addEventListener("change", changed);
+      reported.set(field.key, box);
+    }
+    others = el("div", { class: "note bad msg", role: "status", hidden: true });
 
     const parts: (HTMLElement | null | false)[] = [
+      others,
       controls.get("#title")!.element,
       ...visibleFields(node).map((field) => controls.get(field.key)!.element),
     ];
@@ -647,6 +664,23 @@ export function createStepPanel(app: App): StepPanel {
     for (const field of visibleFields(node)) {
       controls.get(field.key)?.show(draft && field.key in draft.config ? draft.config[field.key] : node.config[field.key], dropped.includes(field.key));
     }
+    showProblems(node, draft?.config ?? {});
+  }
+
+  // The problems the server reported with `node`'s settings as saved, where a control's own check
+  // does not show one already (a connection the gadget lacks, say), and none of a setting being
+  // changed, which they may no longer be true of.
+  function showProblems(node: WorkflowNode, unsaved: Record<string, unknown>): void {
+    const mine = app.state.problems.filter((each) => each.node === node.id);
+    for (const [key, box] of reported) {
+      const own = controls.get(key)?.element.querySelector(".problem:not([data-reported]):not([hidden])");
+      const said = own || key in unsaved ? "" : mine.filter((each) => each.field === key).map((each) => each.problem).join("\n");
+      box.textContent = said;
+      box.hidden = !said;
+    }
+    const rest = mine.filter((each) => !reported.has(each.field)).map((each) => each.problem).join("\n");
+    others.textContent = rest;
+    others.hidden = !rest;
   }
 
   /* ── A step in a run ──────────────────────────────────────────────────── */
@@ -724,7 +758,8 @@ export function createStepPanel(app: App): StepPanel {
         bornOf(node.id),
         node.kind,
         visibleFields(node).map((field) => field.key),
-        state.surroundings,
+        // (Not the problems, which are shown in place: see `showProblems`.)
+        [state.surroundings.bindings, state.surroundings.customSteps, state.surroundings.schedules],
         state.workflow.nodes.map((each) => each.id),
         upstreamOf(state.workflow, node.id),
       ]);

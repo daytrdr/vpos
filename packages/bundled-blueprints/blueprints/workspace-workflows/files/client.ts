@@ -21,6 +21,9 @@ import { APP_CSS } from "./lib/styles.ts";
 /** How often the editor asks the server whether it is still subscribed and up to date. */
 const HEARTBEAT_MS = 20_000;
 const TOAST_MS = 5_000;
+/** How much longer a toast stays for each character past the first hundred: a long refusal takes reading. */
+const TOAST_MS_PER_CHAR = 40;
+const TOAST_MAX_MS = 30_000;
 /** How long after Retry asks its question an answer to go ahead is not yet taken. */
 const RETRY_CONFIRM_MS = 700;
 const GROUPS: [KindGroup, string][] = [["trigger", "Triggers"], ["action", "Actions"], ["logic", "Logic"]];
@@ -44,7 +47,8 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   const state: AppState = {
     workflow: { nodes: [], edges: [], revision: 0, born: {}, lastModified: 0 },
     runs: [],
-    surroundings: { bindings: [], customSteps: [], schedules: {} },
+    surroundings: { bindings: [], customSteps: [], schedules: {}, problems: [] },
+    problems: [],
     selection: null,
     view: { scale: 1, x: 0, y: 0 },
     viewingRun: null,
@@ -237,7 +241,8 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     clearTimeout(toastTimer);
     toastBox.textContent = message;
     toastBox.hidden = false;
-    toastTimer = setTimeout(() => { toastBox.hidden = true; }, TOAST_MS);
+    const ms = Math.min(TOAST_MAX_MS, TOAST_MS + Math.max(0, message.length - 100) * TOAST_MS_PER_CHAR);
+    toastTimer = setTimeout(() => { toastBox.hidden = true; }, ms);
   }
 
   // Brings a node into view when it is outside what the canvas shows, or under a panel that lies
@@ -358,7 +363,10 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     seq = event.seq;
     if (event.type === "workflow") takeWorkflow(event.workflow);
     else if (event.type === "run") takeRun(event.run);
-    else if (event.type === "surroundings") state.surroundings = event.surroundings;
+    else if (event.type === "surroundings") {
+      state.surroundings = event.surroundings;
+      state.problems = event.surroundings.problems;
+    }
     else if (event.type === "runsRemoved") {
       state.runs = state.runs.filter((run) => !event.ids.includes(run.id));
       if (state.viewingRun !== null && event.ids.includes(state.viewingRun)) leaveLostRun();
@@ -385,10 +393,17 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   async function edit(ops: GraphOp[]): Promise<EditResult | null> {
     const result = await attempt(() => gadget.applyOps(ops, clientId));
     if (result) {
-      takeWorkflow(result.workflow);
+      takeResult(result);
       refresh();
     }
     return result;
+  }
+
+  // The workflow an edit left, and the problems in it: unless this page has heard of a later
+  // workflow meanwhile, whose problems those are not.
+  function takeResult(result: EditResult): void {
+    takeWorkflow(result.workflow);
+    if (state.workflow.revision === result.workflow.revision) state.problems = result.problems;
   }
 
   function select(selection: Selection | null): void {
@@ -440,7 +455,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
       : gadget.addNode({ kind, config, ...placeNear(state.workflow, canvas.center(), kind) }));
     const id = result?.created[0];
     if (!result || !id) return;
-    takeWorkflow(result.workflow);
+    takeResult(result);
     // Another editor may have replaced the new step already: the one under its name is not it.
     if (bornOf(state.workflow, id) !== bornOf(result.workflow, id)) return refresh();
     state.viewingRun = null;
@@ -595,7 +610,8 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     if (later.some((event, index) => event.seq !== snapshot.seq + 1 + index)) return false;
     takeWorkflow(snapshot.workflow, true);
     state.runs = snapshot.runs;
-    state.surroundings = { bindings: snapshot.bindings, customSteps: snapshot.customSteps, schedules: snapshot.schedules };
+    state.surroundings = { bindings: snapshot.bindings, customSteps: snapshot.customSteps, schedules: snapshot.schedules, problems: snapshot.problems };
+    state.problems = snapshot.problems;
     if (state.viewingRun !== null && !viewedRun(state)) leaveLostRun();
     // The run Run was pressed for may be told of here first.
     const mine = awaited === null ? undefined : state.runs.find((run) => run.sender === awaited);

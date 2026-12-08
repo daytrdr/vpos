@@ -9,6 +9,7 @@ import type {
   Graph,
   GraphOp,
   NodeKind,
+  Problem,
   Run,
   RunDetail,
   StepState,
@@ -28,6 +29,11 @@ export interface AppState {
   /** Most recent first. */
   runs: Run[];
   surroundings: Surroundings;
+  /**
+   * Every problem in the workflow's settings as it stands: the latest the server reported, in a
+   * snapshot, a `surroundings` event or the answer to an edit.
+   */
+  problems: Problem[];
   selection: Selection | null;
   view: View;
   /** The run whose progress is marked on the canvas, if one is. */

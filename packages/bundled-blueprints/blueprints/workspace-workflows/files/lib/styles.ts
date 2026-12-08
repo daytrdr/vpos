@@ -193,6 +193,9 @@ svg { display: block; }
 .node-title { font-weight: 600; letter-spacing: -0.006em; }
 .node-sub { font-size: 12px; color: var(--muted); }
 .node-sub.problem { color: var(--bad); }
+/* A setting the step cannot use as it stands: a mark of its own shape, its words in its title. */
+.node-warn { flex: 0 0 auto; width: 20px; height: 20px; display: grid; place-items: center; color: var(--warn); }
+.node-warn svg { width: 17px; height: 17px; stroke-width: 2.2; }
 .node-state { flex: 0 0 auto; width: 20px; height: 20px; display: none; place-items: center; border-radius: 50%; color: #fff; }
 .node-state svg { width: 13px; height: 13px; stroke-width: 2.6; }
 .port-row {
@@ -319,6 +322,8 @@ textarea.in.code, input.in.code { font-family: var(--font-mono); font-size: 12px
 .note { padding: 9px 11px; border-radius: 9px; background: var(--field); font-size: 12.5px; color: var(--text-2); }
 .note.warn { background: color-mix(in srgb, var(--warn) 13%, transparent); color: var(--text); }
 .note.bad { background: color-mix(in srgb, var(--bad) 12%, transparent); color: var(--text); }
+/* Text as it was written, a step's or the server's: its lines kept, a long word broken. */
+.msg { white-space: pre-wrap; overflow-wrap: anywhere; }
 .pre {
   margin: 0; padding: 9px 10px; max-height: 260px; overflow: auto;
   border-radius: 8px; background: var(--field);
@@ -371,6 +376,8 @@ textarea.in.code, input.in.code { font-family: var(--font-mono); font-size: 12px
 .toast {
   position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 60;
   max-width: min(520px, calc(100vw - 32px)); padding: 9px 14px; border-radius: 10px;
+  /* A refusal may list several problems, a line each. */
+  max-height: 40vh; overflow-y: auto; white-space: pre-line; overflow-wrap: anywhere;
   background: var(--tip-bg); color: var(--tip-text); box-shadow: var(--shadow-pop);
 }
 

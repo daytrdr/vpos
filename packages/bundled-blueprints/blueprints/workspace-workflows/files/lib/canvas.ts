@@ -64,6 +64,8 @@ interface NodeView {
   root: HTMLElement;
   title: HTMLElement;
   sub: HTMLElement;
+  /** The mark of a setting the step cannot use as it stands (see `AppState.problems`). */
+  warn: HTMLElement;
   state: HTMLElement;
 }
 
@@ -153,11 +155,13 @@ export function createCanvas(app: App): Canvas {
     const spec = kindSpec(node.kind);
     const title = el("div", { class: "node-title" });
     const sub = el("div", { class: "node-sub" });
+    const warn = el("span", { class: "node-warn", html: icon(UI_ICONS.alert), hidden: true });
     const state = el("span", { class: "node-state" });
     const root = el("div", { class: `node g-${spec.group}${spec.ports.length > 1 ? " multi" : ""}`, tabindex: "0", role: "button", "data-id": node.id }, [
       el("div", { class: "node-head" }, [
         el("span", { class: "node-icon", html: icon(KIND_ICONS[node.kind]) }),
         el("div", { class: "node-text" }, [title, sub]),
+        warn,
         state,
       ]),
       spec.ports.length > 1 && spec.ports.map((port) => el("div", { class: "port-row", text: port.label })),
@@ -176,13 +180,19 @@ export function createCanvas(app: App): Canvas {
         });
       }),
     ].flat());
-    return { made: "", root, title, sub, state };
+    return { made: "", root, title, sub, warn, state };
   }
 
   function drawNodes(): void {
     const { state } = app;
     const run = viewedRun(state);
     const seen = new Set<string>();
+    // The problems are of the workflow as it is now: a viewed run's steps, drawn in its place, may
+    // only share names with its steps.
+    const problems = new Map<string, string[]>();
+    if (state.viewingRun === null) {
+      for (const each of state.problems) problems.set(each.node, [...(problems.get(each.node) ?? []), each.problem]);
+    }
     for (const node of shownGraph(state).nodes) {
       seen.add(node.id);
       // A card is for one step. Another under the same name -- the step that replaced it, or a
@@ -205,10 +215,14 @@ export function createCanvas(app: App): Canvas {
       view.sub.classList.toggle("problem", !!summary.problem);
       view.sub.title = summary.text;
       view.state.innerHTML = step && STATE_ICONS[step.status] ? icon(STATE_ICONS[step.status]) : "";
+      const wrong = problems.get(node.id) ?? [];
+      const said = wrong.length ? `. ${wrong.length === 1 ? "1 problem" : `${wrong.length} problems`}: ${wrong.join(" ")}` : "";
+      view.warn.hidden = !wrong.length;
+      view.warn.title = wrong.join("\n");
       const selected = state.selection?.type === "node" && state.selection.id === node.id;
       const base = view.root.className.split(" ").filter((name) => !name.startsWith("st-") && name !== "selected").join(" ");
       view.root.className = `${base}${selected ? " selected" : ""}${step ? ` st-${step.status}` : ""}`;
-      view.root.setAttribute("aria-label", `${kindSpec(node.kind).label}: ${node.title}. ${summary.text}`);
+      view.root.setAttribute("aria-label", `${kindSpec(node.kind).label}: ${node.title}. ${summary.text}${said}`);
     }
     for (const [id, view] of nodeViews) {
       if (seen.has(id)) continue;

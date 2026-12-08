@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import client, { type Editor } from "../files/client.ts";
 import { applyOps, bornAfter, freshNodeId, starterGraph } from "../files/lib/graph.ts";
-import type { EditResult, GadgetStub, Graph, GraphOp, Pulse, Run, ScheduleState, Snapshot, Subscriber, Workflow, WorkflowEvent } from "../files/lib/protocol.ts";
+import type { EditResult, GadgetStub, Graph, GraphOp, JsonValue, Problem, Pulse, Run, ScheduleState, Snapshot, Subscriber, Workflow, WorkflowEvent } from "../files/lib/protocol.ts";
 
 /** An event as a test describes it; the fake gadget numbers it. */
 type EventBody = { [K in WorkflowEvent["type"]]: Omit<Extract<WorkflowEvent, { type: K }>, "seq"> }[WorkflowEvent["type"]];
@@ -17,7 +17,16 @@ function fakeGadget(initial: Graph = starterGraph()) {
   const runs: Run[] = [];
   // The graph each run executes, as the server keeps it beside the run.
   const runGraphs = new Map<string, Graph>();
-  const state = { subscriber: undefined as Subscriber | undefined, pulse: undefined as Partial<Pulse> | undefined, seq: 0 };
+  // What the server would find wrong with the workflow, and the reviews and whole outputs of each
+  // run (by run id, then node id), as a test sets them.
+  const state = {
+    subscriber: undefined as Subscriber | undefined,
+    pulse: undefined as Partial<Pulse> | undefined,
+    seq: 0,
+    problems: [] as Problem[],
+    reviews: {} as Record<string, Record<string, JsonValue>>,
+    outputs: {} as Record<string, Record<string, JsonValue>>,
+  };
   // Numbers an event as the server does and sends it to the subscribed editor; a `lost` one is
   // numbered and never arrives.
   const emit = (body: EventBody, lost = false): WorkflowEvent => {
@@ -34,12 +43,12 @@ function fakeGadget(initial: Graph = starterGraph()) {
     const applied = applyOps(workflow, ops);
     const revision = workflow.revision + 1;
     workflow = { ...applied.graph, revision, born: bornAfter(workflow.born, applied.graph, applied.removed, revision), lastModified: 0 };
-    return { workflow, created: applied.created };
+    return { workflow, created: applied.created, problems: state.problems };
   };
   const gadget: GadgetStub = {
     subscribe: async (callback) => {
       state.subscriber = callback;
-      return { workflow, runs: [...runs], bindings: ["SLACK"], customSteps: [], schedules: {}, seq: state.seq };
+      return { workflow, runs: [...runs], bindings: ["SLACK"], customSteps: [], schedules: {}, problems: state.problems, seq: state.seq };
     },
     heartbeat: async () => ({ revision: workflow.revision, seq: state.seq, subscribed: true, ...state.pulse }),
     getWorkflow: async () => workflow,
@@ -70,7 +79,7 @@ function fakeGadget(initial: Graph = starterGraph()) {
       return run;
     },
     listRuns: async () => [...runs],
-    getRun: async (id) => ({ ...runs.find((run) => run.id === id)!, graph: runGraphs.get(id) ?? workflow, outputs: { start: {} } }),
+    getRun: async (id) => ({ ...runs.find((run) => run.id === id)!, graph: runGraphs.get(id) ?? workflow, outputs: state.outputs[id] ?? { start: {} }, reviews: state.reviews[id] ?? {} }),
     updateNode: unused,
     removeNode: unused,
     connectSteps: unused,
@@ -79,6 +88,8 @@ function fakeGadget(initial: Graph = starterGraph()) {
     describe: unused,
     cancelRun: unused,
     retryRun: unused,
+    checkStep: unused,
+    getAsset: unused,
     decide: unused,
     clearRuns: unused,
     registerSchedule: unused,
@@ -888,7 +899,7 @@ describe("events and snapshots", () => {
       // Sent while the snapshot is on its way: one it already holds, and one after it.
       callback({ type: "run", run: waitingRun("before"), seq: 4 });
       callback({ type: "run", run: waitingRun("after"), seq: 6 });
-      return { workflow: fake.workflow(), runs: [], bindings: [], customSteps: [], schedules: {}, seq: 5 };
+      return { workflow: fake.workflow(), runs: [], bindings: [], customSteps: [], schedules: {}, problems: [], seq: 5 };
     });
     const { state } = await open(fake);
     $('button[title="Runs"]')!.click();
@@ -913,11 +924,11 @@ describe("events and snapshots", () => {
       fake.state.subscriber = callback;
       fake.state.seq = 3;
       // The run began to wait (2), which never arrived; then something else happened (3).
-      callback({ type: "surroundings", surroundings: { bindings: [], customSteps: [], schedules: {} }, seq: 3 });
-      return { workflow: fake.workflow(), runs: [running], bindings: [], customSteps: [], schedules: {}, seq: 1 };
+      callback({ type: "surroundings", surroundings: { bindings: [], customSteps: [], schedules: {}, problems: [] }, seq: 3 });
+      return { workflow: fake.workflow(), runs: [running], bindings: [], customSteps: [], schedules: {}, problems: [], seq: 1 };
     }).mockImplementationOnce(async (callback): Promise<Snapshot> => {
       fake.state.subscriber = callback;
-      return { workflow: fake.workflow(), runs: [waiting], bindings: [], customSteps: [], schedules: {}, seq: 3 };
+      return { workflow: fake.workflow(), runs: [waiting], bindings: [], customSteps: [], schedules: {}, problems: [], seq: 3 };
     });
     await open(fake);
     await tick(1_000);
@@ -1664,8 +1675,8 @@ describe("the step an action is for", () => {
     await tick();
     expect(toastText()).toBe("Registered. In the Connections tab, under Hooks, turn on the hook marked K7QF.");
     const told = (state: ScheduleState) => {
-      emit({ type: "surroundings", surroundings: { bindings: [], customSteps: [], schedules: { nightly: state } } });
-      return $(".panel .note")!.textContent;
+      emit({ type: "surroundings", surroundings: { bindings: [], customSteps: [], schedules: { nightly: state }, problems: [] } });
+      return $(".panel .note:not([hidden])")!.textContent;
     };
     expect(told(first)).toBe("Registered. In the Connections tab, under Hooks, turn on the hook marked K7QF if you have not yet.");
     // Changed since: the hook made for the old times still runs at them.
@@ -1713,5 +1724,61 @@ describe("the step an action is for", () => {
     run.click();
     await tick();
     expect(ran).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("problems", () => {
+  it("marks a step the server finds a problem with, and says what in its panel where no check of its own does", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "post", kind: "call", title: "Post it", config: { binding: "GONE", method: "send", args: '["{{nobody}}"]' } } }]);
+    fake.state.problems = [{ node: "post", field: "binding", problem: "The gadget has no connection named GONE." }];
+    const { emit } = await open(fake);
+    const mark = $('.node[data-id="post"] .node-warn')!;
+    expect(mark.hidden).toBe(false);
+    expect(mark.title).toBe("The gadget has no connection named GONE.");
+    expect($('.node[data-id="post"]')!.getAttribute("aria-label")).toMatch(/\. 1 problem: The gadget has no connection named GONE\.$/);
+    expect($('.node[data-id="start"] .node-warn')!.hidden).toBe(true);
+
+    tap("post");
+    const reported = () => visible(".panel [data-reported]").map((each) => each.textContent);
+    expect(reported()).toEqual(["The gadget has no connection named GONE."]);
+
+    // A setting whose own check shows a problem shows that alone; one the panel has no control
+    // for is said at the top.
+    emit({ type: "surroundings", surroundings: { bindings: ["SLACK"], customSteps: [], schedules: {}, problems: [
+      { node: "post", field: "args", problem: "The server says so too." },
+      { node: "post", field: "elsewhere", problem: "Something else is wrong." },
+    ] } });
+    expect(reported()).toEqual([]);
+    expect(visible(".panel .note.bad")[0].textContent).toBe("Something else is wrong.");
+
+    // An edit's answer brings the problems as the edit left them.
+    fake.state.problems = [];
+    typeInto("#f-method", "post");
+    await tick(1_000);
+    expect($('.node[data-id="post"] .node-warn')!.hidden).toBe(true);
+    expect(visible(".panel .note.bad")).toHaveLength(0);
+  });
+
+  it("shows a long refusal of Run whole, a line each", async () => {
+    const { gadget } = await open();
+    const said = "This workflow cannot run yet:\n“Post it”: the gadget has no connection named GONE.\n“Summarize”: there is no step named results.";
+    vi.spyOn(gadget, "run").mockRejectedValue(new Error(said));
+    $('button[title="Run the workflow"]')!.click();
+    await tick();
+    expect(toastText()).toBe(said);
+    await tick(6_000);
+    expect(toastText()).toBe(said);
+  });
+
+  // The approval's "Show the reviewer" setting is JSON that is empty by default; the editor's own
+  // check takes empty JSON as nothing to say, not as a problem.
+  it("finds nothing wrong with an empty JSON setting", async () => {
+    const fake = fakeGadget();
+    fake.commit([{ op: "addNode", node: { id: "note", kind: "set", config: { value: "" } } }]);
+    await open(fake);
+    tap("note");
+    expect($<HTMLTextAreaElement>("#f-value")!.value).toBe("");
+    expect(visible(".panel .problem")).toHaveLength(0);
   });
 });
