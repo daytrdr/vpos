@@ -10,7 +10,9 @@ import type { AiChatAuthorInfo, AiGatewayInfo, ModelKind, ServerConfig } from '@
 const api = vi.hoisted(() => ({
   listModels: vi.fn<(kind?: ModelKind) => Promise<AiChatAuthorInfo[]>>(async (kind) => kind === 'decision'
     ? [{ type: 'agent', id: 'decision-model', name: 'Decision model' }]
-    : [{ type: 'agent', id: 'chat-model', name: 'Chat model' }]),
+    : kind === 'image'
+      ? [{ type: 'agent', id: 'image-model', name: 'Image model' }]
+      : [{ type: 'agent', id: 'chat-model', name: 'Chat model' }]),
   getQuickModel: async () => null,
   getAiConfig: vi.fn<() => Promise<Partial<AiGatewayInfo>>>(async () => ({ enabled: false })),
   setQuickModel: vi.fn<(modelId: string | null) => Promise<void>>(async () => {}),
@@ -67,24 +69,29 @@ describe('ProvidersPage quick model', () => {
     await vi.waitFor(() => expect(document.body.textContent).toContain('Decision model'))
   }
 
-  // A decision model as quick model would fail every title and binding-name request it was given.
-  it('can be any language model but never a decision model', async () => {
+  // A decision or image model as quick model would fail every title and binding-name request it was
+  // given, since neither can chat.
+  it('can be any language model but never a decision or image model', async () => {
     await renderPage()
     expect(document.body.textContent).toContain('Quick model:')
 
-    expect(nameOf('Decision model').closest('[role="button"]')).toBeNull()
-    await act(async () => nameOf('Decision model').click())
+    for (const name of ['Decision model', 'Image model']) {
+      expect(nameOf(name).closest('[role="button"]')).toBeNull()
+      await act(async () => nameOf(name).click())
+    }
     expect(api.setQuickModel).not.toHaveBeenCalled()
     await act(async () => nameOf('Chat model').closest<HTMLElement>('[role="button"]')!.click())
     expect(api.setQuickModel).toHaveBeenCalledWith('chat-model')
 
-    const [chatMenu, decisionMenu] = document.body.querySelectorAll<HTMLElement>('[aria-label="Provider actions"]')
+    const [chatMenu, decisionMenu, imageMenu] =
+      document.body.querySelectorAll<HTMLElement>('[aria-label="Provider actions"]')
     expect(await menuItems(chatMenu)).toContain('Clear quick model')
     expect(await menuItems(decisionMenu)).not.toContainEqual(expect.stringContaining('quick model'))
+    expect(await menuItems(imageMenu)).not.toContainEqual(expect.stringContaining('quick model'))
   })
 
   // Reachable by finishing onboarding without a model, then adding Clef for a blueprint.
-  it('offers no quick model when only decision models are configured', async () => {
+  it('offers no quick model when only decision and image models are configured', async () => {
     api.listModels.mockResolvedValueOnce([])
     await renderPage()
     expect(document.body.textContent).not.toContain('Quick model:')

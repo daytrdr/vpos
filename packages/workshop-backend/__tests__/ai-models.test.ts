@@ -16,7 +16,8 @@ import { zeroUsage } from "../src/ai-invoke.js";
 import { getModelTokenLimits } from "../src/agent-compaction.js";
 import {
   DecisionModelGatekeeper, gatewayBuiltInReasoning, gatewayReasoningLevels, getDecisionModel,
-  billsUserAccount, getModel, isRuntimeModel, LanguageModelGatekeeper, type ModelHandle,
+  billsUserAccount, getImageModel, getModel, ImageModelGatekeeper, isRuntimeModel,
+  LanguageModelGatekeeper, type ModelHandle,
 } from "../src/ai-models.js";
 
 // These tests exercise the real pi-ai stack: no module mocks. Routing decisions are asserted on
@@ -1269,6 +1270,8 @@ describe("gateway model reasoning levels", () => {
     ["openrouter", "openrouter/auto", OFF_TO_HIGH],
     ["openrouter", "anthropic/claude-sonnet-4.6", ["off", "low", "medium", "high", "max"]],
     ["openrouter", "example-lab/new-model", []],
+    // An image model runs no chat, so it takes none.
+    ["openai", "gpt-image-2.6-sunburst", []],
     // AI Gateway serves no such provider.
     ["ollama", "qwen3:8b", []],
   ] as const)("lists the levels %s model %s can be sent", (provider, model, levels) => {
@@ -1292,6 +1295,9 @@ describe("gateway model reasoning levels", () => {
     ["openai", "gpt-5.6-sol", "medium"],
     ["openai", "gpt-5.6-luna", "medium"],
     ["openai", "gpt-5.6-terra", "medium"],
+    // An image model runs no chat, so it is asked for nothing, though pi would take an OpenAI
+    // model it does not know for one that reasons.
+    ["openai", "gpt-image-2.6-sunburst", null],
     ["google", "gemini-3.6-flash", null],
     ["cloudflare", "@cf/moonshotai/kimi-k2.7-code", null],
     ["cloudflare", "@cf/zai-org/glm-5.2", null],
@@ -1851,6 +1857,102 @@ describe("DecisionModelGatekeeper.startSession", () => {
     });
     await expect(gatekeeper.startSession(undefined as never)).rejects.toThrow(new Error(
         'The "Clef (Workers AI)" model is disabled on this deployment by an administrator.'));
+  });
+});
+
+// An image model's standing is read before every image (each one is billed), and from the
+// AdminSettings object rather than its KV mirror, so an admin's change stops a session a gadget
+// already holds, at once. It starts disabled: nothing is made until an admin turns it on.
+describe("ImageModelGatekeeper.startSession", () => {
+  const IMAGE_MODEL = "gpt-image-2.6-sunburst";
+  const DISABLED = new Error(
+      'The "GPT Image 2.6 Sunburst" model is disabled on this deployment by an administrator.');
+  let committed: Partial<AdminConfig>;
+  let overrides: Partial<Cloudflare.Env>;
+  const fetched = vi.fn(async () => Response.json({ data: [{ b64_json: "/9j/4AAQ" }] }));
+  function startSession() {
+    const gatekeeper = Object.create(ImageModelGatekeeper.prototype) as ImageModelGatekeeper;
+    Object.assign(gatekeeper, {
+      env: env({
+        // The mirror trails the config: it still has the model enabled.
+        BLUEPRINTS: {
+          get: async () => serializeAdminConfig(
+              { ...DEFAULT_ADMIN_CONFIG, modelModes: { [IMAGE_MODEL]: "enabled" } }),
+        } as unknown as KVNamespace,
+        ...overrides,
+      }),
+      ctx: {
+        props: {
+          displayName: "Images",
+          config: { provider: "openai", model: IMAGE_MODEL, apiToken: "" },
+          initiator: GADGET_INITIATOR,
+        },
+        exports: { AdminSettings: { getByName: () => ({
+          committedAdminConfig: async () => ({ ...DEFAULT_ADMIN_CONFIG, ...committed }),
+        }) } },
+      },
+    });
+    return gatekeeper.startSession(undefined as never);
+  }
+  beforeEach(() => {
+    committed = {};
+    overrides = {};
+    fetched.mockClear();
+    vi.stubGlobal("fetch", fetched);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each(["enabled", "hidden"] as const)("makes an image once the admin sets the model %s",
+      async mode => {
+    committed = { modelModes: { [IMAGE_MODEL]: mode } };
+    expect((await (await startSession()).generate({ prompt: "A red apple" })).data)
+        .toBe("/9j/4AAQ");
+  });
+
+  it.each([
+    ["left alone", {}], ["disabled", { [IMAGE_MODEL]: "disabled" }],
+  ] as const)("makes nothing with a model the admin %s, whatever the mirror says",
+      async (_, modelModes) => {
+    committed = { modelModes };
+    await expect((await startSession()).generate({ prompt: "A red apple" }))
+        .rejects.toThrow(DISABLED);
+    expect(fetched).not.toHaveBeenCalled();
+  });
+
+  it("stops a session that was open when the admin disabled the model", async () => {
+    committed = { modelModes: { [IMAGE_MODEL]: "enabled" } };
+    const session = await startSession();
+    await session.generate({ prompt: "A red apple" });
+
+    committed = { modelModes: { [IMAGE_MODEL]: "disabled" } };
+    await expect(session.generate({ prompt: "A red apple" })).rejects.toThrow(DISABLED);
+    expect(fetched).toHaveBeenCalledTimes(1);
+  });
+
+  // bindingConfig() takes a model the gateway's table lacks for a user's own, which runs while
+  // users may add models. An image would then be made at the deployment's expense.
+  it("stops a session when the admin turns the model's provider off", async () => {
+    committed = { modelModes: { [IMAGE_MODEL]: "enabled" }, addedProviders: ["openai"] };
+    overrides = { CF_AI_GATEWAY_PROVIDERS: "cloudflare" };
+    const session = await startSession();
+    await session.generate({ prompt: "A red apple" });
+
+    committed = { modelModes: { [IMAGE_MODEL]: "enabled" }, userModelsEnabled: true };
+    await expect(session.generate({ prompt: "A red apple" })).rejects.toThrow(
+        new Error('The "Images" model is not offered on this deployment.'));
+    expect(fetched).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs a user's own image model where there is no gateway, asking the admin nothing", async () => {
+    overrides = { CF_AI_GATEWAY: undefined };
+    committed = { modelModes: { [IMAGE_MODEL]: "disabled" } };
+    expect((await (await startSession()).generate({ prompt: "A red apple" })).data)
+        .toBe("/9j/4AAQ");
+  });
+
+  it("reports no historical subresources", async () => {
+    const gatekeeper = Object.create(ImageModelGatekeeper.prototype) as ImageModelGatekeeper;
+    expect(await gatekeeper.getHistoricalSubresources()).toEqual([]);
   });
 });
 
@@ -2431,5 +2533,163 @@ describe("getDecisionModel routing", () => {
         errorMessage: expect.stringContaining("Capacity temporarily exceeded"),
       });
     });
+  });
+});
+
+describe("getImageModel routing", () => {
+  const IMAGE_CONFIG: AiModelConfig = {
+    provider: "openai", model: "gpt-image-2.6-sunburst", apiToken: "user-key",
+  };
+  const METADATA_CONTEXT = { source: "model-binding" as const, gadgetId: "gadget-789" };
+  const GATEWAY_METADATA = {
+    user: "owner-456", source: "model-binding", gadgetId: "gadget-789", automated: true,
+  };
+  // What every request asks for unless the caller says otherwise.
+  const DEFAULTS = {
+    model: "gpt-image-2.6-sunburst", n: 1, size: "1024x1024", quality: "medium",
+    output_format: "jpeg",
+  };
+  const IMAGE = { created: 1, data: [{ b64_json: "/9j/4AAQ" }], output_format: "jpeg" };
+
+  let respond: () => Response;
+  async function capture(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+    const request = new Request(input, init);
+    capturedRequests.push({ url: request.url, headers: request.headers, body: await request.text() });
+    return respond();
+  }
+  beforeEach(() => {
+    capturedRequests.length = 0;
+    respond = () => Response.json(IMAGE);
+    // The direct route and the HTTPS gateway route both reach the network through the global fetch.
+    vi.stubGlobal("fetch", capture);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("makes an image directly, with the config's own key", async () => {
+    const generate = getImageModel(env({ CF_AI_GATEWAY: undefined }), IMAGE_CONFIG, INITIATOR);
+
+    expect(await generate({ prompt: "A red apple" }))
+        .toEqual({ type: "image", mimeType: "image/jpeg", data: "/9j/4AAQ" });
+    expect(capturedRequests).toHaveLength(1);
+    const [request] = capturedRequests;
+    expect(request.url).toBe("https://api.openai.com/v1/images/generations");
+    expect(request.headers.get("authorization")).toBe("Bearer user-key");
+    expect([...request.headers.keys()].filter(name => name.startsWith("cf-aig-"))).toEqual([]);
+    expect(JSON.parse(request.body)).toEqual({ ...DEFAULTS, prompt: "A red apple" });
+  });
+
+  // As directAuth() does for a language model.
+  it("sends no key for a blank token, and lets an extra header replace the key", async () => {
+    const direct = (config: Partial<AiModelConfig>) => getImageModel(
+        env({ CF_AI_GATEWAY: undefined }), { ...IMAGE_CONFIG, ...config }, INITIATOR);
+
+    await direct({ apiToken: "", extraHeaders: { "x-proxy-key": "proxy-key" } })({ prompt: "A" });
+    expect(capturedRequests[0].headers.has("authorization")).toBe(false);
+    expect(capturedRequests[0].headers.get("x-proxy-key")).toBe("proxy-key");
+
+    await direct({ extraHeaders: { Authorization: "Basic proxy" } })({ prompt: "A" });
+    expect(capturedRequests[1].headers.get("authorization")).toBe("Basic proxy");
+  });
+
+  it("asks for the shape, quality and format a request names", async () => {
+    respond = () => Response.json({ created: 1, data: [{ b64_json: "iVBORw0KGgo=" }] });
+    const generate = getImageModel(env({ CF_AI_GATEWAY: undefined }),
+        { ...IMAGE_CONFIG, apiUrl: "https://proxy.example/v1/" }, INITIATOR);
+
+    expect(await generate({ prompt: "A poster", shape: "portrait", quality: "high", format: "png" }))
+        .toEqual({ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" });
+    expect(capturedRequests[0].url).toBe("https://proxy.example/v1/images/generations");
+    expect(JSON.parse(capturedRequests[0].body)).toEqual({
+      ...DEFAULTS, prompt: "A poster", size: "1024x1536", quality: "high", output_format: "png",
+    });
+  });
+
+  it("makes an image through the platform gateway over HTTPS with the gateway token", async () => {
+    const generate = getImageModel(env(), IMAGE_CONFIG, GADGET_INITIATOR, METADATA_CONTEXT);
+
+    expect((await generate({ prompt: "A red apple", shape: "landscape" })).data).toBe("/9j/4AAQ");
+    const [request] = capturedRequests;
+    expect(request.url).toBe("https://gateway.ai.cloudflare.com/v1/gateway-account-id/" +
+        "platform-gateway/openai/images/generations");
+    // The gateway supplies OpenAI's key itself; the config's is ignored in gateway mode, and an
+    // `authorization` header would be forwarded to OpenAI in its place.
+    expect(request.headers.has("authorization")).toBe(false);
+    expect(request.headers.get("cf-aig-authorization")).toBe("Bearer gateway-token");
+    expect(JSON.parse(request.headers.get("cf-aig-metadata")!)).toEqual(GATEWAY_METADATA);
+    expect(JSON.parse(request.body))
+        .toEqual({ ...DEFAULTS, prompt: "A red apple", size: "1536x1024" });
+  });
+
+  it("makes an image through the platform gateway over the Workers AI binding", async () => {
+    const generate = getImageModel(
+        env({
+          WORKERS_AI: { fetch: capture } as unknown as Ai,
+          CF_AI_GATEWAY_API_TOKEN: undefined, CF_AI_GATEWAY_PROVIDERS: "openai",
+        }),
+        IMAGE_CONFIG, GADGET_INITIATOR, METADATA_CONTEXT);
+
+    expect((await generate({ prompt: "A red apple" })).data).toBe("/9j/4AAQ");
+    const [request] = capturedRequests;
+    expect(request.url).toBe("https://workers-binding.ai/ai-gateway/gateways/platform-gateway/" +
+        "openai/images/generations");
+    expect(request.headers.has("authorization")).toBe(false);
+    expect(request.headers.get("cf-aig-authorization")).toBe("Bearer cloudflare-gateway-binding");
+    expect(JSON.parse(request.headers.get("cf-aig-metadata")!)).toEqual(GATEWAY_METADATA);
+  });
+
+  // What a provider says can repeat the prompt or a credential, and what is thrown here reaches
+  // the gadget and the error reporter, so every failure is told in this function's own words.
+  it.each([
+    ["a refused prompt",
+     () => Response.json({ error: {
+       message: "Your prompt 'Something refused' was rejected.", code: "moderation_blocked",
+     } }, { status: 400 }),
+     "The image model refused this prompt as against its content policy."],
+    ["another error of the provider's",
+     () => Response.json({ error: {
+       message: "Incorrect API key provided: sk-secret.", code: "invalid_api_key",
+     } }, { status: 401 }),
+     "The image request failed with status 401."],
+    ["an answer that is not JSON", () => new Response("<html>Bad gateway</html>", { status: 502 }),
+     "The image request failed with status 502."],
+    ["an answer with no image in it", () => Response.json({ created: 1, data: [] }),
+     "The image model answered without an image."],
+    ["an answer whose image is empty", () => Response.json({ data: [{ b64_json: "" }] }),
+     "The image model answered without an image."],
+    ["a request that never arrives", () => { throw new TypeError("fetch failed: sk-secret"); },
+     "The image request could not be sent."],
+  ])("rejects in its own words for %s", async (_, answer, message) => {
+    respond = answer;
+    const generate = getImageModel(env(), IMAGE_CONFIG, GADGET_INITIATOR, METADATA_CONTEXT);
+
+    await expect(generate({ prompt: "Something refused" })).rejects.toThrow(new Error(message));
+  });
+
+  it("gives up on a model that takes too long", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("fetch", (_: RequestInfo | URL, init?: RequestInit) =>
+          new Promise<Response>((_, reject) => init!.signal!.addEventListener(
+              "abort", () => reject(init!.signal!.reason))));
+      vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), ms);
+        return controller.signal;
+      });
+      const generate = getImageModel(env(), IMAGE_CONFIG, GADGET_INITIATOR, METADATA_CONTEXT);
+
+      const failure = expect(generate({ prompt: "A red apple" }))
+          .rejects.toThrow(new Error("The image model took too long to answer."));
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await failure;
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("refuses a provider with no image models", () => {
+    expect(() => getImageModel(env(), { ...IMAGE_CONFIG, provider: "anthropic" }, INITIATOR))
+        .toThrow(new Error('Provider "anthropic" has no image models.'));
   });
 });

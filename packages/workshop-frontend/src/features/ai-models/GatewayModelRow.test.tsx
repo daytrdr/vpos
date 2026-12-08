@@ -256,16 +256,22 @@ describe('GatewayModelRow', () => {
   })
 
   // Its Test would send a chat request, and its Settings only shape chats.
-  it('offers a decision model its modes, but no Test or Settings', async () => {
-    const clef: AdminModelView = {
-      ...SONNET, provider: 'cloudflare', id: '@cf/cloudflare/clef', name: 'Clef',
-      reasoningLevels: [], builtInReasoning: null,
+  it.each([
+    { kind: 'decision', provider: 'cloudflare' as const, id: '@cf/cloudflare/clef', name: 'Clef', badge: 'Decision' },
+    { kind: 'image', provider: 'openai' as const, id: 'gpt-image-2.6-sunburst', name: 'GPT Image', badge: 'Image' },
+  ])('offers a model of kind $kind its modes, but no Test or Settings', async ({ kind, provider, id, name, badge }) => {
+    const model: AdminModelView = {
+      ...SONNET, provider, id, name, reasoningLevels: [], builtInReasoning: null,
     }
-    await render({ model: clef }, { collapsed: true })
+    await render({ model }, { collapsed: true })
 
-    expect(document.body.querySelector('li')!.textContent).toContain('Decision')
-    expect(() => testButton('Clef')).toThrow('No Test button')
-    expect(() => button('Settings for Clef')).toThrow('No button')
+    const row = document.body.querySelector('li')!.textContent
+    expect(row).toContain(badge)
+    // Enabling an image model is the admin's opt-in to what it costs.
+    expect(row!.includes('Billed per image.')).toBe(kind === 'image')
+    expect(row).toContain(kind === 'image' ? 'Prompt limit: 264,000 characters' : 'Context window: 264,000 tokens')
+    expect(() => testButton(name)).toThrow('No Test button')
+    expect(() => button(`Settings for ${name}`)).toThrow('No button')
     expect(document.body.querySelectorAll('[role="radio"]')).toHaveLength(3)
   })
 

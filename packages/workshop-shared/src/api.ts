@@ -2509,7 +2509,8 @@ export interface AdminApi {
    * Off takes the provider's models out of the deployment's and deletes nothing: their modes and
    * settings, and the models added under the provider, are kept for when it is back on. It stops
    * neither a model a user already added under the provider nor a gadget model binding already
-   * minted for one of its models, which setUserModelsEnabled(false) does.
+   * minted for one of its models, which setUserModelsEnabled(false) does. A binding to an image
+   * model is the exception: the deployment pays for each image, so it stops at its next call.
    */
   setGatewayProviderEnabled(provider: AiModelProvider, enabled: boolean): Promise<void>;
 
@@ -3915,9 +3916,11 @@ export const WORKERS_AI_OUTPUT_LIMIT = 32768;
 /**
  * What a model does, which decides where it can be used. A `"language"` model writes text: it can
  * chat and back a `LanguageModelBinding`. A `"decision"` model answers typed questions with
- * probabilities: gadgets can bind it as a `DecisionModelBinding`, but it can't chat.
+ * probabilities: gadgets can bind it as a `DecisionModelBinding`, but it can't chat. An `"image"`
+ * model makes a picture from a description: gadgets can bind it as an `ImageModelBinding`, and it
+ * can't chat either.
  */
-export type ModelKind = "language" | "decision";
+export type ModelKind = "language" | "decision" | "image";
 
 /** One entry of SUGGESTED_MODELS. */
 type SuggestedModel = {
@@ -3946,6 +3949,13 @@ type SuggestedModel = {
    * admin can override the default for its AI Gateway.
    */
   hidden?: true;
+
+  /**
+   * Makes the model's default mode 'disabled' rather than 'enabled' (see GatewayModelMode): an AI
+   * Gateway deployment runs it nowhere until its admin enables it. Set on models whose requests
+   * cost enough that offering them is the admin's decision.
+   */
+  disabled?: true;
 
   /** The model's kind; absent means `"language"`. */
   kind?: ModelKind;
@@ -4038,6 +4048,13 @@ const SUGGESTED_MODEL_CATALOG = {
       name: "GPT 5.6 Terra", contextWindow: 1050000, outputLimit: 128000,
       compactionInputBudget: 272000,
       hidden: true,
+    },
+    // Disabled until a deployment's admin enables it: one image costs what many text requests
+    // do, and nothing caps what a gadget's binding spends. Its window is its prompt's limit, which
+    // OpenAI states in characters: a prompt holds no more tokens than that.
+    "gpt-image-2.6-sunburst": {
+      name: "GPT Image 2.6 Sunburst", description: "Makes images from a description",
+      contextWindow: 32000, kind: "image", disabled: true,
     },
   },
   "google": {
@@ -4829,8 +4846,9 @@ export interface Overseer extends RpcTarget {
 
   /**
    * Create a new gatekeeper for an AI model binding. The model can be any returned by
-   * `AuthenticatedApi.listModels()`. A language model's gatekeeper provides a
-   * `LanguageModelBinding`, a decision model's a `DecisionModelBinding`.
+   * `AuthenticatedApi.listModels()`, of any kind. A language model's gatekeeper provides a
+   * `LanguageModelBinding`, a decision model's a `DecisionModelBinding`, and an image model's an
+   * `ImageModelBinding`.
    */
   newAiModelGatekeeper(modelId: string): Promise<GatekeeperClient<any>>;
 
@@ -5010,8 +5028,8 @@ export interface Overseer extends RpcTarget {
   listChats(): Promise<AiChatMetadata[]>;
 
   /**
-   * List available language models; decision models are left out. The first listed model should
-   * be the default, unless the user has chosen something else.
+   * List available language models; decision and image models are left out. The first listed
+   * model should be the default, unless the user has chosen something else.
    */
   listModels(): Promise<AiChatAuthorInfo[]>;
 

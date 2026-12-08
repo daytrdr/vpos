@@ -202,6 +202,26 @@ describe("GatewayModels", () => {
     expect(ids(models.list("language"))).not.toContain("gpt-6-sol");
   });
 
+  // Each image is billed and nothing caps a binding's spending, so the catalog's image model
+  // runs nowhere until the admin turns it on, and then only as an image model.
+  it("keeps the image model disabled until the admin enables it", () => {
+    const IMAGE_MODEL = "gpt-image-2.6-sunburst";
+    const untouched = gatewayModels();
+    expect(untouched.get(IMAGE_MODEL)).toMatchObject({ mode: "disabled", defaultMode: "disabled" });
+    expect(untouched.list("image")).toEqual([]);
+    expect(untouched.resolve(IMAGE_MODEL)).toBeUndefined();
+    expect(() => untouched.refuseDisabled(IMAGE_MODEL)).toThrow(new Error(
+        'The "GPT Image 2.6 Sunburst" model is disabled on this deployment by an administrator.'));
+
+    const enabled = gatewayModels({ modelModes: { [IMAGE_MODEL]: "enabled" } });
+    expect(ids(enabled.list("image"))).toEqual([IMAGE_MODEL]);
+    expect(ids(enabled.list("language"))).not.toContain(IMAGE_MODEL);
+    expect(ids(enabled.list("decision"))).not.toContain(IMAGE_MODEL);
+    expect(enabled.resolve(IMAGE_MODEL)?.config)
+        .toStrictEqual({ provider: "openai", model: IMAGE_MODEL, apiToken: "" });
+    expect(() => enabled.refuseDisabled(IMAGE_MODEL)).not.toThrow();
+  });
+
   // Chats, spawners, and preferences created before a model was hidden still name it. A catalog
   // model's limits stay out of its config, where they would override the catalog's own budgets.
   it("still resolves a hidden model that it doesn't list", () => {

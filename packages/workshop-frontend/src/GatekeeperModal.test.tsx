@@ -121,6 +121,7 @@ const IMPORT_GRANT = 'https://catalog.example.com/import'
 
 const CHAT_MODEL: AiChatAuthorInfo = { type: 'agent', id: 'chat-model', name: 'Chat model' }
 const DECISION_MODEL: AiChatAuthorInfo = { type: 'agent', id: 'decision-model', name: 'Decision model' }
+const IMAGE_MODEL: AiChatAuthorInfo = { type: 'agent', id: 'image-model', name: 'Image model' }
 
 const VENDOR = { displayName: 'Service catalog', url: 'https://catalog.example.com/' }
 
@@ -151,7 +152,9 @@ function authenticatedApi({ resource = RESOURCE, otherResources = [], accountIds
     ui: { [Symbol.dispose]() {} },
   }))
   return {
-    listModels: async (kind?: ModelKind) => kind === 'decision' ? [DECISION_MODEL] : testState.chatModels ?? [CHAT_MODEL],
+    listModels: async (kind?: ModelKind) => kind === 'decision' ? [DECISION_MODEL]
+      : kind === 'image' ? [IMAGE_MODEL]
+      : testState.chatModels ?? [CHAT_MODEL],
     listGatekeeperVendors: async () => [{
       id: 'catalog',
       description: VENDOR,
@@ -543,11 +546,11 @@ describe('GatekeeperModal agent spawner request', () => {
 })
 
 describe('GatekeeperModal model pickers', () => {
-  // A decision model can back an AI Model binding but can't run an agent. The AI Model picker labels
-  // each model with its kind.
+  // Decision and image models can back an AI Model binding but can't run an agent. The AI Model
+  // picker labels each model with its kind.
   it.each([
     { groupKey: 'platform:ai-model', picker: 'Select an AI model',
-      options: ['Language models: Chat model', 'Decision models: Decision model'] },
+      options: ['Language models: Chat model', 'Decision models: Decision model', 'Image models: Image model'] },
     { groupKey: 'platform:agent-spawner', picker: 'Agent model', options: ['None (no agent)', 'Chat model'] },
   ])('offers $options in the $groupKey picker', async ({ groupKey, picker, options }) => {
     await renderModal()

@@ -29,14 +29,16 @@ import { LanguageModelBinding } from "./ai-model-binding";
 import AI_MODEL_BINDING_TYPES from "./ai-model-binding.txt";
 import { DecisionAnswer, DecisionModelBinding, DecisionRequest } from "./decision-model-binding";
 import DECISION_MODEL_BINDING_TYPES from "./decision-model-binding.txt";
+import { GeneratedImage, ImageModelBinding, ImageRequest } from "./image-model-binding";
+import IMAGE_MODEL_BINDING_TYPES from "./image-model-binding.txt";
 import {
   AiChatAuthorInfo, AiModelConfig, AiModelProvider, BuiltInReasoning, GatewayModelCapabilities,
-  REASONING_LEVELS, ReasoningLevel, SUGGESTED_MODELS, WORKERS_AI_OUTPUT_LIMIT,
+  REASONING_LEVELS, ReasoningLevel, SUGGESTED_MODELS, WORKERS_AI_OUTPUT_LIMIT, modelKind,
 } from "@gadgets/workshop-shared/api";
 import { traceChat } from "./agent-tracing.js";
 import { openRouterSource, openRouterTokenLimits } from "./openrouter-limits.js";
 import {
-  AUTO_ROUTER_PROVIDER_NAMES, AiGatewayConfig, getAiGatewayConfig, getGatewayModels,
+  AUTO_ROUTER_PROVIDER_NAMES, AiGatewayConfig, GatewayModels, getAiGatewayConfig, getGatewayModels,
   type AiGatewayLogRoute,
 } from "./ai-gateway.js";
 import { completeText } from "./ai-invoke.js";
@@ -442,6 +444,13 @@ function gatewayNativeModel(config: AiModelConfig, gatewayUrl: string): Model<Ap
   }
 }
 
+// The descriptor getModel() builds for a gateway model through AI Gateway, for what it says of
+// the model's reasoning. Only a language model has one: no chat request is built for another kind.
+function gatewayDescriptor(config: AiModelConfig): Model<Api> | undefined {
+  return modelKind(config.provider, config.model) === "language"
+      ? gatewayNativeModel(config, "") : undefined;
+}
+
 /**
  * The reasoning levels a gateway model can be sent, least to most: those of the descriptor that
  * getModel() builds for it through AI Gateway. Empty when the model takes none.
@@ -450,8 +459,8 @@ export function gatewayReasoningLevels(
     provider: AiModelProvider, modelId: string, behavesLike?: string,
     capabilities?: GatewayModelCapabilities): ReasoningLevel[] {
   // Built as for a model with a level set, which is when its levels count.
-  let model = gatewayNativeModel(
-      { provider, model: modelId, apiToken: "", behavesLike, capabilities, reasoning: "off" }, "");
+  let model = gatewayDescriptor(
+      { provider, model: modelId, apiToken: "", behavesLike, capabilities, reasoning: "off" });
   return model?.reasoning ? getSupportedThinkingLevels(model) : [];
 }
 
@@ -491,8 +500,8 @@ function builtInReasoning(model: Model<Api>): BuiltInReasoning {
 export function gatewayBuiltInReasoning(
     provider: AiModelProvider, modelId: string, behavesLike?: string,
     capabilities?: GatewayModelCapabilities): BuiltInReasoning {
-  let model = gatewayNativeModel(
-      { provider, model: modelId, apiToken: "", behavesLike, capabilities }, "");
+  let model =
+      gatewayDescriptor({ provider, model: modelId, apiToken: "", behavesLike, capabilities });
   return model ? builtInReasoning(model) : null;
 }
 
@@ -1253,6 +1262,87 @@ export function getDecisionModel(env: Cloudflare.Env, config: AiModelConfig,
   });
 }
 
+/** Makes one image with a resolved image model; see getImageModel(). */
+type ImageModel = (request: ImageRequest) => Promise<GeneratedImage>;
+
+/** The pixels of each ImageRequest shape, as OpenAI's Images API names its sizes. */
+const IMAGE_SIZES = { square: "1024x1024", landscape: "1536x1024", portrait: "1024x1536" };
+
+/** How long one image may take. A high-quality one takes a minute or two. */
+const IMAGE_TIMEOUT_MS = 5 * 60_000;
+
+/**
+ * Resolve an image model config (see modelKind()) to an ImageModel, which asks OpenAI's Images
+ * API for one image. It routes as getModel() routes OpenAI's language models: through the
+ * platform's AI Gateway when one is configured, with the key the gateway holds, and otherwise
+ * directly to the config's URL with the config's own key. A failure is reported in words of this
+ * function's own, never the provider's, which could repeat a prompt or a credential.
+ */
+export function getImageModel(env: Cloudflare.Env, config: AiModelConfig,
+                              initiator: AiChatAuthorInfo,
+                              metadataContext?: GatewayMetadataContext): ImageModel {
+  if (config.provider !== "openai") {
+    throw new Error(`Provider "${config.provider}" has no image models.`);
+  }
+  let baseUrl: string;
+  let send: FetchFunction = fetch;
+  const headers = new Headers({ "content-type": "application/json" });
+  const gwConfig = getAiGatewayConfig(env);
+  if (gwConfig) {
+    // The gateway's own routes and auth, as getModelViaGateway() gives a language model.
+    const binding = gwConfig.bindingFor(config.provider);
+    baseUrl = binding
+        ? `https://workers-binding.ai/ai-gateway/gateways/${gwConfig.gateway}/openai`
+        : `https://gateway.ai.cloudflare.com/v1/${gwConfig.accountId}/${gwConfig.gateway}/openai`;
+    headers.set("cf-aig-authorization",
+        `Bearer ${binding ? CLOUDFLARE_GATEWAY_BINDING_AUTH_SENTINEL : gwConfig.apiToken}`);
+    headers.set("cf-aig-metadata", JSON.stringify(buildMetadata(initiator, metadataContext)));
+    if (binding) send = bindingFetch(binding);
+  } else {
+    // As directAuth(): a blank token sends no key, for a proxy that authenticates through the
+    // extra headers, which override.
+    baseUrl = stripTrailingSlashes(config.apiUrl ?? "https://api.openai.com/v1");
+    if (config.apiToken !== "") headers.set("authorization", `Bearer ${config.apiToken}`);
+    for (const [name, value] of Object.entries(config.extraHeaders ?? {})) headers.set(name, value);
+  }
+  return async request => {
+    const format = request.format ?? "jpeg";
+    const signal = AbortSignal.timeout(IMAGE_TIMEOUT_MS);
+    let response: Response | undefined;
+    let body: { data?: { b64_json?: unknown }[], error?: { code?: unknown } } | undefined;
+    try {
+      response = await send(`${baseUrl}/images/generations`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: config.model,
+          prompt: request.prompt,
+          n: 1,
+          size: IMAGE_SIZES[request.shape ?? "square"],
+          quality: request.quality ?? "medium",
+          output_format: format,
+        }),
+        signal,
+      });
+      body = await response.json();
+    } catch {
+      if (signal.aborted) throw new Error("The image model took too long to answer.");
+      if (!response) throw new Error("The image request could not be sent.");
+      // An answer that is not JSON (a gateway's error page, say) has only its status to report.
+    }
+    const data = body?.data?.[0]?.b64_json;
+    if (response.ok && typeof data === "string" && data !== "") {
+      return { type: "image", mimeType: `image/${format}`, data };
+    }
+    if (body?.error?.code === "moderation_blocked") {
+      throw new Error("The image model refused this prompt as against its content policy.");
+    }
+    throw new Error(response.ok
+        ? "The image model answered without an image."
+        : `The image request failed with status ${response.status}.`);
+  };
+}
+
 // =======================================================================================
 
 export type AiModelGatekeeperProps = {
@@ -1286,6 +1376,28 @@ async function bindingConfig(
   models.refuseDisabled(config.model);
   let pool = models.runConfig(config.model)?.autoRouterPool;
   return pool ? { ...config, autoRouterPool: pool } : config;
+}
+
+/**
+ * The config an image model binding runs with, or a refusal to run it. It is read before every
+ * image rather than once a session, because every image is billed. On an AI Gateway deployment
+ * the deployment pays (see getImageModel()), so there the model must be one its gateway offers
+ * now: a model the table lacks, as when its provider was turned off, is refused, where
+ * bindingConfig() would take it for a user's own. The table is built from the config the
+ * AdminSettings object holds, not its KV mirror, which may trail a change by a minute.
+ */
+async function imageBindingConfig(
+    env: Cloudflare.Env, ctx: DurableObjectState<AiModelGatekeeperProps>): Promise<AiModelConfig> {
+  let { config, displayName } = ctx.props;
+  let gateway = getAiGatewayConfig(env);
+  if (!gateway) return config;
+  let models = new GatewayModels(
+      gateway, await ctx.exports.AdminSettings.getByName("").committedAdminConfig());
+  if (models.get(config.model)?.provider !== config.provider) {
+    throw new Error(`The "${displayName}" model is not offered on this deployment.`);
+  }
+  models.refuseDisabled(config.model);
+  return config;
 }
 
 export class LanguageModelGatekeeper
@@ -1429,5 +1541,72 @@ class DecisionModelBindingImpl extends RpcTarget implements DecisionModelBinding
     // gives the LLM binding.
     if (result.stopReason !== "stop") throw new Error(result.errorMessage);
     return result.answers;
+  }
+}
+
+export class ImageModelGatekeeper
+    extends DurableObject<Cloudflare.Env, AiModelGatekeeperProps>
+    implements Gatekeeper<ImageModelBinding> {
+  async describe(): Promise<ResourceDescription> {
+    let modelConfig = this.ctx.props.config;
+    return {
+      url: `http://models.local/${modelConfig.provider}/${modelConfig.model}`,
+      title: this.ctx.props.displayName,
+      snippet: "An AI image model.",
+      suggestedBindingName: "IMAGE_MODEL",
+      tsType: "ImageModelBinding",
+    };
+  }
+
+  async getTypeScriptTypes(): Promise<string> {
+    return IMAGE_MODEL_BINDING_TYPES;
+  }
+
+  async getAutoApprovableActions() {
+    return [];
+  }
+
+  async startSession(approvalQueue: RpcStub<ApprovalQueue>)
+      : Promise<ImageModelBinding> {
+    return new ImageModelBindingImpl(this.env, this.ctx);
+  }
+
+  applyAction(action: number): Promise<void> {
+    throw new Error("This gatekeeper implements no actions.");
+  }
+  rejectAction(action: number): Promise<void | {restart?: boolean}> {
+    throw new Error("This gatekeeper implements no actions.");
+  }
+  revertAction(action: number):
+      Promise<void | {message?: string, canRetry?: boolean, restart?: boolean}> {
+    throw new Error("This gatekeeper implements no actions.");
+  }
+
+  async addObserver(_id: string, _user: Fetcher): Promise<void> {
+    // Like an LLM, an image model is not a restricted-access resource (see
+    // LanguageModelGatekeeper).
+  }
+
+  async removeObserver(_id: string): Promise<void> {
+    // No observer state is tracked (see addObserver). Idempotent no-op.
+  }
+
+  async getHistoricalSubresources(): Promise<string[]> {
+    // No read through an image model was ever restricted to its observers (see addObserver).
+    return [];
+  }
+}
+
+@validateRpc()
+class ImageModelBindingImpl extends RpcTarget implements ImageModelBinding {
+  constructor(private env: Cloudflare.Env,
+              private ctx: DurableObjectState<AiModelGatekeeperProps>) {
+    super();
+  }
+
+  async generate(request: ImageRequest): Promise<GeneratedImage> {
+    let config = await imageBindingConfig(this.env, this.ctx);
+    let { initiator, metadata } = this.ctx.props;
+    return await getImageModel(this.env, config, initiator, metadata)(request);
   }
 }

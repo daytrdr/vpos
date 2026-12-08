@@ -35,8 +35,10 @@ passing each step's output to the steps after it.
    first, then name it in the step's `binding`; if the user has no such
    connection at all, ask them to add one, saying what it is for, rather
    than writing the step without it. An `ai` step needs an AI model
-   connection, an `agent` step an agent spawner. Read the connection's own
-   API for its methods; the names below are examples. A `call` step passes
+   connection whose model writes text, an `agent` step an agent spawner, and
+   a step that makes a picture an image model connection (see Images). Read
+   the connection's own API for its methods; the names below are examples. A
+   `call` step passes
    JSON arguments and keeps a JSON answer, so it suits a method that takes
    and returns plain data (Web Search's `search(query)`, Gmail's
    `send(to, subject, body)`). Many methods answer with a cursor or another
@@ -295,6 +297,25 @@ on again (by a `set` step, say), stays as it is, and so does a block that
 already has an `image` field of its own: that one is left whole, its data the
 text it is. SVG markup stays the text it is, and bytes are kept as
 `"[N bytes]"`.
+
+**Making a picture.** An image model connection makes one from a
+description. The user adds it as an AI Model connection, choosing an image
+model; a deployment offers one only once its administrator has turned it on,
+so if the user has none to choose, say so rather than building around it.
+Call its `generate` from a `call` step:
+`{ binding: "IMAGE_MODEL", method: "generate", args: '[{"prompt": "A poster for {{ brief.product }}", "shape": "landscape", "quality": "low"}]' }`.
+`shape` is `square` (the default), `landscape` or `portrait`; `quality` is
+`low`, `medium` (the default) or `high`, each costing several times the one
+below, so draft at `low`; `format` is `jpeg` (the default), `png` or `webp`.
+The answer is an image block, kept as above, so with the step named `art`,
+`{{ art.image }}` is the picture: put it in an approval's `show` for the
+reviewer to see it, or hand it to a connection that takes an image. A picture
+takes up to a few minutes, and every call is billed to whoever's key the
+model runs on (the deployment's, or the user's own): a retry that runs this
+step again asks, and can bill, for another picture. A model
+that writes text cannot make a picture (an agent or an `ai` step can only
+describe one, or write SVG markup), and an image model cannot answer an `ai`
+step.
 
 One image may be 8,000,000 characters as a `data:` URL, and one output's
 images 32,000,000 between them; a step that hands on more fails, saying so.

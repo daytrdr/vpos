@@ -80,8 +80,10 @@ turn on the others there. Each model is **Enabled**, **Hidden** (out of the mode
 works where it is already in use) or **Disabled** (stops working everywhere, including existing
 chats, gadget model bindings and scheduled tasks). The tab also sets reasoning levels and
 compaction budgets, adds models the catalog doesn't list, and tests a provider or a model with
-one real request. A decision model (Clef) has only a mode there: the settings and the test
-apply to language models. The tab also orders the providers, and each provider's models, added
+one real request. A decision model (Clef) or an image model (GPT Image 2.6 Sunburst) has only a
+mode there: the settings and the test apply to language models. An image model starts Disabled, so
+it makes nothing until an admin enables it: each image is billed, and nothing caps what a
+gadget's connection to it spends. The tab also orders the providers, and each provider's models, added
 ones among them; the pickers list them in that order, and the first enabled model is the default
 for a new user or chat. A provider or model left out of an order, such as one a later release adds,
 follows the ordered ones in catalog order, the added models last.

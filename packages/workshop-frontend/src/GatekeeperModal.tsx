@@ -17,6 +17,7 @@ import {
   AgentSpawnerConfig,
   AiChatAuthorInfo,
   GatekeeperClient,
+  ModelKind,
   Overseer,
   WorkpieceId,
 } from '@gadgets/workshop-shared/api'
@@ -247,8 +248,10 @@ export default function GatekeeperModal({
   const [accounts, setAccounts] = useState<AccountOption[]>([])
   const [vendors, setVendors] = useState<VendorOption[]>([])
 
-  const [availableModels, setAvailableModels] = useState<AiChatAuthorInfo[]>([])
-  const [decisionModels, setDecisionModels] = useState<AiChatAuthorInfo[]>([])
+  const [modelsByKind, setModelsByKind] = useState<Record<ModelKind, AiChatAuthorInfo[]>>(
+    { language: [], decision: [], image: [] })
+  // Only a language model can run an agent.
+  const availableModels = modelsByKind.language
   const [selectedModelId, setSelectedModelId] = useState<string | undefined>()
 
   const [selectedAccountId, setSelectedAccountId] = useState<number | null>(null)
@@ -424,12 +427,14 @@ export default function GatekeeperModal({
     setSpawnerEnv(
       (spawnerEnvCandidatesRef.current ?? []).map(entry => ({ ...entry, enabled: true })))
 
-    Promise.all([authenticatedApi.listModels(), authenticatedApi.listModels('decision')])
-        .then(([models, decisions]) => {
+    Promise.all([
+      authenticatedApi.listModels(),
+      authenticatedApi.listModels('decision'),
+      authenticatedApi.listModels('image'),
+    ]).then(([language, decision, image]) => {
       if (cancelled) return
-      setAvailableModels(models)
-      setDecisionModels(decisions)
-      setSelectedModelId((models[0] ?? decisions[0])?.id)
+      setModelsByKind({ language, decision, image })
+      setSelectedModelId((language[0] ?? decision[0] ?? image[0])?.id)
     }).catch(err => {
       if (cancelled) return
       console.error('Failed to load models:', err)
@@ -928,8 +933,7 @@ export default function GatekeeperModal({
 
                 {selectedConnection.id === 'ai-model' && (
                   <AiModelConnectionConfig
-                    chatModels={availableModels}
-                    decisionModels={decisionModels}
+                    models={modelsByKind}
                     selectedModelId={selectedModelId}
                     onSelectedModelIdChange={setSelectedModelId}
                     selectContainer={selectPortalContainer}

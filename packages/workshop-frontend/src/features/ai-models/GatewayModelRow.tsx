@@ -7,6 +7,7 @@ import type {
   GatewayModelCapabilities,
   GatewayModelMode,
   GatewayModelSettings,
+  ModelKind,
   ReasoningLevel,
 } from '@gadgets/workshop-shared/api'
 import { GatewayTestButton, GatewayTestStatus } from './GatewayTest'
@@ -34,6 +35,11 @@ export const MODES: Record<GatewayModelMode, { label: string; meaning: string }>
       'Not offered in model pickers, and stops working, including in the chats and gadgets that ' +
       'already use it.',
   },
+}
+
+const KIND_BADGES: Record<Exclude<ModelKind, 'language'>, string> = {
+  decision: 'Decision',
+  image: 'Image',
 }
 
 // The reasoning select's value for a model with no level of its own.
@@ -109,8 +115,9 @@ export const GatewayModelRow = ({
   const budgetAlert = useFieldErrorAlert()
 
   const stated = statedFacts(model.capabilities)
-  // A decision model runs no chat, so the chat-request test and the chat settings don't apply to it.
-  const isDecision = modelKind(model.provider, model.id) === 'decision'
+  const kind = modelKind(model.provider, model.id)
+  // Only a language model chats, so the chat-request test and the chat settings apply to no other.
+  const chats = kind === 'language'
   const ownLevel = model.settings?.reasoning
   const levelInEffect = ownLevel ?? defaultReasoning
   const takesLevels = model.reasoningLevels.length > 0
@@ -172,7 +179,7 @@ export const GatewayModelRow = ({
       <div className="min-w-0 flex-1 basis-56">
         <p className="flex flex-wrap items-center gap-2">
           <span className="min-w-0 break-words text-sm font-medium text-kumo-default">{model.name}</span>
-          {isDecision && <Badge variant="secondary">Decision</Badge>}
+          {kind !== 'language' && <Badge variant="secondary">{KIND_BADGES[kind]}</Badge>}
           {model.added && <Badge variant="secondary">Added</Badge>}
           {(model.mode !== model.defaultMode || model.settings !== undefined) && (
             <Badge variant="outline">Changed</Badge>
@@ -180,7 +187,10 @@ export const GatewayModelRow = ({
         </p>
         <p className="mt-0.5 break-all font-mono text-xs text-kumo-subtle">{model.id}</p>
         <p className="mt-0.5 text-xs text-kumo-subtle">
-          Context window: {tokenCount(model.contextWindow)}
+          {/* An image model's window is its prompt's limit, which is counted in characters. */}
+          {kind === 'image'
+            ? `Prompt limit: ${model.contextWindow.toLocaleString()} characters`
+            : `Context window: ${tokenCount(model.contextWindow)}`}
           {model.outputLimit !== undefined && ` · Output limit: ${tokenCount(model.outputLimit)}`}
         </p>
         {model.behavesLike !== undefined && (
@@ -191,6 +201,12 @@ export const GatewayModelRow = ({
               ? '. Not used: this version knows this model itself.'
               : model.behavesLikeKnown === false
                 && '. This version no longer knows that model, so nothing is borrowed.'}
+          </p>
+        )}
+        {/* Enabling the model is the admin's opt-in to what its images cost. */}
+        {kind === 'image' && (
+          <p className="mt-0.5 text-xs text-kumo-subtle">
+            Billed per image. Gadget connections to it have no spending cap.
           </p>
         )}
         {stated.length > 0 && (
@@ -223,7 +239,7 @@ export const GatewayModelRow = ({
         ))}
       </Radio.Group>
 
-      {!isDecision && (
+      {chats && (
         <GatewayTestButton name={model.name} testing={test?.state === 'testing'} onTest={onTest} />
       )}
 
@@ -243,7 +259,7 @@ export const GatewayModelRow = ({
 
       {/* The test's result brings its own space above it, so this line takes margins in place of
           the row's gap: an empty status then takes no room above the Settings. */}
-      {!isDecision && <div className="-mt-2 min-w-0 basis-full">
+      {chats && <div className="-mt-2 min-w-0 basis-full">
         <GatewayTestStatus test={test} subject="model" />
         <Collapsible.Root className="mt-2">
           <Collapsible.DefaultTrigger className="w-fit text-sm">

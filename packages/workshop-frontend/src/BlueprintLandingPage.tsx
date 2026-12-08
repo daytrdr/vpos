@@ -2,7 +2,7 @@ import { logRpcFailure } from './rpcErrors'
 import { useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from 'react'
 import { useNavigate, useParams, useRouter } from '@tanstack/react-router'
 import { RpcStub } from 'capnweb'
-import { PublicApi, AuthenticatedApi, AdminApi, BlueprintPublicInfo, BlueprintBinding, BlueprintBindingAssignment, BlueprintUserSummary, AiChatAuthorInfo } from '@gadgets/workshop-shared/api'
+import { PublicApi, AuthenticatedApi, AdminApi, BlueprintPublicInfo, BlueprintBinding, BlueprintBindingAssignment, BlueprintUserSummary, AiChatAuthorInfo, ModelKind } from '@gadgets/workshop-shared/api'
 import { SupportedResource, VendorDescription, ResourceConfiguratorFrame, matchesResourceUrlPattern, findResourceType, getResourceTypeId, getGrantedResourceTypeIds } from '@gadgets/workshop-shared/gatekeeper'
 import { Banner, Button, Dialog, DropdownMenu, Select, Tooltip, useKumoToastManager } from '@cloudflare/kumo'
 import { ArrowsOutSimple, ArrowLeft, ArrowSquareOut, DotsThree, DownloadSimple, Lightning, Plus, Robot, Sparkle, Star, Trash, X } from '@phosphor-icons/react'
@@ -34,6 +34,15 @@ interface Props {
 // Using `any` for form state to avoid complex discriminated union issues with spread.
 type BindingFormState = Record<string, any>
 const NO_AGENT_MODEL_ID = 'gadgets:sentinel:no-agent-model'
+const NO_MODELS: Record<ModelKind, AiChatAuthorInfo[]> = { language: [], decision: [], image: [] }
+
+// An image model is disabled until an administrator enables it where models run through AI Gateway,
+// and added from AI Providers elsewhere, so its sentence names both.
+const NO_MODELS_YET: Record<ModelKind, string> = {
+  language: 'No AI models are available yet. Add a model from AI Providers first.',
+  decision: 'No decision models are available yet. Add one (e.g. Clef) from AI Providers first.',
+  image: 'No image models are available yet. Add one from AI Providers, or ask an administrator to enable one.',
+}
 
 function findSuggestedModelId(models: AiChatAuthorInfo[], suggested: {provider: string, modelName: string}) {
   const provider = suggested.provider.trim().toLowerCase()
@@ -70,8 +79,7 @@ export default function BlueprintLandingPage({ rpcStub }: Props) {
   const [activeBindingName, setActiveBindingName] = useState<string | null>(null)
   const [bindingForm, setBindingForm] = useState<BindingFormState>({})
   const [draftAssignments, setDraftAssignments] = useState<Record<string, BlueprintBindingAssignment>>({})
-  const [models, setModels] = useState<AiChatAuthorInfo[]>([])
-  const [decisionModels, setDecisionModels] = useState<AiChatAuthorInfo[]>([])
+  const [modelsByKind, setModelsByKind] = useState<Record<ModelKind, AiChatAuthorInfo[]>>(NO_MODELS)
   const [creating, setCreating] = useState(false)
   const [downloading, setDownloading] = useState(false)
   const [showLogin, setShowLogin] = useState(false)
@@ -157,15 +165,13 @@ export default function BlueprintLandingPage({ rpcStub }: Props) {
   // When authenticated, fetch models for binding assignment.
   useEffect(() => {
     if (isAuthenticated && authenticatedApi) {
-      authenticatedApi.listModels()
-        .then(setModels)
-        .catch(err => logRpcFailure('Failed to load models:', err))
-      authenticatedApi.listModels('decision')
-        .then(setDecisionModels)
-        .catch(err => logRpcFailure('Failed to load decision models:', err))
+      for (const kind of Object.keys(NO_MODELS) as ModelKind[]) {
+        authenticatedApi.listModels(kind)
+          .then(models => setModelsByKind(loaded => ({ ...loaded, [kind]: models })))
+          .catch(err => logRpcFailure(`Failed to load ${kind} models:`, err))
+      }
     } else {
-      setModels([])
-      setDecisionModels([])
+      setModelsByKind(NO_MODELS)
     }
   }, [isAuthenticated, authenticatedApi])
 
@@ -447,10 +453,10 @@ export default function BlueprintLandingPage({ rpcStub }: Props) {
     }
   }, [id, authenticatedApi])
 
-  // A decision model binding takes a decision model; every other model binding takes a language model.
+  // An AI model binding takes models of its kind; every other model binding takes a language model.
   const modelsFor = useCallback((binding: BlueprintBinding) =>
-    binding.type === 'aiModel' && binding.modelKind === 'decision' ? decisionModels : models,
-  [models, decisionModels])
+    modelsByKind[binding.type === 'aiModel' ? binding.modelKind ?? 'language' : 'language'],
+  [modelsByKind])
 
   const getFirstUnresolvedBindingName = useCallback((assignments = usableDraftAssignments) => {
     if (!blueprint) return null
@@ -1474,9 +1480,7 @@ function BindingField({
         </Select>
         {models.length === 0 && (
           <p className="text-xs text-kumo-subtle mt-1">
-            {binding.modelKind === 'decision'
-              ? 'No decision models are available yet. Add one (e.g. Clef) from AI Providers first.'
-              : 'No AI models are available yet. Add a model from AI Providers first.'}
+            {NO_MODELS_YET[binding.modelKind ?? 'language']}
           </p>
         )}
       </div>
