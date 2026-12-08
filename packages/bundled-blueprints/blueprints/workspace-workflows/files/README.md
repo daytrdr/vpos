@@ -97,7 +97,9 @@ passing each step's output to the steps after it.
    `code` step of that name again: its steps no longer say it ran, but what
    it did is done. `acted` holds the most recent 20 such steps.
 6. **Leave positions out.** Steps given without `x`/`y` are placed clear of
-   the others. Don't move steps the user arranged.
+   the others, a long chain wrapping into a new row below. After building or
+   restructuring a whole workflow, call `tidy()` so it reads as rows on one
+   screen rather than one long line. Don't move steps the user arranged.
 7. **Say which step you mean when you act on one you read.** People and other
    agents edit the workflow while you work, and a step can be removed and
    another added under its name. `getWorkflow()` gives each step's `born`;
@@ -193,6 +195,12 @@ node. Most kinds have one port, `out`. A `condition` has `true` and `false`,
 an `approval` has `approved` and `rejected`. Nothing connects into a trigger,
 and the graph has no cycles (a loop belongs in a custom step). At most 200
 nodes and 600 edges.
+
+A loop with a person in it (revise until approved) cannot go in a custom
+step, since an `approval` is a step of its own, so write its rounds out: at
+most two unless the user asks for more, each round's revising and checking
+in as few steps as will do it (one `agent` step can revise and check), and
+every round's `approved` connected to the one step that finishes.
 
 ## Kinds of step
 
@@ -370,6 +378,10 @@ build a workflow, 4):
   each step a setting's text reads by name.
 - `setWorkflow({ nodes, edges })` — replace everything, even with a copy of
   itself: every step is then a new step. An edge is `{ from, to, port? }`.
+  Steps without positions are laid out as `tidy()` lays them out.
+- `tidy()` — lay every step out again, as the editor's Tidy button does:
+  left to right, a workflow more than six columns wide wrapping into rows
+  stacked top to bottom.
 
 Reading:
 

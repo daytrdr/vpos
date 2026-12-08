@@ -1,6 +1,6 @@
-// The canvas's geometry: how big a node is and where its connection points sit, the curve an edge
-// is drawn as, the pan/zoom view's math, and where nodes go when the graph is tidied or a node is
-// added. Pure math over plain data, no DOM; the editor's CSS uses the same numbers.
+// The canvas's geometry: how big a node is and where its connection points sit, the curve or
+// route an edge is drawn as, the pan/zoom view's math, and where nodes go when the graph is tidied
+// or a node is added. Pure math over plain data, no DOM; the editor's CSS uses the same numbers.
 
 import type { Graph, WorkflowEdge, WorkflowNode } from "./protocol.ts";
 import { kindSpec } from "./graph.ts";
@@ -29,6 +29,18 @@ const COLUMN_GAP = 96;
 const ROW_GAP = 32;
 // Where a tidied graph starts, and the padding `fitView` leaves by default.
 const MARGIN = 48;
+// A tidied graph more columns wide than this wraps into bands stacked top to bottom, each of
+// about `BAND_COLUMNS` and at most `WRAP_AFTER` columns, `BAND_GAP` apart.
+const WRAP_AFTER = 6;
+const BAND_COLUMNS = 5;
+const BAND_GAP = 96;
+// The least height of a strip across the graph that no node reaches into for edges to be routed
+// through it, and the room between two edges' lanes in one.
+const GUTTER_MIN = 64;
+const LANE_GAP = 12;
+// How far a routed edge runs straight out of its source and into its target, and its corners' radius.
+const STUB = 24;
+const CORNER = 12;
 // How far a placed node keeps from the nodes already there.
 const CLEARANCE = 16;
 // How close to 100% a zoom snaps to exactly 100%.
@@ -106,19 +118,114 @@ function round1(value: number): number {
   return Math.round(value * 10) / 10 + 0;
 }
 
-/** The SVG path data (`M … C …`) of an edge from an output anchor to an input anchor. */
-export function edgePath(from: Point, to: Point): string {
+/**
+ * The SVG path data of an edge from an output anchor to an input anchor: the curve, or with a
+ * `lane` (a y, from `edgeLanes`) a route with rounded corners that leaves `from` heading right,
+ * turns along the lane and comes back in heading right to `to`.
+ */
+export function edgePath(from: Point, to: Point, lane?: number): string {
+  if (lane !== undefined) return roundedPath(laneRoute(from, to, lane));
   const [p0, p1, p2, p3] = edgeCurve(from, to).map((p) => `${round1(p.x)} ${round1(p.y)}`);
   return `M ${p0} C ${p1}, ${p2}, ${p3}`;
 }
 
-/** The point halfway along that curve (t = 0.5), where the edge's delete button sits. */
-export function edgeMidpoint(from: Point, to: Point): Point {
+/** The point halfway along that curve (t = 0.5), or along a route's lane, where the edge's delete button sits. */
+export function edgeMidpoint(from: Point, to: Point, lane?: number): Point {
+  if (lane !== undefined) return { x: (from.x + to.x) / 2, y: lane };
   const [p0, p1, p2, p3] = edgeCurve(from, to);
   return {
     x: (p0.x + 3 * p1.x + 3 * p2.x + p3.x) / 8,
     y: (p0.y + 3 * p1.y + 3 * p2.y + p3.y) / 8,
   };
+}
+
+// The corners of an edge routed along `lane`: out of the source, along the lane, into the target.
+function laneRoute(from: Point, to: Point, lane: number): Point[] {
+  const out = from.x + STUB, back = to.x - STUB;
+  return [from, { x: out, y: from.y }, { x: out, y: lane }, { x: back, y: lane }, { x: back, y: to.y }, to];
+}
+
+const pointText = (p: Point) => `${round1(p.x)} ${round1(p.y)}`;
+
+// Straight lines between `points`, each corner rounded by up to `CORNER`.
+function roundedPath(points: Point[]): string {
+  const at = points.filter((p, i) => i === 0 || p.x !== points[i - 1].x || p.y !== points[i - 1].y);
+  let d = `M ${pointText(at[0])}`;
+  for (let i = 1; i < at.length - 1; i++) {
+    const [a, p, b] = [at[i - 1], at[i], at[i + 1]];
+    const inLength = Math.hypot(p.x - a.x, p.y - a.y), outLength = Math.hypot(b.x - p.x, b.y - p.y);
+    const r = Math.min(CORNER, inLength / 2, outLength / 2);
+    const enter = { x: p.x - ((p.x - a.x) / inLength) * r, y: p.y - ((p.y - a.y) / inLength) * r };
+    const leave = { x: p.x + ((b.x - p.x) / outLength) * r, y: p.y + ((b.y - p.y) / outLength) * r };
+    d += ` L ${pointText(enter)} Q ${pointText(p)} ${pointText(leave)}`;
+  }
+  return at.length > 1 ? `${d} L ${pointText(at[at.length - 1])}` : d;
+}
+
+/** A strip across the whole graph that no node reaches into: `top` and `bottom` are canvas y's. */
+export interface Gutter {
+  top: number;
+  bottom: number;
+}
+
+/** The gutters between `boxes`, top to bottom: the strips at least `GUTTER_MIN` tall that no box reaches into. */
+export function gutters(boxes: Box[]): Gutter[] {
+  const found: Gutter[] = [];
+  let reach = -Infinity;
+  for (const box of boxes.toSorted((a, b) => a.y - b.y)) {
+    if (reach > -Infinity && box.y - reach >= GUTTER_MIN) found.push({ top: reach, bottom: box.y });
+    reach = Math.max(reach, box.y + box.h);
+  }
+  return found;
+}
+
+/** An edge's id and its two ends, as `edgeLanes` takes them. */
+export interface EdgeEnds {
+  id: string;
+  from: Point;
+  to: Point;
+}
+
+// Whether the upright line at `x` from `y1` to `y2` passes through any of `boxes`.
+function blocked(x: number, y1: number, y2: number, boxes: Box[]): boolean {
+  const top = Math.min(y1, y2), bottom = Math.max(y1, y2);
+  return boxes.some((box) => box.x < x && x < box.x + box.w && box.y < bottom && top < box.y + box.h);
+}
+
+/**
+ * The lane (a canvas y) of each edge that has a gutter between its ends, by the edge's id: the
+ * edge is routed along it rather than curved across the nodes between. An edge takes the gutter
+ * nearest its target whose route's upright legs, beside its source and its target, pass through
+ * no node (in a tidied graph they run down the gaps between columns), and is curved as before when
+ * there is none. The edges in one gutter share it out `LANE_GAP` apart (closer when they would
+ * not fit) about its middle, the one whose target is furthest left on top, so that where they come
+ * down to their targets they cross none of the others.
+ */
+export function edgeLanes(edges: EdgeEnds[], boxes: Box[]): Map<string, number> {
+  const strips = gutters(boxes);
+  const using = new Map<Gutter, EdgeEnds[]>();
+  for (const edge of edges) {
+    const high = Math.min(edge.from.y, edge.to.y), low = Math.max(edge.from.y, edge.to.y);
+    const between = strips.filter((gutter) => high < gutter.top && gutter.bottom < low);
+    if (edge.to.y > edge.from.y) between.reverse();
+    const gutter = between.find((strip) => {
+      const middle = (strip.top + strip.bottom) / 2;
+      return !blocked(edge.from.x + STUB, edge.from.y, middle, boxes) && !blocked(edge.to.x - STUB, middle, edge.to.y, boxes);
+    });
+    if (!gutter) continue;
+    const list = using.get(gutter);
+    if (list) list.push(edge);
+    else using.set(gutter, [edge]);
+  }
+  const lanes = new Map<string, number>();
+  for (const [gutter, list] of using) {
+    list.sort((a, b) => a.to.x - b.to.x || compareIds(a.id, b.id));
+    const room = gutter.bottom - gutter.top - 2 * CORNER;
+    const step = list.length > 1 ? Math.min(LANE_GAP, room / (list.length - 1)) : 0;
+    const middle = (gutter.top + gutter.bottom) / 2;
+    list.forEach((edge, i) => lanes.set(edge.id, middle + (i - (list.length - 1) / 2) * step));
+  }
+  return lanes;
 }
 
 /* ── View ───────────────────────────────────────────────────────────────── */
@@ -268,7 +375,10 @@ function columnsOf(nodes: WorkflowNode[], edges: WorkflowEdge[]): Map<string, nu
  * Where each node goes when the graph is tidied, by id: a layered layout, flowing left to right.
  * A node's column is the longest path to it; within a column, nodes sit level with the outputs
  * that lead to them (true above false), and the nodes nothing leads to keep their order from top
- * to bottom. A loop is laid out as if its closing edge were absent.
+ * to bottom. A loop is laid out as if its closing edge were absent. A graph more than
+ * `WRAP_AFTER` columns wide wraps, like text, into bands stacked top to bottom (see `bandStarts`):
+ * each band is that one-row layout's columns moved by the same distance, and a gutter of at least
+ * `BAND_GAP` lies between two bands, for the edges between them to be routed through.
  */
 export function autoLayout(graph: Graph): Record<string, Point> {
   const nodes = graph.nodes.toSorted(byPosition);
@@ -315,7 +425,47 @@ export function autoLayout(graph: Graph): Record<string, Point> {
       y += nodeSize(node).h + ROW_GAP;
     }
   });
+
+  const starts = bandStarts(columns.length, column, edges);
+  let top = MARGIN;
+  starts.forEach((start, band) => {
+    const members = columns.slice(start, starts[band + 1] ?? columns.length).flat();
+    const highest = Math.min(...members.map((node) => placed.get(node.id)!.y));
+    let bottom = top;
+    for (const node of members) {
+      const at = placed.get(node.id)!;
+      const y = at.y - highest + top;
+      placed.set(node.id, { x: at.x - start * (NODE_W + COLUMN_GAP), y });
+      bottom = Math.max(bottom, y + nodeSize(node).h);
+    }
+    top = Math.ceil((bottom + BAND_GAP) / GRID) * GRID;
+  });
   return Object.fromEntries(placed);
+}
+
+/**
+ * The first column of each band `count` columns wrap into: one band of them all up to
+ * `WRAP_AFTER`; otherwise `ceil(count / BAND_COLUMNS)` bands of balanced widths, each cut moved a
+ * column either way when fewer edges cross it there, and no band wider than `WRAP_AFTER`.
+ */
+function bandStarts(count: number, column: Map<string, number>, edges: WorkflowEdge[]): number[] {
+  if (count <= WRAP_AFTER) return [0];
+  const bands = Math.ceil(count / BAND_COLUMNS);
+  const crossing = (cut: number) =>
+    edges.filter((edge) => (column.get(edge.from) ?? 0) < cut && (column.get(edge.to) ?? 0) >= cut).length;
+  const starts = [0];
+  for (let band = 1; band < bands; band++) {
+    const previous = starts[band - 1];
+    const balanced = Math.round((band * count) / bands);
+    // The balanced cut first, so it wins a tie.
+    const fits = (cut: number) =>
+      cut - previous >= 1 && cut - previous <= WRAP_AFTER && count - cut >= bands - band && count - cut <= (bands - band) * WRAP_AFTER;
+    const options = [balanced, balanced - 1, balanced + 1].filter(fits);
+    let best = options[0] ?? balanced;
+    for (const cut of options) if (crossing(cut) < crossing(best)) best = cut;
+    starts.push(best);
+  }
+  return starts;
 }
 
 /* ── Placing a new node ─────────────────────────────────────────────────── */
@@ -335,14 +485,21 @@ function overlapping(nodes: WorkflowNode[], box: Box): WorkflowNode | undefined 
 
 /**
  * Where a new node connected from `source`'s `port` goes: to the source's right, level with that
- * output, then moved down past whichever node it would overlap, until it is clear of every node.
+ * output -- or, when that is past the `BAND_COLUMNS`th column from the graph's left edge, back at
+ * that edge below the whole graph, a band's gap down, as a tidied graph wraps -- then moved down
+ * past whichever node it would overlap, until it is clear of every node.
  */
 export function placeAfter(graph: Graph, sourceId: string, port: string, kind: WorkflowNode["kind"]): Point {
   const source = graph.nodes.find((node) => node.id === sourceId);
   if (!source) return placeNear(graph, { x: 0, y: 0 }, kind);
   const size = nodeSize({ kind });
-  const x = snap(source.x + NODE_W + COLUMN_GAP);
+  const bounds = graphBounds(graph.nodes)!;
+  let x = snap(source.x + NODE_W + COLUMN_GAP);
   let y = snap(outputAnchor(source, port).y - NODE_HEAD_H / 2);
+  if (x - bounds.x >= BAND_COLUMNS * (NODE_W + COLUMN_GAP)) {
+    x = snap(bounds.x);
+    y = Math.ceil((bounds.y + bounds.h + BAND_GAP) / GRID) * GRID;
+  }
   // Each move puts the node below the one it overlapped, so it meets each node at most once.
   for (let tries = 0; tries <= graph.nodes.length; tries++) {
     const other = overlapping(graph.nodes, { x, y, ...size });

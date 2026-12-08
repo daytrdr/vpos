@@ -555,8 +555,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   }
 
   /**
-   * Replace the whole workflow. Steps given without positions are laid out left to right; when
-   * every step has a position, they are kept.
+   * Replace the whole workflow. Steps given without positions are laid out as `tidy` lays them
+   * out; when every step has a position, they are kept.
    */
   setWorkflow(graph: { nodes: NodeInput[]; edges?: EdgeInput[] }): Promise<EditResult> {
     const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
@@ -570,6 +570,14 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         return { nodes: next.nodes.map((node) => ({ ...node, ...positions[node.id] })), edges: next.edges };
       },
     );
+  }
+
+  /**
+   * Lay every step out again, as the editor's Tidy button does: left to right, a long workflow
+   * wrapping into rows stacked top to bottom.
+   */
+  tidy(): Promise<EditResult> {
+    return this.#edit((current) => [{ op: "moveNodes", positions: autoLayout(current) }]);
   }
 
   /** What a workflow can be built from: the kinds of step, the connections, the custom steps, the expression functions. */
