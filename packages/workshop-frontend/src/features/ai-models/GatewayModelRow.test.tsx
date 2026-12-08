@@ -269,6 +269,7 @@ describe('GatewayModelRow', () => {
     expect(row).toContain(badge)
     // Enabling an image model is the admin's opt-in to what it costs.
     expect(row!.includes('Billed per image.')).toBe(kind === 'image')
+    expect(row).toContain(kind === 'image' ? 'Prompt limit: 264,000 characters' : 'Context window: 264,000 tokens')
     expect(() => testButton(name)).toThrow('No Test button')
     expect(() => button(`Settings for ${name}`)).toThrow('No button')
     expect(document.body.querySelectorAll('[role="radio"]')).toHaveLength(3)

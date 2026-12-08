@@ -187,7 +187,10 @@ export const GatewayModelRow = ({
         </p>
         <p className="mt-0.5 break-all font-mono text-xs text-kumo-subtle">{model.id}</p>
         <p className="mt-0.5 text-xs text-kumo-subtle">
-          Context window: {tokenCount(model.contextWindow)}
+          {/* An image model's window is its prompt's limit, which is counted in characters. */}
+          {kind === 'image'
+            ? `Prompt limit: ${model.contextWindow.toLocaleString()} characters`
+            : `Context window: ${tokenCount(model.contextWindow)}`}
           {model.outputLimit !== undefined && ` · Output limit: ${tokenCount(model.outputLimit)}`}
         </p>
         {model.behavesLike !== undefined && (

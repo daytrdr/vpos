@@ -310,8 +310,9 @@ below, so draft at `low`; `format` is `jpeg` (the default), `png` or `webp`.
 The answer is an image block, kept as above, so with the step named `art`,
 `{{ art.image }}` is the picture: put it in an approval's `show` for the
 reviewer to see it, or hand it to a connection that takes an image. A picture
-takes up to a few minutes, and every call is billed to the deployment: a
-retry that runs the step again makes, and bills, another picture. A model
+takes up to a few minutes, and every call is billed to whoever's key the
+model runs on (the deployment's, or the user's own): a retry runs the step
+again, which asks, and can bill, for another picture. A model
 that writes text cannot make a picture (an agent or an `ai` step can only
 describe one, or write SVG markup), and an image model cannot answer an `ai`
 step.

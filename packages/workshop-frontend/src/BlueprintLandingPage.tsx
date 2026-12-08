@@ -36,7 +36,7 @@ type BindingFormState = Record<string, any>
 const NO_AGENT_MODEL_ID = 'gadgets:sentinel:no-agent-model'
 const NO_MODELS: Record<ModelKind, AiChatAuthorInfo[]> = { language: [], decision: [], image: [] }
 
-// An image model is hidden until an administrator enables it where models run through AI Gateway,
+// An image model is disabled until an administrator enables it where models run through AI Gateway,
 // and added from AI Providers elsewhere, so its sentence names both.
 const NO_MODELS_YET: Record<ModelKind, string> = {
   language: 'No AI models are available yet. Add a model from AI Providers first.',
