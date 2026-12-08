@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useState, type ComponentProps } from 'react'
 import { Button, Collapsible, Empty, Loader, Select, Table } from '@cloudflare/kumo'
 import { ArrowsClockwise, ChartBar } from '@phosphor-icons/react'
 import type { RpcStub } from 'capnweb'
@@ -15,6 +15,14 @@ const CARD = 'bg-kumo-elevated border border-kumo-line rounded-xl p-6'
 const TILE = 'bg-kumo-elevated border border-kumo-line rounded-xl p-4'
 const NUMBER = new Intl.NumberFormat('en')
 const PERCENT = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
+
+// The first cell of a body row, naming the row for whoever reads a column down. A plain <th>, as
+// Kumo's Table.Head does not take `scope`; and since Kumo's Table styles every <th> as a column
+// header (bold, with the base background and a rule), it is given back the look of the cells
+// beside it.
+const RowHeader = ({ className = '', ...props }: Omit<ComponentProps<'th'>, 'scope'>) => (
+  <th {...props} scope="row" className={`border-b-0! bg-transparent! text-left font-normal! ${className}`} />
+)
 
 // The kinds the people table gives a column each.
 const TABLE_KINDS = ['signIn', 'workspaceCreated', 'chatStarted', 'messageSent', 'gadgetCreated'] as const
@@ -91,7 +99,7 @@ const TrendCard = ({ report }: { report: AdminActivityReport }) => {
               <Table.Body>
                 {report.byDay.toReversed().map((entry) => (
                   <Table.Row key={entry.day}>
-                    <Table.Cell className="whitespace-nowrap"><time dateTime={entry.day}>{dayName(entry.day)}</time></Table.Cell>
+                    <RowHeader className="whitespace-nowrap"><time dateTime={entry.day}>{dayName(entry.day)}</time></RowHeader>
                     {MAIN_SERIES.map((option) => (
                       <Table.Cell key={option} className="text-right tabular-nums">{NUMBER.format(seriesOnDay(entry, option))}</Table.Cell>
                     ))}
@@ -128,7 +136,7 @@ const CreatedCard = ({ report, formats }: { report: AdminActivityReport; formats
             <Table.Body>
               {report.gadgetsByOutput.map(({ output, count }) => (
                 <Table.Row key={output ?? ''}>
-                  <Table.Cell className="break-words">{outputLabel(output, formats)}</Table.Cell>
+                  <RowHeader className="break-words">{outputLabel(output, formats)}</RowHeader>
                   <Table.Cell className="text-right tabular-nums">{NUMBER.format(count)}</Table.Cell>
                   <Table.Cell>
                     <span className="flex items-center gap-2">
@@ -142,7 +150,7 @@ const CreatedCard = ({ report, formats }: { report: AdminActivityReport; formats
               ))}
               {listed < total && (
                 <Table.Row>
-                  <Table.Cell className="text-kumo-subtle">Other formats</Table.Cell>
+                  <RowHeader className="text-kumo-subtle">Other formats</RowHeader>
                   <Table.Cell className="text-right tabular-nums">{NUMBER.format(total - listed)}</Table.Cell>
                   <Table.Cell />
                 </Table.Row>
@@ -170,7 +178,7 @@ const AllActivityCard = ({ report }: { report: AdminActivityReport }) => {
         <Table.Body>
           {ADMIN_ACTIVITY_KINDS.map((kind) => (
             <Table.Row key={kind}>
-              <Table.Cell>{ACTIVITY_KIND_LABELS[kind]}</Table.Cell>
+              <RowHeader>{ACTIVITY_KIND_LABELS[kind]}</RowHeader>
               <Table.Cell className="text-right tabular-nums">{NUMBER.format(report.totals[kind])}</Table.Cell>
             </Table.Row>
           ))}
@@ -182,7 +190,7 @@ const AllActivityCard = ({ report }: { report: AdminActivityReport }) => {
 
 const PersonRow = ({ person }: { person: AdminActivityPerson }) => (
   <Table.Row>
-    <Table.Cell className="min-w-48">
+    <RowHeader className="min-w-48">
       {person.user
         ? (
           <>
@@ -192,13 +200,15 @@ const PersonRow = ({ person }: { person: AdminActivityPerson }) => (
         )
         : (
           <>
-            <span className="block text-sm text-kumo-default">Not yet in the directory</span>
+            {/* No name, as the directory has not learned whose account it is yet, or as the
+                report's names are full (see AdminActivityPerson.user). */}
+            <span className="block text-sm text-kumo-default">Unnamed account</span>
             <span className="block break-all font-mono text-xs text-kumo-subtle" title="The account’s internal id">
               {person.account}
             </span>
           </>
         )}
-    </Table.Cell>
+    </RowHeader>
     {TABLE_KINDS.map((kind) => (
       <Table.Cell key={kind} className="text-right tabular-nums">{NUMBER.format(person.counts[kind])}</Table.Cell>
     ))}
@@ -345,6 +355,12 @@ export const AdminActivityPanel = ({ admin, formats }: AdminActivityPanelProps) 
                       </Table.Body>
                     </Table>
                   </div>
+                  {report.people.some((person) => person.user === undefined) && (
+                    <p className="mt-4 text-sm text-kumo-subtle">
+                      An unnamed account is listed by its internal id: the directory hasn’t yet
+                      learned whose it is, or the report has no room left for its name.
+                    </p>
+                  )}
                 </section>
               </>
             )}

@@ -111,9 +111,9 @@ const choose = async (select: HTMLElement, label: string) => {
   }
 }
 
-// Each body row of the tables in `scope`, as its cells' text.
+// Each body row of the tables in `scope`, as its cells' text, its row header's first.
 const rows = (scope: Element) => [...scope.querySelectorAll('tbody tr')]
-  .map((row) => [...row.querySelectorAll('td')].map((cell) => cell.textContent?.trim()))
+  .map((row) => [...row.querySelectorAll('th, td')].map((cell) => cell.textContent?.trim()))
 
 describe('AdminActivityPanel', () => {
   let container: HTMLDivElement
@@ -230,12 +230,44 @@ describe('AdminActivityPanel', () => {
     await render()
     const [ada, stranger] = rows(section('People'))
     expect(ada).toEqual(['Ada Lovelaceada@example.test', '1', '2', '1', '3', '2', '9', 'Dec 7'])
-    expect(stranger![0]).toBe(`Not yet in the directory${UNKNOWN}`)
+    expect(stranger![0]).toBe(`Unnamed account${UNKNOWN}`)
     // The last day active, as the report keeps it: a UTC day and no time of day.
     expect([...section('People').querySelectorAll('tbody time')].map((time) => time.getAttribute('dateTime')))
       .toEqual(['2026-12-07', '2026-12-06'])
     expect(section('People').textContent).toContain('2 people active in the last 30 days, most active first.')
     expect(section('People').textContent).not.toContain('Showing')
+  })
+
+  it('names every row of every table by its first cell, for reading a column down', async () => {
+    await render()
+    await click(button('Daily figures'))
+    const tables = [...container.querySelectorAll('table')]
+    expect(tables).toHaveLength(4)
+    for (const table of tables) {
+      for (const row of table.querySelectorAll('tbody tr')) {
+        const [first, ...rest] = row.children
+        expect(first!.tagName).toBe('TH')
+        expect(first!.getAttribute('scope')).toBe('row')
+        expect(rest.every((cell) => cell.tagName === 'TD')).toBe(true)
+      }
+    }
+    // Including the row for the formats the report does not list.
+    await render(Object.assign(fakeAdmin(), {
+      getActivityReport: vi.fn<AdminApi['getActivityReport']>(async () =>
+        testReport({ totals: counts({ gadgetCreated: 6 }), gadgetsByOutput: [{ output: null, count: 4 }] })),
+    }))
+    const other = [...section('What was created').querySelectorAll('tbody tr')].at(-1)!
+    expect(other.firstElementChild?.outerHTML).toMatch(/^<th[^>]* scope="row"[^>]*>Other formats</)
+  })
+
+  it('says why an account is unnamed only when one is', async () => {
+    await render()
+    expect(section('People').textContent).toContain('An unnamed account is listed by its internal id')
+    await render(Object.assign(fakeAdmin(), {
+      getActivityReport: vi.fn<AdminApi['getActivityReport']>(async () =>
+        testReport({ activeUsers: 1, people: [ADA] })),
+    }))
+    expect(section('People').textContent).not.toContain('unnamed')
   })
 
   it('says how many people it leaves out when more were active than it lists, and offers no more', async () => {
