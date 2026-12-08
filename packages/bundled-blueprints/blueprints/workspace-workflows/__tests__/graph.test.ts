@@ -14,7 +14,11 @@ import {
   KINDS,
   MAX_EDGES,
   MAX_NODES,
+  MAX_SETTING_CHARS,
+  problemsIn,
+  problemsMessage,
   runOrder,
+  settingProblem,
   starterGraph,
   upstreamOf,
 } from "../files/lib/graph.ts";
@@ -738,6 +742,105 @@ describe("runOrder", () => {
       [["start", "check"], ["check", "after", "true"], ["check", "after", "false"]],
     );
     expect(runOrder(graph, "start")).toEqual(["start", "check", "after"]);
+  });
+});
+
+describe("settingProblem", () => {
+  const field = (kind: NodeKind, key: string) => kindSpec(kind).fields.find((each) => each.key === key)!;
+  const known = new Set(["trigger", "run", "fetch"]);
+
+  it("says what cannot be read, as the editor shows it", () => {
+    expect(settingProblem(field("ai", "prompt"), "Hi {{ fetch.title", known)).toBe('The "{{" at character 4 has no closing "}}"');
+    expect(settingProblem(field("set", "value"), '{"a": ', known)).toMatch(/^The JSON is not valid/);
+    expect(settingProblem(field("condition", "expression"), "fetch.n = 1", known)).toMatch(/Write "==" instead of "="/);
+    expect(settingProblem(field("manual", "input"), "{not json", known)).toMatch(/^The JSON is not valid/);
+    // Test input is JSON taken as written: its braces are no template.
+    expect(settingProblem(field("manual", "input"), '{"a": "{{ nobody }}"}', known)).toBe(null);
+  });
+
+  it("names the steps a setting reads that the workflow does not have", () => {
+    expect(settingProblem(field("ai", "prompt"), "{{ fetch.title }} {{ gone }} {{ lost }}", known)).toBe('There is no step named "gone" or "lost".');
+    expect(settingProblem(field("set", "value"), '["{{ [trigger, run, ghost] }}"]', known)).toBe('There is no step named "ghost".');
+    expect(settingProblem(field("ai", "prompt"), "{{ __proto__ }}", known)).toBe('There is no step named "__proto__".');
+  });
+
+  it("says a setting is longer than one may be, whatever its kind", () => {
+    expect(settingProblem(field("call", "method"), "x".repeat(MAX_SETTING_CHARS + 5), known)).toBe("This is 5 characters too long to save: a setting may hold 20,000.");
+  });
+
+  it("finds nothing wrong with what can be read, an empty expression, or plain text", () => {
+    expect(settingProblem(field("ai", "prompt"), "Hi {{ fetch.title }} {{ get(trigger, 'a', []) }}", known)).toBe(null);
+    expect(settingProblem(field("condition", "expression"), "  ", known)).toBe(null);
+    expect(settingProblem(field("approval", "show"), "", known)).toBe(null);
+    expect(settingProblem(field("call", "method"), "{{ not read }}", known)).toBe(null);
+  });
+});
+
+describe("problemsIn", () => {
+  const around = { bindings: ["MODEL", "SLACK"], customSteps: ["echo"] };
+  const flow = () => graphOf(
+    [
+      { kind: "manual", config: { input: "{oops" } },
+      { kind: "ai", id: "ask", config: { binding: "MODEL", prompt: "{{ start.x }}" } },
+      { kind: "condition", id: "check" },
+      { kind: "call", id: "post", config: { binding: "GITHUB", method: "issues..create", args: '{"a": 1}' } },
+      { kind: "code", id: "custom", config: { step: "nope", input: "{{ ask }}" } },
+      { kind: "approval", id: "review", config: { show: "{{ get(qa, 'copy.variants', []) }}" } },
+    ],
+    [["start", "ask"], ["ask", "check"], ["check", "post", "true"], ["post", "custom"], ["custom", "review"]],
+  );
+
+  it("finds every problem a run would fail on, step by step and setting by setting", () => {
+    expect(problemsIn(flow(), around)).toEqual([
+      { node: "start", field: "input", problem: expect.stringMatching(/^The JSON is not valid/) },
+      { node: "check", field: "expression", problem: expect.stringMatching(/^The condition is empty/) },
+      { node: "post", field: "binding", problem: expect.stringMatching(/no connection named "GITHUB"\. Its connections: MODEL, SLACK\./) },
+      { node: "post", field: "method", problem: expect.stringMatching(/^Give the method's name/) },
+      { node: "post", field: "args", problem: expect.stringMatching(/^The arguments must be a JSON array/) },
+      { node: "custom", field: "step", problem: expect.stringMatching(/no custom step named "nope"\. The custom steps: echo\./) },
+      { node: "review", field: "show", problem: 'There is no step named "qa".' },
+    ]);
+  });
+
+  it("leaves what surrounds the workflow alone without it, and checks only the steps named", () => {
+    expect(problemsIn(flow()).map(({ node, field }) => `${node}.${field}`)).toEqual(["start.input", "check.expression", "post.method", "post.args", "review.show"]);
+    expect(problemsIn(flow(), around, ["ask", "custom"]).map(({ node, field }) => `${node}.${field}`)).toEqual(["custom.step"]);
+  });
+
+  it("says a connection or a custom step has to be chosen, and a prompt written", () => {
+    const fresh = graphOf([{ kind: "ai", id: "ask" }, { kind: "agent", id: "helper" }, { kind: "code", id: "custom" }]);
+    expect(problemsIn(fresh, around)).toEqual([
+      { node: "ask", field: "binding", problem: "Choose which connection this step uses. This gadget's connections: MODEL, SLACK." },
+      { node: "ask", field: "prompt", problem: "Prompt is empty. Write what the model is to do." },
+      { node: "helper", field: "binding", problem: "Choose which connection this step uses. This gadget's connections: MODEL, SLACK." },
+      { node: "helper", field: "prompt", problem: "Task is empty. Write what the agent is to do." },
+      { node: "custom", field: "step", problem: "Choose the custom step this step runs. The custom steps: echo." },
+    ]);
+  });
+
+  it("takes arguments filled in by one expression at their word, and reads only the settings that apply", () => {
+    const graph = graphOf([
+      { kind: "call", id: "a", config: { binding: "SLACK", method: "chat.post", args: "{{ trigger.args }}" } },
+      { kind: "call", id: "b", config: { binding: "SLACK", method: "post", args: '"{{ trigger.args }}"' } },
+      { kind: "schedule", id: "tick", config: { binding: "MODEL", cadence: "interval", timeZone: "{{ nope" } },
+    ]);
+    expect(problemsIn(graph, around)).toEqual([]);
+  });
+
+  // A workflow kept before "Show the reviewer" was added has no such setting: it shows nothing.
+  it("reads a setting a stored step lacks as its default", () => {
+    const graph = graphOf([{ kind: "approval", id: "review" }]);
+    delete (graph.nodes[0].config as Record<string, unknown>).show;
+    expect(problemsIn(graph, around)).toEqual([]);
+  });
+});
+
+describe("problemsMessage", () => {
+  it("names each step and setting, and counts those past the first five", () => {
+    const graph = graphOf([{ kind: "condition", id: "check", title: "Check it" }]);
+    const one = { node: "check", field: "expression", problem: "The condition is empty." };
+    expect(problemsMessage(graph, [one])).toBe('"Check it" (check), Is true when: The condition is empty.');
+    expect(problemsMessage(graph, Array(7).fill(one))).toMatch(/empty\. And 2 more: see describe\(\)\.problems\.$/);
   });
 });
 

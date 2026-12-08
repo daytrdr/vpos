@@ -8,9 +8,11 @@
 // leads to. A step that fails ends the run, unless the node is set to continue on error. A step
 // that has to wait (for a person, for an agent) parks the run until `resume`.
 
-import type { Graph, JsonValue, Run, StepState, StepWait, WorkflowNode } from "./protocol.ts";
-import { kindSpec, passed, rerunOnRetry, runOrder } from "./graph.ts";
-import type { Scope } from "./expr.ts";
+import type { Graph, JsonValue, Run, StepCheck, StepState, StepWait, WorkflowNode } from "./protocol.ts";
+import { type FieldType, fieldApplies, kindSpec, passed, runOrder } from "./graph.ts";
+import { evaluate, renderJson, renderTemplate, type Scope } from "./expr.ts";
+import { isImageBlock, spendImage } from "./assets.ts";
+import { isImageDataUrl } from "./images.ts";
 
 /** The longest output a step may hand on, as JSON text. */
 export const MAX_OUTPUT_CHARS = 256_000;
@@ -33,7 +35,10 @@ export type StepOutcome =
   | { output: unknown; port?: string; input?: unknown }
   | { wait: StepWait; input?: unknown };
 
-/** A run with what driving it needs: the graph it executes and each finished step's output. */
+/**
+ * A run with what driving it needs: the graph it executes (the workflow as it started, or as its
+ * last retry took it up) and each finished step's output.
+ */
 export interface RunState {
   run: Run;
   graph: Graph;
@@ -78,20 +83,30 @@ function own<T>(record: Record<string, T>, key: string): T | undefined {
  * survive storage. A date becomes its ISO text, bytes a note of their length, and what JSON cannot
  * hold at all (a function, a remote object) a short placeholder. With a `limit`, throws `TooLarge`
  * as soon as the value is seen to be longer than that as JSON text, before copying the rest.
+ *
+ * With `images`, an image (see ./assets.ts) is kept as it is and counts against that budget instead,
+ * as the reference the server keeps it under will count against `limit` (see `liftImages`); one too
+ * large, or too many, throws an error saying so.
  */
-export function toJson(value: unknown, limit = Infinity): JsonValue {
-  return convert(value, 0, new Set(), { left: limit });
+export function toJson(value: unknown, limit = Infinity, images?: { left: number }): JsonValue {
+  return convert(value, 0, new Set(), { left: limit }, images);
 }
 
-function convert(value: unknown, depth: number, seen: Set<object>, budget: { left: number }): JsonValue {
+/** What an image's asset reference takes of a budget, as JSON text: the reference and its quotes. */
+const REF_CHARS = 40;
+
+function convert(value: unknown, depth: number, seen: Set<object>, budget: { left: number }, images?: { left: number }): JsonValue {
   // Never more than the value's length as JSON text: escapes only add to it.
   const spend = (chars: number) => {
     budget.left -= chars;
     if (budget.left < 0) throw new TooLarge();
   };
+  // `chars` is the image's length as a data URL, which a block's data is the end of.
+  const image = (text: string, chars = text.length) => (spendImage(chars, images!), spend(REF_CHARS), text);
   if (value === null || value === undefined) return spend(4), null;
   switch (typeof value) {
     case "string":
+      if (images && isImageDataUrl(value)) return image(value);
       return spend(value.length + 2), value;
     case "boolean":
       return spend(4), value;
@@ -113,21 +128,27 @@ function convert(value: unknown, depth: number, seen: Set<object>, budget: { lef
   if (seen.has(object)) return "[repeats an outer value]";
   seen.add(object);
   spend(2);
-  const item = (each: unknown) => (spend(1), convert(each, depth + 1, seen, budget));
+  const item = (each: unknown) => (spend(1), convert(each, depth + 1, seen, budget, images));
   const entry = (key: unknown, each: unknown): [string, JsonValue] => (spend(String(key).length + 3), [String(key), item(each)]);
+  // An image block's data is its image, kept whole beside the rest of the block.
+  const block = images !== undefined && isImageBlock(object) ? `data:${object.mimeType};base64,`.length : 0;
   try {
     if (Array.isArray(object)) return object.map(item);
     if (object instanceof Set) return Array.from(object, item);
     // fromEntries defines own properties, so a "__proto__" key stays a key.
     if (object instanceof Map) return Object.fromEntries(Array.from(object, ([key, each]) => entry(key, each)));
-    return Object.fromEntries(Object.entries(object).filter(([, each]) => each !== undefined).map(([key, each]) => entry(key, each)));
+    return Object.fromEntries(
+      Object.entries(object)
+        .filter(([, each]) => each !== undefined)
+        .map(([key, each]) => (block && key === "data" ? (spend(key.length + 3), [key, image(each as string, block + (each as string).length)]) : entry(key, each))),
+    );
   } finally {
     seen.delete(object);
   }
 }
 
 /** `value` as JSON with its length as JSON text, or null when it is longer than a step may hand on. */
-function handOn(value: unknown): { output: JsonValue; size: number } | null {
+export function handOn(value: unknown): { output: JsonValue; size: number } | null {
   try {
     const output = toJson(value, MAX_OUTPUT_CHARS);
     const size = JSON.stringify(output).length;
@@ -181,12 +202,17 @@ export function startRun(graph: Graph, trigger: string, input: unknown, revision
 }
 
 /**
- * What a step's expressions can read: `trigger` (the trigger's output), `run`, and every step by
- * name -- its output, or null when it has not produced one.
+ * What a step's expressions can read: `trigger` (the trigger's output), `run`, and every step of
+ * `graph` (the run's own unless another is given) by name -- its output, or null when it has not
+ * produced one. With `step`, as that step reads them when it runs: the steps `graph` runs from the
+ * run's trigger no earlier than `step` read as null, having not run yet.
  */
-export function scopeFor(state: RunState): Scope {
+export function scopeFor(state: RunState, step?: string, graph: Graph = state.graph): Scope {
+  const order = step === undefined ? [] : runOrder(graph, state.run.trigger);
+  const at = step === undefined ? -1 : order.indexOf(step);
+  const later = new Set(at < 0 ? [] : order.slice(at));
   const scope: Scope = {};
-  for (const node of state.graph.nodes) scope[node.id] = own(state.outputs, node.id) ?? null;
+  for (const node of graph.nodes) scope[node.id] = later.has(node.id) ? null : own(state.outputs, node.id) ?? null;
   scope.trigger = own(state.outputs, state.run.trigger) ?? null;
   scope.run = { id: state.run.id, startedAt: new Date(state.run.startedAt).toISOString() };
   return scope;
@@ -372,17 +398,67 @@ export async function resume(state: RunState, host: EngineHost, nodeId: string, 
 }
 
 /**
- * Makes a failed or cancelled run ready to carry on: the step it stopped at, and any it left
- * unfinished, are forgotten so `advance` runs them again. Steps that finished keep their outputs.
+ * Makes a finished run ready to carry on in `graph`, the workflow at `revision`, as `retryPlan`
+ * decided: the steps in `keep` keep their state and output, and every other step is forgotten, for
+ * `advance` to run again or skip anew. Returns the forgotten steps that had kept an output, which
+ * is no longer the run's.
  */
-export function prepareRetry(state: RunState): void {
+export function prepareRetry(state: RunState, keep: Iterable<string>, graph: Graph, revision: number): string[] {
   const { run } = state;
-  if (run.status !== "failed" && run.status !== "cancelled") throw new Error("Only a failed or cancelled run can be retried.");
-  for (const id of rerunOnRetry(run)) delete run.steps[id];
+  if (run.status === "running" || run.status === "waiting") throw new Error("Only a finished run can be retried.");
+  const kept = new Set(keep);
+  const dropped = Object.keys(run.steps).filter((id) => !kept.has(id) && run.steps[id].output !== undefined);
+  run.steps = Object.fromEntries(Object.entries(run.steps).filter(([id]) => kept.has(id)));
+  for (const id of Object.keys(state.outputs)) {
+    if (kept.has(id)) continue;
+    delete state.outputs[id];
+    state.unsaved.delete(id);
+  }
+  state.graph = graph;
+  run.revision = revision;
   run.retries = (run.retries ?? 0) + 1;
   run.status = "running";
   delete run.finishedAt;
   delete run.error;
+  return dropped;
+}
+
+/**
+ * `node`'s settings as a step reads them in `scope`, by key, without running anything: a template
+ * as its text, a `json` setting and an expression as their values, plain JSON as its value, and any
+ * other setting as it is. A setting that cannot be worked out is left out, its error a problem.
+ */
+export function checkSettings(node: WorkflowNode, scope: Scope): StepCheck {
+  const check: StepCheck = { settings: {}, problems: [] };
+  for (const field of kindSpec(node.kind).fields) {
+    if (!fieldApplies(field, node.config)) continue;
+    // A workflow kept before a setting was added has none: it reads as the setting's default.
+    const value = node.config[field.key] ?? field.default;
+    try {
+      check.settings[field.key] = settingValue(field.type, value, scope);
+    } catch (error) {
+      check.problems.push({ node: node.id, field: field.key, problem: errorMessage(error) });
+    }
+  }
+  return check;
+}
+
+function settingValue(type: FieldType, value: string | number | boolean, scope: Scope): JsonValue {
+  const text = String(value);
+  switch (type) {
+    case "template":
+      return renderTemplate(text, scope);
+    case "json":
+      return renderJson(text, scope);
+    case "expression":
+      if (!text.trim()) throw new Error("The expression is empty.");
+      return evaluate(text, scope);
+    case "data":
+      // As a run started by hand reads a trigger's test input: empty is {}.
+      return text.trim() ? (JSON.parse(text) as JsonValue) : {};
+    default:
+      return value;
+  }
 }
 
 /**

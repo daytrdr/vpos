@@ -10,12 +10,14 @@ import type {
   NodeInput,
   NodeKind,
   NodePatch,
+  Problem,
   Run,
   StepState,
+  Workflow,
   WorkflowEdge,
   WorkflowNode,
 } from "./protocol.ts";
-import { renameInJson, renameInTemplate } from "./expr.ts";
+import { checkExpression, checkJson, checkTemplate, referencedNames, renameInJson, renameInTemplate } from "./expr.ts";
 
 /* ── Kinds ──────────────────────────────────────────────────────────────── */
 
@@ -195,6 +197,13 @@ export const KINDS: KindSpec[] = [
     ports: [{ id: "approved", label: "Approved" }, { id: "rejected", label: "Rejected" }],
     fields: [
       { key: "message", label: "Question", type: "template", default: "Approve this step?" },
+      {
+        key: "show",
+        label: "Show the reviewer",
+        type: "json",
+        default: "",
+        help: "What is put before the reviewer beside the question, often one {{ expression }} such as {{ draft }}: text shows as text, an image as the image, and an object's keys as headings over their values. Empty shows nothing more.",
+      },
     ],
   },
   {
@@ -541,6 +550,120 @@ export function checkGraph(graph: Graph): void {
   if (loop) throw new Error(`That connection would make a loop (${loop.join(" → ")}). A run visits each step once.`);
 }
 
+/* ── Problems ───────────────────────────────────────────────────────────── */
+
+/** That a step names `name` for a connection, which is none of `names`, the gadget's connections. */
+export function noSuchConnection(name: string, names: readonly string[]): string {
+  return `This gadget has no connection named "${name}". Its connections: ${names.join(", ") || "none yet"}. Add one in the Connections panel, or ask the agent to connect one.`;
+}
+
+/** That a step names `name` for a custom step, which is none of `names`, those in CUSTOM_STEPS. */
+export function noSuchCustomStep(name: string, names: readonly string[]): string {
+  return `There is no custom step named "${name}". The custom steps: ${names.join(", ") || "none"}. An agent can add one to CUSTOM_STEPS in server.js.`;
+}
+
+/**
+ * Why `text`, the value of a setting of `field`'s kind, cannot be used as it stands, or null: it is
+ * longer than a setting may be, it cannot be read as the template, JSON or expression it is to be,
+ * or it reads a name that is not in `known` (the workflow's step ids, `trigger` and `run`). An
+ * empty expression is left to whoever needs one. The editor shows these messages as they are.
+ */
+export function settingProblem(field: FieldSpec, text: string, known: ReadonlySet<string>): string | null {
+  if (text.length > MAX_SETTING_CHARS) {
+    return `This is ${(text.length - MAX_SETTING_CHARS).toLocaleString("en-US")} characters too long to save: a setting may hold ${MAX_SETTING_CHARS.toLocaleString("en-US")}.`;
+  }
+  if (field.type === "data") return checkJson(text, false);
+  if (field.type !== "template" && field.type !== "json" && field.type !== "expression") return null;
+  if (field.type === "expression" && !text.trim()) return null;
+  const syntax = field.type === "template" ? checkTemplate(text) : field.type === "json" ? checkJson(text) : checkExpression(text);
+  if (syntax) return syntax;
+  const unknown = referencedNames(text, field.type === "expression", field.type === "json").filter((name) => !known.has(name));
+  return unknown.length ? `There is no step named ${unknown.map((name) => `"${name}"`).join(" or ")}.` : null;
+}
+
+/** What surrounds a workflow that its settings name: the gadget's connections and its custom steps, by name. */
+export interface Around {
+  bindings: string[];
+  customSteps: string[];
+}
+
+const METHOD_PART = /^[A-Za-z_$][\w$]*$/;
+
+// What a step of `node`'s kind cannot run without, beyond what its setting's own text says (see
+// `settingProblem`): only what is certain before anything runs, so a setting filled in by an
+// expression is taken at its word.
+function requirement(node: WorkflowNode, field: FieldSpec, value: string | number | boolean, around: Around | undefined): string | null {
+  const text = String(value);
+  if (field.type === "binding" && around) {
+    if (!text) return `Choose which connection this step uses. This gadget's connections: ${around.bindings.join(", ") || "none yet"}.`;
+    return around.bindings.includes(text) ? null : noSuchConnection(text, around.bindings);
+  }
+  if (field.type === "step" && around) {
+    if (!text) return `Choose the custom step this step runs. The custom steps: ${around.customSteps.join(", ") || "none"}.`;
+    return around.customSteps.includes(text) ? null : noSuchCustomStep(text, around.customSteps);
+  }
+  if (node.kind === "condition" && field.key === "expression" && !text.trim()) {
+    return "The condition is empty. Write the expression that decides the way the run goes, such as trigger.priority == \"high\".";
+  }
+  if ((node.kind === "ai" || node.kind === "agent") && field.key === "prompt" && !text.trim()) {
+    return `${field.label} is empty. Write what the ${node.kind === "ai" ? "model" : "agent"} is to do.`;
+  }
+  if (node.kind === "call" && field.key === "method" && !text.trim().split(".").every((part) => METHOD_PART.test(part))) {
+    return "Give the method's name, like search, or two names joined by a dot to reach into the connection.";
+  }
+  if (node.kind === "call" && field.key === "args") {
+    const listed = "The arguments must be a JSON array, one item per argument: [] for none.";
+    if (!text.trim()) return listed;
+    // Judged only as plain JSON: one {{ expression }}, the whole setting or a string, may be a list.
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (!Array.isArray(parsed) && typeof parsed !== "string") return listed;
+    } catch {
+      // One {{ expression }} for the whole setting, or what `settingProblem` found wrong.
+    }
+  }
+  return null;
+}
+
+/**
+ * Every problem in `graph`'s settings that is certain before anything runs, in the order of its
+ * nodes and their settings: each applying setting's own (see `settingProblem`), an empty condition,
+ * prompt or task, a method that cannot be one, and arguments that are no list. With `around`, also a
+ * connection or a custom step that is not chosen, or that the gadget does not have. With `only`, the
+ * problems of those nodes alone.
+ */
+export function problemsIn(graph: Graph, around?: Around, only?: Iterable<string>): Problem[] {
+  const known = new Set(["trigger", "run", ...graph.nodes.map((node) => node.id)]);
+  const wanted = only === undefined ? null : new Set(only);
+  const problems: Problem[] = [];
+  for (const node of graph.nodes) {
+    if (wanted && !wanted.has(node.id)) continue;
+    for (const field of kindSpec(node.kind).fields) {
+      if (!fieldApplies(field, node.config)) continue;
+      // A workflow kept before a setting was added has none: it reads as the setting's default.
+      const value = node.config[field.key] ?? field.default;
+      const problem = (typeof value === "string" ? settingProblem(field, value, known) : null) ?? requirement(node, field, value, around);
+      if (problem) problems.push({ node: node.id, field: field.key, problem });
+    }
+  }
+  return problems;
+}
+
+/** How many problems `problemsMessage` names before it only counts the rest. */
+const PROBLEMS_NAMED = 5;
+
+/** `problems` of `graph`'s steps, as a sentence naming each step and setting and what is wrong. */
+export function problemsMessage(graph: Graph, problems: Problem[]): string {
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  const named = problems.slice(0, PROBLEMS_NAMED).map(({ node: id, field: key, problem }) => {
+    const node = nodes.get(id);
+    const label = node ? kindSpec(node.kind).fields.find((field) => field.key === key)?.label ?? key : key;
+    return `"${node?.title ?? id}" (${id}), ${label}: ${problem}`;
+  });
+  const more = problems.length - named.length;
+  return named.join(" ") + (more > 0 ? ` And ${more} more: see describe().problems.` : "");
+}
+
 /* ── Order ──────────────────────────────────────────────────────────────── */
 
 /** The nodes of one loop in `graph`, first repeated last, or null when it has none. */
@@ -582,15 +705,99 @@ export function passed(step: StepState | undefined): step is StepState {
 }
 
 /**
- * The steps of a failed or cancelled `run` that a retry runs again: the step it stopped at, and
- * any it left unfinished. Each had begun, and may have done some of its work. (A step the
- * cancellation skipped was waiting, and is asked again; one a branch skipped stays skipped.)
+ * The steps of a failed or cancelled `run` that a retry runs again when the workflow has not
+ * changed under it: the step it stopped at, and any it left unfinished. Each had begun, and may
+ * have done some of its work. (A step the cancellation skipped was waiting, and is asked again; one
+ * a branch skipped stays skipped.) `retryPlan` says what a retry does in every case.
  */
 export function rerunOnRetry(run: Run): string[] {
   return Object.keys(run.steps).filter((id) => {
     const step = run.steps[id];
     return step.status === "skipped" ? step.finishedAt !== undefined : !passed(step);
   });
+}
+
+/**
+ * What a retry does to a run: `keep`, the steps whose results stand (the trigger first), and
+ * `rerun`, the steps it runs again, or may (a step after one that runs again waits on what that
+ * one does). Every other step the run had is forgotten: a branch skips it again. Or `refused`,
+ * why the run cannot be retried so.
+ */
+export type RetryPlan = { keep: string[]; rerun: string[] } | { refused: string };
+
+/** The ports leading into `id` in `graph`, as one text, the same for the same set of them. */
+function inputsOf(graph: Graph, id: string): string {
+  return [...new Set(graph.edges.filter((edge) => edge.to === id).map((edge) => `${edge.from}\n${edge.port}`))].sort().join("\0");
+}
+
+/** Whether `a` and `b`, nodes of one kind, have the same settings, a setting one lacks reading as its default. */
+function sameSettings(a: WorkflowNode, b: WorkflowNode): boolean {
+  return kindSpec(a.kind).fields.every((field) => (a.config[field.key] ?? field.default) === (b.config[field.key] ?? field.default));
+}
+
+/**
+ * How a retry carries `run` on in `now`, the workflow as it stands, from `was`, the graph the run
+ * last executed (see `RetryPlan`). A step keeps its result when it passed, is still the step it
+ * was (by `now.born`) with the same kind, settings, `continueOnError` and connections into it, and
+ * every step leading to it is decided: kept, or sure to be skipped again. All else runs again in
+ * `now`, and `from`, when given, runs again although it would be kept, and so does all after it.
+ * The trigger's output, the run's input, is always kept; the trigger has to be the same step.
+ * Refused for a run still in progress or waiting. Unchanged and without `from`, a failed or
+ * cancelled run is carried on from where it stopped (`rerunOnRetry`).
+ */
+export function retryPlan(run: Run, was: Graph, now: Workflow, from?: string): RetryPlan {
+  if (run.status === "running" || run.status === "waiting") {
+    return { refused: `Only a finished run can be retried, and this one is ${run.status === "running" ? "in progress" : "waiting"}.` };
+  }
+  const before = new Map(was.nodes.map((node) => [node.id, node]));
+  const after = new Map(now.nodes.map((node) => [node.id, node]));
+  // The node of `id` the run last took up: there then, and not removed, renamed or replaced since.
+  const same = (id: string): boolean => {
+    const old = before.get(id), node = after.get(id);
+    return !!old && !!node && Object.hasOwn(now.born, id) && now.born[id] <= run.revision && old.kind === node.kind;
+  };
+  if (!same(run.trigger)) {
+    return { refused: `The trigger this run started from, "${run.trigger}", has since been removed, renamed or replaced, so the run cannot carry on in the workflow as it is. Start a new run.` };
+  }
+  const order = runOrder(now, run.trigger);
+  if (from !== undefined && (from === run.trigger || !order.includes(from))) {
+    return {
+      refused: from === run.trigger
+        ? "The trigger's output is the run's input, which a retry keeps: name a step after it to run again from."
+        : `There is no step named ${JSON.stringify(from)} that this run reaches in the workflow as it is.`,
+    };
+  }
+  const unchanged = (id: string): boolean => {
+    const old = before.get(id)!, node = after.get(id)!;
+    return same(id) && sameSettings(old, node) && !!old.continueOnError === !!node.continueOnError && inputsOf(was, id) === inputsOf(now, id);
+  };
+  const stepOf = (id: string): StepState | undefined => (Object.hasOwn(run.steps, id) ? run.steps[id] : undefined);
+  const reached = new Set(order);
+  const kept = new Set([run.trigger]);
+  // The steps a branch is sure to skip again: no connection into one can be live.
+  const skipped = new Set<string>();
+  const rerun: string[] = [];
+  for (const id of order) {
+    if (id === run.trigger) continue;
+    const into = now.edges.filter((edge) => edge.to === id);
+    // A connection from a step the run does not reach is never live (see the engine's `isLive`).
+    if (into.every((edge) => !reached.has(edge.from) || kept.has(edge.from) || skipped.has(edge.from))) {
+      const live = into.some((edge) => kept.has(edge.from) && (stepOf(edge.from)!.port ?? kindSpec(after.get(edge.from)!.kind).ports[0].id) === edge.port);
+      if (!live) {
+        skipped.add(id);
+        continue;
+      }
+      if (id !== from && passed(stepOf(id)) && unchanged(id)) {
+        kept.add(id);
+        continue;
+      }
+    }
+    rerun.push(id);
+  }
+  if (from !== undefined && !rerun.includes(from)) {
+    return { refused: `"${from}" would not run again: the branch it is on was not taken in this run.` };
+  }
+  return { keep: [...kept], rerun };
 }
 
 /**
