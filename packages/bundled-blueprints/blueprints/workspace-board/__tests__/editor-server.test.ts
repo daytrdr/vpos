@@ -1,0 +1,228 @@
+// The editor against the board's real Durable Object (files/server.ts), through the controllable
+// connection in wire.ts: what these check about lost answers, retries and edit identity is the
+// real server's answer, so they would fail if the server stopped remembering what it applied.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import client, { type Editor } from "../files/client.ts";
+import { closeMenu } from "../files/lib/app.ts";
+import { type GadgetClass, wire } from "./wire.ts";
+import { S } from "./starter.ts";
+
+// server.ts is type-checked under the Workers types (tsconfig.server-tests.json), which cannot share
+// a program with this test's DOM types; it is loaded by a path the type checker does not follow.
+const serverPath = "../files/server.ts";
+const { Gadget } = (await import(/* @vite-ignore */ serverPath)) as { Gadget: GadgetClass };
+
+const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+const $ = <T extends Element = HTMLElement>(selector: string) => document.querySelector<T>(selector);
+const $$ = <T extends Element = HTMLElement>(selector: string) => [...document.querySelectorAll<T>(selector)];
+const titlesIn = (state: string) => $$(`.cards[data-state="${state}"] .card .card-title`).map((each) => each.textContent);
+const cardEl = (title: string) => $$(".card").find((each) => each.querySelector(".card-title")?.textContent === title)!;
+const button = (text: string) => $$<HTMLButtonElement>("button").find((each) => each.textContent === text)!;
+const key = (target: Element, keyName: string) => target.dispatchEvent(new KeyboardEvent("keydown", { key: keyName, bubbles: true, cancelable: true }));
+const type = (field: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+  field.value = value;
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+};
+
+let editor: Editor | undefined;
+async function open(board = wire(Gadget)) {
+  editor = await client.main(board.gadget, { openAgentChat: vi.fn() } as never);
+  await tick();
+  return board;
+}
+
+// Opens the Backlog's quick add and sends `title` from it.
+function quickAdd(title: string) {
+  if (!$(".composer textarea")) $<HTMLButtonElement>(`.column[data-state="${S.backlog}"] .quick-add`)!.click();
+  const box = $<HTMLTextAreaElement>(".composer textarea")!;
+  type(box, title);
+  key(box, "Enter");
+  return box;
+}
+
+const cardTitles = async (board: ReturnType<typeof wire>) => (await board.board()).cards.map((card) => card.title);
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 5, 10, 12));
+});
+
+afterEach(() => {
+  editor?.stop();
+  editor = undefined;
+  closeMenu();
+  document.head.replaceChildren();
+  document.body.replaceChildren();
+  vi.useRealTimers();
+});
+
+describe("an edit whose answer is lost", () => {
+  it("is confirmed by the board read again, and the lost answer after it is ignored: no \"Not added\", nothing added twice", async () => {
+    const board = await open();
+    board.control.dropEvents = true;
+    board.control.holdReplies = true;
+    board.control.loseReplies = 1;
+    const box = quickAdd("Mine");
+    await tick();
+    // Applied by the server; its event was dropped and its answer is held.
+    expect(await cardTitles(board)).toEqual(["Mine"]);
+    expect(titlesIn(S.backlog)).toEqual([]);
+    expect($(".composer .adding")?.textContent).toContain("Mine");
+    // Someone else's edit arrives a revision ahead: the page reads the board again, which lists "Mine" as its own.
+    board.control.dropEvents = false;
+    await board.other([{ op: "addCard", card: { title: "Theirs" } }]);
+    await tick(2_000);
+    expect(titlesIn(S.backlog)).toEqual(["Mine", "Theirs"]);
+    expect($(".composer .adding")?.hidden).toBe(true);
+    // Now its answer fails.
+    board.release("replies");
+    await tick(5_000);
+    expect($(".composer .note")?.textContent).toBe("");
+    expect(box.value).toBe("");
+    expect(board.control.sent).toHaveLength(1);
+    expect(await cardTitles(board)).toEqual(["Mine", "Theirs"]);
+  });
+
+  it("is sent again under the same id when the board read again does not list it", async () => {
+    const board = await open();
+    board.control.failEdits = 1;
+    quickAdd("Mine");
+    await tick(1_000);
+    expect(board.control.sent.map((each) => each.senderId)).toHaveLength(2);
+    expect(new Set(board.control.sent.map((each) => each.senderId)).size).toBe(1);
+    expect(titlesIn(S.backlog)).toEqual(["Mine"]);
+    expect(await cardTitles(board)).toEqual(["Mine"]);
+  });
+
+  it("is applied once when the first send reaches the board after the page sent it again", async () => {
+    const board = await open();
+    board.control.strandEdits = 1;
+    quickAdd("Mine");
+    await tick(1_000);
+    expect(titlesIn(S.backlog)).toEqual(["Mine"]);
+    // The first send, given up by the page, reaches the board now.
+    board.release("edits");
+    await tick(1_000);
+    expect(await cardTitles(board)).toEqual(["Mine"]);
+    expect(titlesIn(S.backlog)).toEqual(["Mine"]);
+  });
+
+  it("keeps its id once given up, so a retry and the sends still on their way apply it once", async () => {
+    const board = await open();
+    // The first send and both resends are lost on their way, and reach the board later.
+    board.control.strandEdits = 3;
+    const box = quickAdd("Mine");
+    await tick(10_000);
+    expect(board.control.sent).toHaveLength(3);
+    expect(box.value).toBe("Mine");
+    expect($(".composer .note")?.textContent).toBe("Not added: The board did not answer (Network connection lost). Trying again will not apply it twice.");
+    key(box, "Enter");
+    await tick(1_000);
+    expect(new Set(board.control.sent.map((each) => each.senderId)).size).toBe(1);
+    expect(titlesIn(S.backlog)).toEqual(["Mine"]);
+    board.release("edits");
+    await tick(1_000);
+    expect(await cardTitles(board)).toEqual(["Mine"]);
+    expect(titlesIn(S.backlog)).toEqual(["Mine"]);
+  });
+
+  it("keeps its id for the card panel's \"Try again\"", async () => {
+    const board = wire(Gadget);
+    await board.other([{ op: "addCard", card: { title: "Plan", description: "First" } }]);
+    await open(board);
+    cardEl("Plan").click();
+    await tick();
+    const box = $<HTMLTextAreaElement>('textarea[aria-label="Description"]')!;
+    board.control.failEdits = 3;
+    type(box, "Second");
+    box.dispatchEvent(new FocusEvent("blur"));
+    await tick(10_000);
+    expect($(".notice")?.textContent).toContain("The board did not answer");
+    button("Try again").click();
+    await tick(1_000);
+    expect(board.control.sent).toHaveLength(4);
+    expect(new Set(board.control.sent.map((each) => each.senderId)).size).toBe(1);
+    expect($(".notice")?.hidden).toBe(true);
+    expect((await board.board()).cards[0].description).toBe("Second");
+  });
+});
+
+describe("Settings names and limits", () => {
+  it("saves a rename back to the old name typed before the first rename was answered", async () => {
+    const board = await open();
+    $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    await tick();
+    const field = () => $<HTMLInputElement>('input[aria-label^="Name of "]')!;
+    board.control.holdEdits = true;
+    field().focus();
+    type(field(), "One");
+    key(field(), "Enter");
+    await tick();
+    type(field(), "Backlog");
+    key(field(), "Enter");
+    await tick();
+    // The second waits for the first's answer (or its event).
+    expect(board.control.sent).toHaveLength(1);
+    board.release("edits");
+    await tick();
+    expect(board.control.sent.map((each) => each.ops[0])).toEqual([
+      { op: "updateState", id: S.backlog, name: "One" },
+      { op: "updateState", id: S.backlog, name: "Backlog" },
+    ]);
+    board.release("edits");
+    await tick();
+    expect((await board.board()).meta.states[0].name).toBe("Backlog");
+    expect(field().value).toBe("Backlog");
+    expect(field().getAttribute("aria-invalid")).toBeNull();
+  });
+});
+
+describe("leaving the card panel", () => {
+  it("waits for a save the board has not answered, says so, keeps the text read-only, and closes without archiving only on \"Discard changes and close\"", async () => {
+    const board = wire(Gadget);
+    await board.other([{ op: "addCard", card: { title: "Plan", description: "First" } }]);
+    await open(board);
+    cardEl("Plan").click();
+    await tick();
+    const box = $<HTMLTextAreaElement>('textarea[aria-label="Description"]')!;
+    board.control.holdEdits = true;
+    type(box, "Unsaved text");
+    button("Archive").click();
+    await tick(1_000);
+    expect($('[role="dialog"]')).not.toBeNull();
+    expect($(".notice")?.textContent).toContain("Archiving once your changes are saved…");
+    expect(box.readOnly).toBe(true);
+    // Escape and another card do not leave either.
+    key($('[role="dialog"]')!, "Escape");
+    await tick();
+    expect($('[role="dialog"]')).not.toBeNull();
+    button("Discard changes and close").click();
+    await tick();
+    expect($('[role="dialog"]')).toBeNull();
+    board.release("edits");
+    await tick(1_000);
+    expect(board.control.sent.some((each) => each.ops[0].op === "archiveCard")).toBe(false);
+    expect((await board.board()).cards[0].archived).toBe(false);
+  });
+
+  it("archives once the held save is answered, after the text", async () => {
+    const board = wire(Gadget);
+    await board.other([{ op: "addCard", card: { title: "Plan", description: "First" } }]);
+    await open(board);
+    cardEl("Plan").click();
+    await tick();
+    const box = $<HTMLTextAreaElement>('textarea[aria-label="Description"]')!;
+    board.control.holdEdits = true;
+    type(box, "Saved first");
+    button("Archive").click();
+    await tick(1_000);
+    expect($(".notice")?.textContent).toContain("Archiving once your changes are saved…");
+    board.control.holdEdits = false;
+    board.release("edits");
+    await tick(1_000);
+    expect($('[role="dialog"]')).toBeNull();
+    const [card] = (await board.board()).cards;
+    expect(card).toMatchObject({ description: "Saved first", archived: true });
+    expect(board.control.sent.map((each) => each.ops[0].op)).toEqual(["updateCard", "archiveCard"]);
+  });
+});

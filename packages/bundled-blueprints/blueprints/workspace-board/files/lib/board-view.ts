@@ -7,20 +7,25 @@
 // `moveState` op whose position is the neighbouring card the person saw, so a move made while
 // someone else reorders the column still lands next to that card.
 //
-// A column or card this page added is shown at once, but until the server has said which id it
-// gave, it has only a stand-in (`isUnsaved`) and nothing can be done with it: it is drawn as
-// saving, offers no menu, takes no drop, and is never a move's target or anchor. A drop anywhere
-// but inside a column the server has (in a gap, outside the board, on a column still saving or
-// one deleted during the drag) moves nothing.
+// What this page adds (a card, a column) appears when the board has it, like anyone else's
+// addition: until then it is said where it was asked for ("Adding…"). A card's drop target is the
+// column under the pointer when it is released, by the layout as it is then (the board may have
+// scrolled under a resting pointer): a column takes a drop anywhere from the top of the board's
+// column area to the bottom, however few cards it holds, and below its last card appends. A drop
+// anywhere else (a gap between columns, outside the board, a column deleted during the drag)
+// moves nothing.
 //
-// What is typed into a column's quick add is kept in this view's state, not in the box: closing
-// the box keeps it, only the titles the server added are taken out of it, and titles whose column
-// someone else deleted are shown in a notice over the board, to put into another column or copy.
+// What is typed into a column's quick add is kept in this view's state, not in the box. Adding
+// takes the titles out of the box into a list of titles on their way, shown as "Adding…"; the box
+// holds only what has not been sent, and nothing that arrives replaces it. An add's answer touches
+// only its own titles: added, they go; refused, they go back to the front of the box. Closing the
+// box keeps its text, and titles whose column someone else deleted are shown in a notice over the
+// board, to put into another column or copy.
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import { type App, type MenuEntry, ask, closeMenu, dueStatus, formatDue, iconButton, keeping, labelChip, personAvatar, showMenu, usable } from "./app.ts";
 import { ICONS } from "./icons.ts";
-import { columnOf, isUnsaved, matches } from "./model.ts";
+import { columnOf, matches } from "./model.ts";
 import { CATEGORY_NAMES } from "./palette.ts";
 import type { BoardOp, BoardState, Card, Category, Position } from "./protocol.ts";
 
@@ -70,9 +75,9 @@ export function shownIn(app: App, stateId: string): Card[] {
   });
 }
 
-// The ids of the cards of `stateId` the filter lets through that the server has given ids: what a move may be placed against.
-function savedIn(app: App, stateId: string): string[] {
-  return shownIn(app, stateId).flatMap((each) => (isUnsaved(each.id) ? [] : [each.id]));
+// The ids of the cards of `stateId` the filter lets through: what a move is placed against.
+function idsIn(app: App, stateId: string): string[] {
+  return shownIn(app, stateId).map((each) => each.id);
 }
 
 /**
@@ -87,9 +92,8 @@ export function positionAmong(shown: readonly string[], index: number): Position
 
 /** The ops of each keyboard and menu move of `card`, or `null` where it cannot go. */
 export function moveOps(app: App, card: Card, move: "up" | "down" | "top" | "bottom" | "left" | "right" | { state: string }): BoardOp | null {
-  if (isUnsaved(card.id)) return null;
-  const states = app.state.meta.states.filter((state) => !isUnsaved(state.id));
-  const shown = savedIn(app, card.state);
+  const states = app.state.meta.states;
+  const shown = idsIn(app, card.state);
   const at = shown.indexOf(card.id);
   const rest = shown.filter((id) => id !== card.id);
   if (move === "up") return at > 0 ? { op: "moveCard", id: card.id, before: shown[at - 1] } : null;
@@ -105,7 +109,7 @@ export function moveOps(app: App, card: Card, move: "up" | "down" | "top" | "bot
   }
   if (!target || target.id === card.state) return null;
   // Into the other column at the height it had here, among what is shown there.
-  const there = savedIn(app, target.id);
+  const there = idsIn(app, target.id);
   return { op: "moveCard", id: card.id, state: target.id, ...positionAmong(there, Math.max(0, Math.min(rest.length ? at : 0, there.length))) };
 }
 
@@ -185,7 +189,7 @@ export function createBoardView(app: App): BoardView {
   function focusAround(id: string): void {
     if (usable(cardEls.get(id)?.root)) return focusCard(id);
     const place = lastPlace.get(id);
-    const shown = place ? shownIn(app, place.state).filter((card) => !isUnsaved(card.id)) : [];
+    const shown = place ? shownIn(app, place.state) : [];
     if (place && shown.length) return focusCard(shown[Math.min(place.index, shown.length - 1)].id);
     const index = place ? app.state.meta.states.findIndex((state) => state.id === place.state) : -1;
     focusColumnNear(place?.state ?? "", index);
@@ -193,10 +197,10 @@ export function createBoardView(app: App): BoardView {
 
   // Focus column `stateId`'s first card or add button, or, when it is gone, the column now at `index`'s.
   function focusColumnNear(stateId: string, index: number): void {
-    const states = app.state.meta.states.filter((state) => !isUnsaved(state.id));
+    const states = app.state.meta.states;
     const state = states.find((each) => each.id === stateId) ?? states[Math.max(0, Math.min(index, states.length - 1))];
     const parts = state && columns.get(state.id);
-    const first = parts?.list.querySelector<HTMLElement>(".card:not(.unsaved)");
+    const first = parts?.list.querySelector<HTMLElement>(".card");
     const target = first ?? parts?.quick.querySelector<HTMLElement>("button, textarea") ?? addColumn;
     if (usable(target)) target.focus();
     else if (usable(root.querySelector(".card"))) root.querySelector<HTMLElement>(".card")!.focus();
@@ -219,10 +223,7 @@ export function createBoardView(app: App): BoardView {
     const empty = el("div", { class: "col-empty" });
     const quick = el("div", { class: "quick" });
     const columnRoot = el("section", { class: "column", "data-state": stateId }, [head, list, quick]);
-    if (isUnsaved(stateId)) {
-      columnRoot.classList.add("unsaved");
-      columnRoot.setAttribute("aria-busy", "true");
-    } else if (!app.state.readOnly) {
+    if (!app.state.readOnly) {
       head.append(iconButton("icon-btn", "Column options", ICONS.more, (event) => {
         event.stopPropagation();
         columnMenu(stateId, event.currentTarget as HTMLElement);
@@ -288,7 +289,7 @@ export function createBoardView(app: App): BoardView {
       metaRow.append(el("span", { class: "grow" }), el("span", { class: "people" }, people.slice(0, 4).map((person) => personAvatar(person, "sm"))));
     }
     cardRoot.append(metaRow);
-    if (!app.state.readOnly && !isUnsaved(card.id)) {
+    if (!app.state.readOnly) {
       const menuButton = iconButton("icon-btn card-menu", "Card options", ICONS.more, (event) => {
         event.stopPropagation();
         cardMenu(card.id, event.currentTarget as HTMLElement);
@@ -308,7 +309,6 @@ export function createBoardView(app: App): BoardView {
   }
 
   function makeCard(id: string): HTMLElement {
-    if (isUnsaved(id)) return el("div", { class: "card unsaved", role: "listitem", "data-id": id, "aria-roledescription": "card", "aria-busy": "true", title: "Saving…" });
     const cardRoot = el("div", { class: "card", role: "listitem", tabindex: "0", "data-id": id, "aria-roledescription": "card" });
     cardRoot.addEventListener("click", () => {
       if (!justDragged) app.openCard(id);
@@ -326,9 +326,11 @@ export function createBoardView(app: App): BoardView {
 
   /* ── Quick add ────────────────────────────────────────────────────────── */
 
+  // The draft of `stateId`'s quick add, made when first needed; it remembers the column's name, to
+  // say which one it was once it is deleted.
   function draftOf(stateId: string): QuickDraft {
     let draft = drafts.get(stateId);
-    if (!draft) drafts.set(stateId, (draft = { text: "", column: "", sending: false, note: null, bad: false }));
+    if (!draft) drafts.set(stateId, (draft = { text: "", column: "", adding: [], note: null, bad: false }));
     draft.column = app.state.meta.states.find((state) => state.id === stateId)?.name ?? draft.column;
     return draft;
   }
@@ -336,18 +338,16 @@ export function createBoardView(app: App): BoardView {
   // A draft with nothing in it and nothing on its way is forgotten.
   function tidy(stateId: string): void {
     const draft = drafts.get(stateId);
-    if (draft && !draft.sending && !draft.text.trim() && composerFor !== stateId) drafts.delete(stateId);
+    if (draft && !draft.adding.length && !draft.text.trim() && composerFor !== stateId) drafts.delete(stateId);
   }
 
+  const lines = (text: string) => text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+
   function drawQuick(parts: ColumnParts, stateId: string): void {
-    if (isUnsaved(stateId)) {
-      if (!parts.quick.querySelector(".saving")) parts.quick.replaceChildren(el("span", { class: "saving" }, ["Saving…"]));
-      return;
-    }
     const draft = drafts.get(stateId);
     if (composerFor !== stateId) {
-      const kept = !!draft?.text.trim();
-      const label = kept ? "Add card (draft kept)" : "Add card";
+      const waiting = draft?.adding.reduce((sum, batch) => sum + batch.length, 0) ?? 0;
+      const label = waiting ? `Add card (adding ${waiting}…)` : draft?.text.trim() ? "Add card (draft kept)" : "Add card";
       let button = parts.quick.querySelector<HTMLButtonElement>(".quick-add");
       if (!button) {
         button = el("button", { class: "quick-add", type: "button", html: icon(ICONS.plus), onclick: () => openComposer(stateId) }, [el("span", {}, [label])]);
@@ -364,11 +364,15 @@ export function createBoardView(app: App): BoardView {
       const cancel = iconButton("icon-btn", "Close (what you typed is kept)", ICONS.close, () => closeComposer(true));
       const hint = el("span", { class: "hint" });
       const note = el("div", { class: "note", role: "status" });
+      const sending = el("div", { class: "adding", role: "status" });
       input.addEventListener("input", () => {
         const kept = draftOf(stateId);
         kept.text = input.value;
-        kept.note = null;
-        note.textContent = "";
+        if (kept.bad) {
+          kept.note = null;
+          kept.bad = false;
+          note.textContent = "";
+        }
       });
       add.addEventListener("click", () => {
         void submit(stateId);
@@ -386,66 +390,73 @@ export function createBoardView(app: App): BoardView {
       // An empty box closes when focus leaves the column's add area.
       input.addEventListener("blur", () => {
         setTimeout(() => {
-          if (composerFor === stateId && !input.value.trim() && !drafts.get(stateId)?.sending && !parts.quick.contains(document.activeElement)) closeComposer();
+          if (composerFor === stateId && !input.value.trim() && !drafts.get(stateId)?.adding.length && !parts.quick.contains(document.activeElement)) closeComposer();
         }, 120);
       });
-      composer = el("div", { class: "composer" }, [input, note, el("div", { class: "composer-row" }, [hint, add, cancel])]);
+      composer = el("div", { class: "composer" }, [sending, input, note, el("div", { class: "composer-row" }, [hint, add, cancel])]);
       parts.quick.replaceChildren(composer);
       input.focus();
     }
     const input = composer.querySelector("textarea")!;
-    const add = composer.querySelector<HTMLButtonElement>(".btn.primary")!;
     const note = composer.querySelector<HTMLElement>(".note")!;
+    const sending = composer.querySelector<HTMLElement>(".adding")!;
     input.setAttribute("aria-label", `New card in ${current.column || "this column"}`);
     if (input.value !== current.text) input.value = current.text;
-    // The text cannot change while it is being added, so that what the server confirms is what is taken out.
-    input.readOnly = current.sending;
-    add.disabled = current.sending;
-    note.textContent = current.sending ? "Adding…" : current.note ?? "";
+    const titles = current.adding.flat();
+    const sig = JSON.stringify(titles);
+    if (sending.dataset.sig !== sig) {
+      sending.dataset.sig = sig;
+      sending.replaceChildren(...(titles.length ? [
+        el("div", { class: "adding-head" }, [`Adding ${titles.length === 1 ? "1 card" : `${titles.length} cards`}…`]),
+        el("ul", {}, [...titles.slice(0, 5).map((title) => el("li", {}, [title])), titles.length > 5 ? el("li", {}, [`and ${titles.length - 5} more`]) : null]),
+      ] : []));
+    }
+    sending.hidden = !titles.length;
+    note.textContent = current.note ?? "";
     note.classList.toggle("bad", current.bad && !!current.note);
     composer.querySelector(".hint")!.textContent = filtering(app) && (app.state.filter.labels.size || app.state.filter.people.size) ? "Gets the filter's labels and people" : "Enter to add · Esc to close";
   }
 
-  // Adds the box's titles, one card each, at most `QUICK_ADD_MAX` at a time. Only the titles the
-  // server added are taken out of the box; refused, they all stay, with the reason under them.
+  // Adds the box's titles, one card each, at most `QUICK_ADD_MAX` at a time. The titles sent leave
+  // the box for the list on their way; the answer touches only them: added, they go; refused, they
+  // go back to the front of the box, with the reason. What is typed meanwhile stays as typed.
   async function submit(stateId: string): Promise<void> {
-    const draft = drafts.get(stateId);
-    if (!draft || draft.sending) return;
+    const draft = draftOf(stateId);
     // The box is what was typed, even where no input event said so (autofill, a script).
     const box = columns.get(stateId)?.quick.querySelector("textarea");
     if (box) draft.text = box.value;
-    const titles = draft.text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const titles = lines(draft.text);
     if (!titles.length) return;
-    const lines = titles.slice(0, QUICK_ADD_MAX);
+    const batch = titles.slice(0, QUICK_ADD_MAX).map((title) => title.slice(0, 300));
+    const rest = titles.slice(QUICK_ADD_MAX);
     const { filter } = app.state;
-    const ops: BoardOp[] = lines.map((title) => ({
+    const ops: BoardOp[] = batch.map((title) => ({
       op: "addCard",
       card: {
-        title: title.slice(0, 300),
+        title,
         state: stateId,
         ...(filter.labels.size && { labels: [...filter.labels] }),
         ...(filter.people.size && { assignees: [...filter.people] }),
       },
       at: "bottom",
     }));
-    draft.sending = true;
-    draft.note = null;
+    draft.text = rest.join("\n");
+    draft.adding.push(batch);
+    draft.bad = false;
+    draft.note = rest.length ? `${rest.length} more ${rest.length === 1 ? "title stays" : "titles stay"} here: an add takes at most ${QUICK_ADD_MAX}. Press Enter to add ${rest.length === 1 ? "it" : "them"}.` : null;
     render();
     const answer = await app.attempt(ops);
-    draft.sending = false;
+    // The draft as it is now: the column may have been deleted, its titles put elsewhere.
+    const now = draftOf(stateId);
+    now.adding = now.adding.filter((each) => each !== batch);
     if (typeof answer === "string") {
-      draft.note = `Not added: ${answer}`;
-      draft.bad = true;
+      now.text = [...batch, ...lines(now.text)].join("\n");
+      now.note = `Not added: ${answer}`;
+      now.bad = true;
       render();
       return;
     }
-    const rest = titles.slice(answer.created.length);
-    draft.text = rest.join("\n");
-    draft.bad = false;
-    draft.note = rest.length
-      ? `Added ${answer.created.length}. ${rest.length} more ${rest.length === 1 ? "title is" : "titles are"} still here: a batch adds at most ${QUICK_ADD_MAX}. Press Enter to add ${rest.length === 1 ? "it" : "them"}.`
-      : null;
-    app.announce(lines.length === 1 ? `Added "${lines[0]}".` : `Added ${answer.created.length} cards.${rest.length ? ` ${rest.length} still to add.` : ""}`);
+    app.announce(batch.length === 1 ? `Added "${batch[0]}".` : `Added ${batch.length} cards.`);
     tidy(stateId);
     render();
     requestAnimationFrame(() => columns.get(stateId)?.list.lastElementChild?.scrollIntoView?.({ block: "nearest" }));
@@ -467,30 +478,33 @@ export function createBoardView(app: App): BoardView {
   }
 
   // Titles typed for a column someone else deleted: listed in a notice over the board, with a way to put
-  // them into another column's box, until they are put there or discarded.
+  // them into another column's box, until they are put there or discarded. Titles still on their
+  // way to it join them if they are refused.
   function drawStranded(): void {
     const { meta } = app.state;
-    const usableStates = meta.states.filter((state) => !isUnsaved(state.id));
-    const stranded = [...drafts].filter(([stateId, draft]) => !draft.sending && draft.text.trim() && !isUnsaved(stateId) && !meta.states.some((state) => state.id === stateId));
-    const sig = JSON.stringify([stranded.map(([id, draft]) => [id, draft.text, draft.column]), usableStates.map((state) => [state.id, state.name])]);
+    const stranded = [...drafts].filter(([stateId, draft]) => draft.text.trim() && !meta.states.some((state) => state.id === stateId));
+    const sig = JSON.stringify([stranded.map(([id, draft]) => [id, draft.text, draft.column]), meta.states.map((state) => [state.id, state.name])]);
     if (strandedBox.dataset.sig === sig) return;
     strandedBox.dataset.sig = sig;
     keeping(strandedBox, () => {
       strandedBox.replaceChildren(...stranded.map(([stateId, draft]) => {
-        const count = draft.text.split(/\r?\n/).filter((line) => line.trim()).length;
+        const count = lines(draft.text).length;
         const text = el("textarea", { readonly: true, rows: String(Math.min(count, 6)), "aria-label": `Titles not added to ${draft.column}` });
         text.value = draft.text;
-        const target = el("select", { class: "field", "aria-label": "Column to put them in", "data-keep": `stranded-target:${stateId}` }, usableStates.map((state) => el("option", { value: state.id }, [state.name])));
-        const put = el("button", { class: "btn small primary", type: "button", "data-keep": `stranded-put:${stateId}`, disabled: !usableStates.length, onclick: () => {
+        const target = el("select", { class: "field", "aria-label": "Column to put them in", "data-keep": `stranded-target:${stateId}` }, meta.states.map((state) => el("option", { value: state.id }, [state.name])));
+        const put = el("button", { class: "btn small primary", type: "button", "data-keep": `stranded-put:${stateId}`, disabled: !meta.states.length, onclick: () => {
+          // Into the other box, after what is typed there: what is on its way from it is not touched.
           const into = draftOf(target.value);
           into.text = into.text.trim() ? `${into.text.trimEnd()}\n${draft.text}` : draft.text;
-          drafts.delete(stateId);
+          draft.text = "";
+          tidy(stateId);
           composerFor = target.value;
           render();
           columns.get(target.value)?.quick.querySelector("textarea")?.focus();
         } }, ["Put them there"]);
         const discard = el("button", { class: "btn small", type: "button", "data-keep": `stranded-discard:${stateId}`, onclick: () => {
-          drafts.delete(stateId);
+          draft.text = "";
+          tidy(stateId);
           render();
           focusColumnNear("", 0);
         } }, ["Discard"]);
@@ -584,7 +598,7 @@ export function createBoardView(app: App): BoardView {
       { label: "Open", icon: ICONS.text, key: "Enter", onSelect: () => app.openCard(id) },
       { separator: true },
       { title: "Move to" },
-      ...states.filter((state) => !isUnsaved(state.id)).map((state): MenuEntry => ({
+      ...states.map((state): MenuEntry => ({
         label: state.name,
         checked: state.id === card.state,
         onSelect: () => {
@@ -612,23 +626,53 @@ export function createBoardView(app: App): BoardView {
 
   /* ── Columns ──────────────────────────────────────────────────────────── */
 
-  // Asks for the name; refused (a name already taken, say), the dialog stays with the name and why.
-  async function newState(): Promise<void> {
-    await ask("Name the new state", "", { placeholder: "QA, Blocked, Released…", okLabel: "Add", fallback: () => addColumn }, async (typed, sent) => {
+  // A prompt's text that the board refused after its dialog was closed: kept in a notice, to open
+  // the dialog again with it.
+  const lateFor = (what: string, reopen: (text: string) => void) => (text: string, reason: string) =>
+    app.notice({ message: `${what} "${text.trim()}": ${reason}`, text, action: { label: "Open again", run: () => reopen(text) } });
+
+  // Asks for the name, and waits in the dialog for the board; refused (a name already taken, say),
+  // the dialog stays with the name and why.
+  async function newState(initial = ""): Promise<void> {
+    await ask("Name the new state", initial, { placeholder: "QA, Blocked, Released…", okLabel: "Add", busy: "Adding…", fallback: () => addColumn, late: lateFor("Not added: the state", (text) => void newState(text)) }, async (typed) => {
       const name = typed.trim();
       if (!name) return "A state needs a name.";
       // In front of the first done state, as in progress: where most added columns go. Its menu changes either.
       const states = app.state.meta.states;
       const firstDone = states.findIndex((state) => state.category === "done");
-      const answer = await app.attempt([{ op: "addState", state: { name: name.slice(0, 40), category: "doing" }, index: firstDone < 0 ? states.length : firstDone }], { sent });
+      const answer = await app.attempt([{ op: "addState", state: { name: name.slice(0, 40), category: "doing" }, index: firstDone < 0 ? states.length : firstDone }]);
       if (typeof answer === "string") return answer;
       app.announce(`Added the state "${name}". Its menu sets what it means for the reports.`);
       return null;
     });
   }
 
+  function rename(stateId: string, initial: string): void {
+    const state = app.state.meta.states.find((each) => each.id === stateId);
+    if (!state) return;
+    void ask("Rename the state", initial, { okLabel: "Rename", busy: "Saving…", fallback: () => columnFallback(stateId), late: lateFor(`Not renamed: ${state.name} to`, (text) => rename(stateId, text)) }, async (typed) => {
+      const name = typed.trim();
+      if (!name) return "A state needs a name.";
+      if (name === app.state.meta.states.find((each) => each.id === stateId)?.name) return null;
+      const answer = await app.attempt([{ op: "updateState", id: stateId, name: name.slice(0, 40) }]);
+      return typeof answer === "string" ? answer : null;
+    });
+  }
+
+  function setLimit(stateId: string, initial: string): void {
+    const state = app.state.meta.states.find((each) => each.id === stateId);
+    if (!state) return;
+    void ask("Most cards this column should hold (empty for no limit)", initial, { okLabel: "Save", busy: "Saving…", fallback: () => columnFallback(stateId), late: lateFor(`Not saved: the WIP limit of ${state.name},`, (text) => setLimit(stateId, text)) }, async (typed) => {
+      const trimmed = typed.trim();
+      const limit = trimmed === "" ? null : Number(trimmed);
+      if (limit !== null && (!Number.isInteger(limit) || limit < 1 || limit > 999)) return "A WIP limit is a whole number from 1 to 999.";
+      const answer = await app.attempt([{ op: "updateState", id: stateId, wipLimit: limit }]);
+      return typeof answer === "string" ? answer : null;
+    });
+  }
+
   function columnMenu(stateId: string, anchor: HTMLElement | { x: number; y: number }): void {
-    const states = app.state.meta.states.filter((each) => !isUnsaved(each.id));
+    const states = app.state.meta.states;
     const index = states.findIndex((state) => state.id === stateId);
     const state = states[index];
     if (!state) return;
@@ -638,26 +682,8 @@ export function createBoardView(app: App): BoardView {
       void app.edit([{ op: "updateState", id: stateId, category }]);
     };
     const entries: MenuEntry[] = [
-      {
-        label: "Rename…",
-        onSelect: () => void ask("Rename the state", state.name, { okLabel: "Rename", fallback: () => columnFallback(stateId) }, async (typed, sent) => {
-          const name = typed.trim();
-          if (!name) return "A state needs a name.";
-          if (name === state.name) return null;
-          const answer = await app.attempt([{ op: "updateState", id: stateId, name: name.slice(0, 40) }], { sent });
-          return typeof answer === "string" ? answer : null;
-        }),
-      },
-      {
-        label: state.wipLimit === null ? "Set WIP limit…" : `WIP limit: ${state.wipLimit}…`,
-        onSelect: () => void ask("Most cards this column should hold (empty for no limit)", state.wipLimit === null ? "" : String(state.wipLimit), { okLabel: "Save", fallback: () => columnFallback(stateId) }, async (typed, sent) => {
-          const trimmed = typed.trim();
-          const limit = trimmed === "" ? null : Number(trimmed);
-          if (limit !== null && (!Number.isInteger(limit) || limit < 1 || limit > 999)) return "A WIP limit is a whole number from 1 to 999.";
-          const answer = await app.attempt([{ op: "updateState", id: stateId, wipLimit: limit }], { sent });
-          return typeof answer === "string" ? answer : null;
-        }),
-      },
+      { label: "Rename…", onSelect: () => rename(stateId, state.name) },
+      { label: state.wipLimit === null ? "Set WIP limit…" : `WIP limit: ${state.wipLimit}…`, onSelect: () => setLimit(stateId, state.wipLimit === null ? "" : String(state.wipLimit)) },
       { title: "Counts in reports as" },
       ...(["todo", "doing", "done"] as const).map((category): MenuEntry => ({ label: CATEGORY_NAMES[category], checked: state.category === category, onSelect: setCategory(category) })),
       { separator: true },
@@ -675,7 +701,7 @@ export function createBoardView(app: App): BoardView {
             app.announce(`Deleted the state "${state.name}".`);
             return;
           }
-          const targets = states.filter((each) => each.id !== stateId && !isUnsaved(each.id));
+          const targets = states.filter((each) => each.id !== stateId);
           showMenu(anchor, [
             { title: `Move its ${holding} card${holding === 1 ? "" : "s"} to` },
             ...targets.map((target): MenuEntry => ({
@@ -749,6 +775,15 @@ export function createBoardView(app: App): BoardView {
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
     window.addEventListener("keydown", onDragKey, true);
+    root.addEventListener("scroll", onScroll, true);
+  }
+
+  // The board (or a column's list) scrolled under the pointer: what is under it now is the target.
+  function onScroll(): void {
+    const drag = dragging;
+    if (!drag?.started) return;
+    if (drag.kind === "card") placeCard(drag, lastPointer.x, lastPointer.y);
+    else placeColumn(drag, lastPointer.x);
   }
 
   function lift(drag: Drag): void {
@@ -783,23 +818,27 @@ export function createBoardView(app: App): BoardView {
     else placeColumn(drag, event.clientX);
   }
 
-  // A column a card can be dropped in: one the server has, still on the board.
+  // A column a card can be dropped in: one still on the board.
   function droppable(stateId: string | undefined | null): boolean {
-    return !!stateId && !isUnsaved(stateId) && app.state.meta.states.some((state) => state.id === stateId);
+    return !!stateId && app.state.meta.states.some((state) => state.id === stateId);
   }
 
-  // The column under the pointer, and the place in it nearest y; anywhere else (a gap between
-  // columns, outside the board, a column still saving or since deleted) is no place, and a drop
-  // there moves nothing.
+  // The column under the pointer, and the place in it nearest y. A column's drop area is its width
+  // over the whole height of the board's column area, however few cards it holds; anywhere else (a
+  // gap between columns, outside the board, a column since deleted) is no place, and a drop there
+  // moves nothing. The highlighted column is always the one a release now would use.
   function placeCard(drag: Drag, x: number, y: number): void {
     let best: ColumnParts | null = null;
     drag.overDeleted = false;
-    for (const [stateId, parts] of columns) {
-      const box = parts.root.getBoundingClientRect();
-      if (x >= box.left && x <= box.right && y >= box.top && y <= box.bottom) {
-        best = droppable(stateId) ? parts : null;
-        drag.overDeleted = !best && !isUnsaved(stateId);
-        break;
+    const area = root.getBoundingClientRect();
+    if (y >= area.top && y <= area.bottom && x >= area.left && x <= area.right) {
+      for (const [stateId, parts] of columns) {
+        const box = parts.root.getBoundingClientRect();
+        if (x >= box.left && x <= box.right) {
+          best = droppable(stateId) ? parts : null;
+          drag.overDeleted = !best;
+          break;
+        }
       }
     }
     if (!best) {
@@ -808,7 +847,7 @@ export function createBoardView(app: App): BoardView {
       for (const parts of columns.values()) parts.root.classList.remove("drop");
       return;
     }
-    for (const parts of columns.values()) parts.root.classList.toggle("drop", parts === best && best.root !== drag.source.closest(".column"));
+    for (const parts of columns.values()) parts.root.classList.toggle("drop", parts === best);
     const cardsThere = [...best.list.querySelectorAll<HTMLElement>(".card")].filter((each) => each !== drag.source);
     const before = cardsThere.find((each) => {
       const box = each.getBoundingClientRect();
@@ -842,6 +881,7 @@ export function createBoardView(app: App): BoardView {
     if (!drag?.started) return;
     const box = root.getBoundingClientRect();
     const edge = 48;
+    // The scroll event this fires places the drag again under the resting pointer (`onScroll`).
     if (lastPointer.x < box.left + edge) root.scrollLeft -= 12;
     else if (lastPointer.x > box.right - edge) root.scrollLeft += 12;
     if (drag.kind === "card") {
@@ -861,6 +901,10 @@ export function createBoardView(app: App): BoardView {
       finish();
       return;
     }
+    // The target is what is under the pointer now, by the layout as it is now.
+    lastPointer = { x: event.clientX, y: event.clientY };
+    if (drag.kind === "card") placeCard(drag, event.clientX, event.clientY);
+    else placeColumn(drag, event.clientX);
     const gone = drag.kind === "card" ? (drag.target !== null && !droppable(drag.target)) || (drag.target === null && drag.overDeleted) : !droppable(drag.id);
     const op = gone ? null : dropOp(drag);
     finish();
@@ -887,21 +931,20 @@ export function createBoardView(app: App): BoardView {
       if (!card || !state || drag.target === null || !droppable(state)) return null;
       const ids = [...list!.children].flatMap((child) => {
         const id = (child as HTMLElement).dataset.id;
-        return child === drag.placeholder ? ["\u0000here"] : id && child !== drag.source && !isUnsaved(id) ? [id] : [];
+        return child === drag.placeholder ? ["\u0000here"] : id && child !== drag.source ? [id] : [];
       });
       const at = ids.indexOf("\u0000here");
       const shown = ids.filter((id) => id !== "\u0000here");
       const position = positionAmong(shown, at);
       // Dropped back where it was.
-      const before = savedIn(app, card.state).filter((id) => id !== card.id);
-      const was = savedIn(app, card.state).indexOf(card.id);
+      const before = idsIn(app, card.state).filter((id) => id !== card.id);
+      const was = idsIn(app, card.state).indexOf(card.id);
       if (state === card.state && at === was && before.join() === shown.join()) return null;
       return { op: "moveCard", id: card.id, ...(state !== card.state && { state: state }), ...position };
     }
-    // The index among the columns the server has: a stand-in is not one of them yet.
-    const order = [...root.children].flatMap((child) => (child === drag.placeholder ? [drag.id] : (child as HTMLElement).classList.contains("column") && child !== drag.source && !isUnsaved((child as HTMLElement).dataset.state!) ? [(child as HTMLElement).dataset.state!] : []));
+    const order = [...root.children].flatMap((child) => (child === drag.placeholder ? [drag.id] : (child as HTMLElement).classList.contains("column") && child !== drag.source ? [(child as HTMLElement).dataset.state!] : []));
     const index = order.indexOf(drag.id);
-    const current = app.state.meta.states.filter((state) => !isUnsaved(state.id)).findIndex((state) => state.id === drag.id);
+    const current = app.state.meta.states.findIndex((state) => state.id === drag.id);
     return index < 0 || index === current ? null : { op: "moveState", id: drag.id, index };
   }
 
@@ -924,6 +967,7 @@ export function createBoardView(app: App): BoardView {
     window.removeEventListener("pointerup", onUp);
     window.removeEventListener("pointercancel", onCancel);
     window.removeEventListener("keydown", onDragKey, true);
+    root.removeEventListener("scroll", onScroll, true);
     clearInterval(autoScroll);
     document.body.style.cursor = "";
     if (drag?.started) {
@@ -957,12 +1001,13 @@ export const QUICK_ADD_MAX = 50;
 
 /** What is typed into a column's quick add, kept by the board view. */
 interface QuickDraft {
+  /** What is in the box: typed and not sent. */
   text: string;
   /** The column's name when last seen, to say which one it was once it is deleted. */
   column: string;
-  /** Being added: the text cannot change until the server answers. */
-  sending: boolean;
-  /** What the last add said (how many it added, or why it was refused). */
+  /** The titles of each add on its way, oldest first. */
+  adding: string[][];
+  /** What the last add said (how many titles stay, or why it was refused). */
   note: string | null;
   bad: boolean;
 }

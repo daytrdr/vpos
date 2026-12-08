@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ExportHandler, Gadget, repair } from "../files/server.ts";
+import { APPLIED_KEPT, ExportHandler, Gadget, repair } from "../files/server.ts";
 import { applyOps, parseOps, starterMeta } from "../files/lib/model.ts";
 import type { BoardEvent, Card, ChangeEvent, GadgetStub, Subscriber } from "../files/lib/protocol.ts";
 import { L, S } from "./starter.ts";
@@ -337,6 +337,86 @@ describe("open editors", () => {
   });
 });
 
+describe("an edit sent again under its sender id", () => {
+  it("is applied once: the retry answers what the first send did, and tells nobody anything", async () => {
+    const { gadget, puts } = await open();
+    const sub = subscriber();
+    await gadget.subscribe(sub.fn, { clientId: "page" });
+    const first = await gadget.applyOps([{ op: "addCard", card: { title: "Once" } }], "page:1");
+    const writes = puts.length;
+    const again = await gadget.applyOps([{ op: "addCard", card: { title: "Once" } }], "page:1");
+    expect(first).toMatchObject({ revision: 1, created: ["card-1"], conflicts: [] });
+    expect(again).toEqual({ revision: 1, created: ["card-1"], conflicts: [], change: null });
+    expect((await gadget.snapshot()).cards.map((card) => card.title)).toEqual(["Once"]);
+    expect(puts).toHaveLength(writes);
+    expect(sub.changes()).toHaveLength(1);
+    // Another number from the same page is another edit.
+    expect(await gadget.applyOps([{ op: "addCard", card: { title: "Once" } }], "page:2")).toMatchObject({ revision: 2, created: ["card-2"] });
+  });
+
+  it("is applied once after a restart too, and the snapshot lists the page's applied edits", async () => {
+    const { gadget, stored } = await open();
+    await gadget.applyOps([{ op: "addCard", card: { title: "One" } }], "page:1");
+    await gadget.applyOps([{ op: "addState", state: { name: "QA", category: "doing" } }], "page:2");
+    await gadget.applyOps([{ op: "addCard", card: { title: "Theirs" } }], "other:1");
+    // The record is stored with the board, one key per sender.
+    expect(stored.get("applied:page")).toMatchObject({ edits: [{ senderId: "page:1" }, { senderId: "page:2" }] });
+    const restarted = await open(stored);
+    expect(await restarted.gadget.applyOps([{ op: "addCard", card: { title: "One" } }], "page:1")).toMatchObject({ revision: 1, created: ["card-1"], change: null });
+    const snapshot = await restarted.gadget.subscribe(subscriber().fn, { clientId: "page" });
+    expect(snapshot.applied).toEqual([
+      { senderId: "page:1", revision: 1, created: ["card-1"] },
+      { senderId: "page:2", revision: 2, created: ["state-6"] },
+    ]);
+    expect(snapshot.cards.filter((card) => card.title === "One")).toHaveLength(1);
+  });
+
+  it("is not recorded when the board refuses it, so a retry is checked against the board as it is then", async () => {
+    const { gadget, stored } = await open();
+    await expect(gadget.applyOps([{ op: "updateLabel", id: L.bug, name: "Feature" }], "page:1")).rejects.toThrow(/already a label named "Feature"/);
+    expect(stored.has("applied:page")).toBe(false);
+    await gadget.applyOps([{ op: "updateLabel", id: L.feature, name: "Feature work" }], "other:1");
+    expect(await gadget.applyOps([{ op: "updateLabel", id: L.bug, name: "Feature" }], "page:1")).toMatchObject({ revision: 2 });
+  });
+
+  it("is applied again, as a new edit, past the bound of what is remembered", async () => {
+    const { gadget, stored } = await open();
+    for (let n = 1; n <= APPLIED_KEPT.perSender + 1; n++) await gadget.applyOps([{ op: "updateLabel", id: L.bug, name: `Bug ${n}` }], `page:${n}`);
+    const record = stored.get("applied:page") as { edits: { senderId: string }[] };
+    expect(record.edits).toHaveLength(APPLIED_KEPT.perSender);
+    expect(record.edits[0].senderId).toBe("page:2");
+    // The oldest is forgotten: sent again, it is applied again.
+    const replayed = await gadget.applyOps([{ op: "updateLabel", id: L.bug, name: "Bug 1" }], "page:1");
+    expect(replayed.change).not.toBeNull();
+    expect((await gadget.snapshot()).meta.labels.find((label) => label.id === L.bug)!.name).toBe("Bug 1");
+  });
+
+  it("forgets the senders that edited least recently, after a restart in the same order", async () => {
+    const { gadget, stored } = await open();
+    for (let n = 1; n <= APPLIED_KEPT.senders; n++) await gadget.applyOps([{ op: "updateLabel", id: L.bug, name: `Bug ${n}` }], `page${String(n).padStart(2, "0")}:1`);
+    // page01 edits again, so page02 is now the one that edited least recently.
+    await gadget.applyOps([{ op: "updateLabel", id: L.bug, name: "Again" }], "page01:2");
+    const restarted = await open(stored);
+    await restarted.gadget.applyOps([{ op: "updateLabel", id: L.bug, name: "New" }], "newcomer:1");
+    expect(stored.has("applied:page02")).toBe(false);
+    expect(stored.has("applied:page01")).toBe(true);
+    expect(stored.has("applied:newcomer")).toBe(true);
+    expect([...stored.keys()].filter((key) => key.startsWith("applied:"))).toHaveLength(APPLIED_KEPT.senders);
+  });
+
+  it("keeps a sender's record under the size a stored value may have", async () => {
+    const { gadget, stored } = await open();
+    for (let n = 1; n <= 30; n++) {
+      const { created } = await gadget.applyOps(Array.from({ length: 200 }, (_, i) => ({ op: "addCard" as const, card: { title: `c${n}-${i}` } })), `page:${n}`);
+      await gadget.applyOps(created.map((id) => ({ op: "deleteCard" as const, id })), `other:${n}`);
+    }
+    const record = stored.get("applied:page") as { edits: { senderId: string }[] };
+    expect(JSON.stringify(record).length).toBeLessThanOrEqual(APPLIED_KEPT.chars + 100);
+    expect(record.edits.at(-1)!.senderId).toBe("page:30");
+    expect(record.edits.length).toBeLessThan(30);
+  });
+});
+
 describe("identity in storage", () => {
   it("gives a card's id once, after a restart too, and takes none from a caller", async () => {
     const { gadget, stored } = await open();
@@ -420,6 +500,38 @@ describe("loading a stored board", () => {
     // So the next state added is state-9, not state-6, which the archived card still carries.
     const data = applyOps({ meta: fixed, cards }, parseOps([{ op: "addState", state: { name: "New", category: "doing" } }]), { now: T });
     expect(data.created).toEqual(["state-9"]);
+  });
+
+  it("keeps each count past ids that only a storage key names", () => {
+    const meta = starterMeta();
+    meta.next.card = 1;
+    // A card stored under card-7's key, holding card-7's id, that neither the board nor a column names.
+    const cards = new Map([["card-7", storedCard("card-7", S.backlog)]]);
+    const { meta: fixed } = repair(meta, cards, T);
+    expect(fixed.next.card).toBe(8);
+  });
+
+  it("stores a card whose key names another id under a new id, past every id a key or a card holds", async () => {
+    const meta = starterMeta();
+    meta.next.card = 2;
+    meta.order[S.backlog] = ["card-1"];
+    // card:card-2 holds a copy of card-1: a write under it would have overwritten card-2's own card.
+    const copy = { ...storedCard("card-1", S.backlog), title: "Under the wrong key" };
+    const stored = new Map<string, unknown>([
+      ["meta", meta],
+      ["card:card-1", storedCard("card-1", S.backlog)],
+      ["card:card-2", copy],
+    ]);
+    const { gadget } = await open(stored);
+    const { cards, meta: fixed } = await gadget.snapshot();
+    expect(cards.map((card) => [card.id, card.title]).toSorted()).toEqual([["card-1", "card-1"], ["card-3", "Under the wrong key"]]);
+    expect(stored.has("card:card-2")).toBe(false);
+    expect(stored.get("card:card-3")).toMatchObject({ id: "card-3", title: "Under the wrong key" });
+    expect(fixed.order[S.backlog]).toEqual(["card-1", "card-3"]);
+    expect(fixed.next.card).toBe(4);
+    // The next card added gets an id no key or card has held.
+    const { created } = await gadget.addCard({ title: "Next" });
+    expect(created).toEqual(["card-4"]);
   });
 
   it("changes nothing on a board that is whole", () => {

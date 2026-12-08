@@ -194,8 +194,6 @@ svg { display: block; }
   transition: box-shadow .12s var(--ease), transform .12s var(--ease);
 }
 .card:hover { box-shadow: var(--shadow-card), 0 2px 8px -2px rgba(0,0,0,0.12); }
-.card.unsaved, .column.unsaved .col-head { opacity: 0.6; cursor: progress; }
-.quick .saving { display: block; color: var(--faint); font-size: 12px; padding: 6px 8px; }
 .card:hover .card-menu, .card:focus-within .card-menu { opacity: 1; }
 .card.lifting { opacity: .35; }
 .card.flash { box-shadow: 0 0 0 2px var(--accent); }
@@ -333,6 +331,13 @@ textarea.field { height: auto; padding: 8px 9px; resize: vertical; line-height: 
 .stranded textarea { width: 100%; font: inherit; }
 .stranded .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .quick .note { font-size: 12px; color: var(--muted); }
+.quick .adding { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.quick .adding ul { margin: 2px 0 0; padding-left: 16px; }
+.quick .adding li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notices { position: fixed; right: 16px; bottom: 14px; z-index: 21; width: min(400px, calc(100% - 32px)); display: flex; flex-direction: column; gap: 8px; }
+.notices:empty { display: none; }
+.prompt-status { font-size: 12px; color: var(--muted); min-height: 1em; }
+.prompt-status:empty { display: none; }
 .quick .note.bad { color: var(--bad); }
 .confirm { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 12px; border-radius: 10px; background: var(--bad-soft); }
 .rows { display: flex; flex-direction: column; gap: 6px; }
@@ -414,7 +419,7 @@ textarea.field { height: auto; padding: 8px 9px; resize: vertical; line-height: 
   .lbl, .card, .column, .tile, .chart { border: 1px solid CanvasText; }
 }
 @media print {
-  .bar, .quick, .card-menu, .icon-btn, .add-col, .scrim, .panel, .toast, .filter-note, .viewers { display: none !important; }
+  .bar, .quick, .card-menu, .icon-btn, .add-col, .scrim, .panel, .toast, .filter-note, .viewers, .notices, .stranded-list { display: none !important; }
   html, body { height: auto; overflow: visible; background: #fff; color: #000; }
   #root, .main { position: static; display: block; }
   .board { display: flex; flex-wrap: wrap; overflow: visible; gap: 8px; padding: 0; }

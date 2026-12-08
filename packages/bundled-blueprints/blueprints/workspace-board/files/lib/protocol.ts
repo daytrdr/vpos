@@ -228,9 +228,15 @@ export interface ChangeEvent {
   removed: string[];
   /** What the edit's sender gave as `senderId`, if anything: the page sends its client id and the edit's number. */
   senderId?: string;
+  /** The ids of what the edit created, in op order, as its `EditResult.created`. */
+  created: string[];
 }
 
-/** What an edit answers. */
+/**
+ * What an edit answers. An edit sent again with the `senderId` of one the board already applied
+ * (a retry after its answer was lost) is not applied again: it answers that edit's `revision` and
+ * `created` again, with `change: null`.
+ */
 export interface EditResult {
   /** The board's revision after the edit; with conflicts, the revision whose text they report. */
   revision: number;
@@ -261,18 +267,26 @@ export type BoardEvent = ChangeEvent | { type: "presence"; presence: PresenceMes
 /** The callback an editor subscribes with. */
 export type Subscriber = (event: BoardEvent) => void;
 
+/** An edit the board applied, as it remembers it to answer a retry of it (see `EditResult`). */
+export interface AppliedEdit {
+  senderId: string;
+  /** The board's revision after it. */
+  revision: number;
+  created: string[];
+}
+
 /** What `subscribe` answers: the board as of `meta.revision`, the revision of the last event it already holds. */
 export interface Snapshot {
   meta: BoardMeta;
   /** Every card, archived ones included (the reports read them). */
   cards: Card[];
   /**
-   * From `subscribe` only: the `senderId`s of the subscriber's own recent edits (those starting
-   * with its `clientId` and a colon) that this board already holds, so that a page whose change
-   * event was lost does not show an edit both as its guess and as the server's. Kept in memory
-   * for the board's last 500 edits; a restarted object has forgotten them.
+   * From `subscribe` only: the subscriber's own edits this board holds that it still remembers
+   * (those whose `senderId` is its `clientId`, a colon and a number), so that an edit whose answer
+   * and change event were both lost is known to have been applied. Stored with the board, so a
+   * restart keeps them; see `APPLIED_KEPT` in server.ts for how many.
    */
-  applied?: string[];
+  applied?: AppliedEdit[];
 }
 
 /** What `heartbeat` answers. */
@@ -392,6 +406,10 @@ export interface GadgetStub {
   getCard(id: string): Promise<Card>;
   getMetrics(options?: MetricsOptions): Promise<Metrics>;
   describe(): Promise<unknown>;
+  /**
+   * Apply a batch. `senderId` names the edit, as the sender's id, a colon and the edit's number:
+   * an edit the board has applied under that name is not applied again (see `EditResult`).
+   */
   applyOps(ops: BoardOp[], senderId?: string): Promise<EditResult>;
   addCard(card: CardInput, position?: Position): Promise<EditResult>;
   updateCard(id: string, patch: CardPatch): Promise<EditResult>;

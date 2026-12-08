@@ -17,8 +17,9 @@ person watching sees the cards appear and move.
   time with the server's clock, stores each card under its own key, answers
   the reports and tells open editors what changed.
 - `client.js` — The board and reports. Every edit it makes is an operation
-  (below) applied on the page at once and sent to the server, whose answer
-  replaces the page's guess.
+  (below) sent to the server under an id of its own. A move, rename or
+  removal shows on the page at once, until the server's answer replaces the
+  page's guess; anything added shows once the server has added it.
 - `lib/model.ts` (bundled into both) — the operations: checking them and
   applying them. `lib/metrics.ts` — every report figure, as pure functions.
 
@@ -176,6 +177,27 @@ goes. A card is named only by its id or such a `$name`. A `was` on a card
 the same batch adds is refused as an invalid batch (there is no stored value
 to compare with yet), without `conflicts`: leave `was` out there.
 
+**Sending again.** `applyOps(ops, senderId)` names the batch: `senderId` is
+`<who>:<n>`, where `<who>` is the same for all your edits and `n` differs for
+each. A batch sent again under a `senderId` the board already applied is not
+applied again: the answer is the first one's `revision` and `created`, with
+`change: null`. So when an answer is lost (the call failed and you cannot tell
+whether the edit landed), send the same batch under the same id. The board
+remembers the last 100 applied edits of each of the 50 senders that edited
+most recently (and fewer when their answers are long: a batch that adds 200
+cards counts for more); past that, a batch sent again is applied again, as
+a new edit. A refused batch is not remembered, so sending it again checks it
+again against the board as it is then.
+
+```js
+const board = env.MY_BOARD.rpc;
+const batch = [{ op: "addCard", card: { title: "Write the release notes" } }];
+const first = await board.applyOps(batch, "release-script:1");
+// Sent again (its answer was lost, say): not added twice.
+const again = await board.applyOps(batch, "release-script:1");
+return [first.created, again.created]; // [["card-1"], ["card-1"]] on a new board
+```
+
 **Compare-and-set.** `updateCard`'s `was: { title?, description?, due? }`
 says what you read: if the stored value has changed since, the batch is
 refused with `conflicts: [{ id, field, current }]` instead of overwriting
@@ -187,7 +209,8 @@ saves typed text this way, one save of a field at a time. Closing a card,
 archiving it, or opening another card or panel first saves what is typed
 (waiting for a save on its way, and sending again what was typed since);
 refused or in conflict, the card stays open with the text and says why.
-Only deleting the card gives typed text up.
+Only "Discard changes and close", or the card being deleted, gives typed
+text up.
 
 Reading:
 
@@ -305,10 +328,12 @@ which answers the board as of its `meta.revision`, and receive `change` and
 more than the last; the revision is stored with the board, so it keeps
 counting when the object restarts, and an editor takes changes in that
 order, reads the board again on a gap, and on a heartbeat whose revision is
-not its own. The answer to `subscribe` also lists, as `applied`, the
-`senderId`s of that client's own recent edits (the last 500 on the board,
-kept in memory) the board already holds, so that an editor whose change
-event was lost does not show the edit twice while its answer is out. `setPresence(clientId,
+not its own. Each `change` names the `senderId` it was sent under, if any,
+and `created`, the ids it added. The answer to `subscribe` also lists, as
+`applied`, the edits the board remembers applying for that client id (those
+whose `senderId` is `<clientId>:<n>`; see **Sending again**), each as
+`{ senderId, revision, created }`: an editor whose answer or change event was
+lost takes an edit listed there as done. `setPresence(clientId,
 { name?, color?, cardId? })` says which card a viewer has open, and
 `heartbeat(clientId)` whether the server still has the subscription. Agents
 need none of this: their edits reach every open editor by themselves.
@@ -343,32 +368,58 @@ or shorten descriptions to make room.
   and a time zone, tested in `__tests__/metrics.test.ts`; the Reports view
   and `getMetrics` both call `computeMetrics`.
 - Storage: `meta` (states, labels, people, column order, deleted states,
-  the next number of each kind of id, revision) and `card:<id>` per card.
-  An edit's writes are issued together, in batches of at most 100 keys, so
-  the runtime commits them as one. Loading checks the stored board in case
+  the next number of each kind of id, revision), `card:<id>` per card, and
+  `applied:<sender>` per sender, its applied edits (`APPLIED_KEPT` bounds
+  them). An edit's writes, its sender's record among them, are issued
+  together, in batches of at most 100 keys, so the runtime commits them as
+  one: an edit is never stored without the record that it was applied.
+  Loading checks the stored board in case
   storage was damaged (`repair`): every card not archived ends up in its
   own state's column, a card whose state is gone is moved (with a history
   entry) to the first state, cards keep only labels and people the board
-  has, and each kind's count stays past every id stored anywhere (cards,
-  archived cards, histories, kept time, columns), even one a card is cleared
-  of; anything it fixes is written back.
+  has, and each kind's count stays past every id stored anywhere (storage
+  keys, cards, archived cards, histories, kept time, columns), even one a
+  card is cleared of. A card stored under a key that is not its own id gets
+  a new id past all of those and is stored under it, and the old key is
+  deleted, so no write lands on a key that holds something else. Anything it
+  fixes is written back.
 - Every id comes from `applyOps`, from the counts in `meta.next`; nothing
   takes one from outside. `find` resolves a state, label or person
   reference: text in the shape of an id (`idShaped`) is looked up only as an
-  id, anything else only as a name. The editor shows what it adds before the
-  server answers under a stand-in id (`ApplyContext.mint`, `isUnsaved`) that
-  it never sends: such a column or card is drawn as saving and cannot be
-  used until the server's answer replaces it. A drop anywhere but inside a
-  column the server has (a gap, a column still saving, one deleted during
-  the drag) moves nothing. Quick add keeps what is typed in the page, not in
-  the box: closing the box keeps it, it is read-only while it is being
-  added, only the titles the server added (at most 50 at a time) leave it,
-  and titles whose column someone else deleted are shown in a notice over
-  the board, to put into another column. The name dialogs (Add state, Rename, WIP
-  limit, Person) close once the edit is on its way and come back with the
-  text and the reason if the server refuses it. A card field typed into while
-  its save is on the way is sent again after the answer if it still differs,
-  even when it was typed back to what the board had.
+  id, anything else only as a name. The editor never draws something under
+  an id the server has not given: an add shows "Adding…" where it was asked
+  for, and the thing appears with the server's change.
+- The editor sends each edit as `<clientId>:<n>` and takes it as done at the
+  first of its answer, its own change event, or a snapshot whose `applied`
+  lists it; an answer that fails after that is ignored. One that fails
+  before it with the outcome unknown is settled by reading the board again,
+  then by sending the edit again under the same id (twice at most); given up
+  after that, the same ops sent again (a "Try again") go under that id too.
+- A card drag lands where the pointer is at release, in the board as it is
+  laid out then (it is placed again whenever the board scrolls under it). A
+  column's drop area is its whole width down the full height of the board's
+  column area: below the last card it appends. A drop in a gap between
+  columns, or on a column deleted during the drag, moves nothing.
+- Quick add keeps what is typed in the page, not in the box: closing the
+  box keeps it. Enter moves the titles sent (at most 50 at a time) out of
+  the box into an "Adding…" list; the answer takes only its own titles off
+  that list, and puts them back at the front of the box if it is refused.
+  Nothing that arrives replaces what is in the box. Titles whose column
+  someone else deleted are shown in a notice over the board, to put into
+  another column.
+- One dialog at a time keeps Tab and hears Escape: the top one
+  (`lib/modal.ts`). The name dialogs (Add state, Rename, WIP limit, Person)
+  stay open, read-only, saying "Adding…" or "Saving…" until the board
+  answers, and show its refusal with the text; one closed meanwhile leaves
+  a refusal in a notice that keeps the text and opens the dialog again.
+- Every field edited in place (a card's title and description, Settings'
+  names and WIP limits, the name in "Who are you?") saves through one
+  `FieldSaver` (`lib/saver.ts`): saves go one after another, each compared
+  with what the one before saved, so typing a name back to what the board
+  had is saved too. The card panel's ways out (close, archive, another card
+  or panel) wait for its saves; while they wait its fields are read-only,
+  and after a moment it says so and offers "Discard changes and close",
+  the only thing besides deleting the card that gives typed text up.
 - A redraw gives focus back by `data-keep` (what a control is and the id it
   acts on, such as `restore:card-3` or `aging:card-3`, chart marks
   included); when that control is gone, disabled or hidden, focus goes to

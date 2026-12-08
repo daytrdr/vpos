@@ -9,6 +9,7 @@ import { boardCsv } from "./lib/csv.ts";
 import { RANGES, calendarFor, computeMetrics } from "./lib/metrics.ts";
 import { BoardError, LIMITS, applyOps, columnOf, isId, matches, parseOps, record, starterMeta, summarize } from "./lib/model.ts";
 import type {
+  AppliedEdit,
   BoardData,
   Kind,
   BoardMeta,
@@ -39,13 +40,32 @@ import type {
 const META_KEY = "meta";
 const CARD_PREFIX = "card:";
 const cardKey = (id: string) => CARD_PREFIX + id;
+// What each sender's edits were, to answer a retry of one (see `EditResult`): one key per sender.
+const APPLIED_PREFIX = "applied:";
 /** The most text the board keeps, as JSON, cards and all: an edit that would pass it is refused. */
 const MAX_BOARD_CHARS = 3_000_000;
 // The storage API reads, writes and deletes at most 128 keys in one call.
 const KEY_BATCH = 100;
 const LIST_PAGE = 500;
-// How many recent edits' sender ids are kept for `Snapshot.applied`.
-const APPLIED_KEPT = 500;
+/**
+ * How many applied edits are remembered for each sender (the newest, and no more than fit in
+ * `chars` of JSON, well under the 128 KiB a stored value may hold), and for how many senders (those
+ * that edited last). A retry of an edit older than that, or from a sender forgotten, is applied
+ * again as a new edit: a page has far fewer edits than that unanswered at once.
+ */
+export const APPLIED_KEPT = { perSender: 100, senders: 50, chars: 60_000 };
+
+/** A sender's applied edits as stored: the board's revision after its last one, and the edits, oldest first. */
+interface AppliedRecord {
+  at: number;
+  edits: AppliedEdit[];
+}
+
+// Who sent an edit named `senderId`: the part before its last colon (a page's client id), or all of it.
+function senderOf(senderId: string): string {
+  const colon = senderId.lastIndexOf(":");
+  return colon > 0 ? senderId.slice(0, colon) : senderId;
+}
 
 /** Who an open editor is, as the others are told: kept up to date by `setPresence`. */
 interface Present {
@@ -67,19 +87,25 @@ const charsOf = (value: unknown) => JSON.stringify(value).length;
 
 /**
  * The board as storage held it, made consistent again in case storage was damaged (a value changed
- * by hand, a write that never finished): each card not archived in exactly one column, its own
- * state's, which is a state the board has (a card whose state is gone is moved, with a history
- * entry, to the first state); no column naming a card that is not there; cards carrying only labels
- * and people the board has; and each kind's count past every id of that kind stored anywhere
- * (cards, archived cards, histories, kept time, columns), so that no id is given twice. Changes `cards` in place; answers the board's meta, whether it changed, and the ids of the
- * cards it changed, to be written back.
+ * by hand, a write that never finished). `cards` is keyed by the id in each card's storage key.
+ * Afterwards: each kind's count is past every id of that kind stored anywhere (storage keys, cards,
+ * archived cards, histories, kept time, columns), so that no id is given twice and no new card's
+ * write lands on a key that holds another; a card whose key does not name its own id is given a
+ * new id past the count, so that each card is stored once under its id (`moved` lists the keys
+ * given up); each card not archived is in exactly one column, its own state's, which is a state
+ * the board has (a card whose state is gone is moved, with a history entry, to the first state);
+ * no column names a card that is not there; and cards carry only labels and people the board has.
+ * Changes `cards` in place; answers the board's meta, whether it changed, the ids of the cards it
+ * changed, and the old keys of the cards it gave new ids, to be written back.
  */
-export function repair(meta: BoardMeta, cards: Map<string, Card>, now: number): { meta: BoardMeta; metaChanged: boolean; changed: string[] } {
+export function repair(meta: BoardMeta, cards: Map<string, Card>, now: number): { meta: BoardMeta; metaChanged: boolean; changed: string[]; moved: string[] } {
   const fixed = structuredClone(meta);
   const changed = new Set<string>();
+  const moved: string[] = [];
   // Every id stored anywhere, whatever it is stored as, so that no count gives one out again:
-  // a card's state, labels and people (before the ones the board lacks are dropped below), the
-  // states in its history and kept time, and the columns' keys and the cards they name.
+  // each card's key and its own id, a card's state, labels and people (before the ones the board
+  // lacks are dropped below), the states in its history and kept time, and the columns' keys and
+  // the cards they name.
   const referenced = new Set<string>([
     ...[...fixed.states, ...fixed.retired].map((state) => state.id),
     ...fixed.labels.map((label) => label.id),
@@ -96,6 +122,15 @@ export function repair(meta: BoardMeta, cards: Map<string, Card>, now: number): 
     for (const id of referenced) {
       if (isId(id, kind)) fixed.next[kind] = Math.max(fixed.next[kind], Number(id.slice(kind.length + 1)) + 1);
     }
+  }
+  // A card stored under a key that is not its id (or not an id at all) gets a new one, past every id given.
+  for (const [key, card] of [...cards]) {
+    if (key === card.id && isId(key, "card")) continue;
+    const id = `card-${fixed.next.card++}`;
+    cards.delete(key);
+    cards.set(id, { ...structuredClone(card), id });
+    moved.push(key);
+    changed.add(id);
   }
   if (!fixed.states.length) fixed.states.push({ id: `state-${fixed.next.state++}`, name: "Backlog", category: "todo", wipLimit: null });
   const labels = new Set(fixed.labels.map((label) => label.id));
@@ -133,7 +168,7 @@ export function repair(meta: BoardMeta, cards: Map<string, Card>, now: number): 
     || fixed.states.length !== meta.states.length
     || Object.keys(meta.order).length !== fixed.states.length
     || fixed.states.some((state) => !Object.hasOwn(meta.order, state.id) || meta.order[state.id].join() !== fixed.order[state.id].join());
-  return { meta: fixed, metaChanged, changed: [...changed] };
+  return { meta: fixed, metaChanged, changed: [...changed], moved };
 }
 
 /* ── The Durable Object ─────────────────────────────────────────────────── */
@@ -152,8 +187,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   #chars = 0;
   // The editors' subscriptions by client id.
   #editors = new Map<string, Subscriber>();
-  // The sender ids of the last edits applied, oldest first, which a subscriber is told of (see `Snapshot.applied`).
-  #applied: string[] = [];
+  // Each sender's applied edits, as stored under `applied:<sender>` (see `APPLIED_KEPT`).
+  #applied = new Map<string, AppliedRecord>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -164,20 +199,26 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   // A start that cannot read it fails, and the next call starts the object again.
   async #load(): Promise<void> {
     const meta = (await this.ctx.storage.get<BoardMeta>(META_KEY)) ?? starterMeta();
+    // Each card by the id its key names, so that a key holding another card's id is seen (see `repair`).
     const cards = new Map<string, Card>();
     let startAfter: string | undefined;
     for (;;) {
       const page = await this.ctx.storage.list<Card>({ prefix: CARD_PREFIX, limit: LIST_PAGE, ...(startAfter !== undefined && { startAfter }) });
       for (const [key, card] of page) {
-        cards.set(card.id, card);
+        cards.set(key.slice(CARD_PREFIX.length), card);
         startAfter = key;
       }
       if (page.size < LIST_PAGE) break;
     }
+    const applied = await this.ctx.storage.list<AppliedRecord>({ prefix: APPLIED_PREFIX });
+    // In the order the senders last edited (storage lists them by key), the order eviction goes by.
+    this.#applied = new Map([...applied].toSorted(([, a], [, b]) => a.at - b.at).map(([key, record]) => [key.slice(APPLIED_PREFIX.length), record]));
     const repaired = repair(meta, cards, Date.now());
-    if (repaired.metaChanged || repaired.changed.length) {
+    if (repaired.metaChanged || repaired.changed.length || repaired.moved.length) {
       const writes = [[META_KEY, repaired.meta] as const, ...repaired.changed.map((id) => [cardKey(id), cards.get(id)] as const)];
+      // The new keys are written before the old ones go, so a start that stops between them loses nothing.
       await Promise.all(chunks(writes, KEY_BATCH).map((batch) => this.ctx.storage.put(Object.fromEntries(batch))));
+      await Promise.all(chunks(repaired.moved.map(cardKey), KEY_BATCH).map((batch) => this.ctx.storage.delete(batch)));
     }
     this.#data = { meta: repaired.meta, cards };
     this.#sizes = new Map([...cards].map(([id, card]) => [id, charsOf(card)]));
@@ -192,12 +233,15 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
 
   // Every edit goes through here, in the queue's order. The batch is checked before it queues; it
   // is applied to the board as the edits before it left it, with the server's clock; what it
-  // changed is written in one batch of storage calls issued together (which the runtime commits
-  // atomically), and only then taken as the board and told to the editors.
+  // changed, and the record of it under its sender id, are written in one batch of storage calls
+  // issued together (which the runtime commits atomically), and only then taken as the board and
+  // told to the editors. An edit whose sender id names one already applied is not applied again.
   async #edit(input: unknown, senderId?: unknown): Promise<EditResult> {
     const ops = parseOps(input);
-    const sender = typeof senderId === "string" ? senderId.slice(0, 100) : undefined;
+    const sender = typeof senderId === "string" && senderId ? senderId.slice(0, 100) : undefined;
     return this.mutations.run(async () => {
+      const done = sender === undefined ? undefined : this.#applied.get(senderOf(sender))?.edits.find((each) => each.senderId === sender);
+      if (done) return { revision: done.revision, created: done.created, conflicts: [], change: null };
       const result = applyOps(this.#data, ops, { now: Date.now() });
       const revision = result.data.meta.revision;
       if (result.conflicts.length) return { revision, created: [], conflicts: result.conflicts, change: null };
@@ -212,16 +256,34 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         throw new BoardError(`The board is too large to save this: it would hold ${chars.toLocaleString("en-US")} characters, more than ${MAX_BOARD_CHARS.toLocaleString("en-US")}. Shorten descriptions or delete archived cards.`);
       }
 
-      const writes = [[META_KEY, meta] as const, ...result.changed.map((id) => [cardKey(id), cards.get(id)] as const)];
+      const writes: (readonly [string, unknown])[] = [[META_KEY, meta], ...result.changed.map((id) => [cardKey(id), cards.get(id)] as const)];
+      const forgotten: string[] = [];
+      const applied = new Map(this.#applied);
+      if (sender !== undefined) {
+        const from = senderOf(sender);
+        const kept = applied.get(from)?.edits ?? [];
+        const edits = [...kept, { senderId: sender, revision, created: result.created }].slice(-APPLIED_KEPT.perSender);
+        while (edits.length > 1 && JSON.stringify(edits).length > APPLIED_KEPT.chars) edits.shift();
+        const record: AppliedRecord = { at: revision, edits };
+        applied.delete(from);
+        applied.set(from, record);
+        writes.push([APPLIED_PREFIX + from, record]);
+        // The senders that edited least recently are forgotten past the bound (the map is in the order they last edited).
+        for (const old of [...applied.keys()].slice(0, Math.max(0, applied.size - APPLIED_KEPT.senders))) {
+          applied.delete(old);
+          forgotten.push(APPLIED_PREFIX + old);
+        }
+      }
       const calls = [
         ...chunks(writes, KEY_BATCH).map((batch) => this.ctx.storage.put(Object.fromEntries(batch))),
-        ...chunks(result.removed.map(cardKey), KEY_BATCH).map((batch) => this.ctx.storage.delete(batch)),
+        ...chunks([...result.removed.map(cardKey), ...forgotten], KEY_BATCH).map((batch) => this.ctx.storage.delete(batch)),
       ];
       await Promise.all(calls);
 
       this.#data = result.data;
       this.#sizes = sizes;
       this.#chars = chars;
+      this.#applied = applied;
       const change: ChangeEvent = {
         type: "change",
         revision,
@@ -229,17 +291,17 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
         cards: result.changed.map((id) => cards.get(id)!),
         removed: result.removed,
         ...(sender !== undefined && { senderId: sender }),
+        created: result.created,
       };
-      if (sender !== undefined) {
-        this.#applied.push(sender);
-        if (this.#applied.length > APPLIED_KEPT) this.#applied.shift();
-      }
       this.#broadcast(change);
       return { revision, created: result.created, conflicts: [], change };
     });
   }
 
-  /** Apply a batch of operations: all of them, or none when one is refused (see README.md). */
+  /**
+   * Apply a batch of operations: all of them, or none when one is refused (see README.md). With
+   * `senderId`, a batch the board already applied under that id is not applied again.
+   */
   applyOps(ops: BoardOp[], senderId?: string): Promise<EditResult> {
     return this.#edit(ops, senderId);
   }
@@ -435,10 +497,9 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     const handle = this.subscribers.add(callback, present);
     if (who.clientId) this.#editors.set(who.clientId, handle);
     // Read in the edits' queue, so that the board is as of an event's revision, and holds every edit `applied` names.
-    const mine = `${who.clientId}:`;
     return this.mutations.run(async () => ({
       ...(await this.snapshot()),
-      ...(who.clientId && { applied: this.#applied.filter((sender) => sender.startsWith(mine)) }),
+      ...(who.clientId && { applied: this.#applied.get(who.clientId)?.edits ?? [] }),
     }));
   }
 

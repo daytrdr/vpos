@@ -107,21 +107,12 @@ export function wasGiven(meta: BoardMeta, kind: Kind, id: string): boolean {
   return match !== null && match[1] === kind && Number(match[2]) < meta.next[kind];
 }
 
-/** Whether `id` is a stand-in the editor shows for something the server has not added yet (see `ApplyContext.mint`). */
-export function isUnsaved(id: string): boolean {
-  return id.startsWith("~");
-}
-
 /**
  * The live state, label or person `key` names, or why there is none. Text in the shape of an id
  * is that id and nothing else; any other text is a name, ignoring case.
  */
 export function find<T extends { id: string; name: string }>(meta: BoardMeta, kind: Exclude<Kind, "card">, key: string): T | string {
   const list = (kind === "state" ? meta.states : kind === "label" ? meta.labels : meta.people) as unknown as T[];
-  // A page's stand-in for something its batch adds (a `$name` it applies before the server
-  // answers). The server has none, so there it is only ever a name.
-  const standIn = isUnsaved(key) ? list.find((each) => each.id === key) : undefined;
-  if (standIn) return standIn;
   if (!idShaped(key)) return list.find((each) => same(each.name, key)) ?? `there is no ${KIND_NAMES[kind]} "${key}".`;
   return list.find((each) => each.id === key) ?? (wasGiven(meta, kind, key) ? `${KIND_NAMES[kind]} "${key}" was deleted.` : `there is no ${KIND_NAMES[kind]} with the id "${key}".`);
 }
@@ -388,12 +379,6 @@ export function parseOps(input: unknown): BoardOp[] {
 export interface ApplyContext {
   /** The time the edit is applied (the server's clock). */
   now: number;
-  /**
-   * The id to show for something the batch adds, instead of the next one the board would give.
-   * The editor's instant guess passes one that makes stand-ins (`isUnsaved`), since only the
-   * server's answer says which id the board gave; the server passes none.
-   */
-  mint?: (kind: Kind) => string;
 }
 
 /** What `applyOps` did. With `conflicts`, it did nothing else: `data` is the board as given. */
@@ -512,7 +497,6 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
   const locals = new Map<string, { kind: Kind; id: string }>();
 
   const mint = (kind: Kind, taken: (id: string) => boolean): string => {
-    if (context.mint) return context.mint(kind);
     let id: string;
     do id = `${kind}-${meta.next[kind]++}`;
     while (taken(id));

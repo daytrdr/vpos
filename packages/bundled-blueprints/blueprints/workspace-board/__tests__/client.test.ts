@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import client, { type Editor } from "../files/client.ts";
 import { closeMenu } from "../files/lib/app.ts";
 import { applyOps, starterMeta } from "../files/lib/model.ts";
-import type { BoardData, BoardEvent, BoardOp, ChangeEvent, EditResult, GadgetStub, PresenceMessage, Snapshot, Subscriber } from "../files/lib/protocol.ts";
+import type { AppliedEdit, BoardData, BoardEvent, BoardOp, ChangeEvent, EditResult, GadgetStub, PresenceMessage, Snapshot, Subscriber } from "../files/lib/protocol.ts";
 import { L, S } from "./starter.ts";
 
 const NOW = new Date(2026, 5, 10, 12).getTime();
@@ -20,16 +20,18 @@ function fakeGadget() {
   let data: BoardData = { meta: starterMeta(), cards: new Map() };
   // `seq` numbers events the way an earlier server did, from 0 again after each restart; the editor
   // must not trust it. `delay` holds each edit back that long before it is applied; `answerDelay`
-  // applies it at once and holds back only the answer. `applied` is every sender id applied, which
-  // `subscribe` reports to the page whose client id it starts with.
-  const state = { subscriber: undefined as Subscriber | undefined, seq: 0, subscribes: 0, refuse: null as string | null, sent: [] as BoardOp[][], presence: [] as unknown[], delay: 0, answerDelay: 0, applied: [] as string[] };
+  // applies it at once and holds back only the answer. `applied` records every edit applied with a
+  // sender id, which `subscribe` reports to the page whose client id it starts with. The real
+  // server's record of applied edits, and its replay of a retried one, are checked against the real
+  // server class in server.test.ts and editor-server.test.ts; this fake only reports them.
+  const state = { subscriber: undefined as Subscriber | undefined, seq: 0, subscribes: 0, refuse: null as string | null, sent: [] as BoardOp[][], presence: [] as unknown[], delay: 0, answerDelay: 0, applied: [] as AppliedEdit[] };
   const emit = (event: BoardEvent) => state.subscriber?.(structuredClone(event));
   // Applies ops as the server does and tells the subscriber; `lost` numbers the change and drops it.
   const commit = (ops: BoardOp[], senderId?: string, lost = false): EditResult => {
     const result = applyOps(data, ops, { now: Date.now() });
     if (result.conflicts.length) return { revision: data.meta.revision, created: [], conflicts: result.conflicts, change: null };
     data = result.data;
-    if (senderId) state.applied.push(senderId);
+    if (senderId) state.applied.push({ senderId, revision: data.meta.revision, created: result.created });
     const change = {
       type: "change",
       seq: ++state.seq,
@@ -37,6 +39,7 @@ function fakeGadget() {
       ...(result.metaChanged && { meta: data.meta }),
       cards: result.changed.map((id) => data.cards.get(id)!),
       removed: result.removed,
+      created: result.created,
       ...(senderId && { senderId }),
     } as ChangeEvent;
     if (!lost) emit(change);
@@ -47,7 +50,7 @@ function fakeGadget() {
     subscribe: async (callback, client) => {
       state.subscriber = callback;
       state.subscribes++;
-      return { ...snapshot(), applied: state.applied.filter((sender) => sender.startsWith(`${client?.clientId}:`)) };
+      return { ...snapshot(), applied: state.applied.filter((edit) => edit.senderId.startsWith(`${client?.clientId}:`)) };
     },
     heartbeat: async () => ({ revision: data.meta.revision, seq: state.seq, subscribed: state.subscriber !== undefined }) as Awaited<ReturnType<GadgetStub["heartbeat"]>>,
     setPresence: async (_clientId, presence) => void state.presence.push(presence),
@@ -107,6 +110,25 @@ const type = (field: HTMLInputElement | HTMLTextAreaElement, value: string) => {
 // carries a pointer's id and type.
 const pointer = (kind: string, target: EventTarget, x: number, y: number) =>
   target.dispatchEvent(Object.assign(new MouseEvent(kind, { bubbles: true, clientX: x, clientY: y, button: 0 }), { pointerId: 1, pointerType: "mouse" }));
+
+// A layout for drag tests: the board's column area is 1500px wide and 800px tall; columns are
+// 280px wide and 300px apart in the order they are on screen (shifted left by `scrolled`); cards
+// are 80px apart from y=100; and each column's box ends just below its last card, so it is shorter
+// than the area a drop on it lands in.
+const view = { scrolled: 0 };
+function layout() {
+  view.scrolled = 0;
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    const element = this as HTMLElement;
+    const box = (left: number, top: number, width: number, height: number) => ({ left, right: left + width, top, bottom: top + height, width, height, x: left, y: top, toJSON: () => ({}) });
+    if (element.classList.contains("board")) return box(0, 0, 1500, 800);
+    const column = element.closest<HTMLElement>(".column");
+    const left = Math.max(0, $$(".board > .column").indexOf(column!)) * 300 - view.scrolled;
+    const cards = column ? [...column.querySelectorAll(".card")] : [];
+    if (element.classList.contains("card")) return box(left, 100 + cards.indexOf(element) * 80, 280, 70);
+    return box(left, 0, 280, 100 + cards.length * 80 + 60);
+  });
+}
 
 let editor: Editor | undefined;
 async function open(fake = fakeGadget()) {
@@ -281,18 +303,7 @@ describe("moving cards", () => {
       { op: "addCard", card: { title: "Y", state: S.todo } },
     ]);
     await open(fake);
-    // A layout: columns 300px apart, cards 80px apart.
-    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
-      const element = this as HTMLElement;
-      const column = element.closest<HTMLElement>(".column");
-      const index = fake.data().meta.states.findIndex((state) => state.id === column?.dataset.state);
-      const left = index * 300;
-      if (element.classList.contains("card")) {
-        const row = [...element.parentElement!.children].filter((each) => each.classList.contains("card")).indexOf(element);
-        return { left, right: left + 280, top: 100 + row * 80, bottom: 170 + row * 80, width: 280, height: 70, x: left, y: 100 + row * 80, toJSON: () => ({}) };
-      }
-      return { left, right: left + 280, top: 0, bottom: 800, width: 280, height: 800, x: left, y: 0, toJSON: () => ({}) };
-    });
+    layout();
     pointer("pointerdown", cardEl("A"), 20, 120);
     pointer("pointermove", window, 320, 170);
     expect($(".card.ghost")).not.toBeNull();
@@ -460,7 +471,7 @@ describe("who you are", () => {
     const fake = await open();
     $<HTMLButtonElement>('button[title^="You are a guest"]')!.click();
     const name = $<HTMLInputElement>('.menu input[aria-label="Your name"]')!;
-    name.value = "Cleo Park";
+    type(name, "Cleo Park");
     key(name, "Enter");
     await tick();
     expect(fake.data().meta.people.map((person) => person.name)).toEqual(["Cleo Park"]);
@@ -674,7 +685,9 @@ describe("review regressions", () => {
 });
 
 // The third round: the board names every id, so a page never acts on an id it guessed.
-describe("ids the page has not been given yet", () => {
+// The fifth round: nothing is drawn under an id the server has not given. An add shows "Adding…"
+// where it was asked for, and the thing appears when the server's change does.
+describe("adds the server has not answered yet", () => {
   const box = () => $<HTMLTextAreaElement>('textarea[aria-label="Description"]')!;
   const button = (text: string) => $$<HTMLButtonElement>("button").find((each) => each.textContent === text)!;
   const chart = (title: string) => $$<HTMLElement>("figure.chart").find((each) => each.querySelector("h3")?.textContent === title)!;
@@ -686,63 +699,89 @@ describe("ids the page has not been given yet", () => {
     key(input, "Enter");
   };
 
-  it("draws a column that is still being saved as unusable, and moves a card into it by the id the server gave", async () => {
+  it("keeps the Add state dialog open saying Adding… until the server answers, and moves a card into the new column by the id the server gave", async () => {
     const fake = await three();
     fake.state.delay = 1_000;
     addColumn("QA");
     await tick();
+    const input = $<HTMLInputElement>(".prompt-overlay input")!;
+    expect($(".prompt-overlay .prompt-status")?.textContent).toBe("Adding…");
+    expect(input.readOnly).toBe(true);
+    expect($$<HTMLButtonElement>(".prompt-overlay button").find((each) => each.textContent === "Add")!.disabled).toBe(true);
+    // Enter again sends nothing twice.
+    key(input, "Enter");
     // Another editor adds a column first, so the id this page might have expected goes to theirs.
     fake.commit([{ op: "addState", state: { name: "Blocked", category: "doing" } }], "other");
-    const pending = column("QA");
-    expect(pending.classList.contains("unsaved")).toBe(true);
-    expect(pending.getAttribute("aria-busy")).toBe("true");
-    expect(pending.querySelectorAll("button")).toHaveLength(0);
-    expect(pending.querySelector(".quick")?.textContent).toBe("Saving…");
-    key(cardEl("A"), "m");
-    expect(menuItem("Blocked")).toBeDefined();
-    expect(menuItem("QA")).toBeUndefined();
-    closeMenu();
-
+    // No column is drawn for QA until the server has it.
+    expect(column("QA")).toBeUndefined();
     await tick(1_000);
+    expect($(".prompt-overlay")).toBeNull();
+    expect(fake.state.sent.filter((ops) => ops[0].op === "addState")).toHaveLength(1);
     const qa = fake.data().meta.states.find((state) => state.name === "QA")!.id;
     expect(qa).toBe("state-7");
     expect(column("QA").dataset.state).toBe(qa);
-    expect(column("QA").classList.contains("unsaved")).toBe(false);
-    expect($$(".column.unsaved")).toHaveLength(0);
     key(cardEl("A"), "m");
     menuItem("QA").click();
     await tick(1_000);
     expect(fake.card("A").state).toBe(qa);
     expect(titlesIn(qa)).toEqual(["A"]);
-    expect(titlesIn("state-6")).toEqual([]);
     expect(JSON.stringify(fake.state.sent)).not.toContain('"~');
   });
 
-  it("keeps the quick-add text, unchangeable, until the server has added the cards", async () => {
+  it("moves sent titles to an Adding… list, lets the box be typed in meanwhile, and puts refused titles back at its front", async () => {
     const fake = await open();
     $<HTMLButtonElement>(`.column[data-state="${S.todo}"] .quick-add`)!.click();
     const input = $<HTMLTextAreaElement>(`.column[data-state="${S.todo}"] .composer textarea`)!;
-    fake.state.refuse = "The board is too large to save this.";
-    input.value = "Write tests";
-    key(input, "Enter");
-    await tick();
-    expect(input.value).toBe("Write tests");
-    expect(input.readOnly).toBe(false);
-    expect(fake.data().cards.size).toBe(0);
-
-    fake.state.refuse = null;
+    const adding = () => $(`.column[data-state="${S.todo}"] .composer .adding`)!;
     fake.state.delay = 1_000;
+    type(input, "Write tests");
     key(input, "Enter");
     await tick();
-    expect(input.value).toBe("Write tests");
-    expect(input.readOnly).toBe(true);
-    // Enter again while it is sending adds nothing twice.
+    expect(input.value).toBe("");
+    expect(input.readOnly).toBe(false);
+    expect(adding().hidden).toBe(false);
+    expect(adding().textContent).toContain("Adding 1 card…");
+    expect(adding().textContent).toContain("Write tests");
+    // Nothing is drawn as a card until the server has it.
+    expect(titlesIn(S.todo)).toEqual([]);
+    // More is typed and sent while the first is on its way; the second is refused.
+    type(input, "Second");
+    key(input, "Enter");
+    await tick();
+    fake.state.refuse = "The board is too large to save this.";
+    expect(adding().textContent).toContain("Adding 2 cards…");
+    type(input, "Third, being typed");
+    // Both are refused (the fake decides after its delay); each batch goes back to the front of the box, the last answered first.
+    await tick(1_000);
+    expect(input.value).toBe("Second\nWrite tests\nThird, being typed");
+    expect($(".composer .note")?.textContent).toBe("Not added: The board is too large to save this.");
+    expect(adding().hidden).toBe(true);
+    fake.state.refuse = null;
     key(input, "Enter");
     await tick(1_000);
     expect(input.value).toBe("");
-    expect(input.readOnly).toBe(false);
-    expect(titlesIn(S.todo)).toEqual(["Write tests"]);
-    expect(fake.state.sent.filter((ops) => ops[0]?.op === "addCard")).toHaveLength(2);
+    expect(titlesIn(S.todo)).toEqual(["Second", "Write tests", "Third, being typed"]);
+  });
+
+  it("takes only its own titles out of the Adding… list when one of two adds is answered", async () => {
+    const fake = await open();
+    $<HTMLButtonElement>(`.column[data-state="${S.todo}"] .quick-add`)!.click();
+    const input = $<HTMLTextAreaElement>(`.column[data-state="${S.todo}"] .composer textarea`)!;
+    fake.state.delay = 1_000;
+    type(input, "First");
+    key(input, "Enter");
+    await tick(500);
+    type(input, "Second");
+    key(input, "Enter");
+    await tick(500);
+    // The first is answered; the second is still on its way.
+    expect(titlesIn(S.todo)).toEqual(["First"]);
+    const list = () => [...$(`.column[data-state="${S.todo}"] .composer .adding ul`)!.querySelectorAll("li")].map((each) => each.textContent);
+    expect(list()).toEqual(["Second"]);
+    type(input, "Typed meanwhile");
+    await tick(500);
+    expect(titlesIn(S.todo)).toEqual(["First", "Second"]);
+    expect(input.value).toBe("Typed meanwhile");
   });
 
   it("saves the old text when it is typed back while a save is on its way", async () => {
@@ -786,7 +825,7 @@ describe("ids the page has not been given yet", () => {
     fake.state.delay = 1_000;
     $<HTMLButtonElement>('button[title^="You are a guest"]')!.click();
     const name = $<HTMLInputElement>('.menu input[aria-label="Your name"]')!;
-    name.value = "Cleo Park";
+    type(name, "Cleo Park");
     key(name, "Enter");
     await tick();
     expect($('button[title="You are Cleo Park"]')).toBeNull();
@@ -846,26 +885,29 @@ describe("input that is unsaved or on its way", () => {
   const box = () => $<HTMLTextAreaElement>('textarea[aria-label="Description"]')!;
   const button = (text: string) => $$<HTMLButtonElement>("button").find((each) => each.textContent === text)!;
 
-  it("shows an edit once when a reconnect's snapshot already holds it, before its answer comes", async () => {
+  it("shows an add once, and not as refused, when a reconnect's snapshot already holds it before its answer comes", async () => {
     const fake = await open();
     fake.state.answerDelay = 5_000;
     // Someone else's change is lost, so this page's own change event is held behind it.
     fake.commit([{ op: "addCard", card: { title: "Theirs" } }], "other", true);
     $<HTMLButtonElement>(`.column[data-state="${S.backlog}"] .quick-add`)!.click();
     const input = $<HTMLTextAreaElement>(".composer textarea")!;
-    input.value = "Mine";
+    type(input, "Mine");
     key(input, "Enter");
     await tick();
-    expect(titlesIn(S.backlog)).toEqual(["Mine"]);
-    // The gap: the board is read again, and the snapshot holds "Mine" before its answer is in.
+    // An add is not drawn until the server has it.
+    expect(titlesIn(S.backlog)).toEqual([]);
+    expect($(".composer .adding")?.textContent).toContain("Mine");
+    // The gap: the board is read again, and the snapshot lists "Mine" as applied before its answer is in.
     await tick(2_000);
     expect(fake.state.subscribes).toBe(2);
     expect(titlesIn(S.backlog)).toEqual(["Theirs", "Mine"]);
+    expect($(".composer .adding")?.hidden).toBe(true);
     await tick(5_000);
     expect(titlesIn(S.backlog)).toEqual(["Theirs", "Mine"]);
+    expect(input.value).toBe("");
+    expect($(".composer .note")?.textContent).toBe("");
   });
-
-  /* ── The card panel: every way out sends what is typed first ── */
 
   it("archives only once a save on its way, and the text typed since, are saved", async () => {
     const fake = await withCard();
@@ -964,12 +1006,25 @@ describe("input that is unsaved or on its way", () => {
     expect($(".prompt-overlay")).not.toBeNull();
     expect(input.value).toBe("Dana Ortiz");
     expect($(".prompt-overlay .field-error")?.textContent).toContain("as many as it can");
+    // The dialog over the card panel is the only one Tab goes round, and Escape in it closes only it.
+    const stops = [...$(".prompt-card")!.querySelectorAll<HTMLElement>("input, button")];
+    key(input, "Tab", { shiftKey: true });
+    expect(document.activeElement).toBe(stops.at(-1));
+    key(document.activeElement!, "Tab");
+    expect(document.activeElement).toBe(input);
+    expect($(".prompt-overlay")).not.toBeNull();
     fake.state.refuse = null;
     key(input, "Enter");
     await tick();
     expect($(".prompt-overlay")).toBeNull();
+    expect($('[role="dialog"]')?.getAttribute("aria-label")).toBe("Card: Plan");
     expect(fake.card("Plan").assignees).toHaveLength(1);
     expect((document.activeElement as HTMLElement).dataset.keep).toBe("add-person");
+    (document.activeElement as HTMLElement).click();
+    expect($(".prompt-overlay")).not.toBeNull();
+    key($<HTMLInputElement>(".prompt-overlay input")!, "Escape");
+    expect($(".prompt-overlay")).toBeNull();
+    expect($('[role="dialog"]')).not.toBeNull();
   });
 
   /* ── Quick add: the draft is the page's, and only what the server added leaves it ── */
@@ -983,7 +1038,7 @@ describe("input that is unsaved or on its way", () => {
     await tick();
     expect(fake.data().cards.size).toBe(50);
     expect(input.value).toBe("Task 51");
-    expect($(".composer .note")?.textContent).toMatch(/Added 50\. 1 more title is still here/);
+    expect($(".composer .note")?.textContent).toBe("1 more title stays here: an add takes at most 50. Press Enter to add it.");
     key(input, "Enter");
     await tick();
     expect(fake.data().cards.size).toBe(51);
@@ -1033,38 +1088,13 @@ describe("input that is unsaved or on its way", () => {
 
   /* ── Moves: only into a column that is unambiguously there ── */
 
-  // Columns 280px wide, 300px apart, in the order they are on screen; cards 80px apart.
-  const layout = () => vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
-    const element = this as HTMLElement;
-    const column = element.closest<HTMLElement>(".column");
-    const left = Math.max(0, $$(".board > .column").indexOf(column!)) * 300;
-    if (element.classList.contains("card")) {
-      const row = [...element.parentElement!.children].filter((each) => each.classList.contains("card")).indexOf(element);
-      return { left, right: left + 280, top: 100 + row * 80, bottom: 170 + row * 80, width: 280, height: 70, x: left, y: 100 + row * 80, toJSON: () => ({}) };
-    }
-    return { left, right: left + 280, top: 0, bottom: 800, width: 280, height: 800, x: left, y: 0, toJSON: () => ({}) };
-  });
-
-  it("moves nothing for a drop on a column still being saved, in a gap, or on a column deleted during the drag", async () => {
+  it("moves nothing for a drop in a gap or on a column deleted during the drag", async () => {
     const fake = await three();
-    fake.state.delay = 5_000;
-    $<HTMLButtonElement>(".add-col")!.click();
-    const name = $<HTMLInputElement>(".prompt-overlay input")!;
-    name.value = "QA";
-    key(name, "Enter");
-    await tick();
-    // QA is drawn in front of Done, at index 4 on screen, until the server answers.
-    expect($$(".board > .column")[4].classList.contains("unsaved")).toBe(true);
     layout();
-    // Into the pending column.
-    pointer("pointerdown", cardEl("A"), 20, 120);
-    pointer("pointermove", window, 1210, 120);
-    expect($$(".column.drop")).toHaveLength(0);
-    pointer("pointerup", window, 1210, 120);
-    await tick();
     // Into the gap between To do and In progress.
     pointer("pointerdown", cardEl("A"), 20, 120);
     pointer("pointermove", window, 590, 120);
+    expect($$(".column.drop")).toHaveLength(0);
     pointer("pointerup", window, 590, 120);
     await tick();
     expect(fake.state.sent.filter((ops) => ops[0].op === "moveCard")).toEqual([]);
@@ -1078,6 +1108,40 @@ describe("input that is unsaved or on its way", () => {
     expect(fake.state.sent.filter((ops) => ops[0].op === "moveCard")).toEqual([]);
     expect($(".toast")?.textContent).toContain("deleted while you dragged");
     expect(titlesIn(S.backlog)).toEqual(["A", "B", "C"]);
+  });
+
+  it("drops below a short column's last card at its end, anywhere down the board's column area", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addCard", card: { title: "A" } },
+      { op: "addCard", card: { title: "X", state: S.todo } },
+    ]);
+    await open(fake);
+    layout();
+    // To do's own box ends at y=240; the drop is at y=700, still inside the board's column area.
+    pointer("pointerdown", cardEl("A"), 20, 120);
+    pointer("pointermove", window, 320, 700);
+    expect($(`.column[data-state="${S.todo}"]`)!.classList.contains("drop")).toBe(true);
+    pointer("pointerup", window, 320, 700);
+    await tick();
+    expect(fake.state.sent.at(-1)).toEqual([{ op: "moveCard", id: fake.card("A").id, state: S.todo, after: fake.card("X").id }]);
+    expect(titlesIn(S.todo)).toEqual(["X", "A"]);
+  });
+
+  it("drops where the pointer is at release when the board scrolled under a still pointer", async () => {
+    const fake = await three();
+    layout();
+    pointer("pointerdown", cardEl("A"), 20, 120);
+    pointer("pointermove", window, 320, 120);
+    expect($(`.column[data-state="${S.todo}"]`)!.classList.contains("drop")).toBe(true);
+    // The board scrolls one column along without the pointer moving: In progress is now under it.
+    view.scrolled = 300;
+    $(".board")!.dispatchEvent(new Event("scroll"));
+    expect($(`.column[data-state="${S.todo}"]`)!.classList.contains("drop")).toBe(false);
+    expect($(`.column[data-state="${S.doing}"]`)!.classList.contains("drop")).toBe(true);
+    pointer("pointerup", window, 320, 120);
+    await tick();
+    expect(fake.card("A").state).toBe(S.doing);
   });
 
   it("moves nothing from \"Move to\" when the column was deleted while the menu was open", async () => {
@@ -1115,23 +1179,43 @@ describe("input that is unsaved or on its way", () => {
     expect(document.activeElement).toBe(addState);
   });
 
-  it("closes the Add state dialog once the column is on its way, and opens it again with the name when the server refuses", async () => {
+  it("keeps the Add state dialog open while the column is on its way, and shows the board's refusal in it", async () => {
     const fake = await open();
     fake.state.delay = 1_000;
     fake.state.refuse = "The board holds 20 states, which is as many as it can.";
     $<HTMLButtonElement>(".add-col")!.click();
     const input = $<HTMLInputElement>(".prompt-overlay input")!;
-    input.value = "QA";
+    type(input, "QA");
     key(input, "Enter");
     await tick();
-    // The board is usable while the server answers: the dialog is gone and the column shows as saving.
-    expect($(".prompt-overlay")).toBeNull();
-    expect($$(".column.unsaved")).toHaveLength(1);
+    expect($(".prompt-overlay .prompt-status")?.textContent).toBe("Adding…");
     await tick(1_000);
     expect($(".prompt-overlay")).not.toBeNull();
-    expect($<HTMLInputElement>(".prompt-overlay input")!.value).toBe("QA");
+    expect(input.value).toBe("QA");
+    expect(input.readOnly).toBe(false);
     expect($(".prompt-overlay .field-error")?.textContent).toContain("as many as it can");
-    expect(document.activeElement).toBe($(".prompt-overlay input"));
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("keeps a refused name from an Add state dialog closed while it was on its way, in a notice that opens it again", async () => {
+    const fake = await open();
+    fake.state.delay = 1_000;
+    fake.state.refuse = "The board holds 20 states, which is as many as it can.";
+    $<HTMLButtonElement>(".add-col")!.click();
+    type($<HTMLInputElement>(".prompt-overlay input")!, "QA");
+    key($<HTMLInputElement>(".prompt-overlay input")!, "Enter");
+    await tick();
+    const close = $$<HTMLButtonElement>(".prompt-overlay button").find((each) => each.textContent === "Close")!;
+    close.click();
+    expect($(".prompt-overlay")).toBeNull();
+    fake.state.delay = 0;
+    await tick(1_000);
+    const notice = $(".notices .stranded")!;
+    expect(notice.textContent).toContain('Not added: the state "QA": The board holds 20 states');
+    expect(notice.querySelector("textarea")!.value).toBe("QA");
+    $$<HTMLButtonElement>(".notices button").find((each) => each.textContent === "Open again")!.click();
+    expect($<HTMLInputElement>(".prompt-overlay input")!.value).toBe("QA");
+    expect($(".notices .stranded")).toBeNull();
   });
 
   it("keeps focus in the quick add box it opens, so typing goes there", async () => {
@@ -1165,7 +1249,7 @@ describe("input that is unsaved or on its way", () => {
     await tick();
     const field = () => $<HTMLInputElement>('input[aria-label="Name of To do"]')!;
     field().focus();
-    field().value = "Review";
+    type(field(), "Review");
     key(field(), "Enter");
     await tick();
     $<HTMLSelectElement>('select[aria-label="What To do means"]')!.focus();
@@ -1203,11 +1287,12 @@ describe("input that is unsaved or on its way", () => {
     await open();
     $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
     await tick();
-    const limit = $<HTMLInputElement>('input[aria-label="WIP limit of In progress"]')!;
-    limit.value = "0";
-    limit.dispatchEvent(new Event("change"));
-    expect(limit.value).toBe("0");
-    expect(limit.getAttribute("aria-invalid")).toBe("true");
+    const limit = () => $<HTMLInputElement>('input[aria-label="WIP limit of In progress"]')!;
+    type(limit(), "0");
+    key(limit(), "Enter");
+    await tick();
+    expect(limit().value).toBe("0");
+    expect(limit().getAttribute("aria-invalid")).toBe("true");
   });
 
   it("opens \"Who are you?\" again with a name the board refused, and the reason", async () => {

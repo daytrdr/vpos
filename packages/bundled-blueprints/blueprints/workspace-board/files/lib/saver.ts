@@ -1,0 +1,152 @@
+// What every field a person edits in place has in common -- a card's title and description, the
+// names and WIP limits in Board settings, the name typed into "Who are you?" -- kept in one place,
+// so that no field keeps its own idea of whether it changed.
+//
+// A field holds the text in its box and the board's text that text is based on. Each keystroke
+// counts as an edit; a field typed in since its last save was sent is edited, whatever its text
+// (typing the old text back is an edit too), and one that is not follows the board. Saves go one
+// after another, each based on what the one before saved, and what a save sends is compared with
+// that base, never with what the field first showed: renaming Backlog to One and back to Backlog
+// before the first answer sends both. A refusal or a conflict keeps the text, with why, until the
+// field is typed in, saved again or put back.
+
+/** What a save answers: done, refused (why), or in conflict with someone else's edit (theirs, as of `revision`). */
+export type SaveAnswer = { ok: true } | { refused: string } | { conflict: string | null; revision: number };
+
+/** What a field does with what is typed before it is sent. */
+export type Prepared =
+  /** Send this (the typed text, tidied). */
+  | { value: string }
+  /** Not sendable as it is: why, kept beside the text. */
+  | { invalid: string }
+  /** Nothing to send: the box gets the board's text back (an emptied name). */
+  | { revert: true };
+
+export interface SaverOptions {
+  /** Sends `value`, which replaces `was` (the board's text the field was based on). */
+  send(value: string, was: string): Promise<SaveAnswer>;
+  /** Tidies or checks what is typed before it is sent; by default it is sent as typed. */
+  prepare?(typed: string): Prepared;
+  /** Told when a save's answer changed what the field shows. */
+  changed?(): void;
+}
+
+/** One editable field's text, from the first keystroke until the board has it. */
+export class FieldSaver {
+  /** What is in the box. */
+  text: string;
+  /** The board's text `text` is based on: what the last save that was answered saved, or what the board had. */
+  base: string;
+  /** Why the last save was refused (or could not be sent), until the field is typed in or saved again. */
+  error: string | null = null;
+  /** Someone else's text that the last save met, as of `revision`; the field waits for the person's choice. */
+  conflict: { current: string | null; revision: number } | null = null;
+  // Keystrokes, and how many of them the board has (saved, or given up for its text).
+  #typed = 0;
+  #settled = 0;
+  #chain: Promise<void> = Promise.resolve();
+  #dropped = false;
+  readonly #options: SaverOptions;
+
+  constructor(initial: string, options: SaverOptions) {
+    this.text = this.base = initial;
+    this.#options = options;
+  }
+
+  /** Typed in since its last save was sent. */
+  get dirty(): boolean {
+    return this.#typed !== this.#settled;
+  }
+
+  /** Anything typed that the board does not have: unsaved, refused, or in conflict. */
+  get unsaved(): boolean {
+    return this.dirty || this.conflict !== null || this.error !== null;
+  }
+
+  /** The saves sent and not yet answered, as one promise. */
+  get saving(): Promise<void> {
+    return this.#chain;
+  }
+
+  /** The person typed `text` into the box. */
+  input(text: string): void {
+    this.#typed++;
+    this.text = text;
+    this.error = null;
+  }
+
+  /** The board's text now: a field not edited, and not waiting on a conflict, shows it. */
+  follow(boardText: string): void {
+    if (!this.dirty && !this.conflict) this.text = this.base = boardText;
+  }
+
+  /** Put the board's text back and give up what was typed (Escape, "Use theirs" with `theirs`, discarding). */
+  revert(theirs?: string): void {
+    this.#settled = this.#typed;
+    this.error = null;
+    this.conflict = null;
+    if (theirs !== undefined) this.base = theirs;
+    this.text = this.base;
+  }
+
+  /** Give up the field for good: answers still out are ignored (the panel holding it was discarded). */
+  drop(): void {
+    this.revert();
+    this.#dropped = true;
+  }
+
+  /**
+   * Save what is typed, after the saves already out are answered. `against` replaces the text a
+   * conflict reported ("Keep mine"); without it a field in conflict waits for the person.
+   */
+  save(against?: string): Promise<void> {
+    const next = this.#chain.then(() => this.#send(against));
+    this.#chain = next.catch(() => undefined);
+    return next;
+  }
+
+  async #send(against?: string): Promise<void> {
+    if (this.#dropped || !this.dirty) return;
+    if (against === undefined && this.conflict) return;
+    const prepared = this.#options.prepare?.(this.text) ?? { value: this.text };
+    if ("invalid" in prepared) {
+      this.error = prepared.invalid;
+      this.#options.changed?.();
+      return;
+    }
+    if ("revert" in prepared) {
+      this.revert();
+      this.#options.changed?.();
+      return;
+    }
+    const { value } = prepared;
+    const was = against ?? this.base;
+    // What has been typed when this save goes: typing after it keeps the field edited.
+    const typed = this.#typed;
+    if (value === was) {
+      this.#taken(value, typed);
+      this.#options.changed?.();
+      return;
+    }
+    const answer = await this.#options.send(value, was);
+    if (this.#dropped) return;
+    if ("refused" in answer) this.error = answer.refused;
+    else if ("conflict" in answer) {
+      this.error = null;
+      this.conflict = { current: answer.conflict, revision: answer.revision };
+    } else this.#taken(value, typed);
+    this.#options.changed?.();
+  }
+
+  // The board has `value`: it is the base the next save is compared with, and the box shows it
+  // unless it was typed in since the save went.
+  #taken(value: string, typed: number): void {
+    this.base = value;
+    this.error = null;
+    this.conflict = null;
+    if (this.#typed === typed) {
+      this.#settled = typed;
+      this.text = value;
+    }
+  }
+}

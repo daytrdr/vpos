@@ -5,9 +5,14 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import { ICONS } from "./icons.ts";
+import { KEPT, openModal, usable } from "./modal.ts";
 import type { BoardMeta, BoardOp, Card, EditResult, GadgetStub, Label, Person } from "./protocol.ts";
 
-/** What the board shows: everything the server said, with this page's own edits on top until it answers. */
+/**
+ * What the board shows: everything the server said, with this page's own edits to what is already
+ * there (moves, renames, removals) on top until the board confirms them. Something this page adds
+ * is not shown until the board has it, like anyone else's addition.
+ */
 export interface AppState {
   meta: BoardMeta;
   cards: Map<string, Card>;
@@ -33,14 +38,17 @@ export interface App {
   state: AppState;
   gadget: GadgetStub;
   clientId: string;
-  /** Apply `ops` now and send them; resolves to the server's answer, or `null` when it refused (said in a toast). */
+  /** Send `ops` (shown at once unless they add something); resolves once the board has them, or `null` when it refused (said in a toast). */
   edit(ops: BoardOp[]): Promise<EditResult | null>;
   /**
    * As `edit`, but a refusal is answered (as its reason) instead of said in a toast, for a control
-   * that shows it beside the text. `sent` is called once the ops passed this page's own checks,
-   * are shown, and are on their way.
+   * that shows it beside the text. Resolves once the edit's outcome is known: its answer, its own
+   * change event or a snapshot listing it, whichever comes first, confirms it; a failed answer
+   * that leaves the outcome unknown (the connection broke) is settled by reading the board again.
    */
-  attempt(ops: BoardOp[], options?: { sent?: () => void }): Promise<EditResult | string>;
+  attempt(ops: BoardOp[]): Promise<EditResult | string>;
+  /** Keep `text` and why it was refused where the person will see it, with what can be done (see `Notice`). */
+  notice(notice: Notice): void;
   /** The board's revision as the server last told this page (without this page's unanswered edits). */
   synced(): number;
   openCard(id: string): void;
@@ -53,6 +61,16 @@ export interface App {
   viewersOf(cardId: string): Here[];
   /** Focus the board's search box (and show the board). */
   focusSearch(): void;
+}
+
+/** Text an edit lost on its way (a prompt closed before the board refused it), kept on screen until dismissed. */
+export interface Notice {
+  /** What was not done, and why. */
+  message: string;
+  /** What was typed, to copy or use again. */
+  text: string;
+  /** Something to do with it, such as opening the dialog again with it. */
+  action?: { label: string; run: () => void };
 }
 
 /* ── People and labels ──────────────────────────────────────────────────── */
@@ -119,61 +137,7 @@ export function formatMoment(time: number): string {
 
 /* ── Focus ──────────────────────────────────────────────────────────────── */
 
-const KEPT = "button, input, select, textarea, summary, a[href], [tabindex]";
-
-/** Whether `element` is on the page and can take focus: not disabled, not hidden, not inert. */
-export function usable(element: Element | null | undefined): element is HTMLElement {
-  if (!element?.isConnected || !(element instanceof HTMLElement || element instanceof SVGElement)) return false;
-  if (element === document.body || element === document.documentElement) return false;
-  if ((element as HTMLButtonElement).disabled) return false;
-  return !element.closest("[hidden], [inert], [aria-hidden='true']");
-}
-
-/** The controls in `container` Tab can reach, in order. */
-export function tabbable(container: HTMLElement): HTMLElement[] {
-  return [...container.querySelectorAll<HTMLElement>(KEPT)].filter((each) => each.tabIndex >= 0 && usable(each));
-}
-
-/**
- * Keep Tab and Shift+Tab inside `container` (a dialog): from its last control to its first and
- * back, and from anywhere outside it (focus that a redraw dropped) to its first. Call from the
- * dialog's keydown handler; answers whether it handled the key.
- */
-export function trapTab(container: HTMLElement, event: KeyboardEvent): boolean {
-  if (event.key !== "Tab") return false;
-  const stops = tabbable(container);
-  const active = document.activeElement;
-  if (!stops.length) {
-    event.preventDefault();
-    container.focus();
-    return true;
-  }
-  const first = stops[0];
-  const last = stops[stops.length - 1];
-  const inside = active instanceof HTMLElement && container.contains(active);
-  if (!inside || (event.shiftKey && (active === first || active === container)) || (!event.shiftKey && active === last)) {
-    event.preventDefault();
-    (event.shiftKey ? (inside ? last : first) : first).focus();
-    return true;
-  }
-  return false;
-}
-
-/**
- * Trap Tab inside `container` while it is on the page, whatever has focus: the dialog's own
- * keydown handler misses Tab pressed while focus is outside it. Answers the function that stops it.
- */
-export function holdFocus(container: HTMLElement): () => void {
-  const onKey = (event: KeyboardEvent) => {
-    if (!container.isConnected) return stop();
-    // A menu or prompt above the dialog keeps its own keys.
-    if (document.querySelector(".menu, .prompt-overlay") && !container.closest(".prompt-overlay")) return;
-    trapTab(container, event);
-  };
-  const stop = () => document.removeEventListener("keydown", onKey, true);
-  document.addEventListener("keydown", onKey, true);
-  return stop;
-}
+export { tabbable, usable } from "./modal.ts";
 
 /* ── Redrawing ──────────────────────────────────────────────────────────── */
 
@@ -227,18 +191,19 @@ export function keeping(container: HTMLElement, draw: () => void, fallback?: HTM
 
 /**
  * Ask for one line of text in a modal dialog, and hand it to `submit`, which answers `null` once
- * it is done or why it cannot be. `submit` calls `sent` once its edit has passed this page's own
- * checks and is on its way: the dialog closes then, so the board is usable while the server
- * answers, and comes back (with the text as typed and the reason under it) only if the server
- * refuses. A reason found before then keeps the dialog open with it. Only Cancel and Escape
- * discard the text (a click beside the dialog does not). Tab stays in the dialog, and focus goes
- * back where it was when it closes (or to `fallback()` when that is gone).
+ * the board has it, or why it cannot. The dialog stays open until then, saying `busy` ("Adding…"),
+ * with the text read-only, so what the answer is about is what is shown; refused, the text stays,
+ * with the reason under it. Cancel and Escape discard the text; while the board has not answered
+ * they only close the dialog (the button says Close), and if the answer then is a refusal, `late`
+ * is told the text and why, to keep them somewhere the person will see. Tab stays in the dialog,
+ * and focus goes back where it was when it closes (or to `fallback()` when that is gone).
+ * Answers whether the board has the text.
  */
 export function ask(
   message: string,
   initial: string,
-  options: { okLabel: string; placeholder?: string; fallback?: () => HTMLElement | null | undefined },
-  submit: (value: string, sent: () => void) => Promise<string | null> | string | null,
+  options: { okLabel: string; busy: string; placeholder?: string; fallback?: () => HTMLElement | null | undefined; late?: (text: string, reason: string) => void },
+  submit: (value: string) => Promise<string | null> | string | null,
 ): Promise<boolean> {
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   // A redraw may have drawn the opener anew meanwhile: found again by its `data-keep`.
@@ -247,54 +212,68 @@ export function ask(
   return new Promise((resolve) => {
     const input = el("input", { value: initial, placeholder: options.placeholder ?? "", "aria-label": message });
     const error = el("div", { class: "field-error", role: "alert", hidden: true });
+    const status = el("div", { class: "prompt-status", role: "status" });
     const ok = el("button", { class: "text-btn primary", type: "button" }, [options.okLabel]);
     const cancel = el("button", { class: "text-btn", type: "button" }, ["Cancel"]);
     const card = el("div", { class: "prompt-card", role: "dialog", "aria-modal": "true", "aria-label": message, tabindex: "-1" }, [
-      el("div", { class: "muted" }, [message]), input, error, el("div", { class: "composer-actions" }, [cancel, ok]),
+      el("div", { class: "muted" }, [message]), input, error, status, el("div", { class: "composer-actions" }, [cancel, ok]),
     ]);
     const overlay = el("div", { class: "prompt-overlay" }, [card]);
     let busy = false;
-    let release: (() => void) | null = null;
-    const show = () => {
-      document.body.append(overlay);
-      release = holdFocus(card);
-      input.focus();
+    let settled = false;
+    document.body.append(overlay);
+    const modal = openModal(card, { onEscape: () => dismiss(), opener, fallback: () => openerNow() ?? options.fallback?.() });
+    const finish = (has: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(has);
     };
     const hide = () => {
-      release?.();
-      release = null;
-      if (!overlay.isConnected) return;
+      if (!modal.open) return;
       overlay.remove();
-      const back = openerNow() ?? options.fallback?.();
-      if (usable(back)) back.focus();
+      modal.close();
     };
-    const done = (sent: boolean) => {
+    // Cancel, Escape, or Close while the board has not answered.
+    const dismiss = () => {
       hide();
-      resolve(sent);
+      if (!busy) finish(false);
+    };
+    const draw = () => {
+      input.readOnly = busy;
+      ok.disabled = busy;
+      cancel.textContent = busy ? "Close" : "Cancel";
+      status.textContent = busy ? options.busy : "";
     };
     const send = async () => {
       if (busy) return;
+      const text = input.value;
       busy = true;
-      input.readOnly = true;
-      ok.disabled = cancel.disabled = true;
+      error.hidden = true;
+      draw();
       let reason: string | null;
       try {
-        reason = await submit(input.value, hide);
+        reason = await submit(text);
       } catch (thrown) {
         reason = thrown instanceof Error ? thrown.message : String(thrown);
       }
       busy = false;
-      input.readOnly = false;
-      ok.disabled = cancel.disabled = false;
-      if (reason === null) return done(true);
-      error.textContent = reason.charAt(0).toUpperCase() + reason.slice(1);
+      if (reason === null) {
+        hide();
+        return finish(true);
+      }
+      const said = reason.charAt(0).toUpperCase() + reason.slice(1);
+      if (!modal.open) {
+        options.late?.(text, said);
+        return finish(false);
+      }
+      draw();
+      error.textContent = said;
       error.hidden = false;
       input.setAttribute("aria-invalid", "true");
-      if (!overlay.isConnected) show();
       input.focus();
     };
     ok.addEventListener("click", () => void send());
-    cancel.addEventListener("click", () => !busy && done(false));
+    cancel.addEventListener("click", dismiss);
     input.addEventListener("input", () => {
       error.hidden = true;
       input.removeAttribute("aria-invalid");
@@ -303,13 +282,10 @@ export function ask(
       if (event.key === "Enter" && event.target === input && !event.isComposing) {
         event.preventDefault();
         void send();
-      } else if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!busy) done(false);
       }
     });
-    show();
+    draw();
+    input.focus();
     input.select();
   });
 }
