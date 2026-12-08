@@ -14,7 +14,8 @@ documented on `AdminApi`, `AdminWorkspaceView` and `AdminUserView` in
 | The `AdminApi` capability (`AdminApiImpl`) and the settings audit (`AdminSettings`) | `packages/workshop-backend/src/admin-settings.ts` |
 | Diffing a settings change (`diffAdminConfig`) | `packages/workshop-backend/src/admin-config.ts` |
 | The deployment-wide audit log (`AdminAuditDurableObject`) | `packages/workshop-backend/src/admin-audit.ts` |
-| The user and workspace directory (`UserDirectoryDurableObject`), and the activity report's counts | `packages/workshop-backend/src/user-directory.ts` |
+| The user and workspace directory (`UserDirectoryDurableObject`), naming the activity report's people (`usersOfAccounts`) | `packages/workshop-backend/src/user-directory.ts` |
+| The activity report's counts and their aggregation (`AdminActivityDurableObject`) | `packages/workshop-backend/src/admin-activity.ts` |
 | What each product analytics event counts toward the activity report (`toActivityCount`) | `packages/workshop-backend/src/analytics.ts` |
 | What both views share: the call discipline (`adminViewCall`), the audit append included | `packages/workshop-backend/src/admin-view.ts` |
 | Workspace inspection (`openForAdmin`, `AdminWorkspaceViewImpl`) and the workspace's directory feed | `packages/workshop-backend/src/overseer.ts` |
@@ -185,8 +186,8 @@ it would need a separate, non-secret id, which formats do not have.
 
 `recordAnalytics()` is the chokepoint every product event passes through, on its way to the
 optional Pipelines stream and Analytics Engine dataset, neither of which a deployment can read
-back. It now also sends each event's count to the directory (`countActivity()`), so the report
-adds no call site.
+back. It now also sends each event's count to the report's store (`countActivity()`), so the
+report adds no call site.
 
 The records sent to the Pipelines stream are as they were: `output_id` is the report's alone, and
 `sendProductAnalytics()` leaves it out of the record. In particular `gadget_created`,
@@ -203,13 +204,24 @@ through); one whose binding setup fails after that now emits `gadget_created`, f
 that does exist, where it emitted nothing before. `gadget_opened` is untouched, and is emitted when
 the new workspace is opened, which is before it is set up.
 
-The counts live in the directory, in a table of their own (`activity`): one row per UTC day,
-account, kind and output format, holding a count and nothing finer than the day. The argument for keeping
-them there is the directory's own (see [One directory, for search and for
-admins](#one-directory-for-search-and-for-admins)): it is already the deployment-wide singleton,
-migrated and bound in tests, and the people the report names are the users it lists. A Durable
-Object of its own would add a binding, a migration and the test pool's wiring, and would have to
-join across objects to name anyone.
+The counts live in a deployment-wide Durable Object of their own, `AdminActivityDurableObject`
+(always `getByName("")`, reached through `ctx.exports` with no binding), in one table (`activity`):
+one row per UTC day, account, kind and output format, holding a count and nothing finer than the
+day. The store also keeps the retention and answers the report's aggregation; the directory only
+names the people it ranks (see [Naming people](#naming-people)), and `AdminApiImpl` merges the two.
+
+They are kept apart from the directory because a report costs time in proportion to what it reads.
+Each of its queries scans the window's rows, so a report is linear in days × active accounts × kinds
+(and formats, for gadgets created). For scale, a 90-day report over 1,000 accounts active every day
+with five kinds a day each examined 3.69 million SQLite rows in 509 ms in local workerd. Inside the
+directory that half-second would hold up every search, session sync and listing behind it; in a
+store of its own it holds up only counts, which are sent unawaited and never reach the person
+counted. The next step, if reports grow slower than that, is rollups at write time: per-day totals
+and per-day active people kept as rows are counted, so that a report reads one row per day and the
+people's ranking alone scans per account. This store keeps no rollups yet. The people's ranking
+gives `activeUsers` as well (a window count over its groups), where it used to take a scan of its
+own, so the report reads the window five times: by day and kind, the distinct people of each day,
+the formats, the ranking, and the listed people's counts by kind.
 
 ### Naming people
 
@@ -217,7 +229,9 @@ Analytics name an account by its user Durable Object's id (64 hex characters), w
 path derives the same way (`idFromName()` of the canonical user id). The directory lists users by
 canonical id. Rather than derive one from the other, each user DO reports its own id with every
 directory sync (`UserDirectoryActivity.account`), which the directory keeps in `user_accounts`, so
-the report joins a column and wakes no account. An account reports it when it next tells the
+naming wakes no account. Once the store has ranked the people, the admin API passes their accounts
+to the directory's one read for this, `usersOfAccounts()`: at most `ADMIN_LIST_MAX_LIMIT` of them
+(it refuses more), each looked up by its primary key, answered in order with the user or null. An account reports it when it next tells the
 directory of a session start (at most hourly) or of a profile change.
 
 A person active before their account has reported is listed by that id alone, with no `user`, and
@@ -226,7 +240,7 @@ named once the account reports.
 
 A person is also listed by account alone when the report's names are full: the people's canonical
 ids and display names together are bounded to a million characters, as the directory's listings
-are, and a canonical id is kept whole, so it can be long. With no next page, stopping there would
+are, in `usersOfAccounts()`, since the names are what that read returns, and a canonical id is kept whole, so it can be long. With no next page, stopping there would
 leave out everyone after the long one for good, so instead the person whose id and name do not fit
 what is left is listed with no `user`, and the list goes on: an account id is 64 characters, and
 there are at most `ADMIN_LIST_MAX_LIMIT` people, so the accounts need no bound of their own. The tab
@@ -238,16 +252,17 @@ Counting is invisible to the person counted:
 
 - `recordAnalytics()` sends the count without awaiting it, under `ctx.waitUntil`, so it never delays
   or reorders the action it counts.
-- Any failure, of the send or of the directory, is logged (`analytics.activity.count.failed`, with
+- Any failure, of the send or of the store, is logged (`analytics.activity.count.failed`, with
   the event's name alone) and dropped. A failure never reaches the caller, and a count lost is not
   retried.
 - Each event is one small upsert, of the row of its day, account, kind and format. Chatty kinds
   (`session`, `workspaceOpened`, `gadgetUiOpened`) are not coalesced: each follows at least one
   round trip of its own to another Durable Object and a person's action, so the directory's write
   rate is a small multiple of the deployment's own request rate, and coalescing would have to keep
-  counts in an isolate's memory and lose them with it. This is the report's limit: a deployment busy
-  enough to saturate one Durable Object with single-row upserts would see counts dropped (and
-  logged), and would need the table sharded, by day for one.
+  counts in an isolate's memory and lose them with it. The writes land on the store alone, so they
+  add nothing to the directory's load. This is the write side's limit: a deployment busy enough to
+  saturate one Durable Object with single-row upserts would see counts dropped (and logged), and
+  would need the table sharded, by day for one.
 
 ### Bounds
 
@@ -1013,25 +1028,31 @@ Unit suites, in `packages/workshop-backend/__tests__/`:
 - `user-directory.test.ts`, `user-directory-feed.test.ts` and `workspace-directory-feed.test.ts`: the
   directory and both feeds. The last includes a deletion that parks a sync on a real call to another
   Durable Object and checks that the deletion still completes. The user feed's suite checks that an
-  account reports its object id, which then names it in the activity report.
-- `user-directory-activity.test.ts`: the activity report's store: counts per kind and UTC day with
-  every day listed, the split at UTC midnight, each person counted once over a window, an event
-  dated after today, the retention (an event dropped on arrival, stored rows pruned in batches and
-  never counted), output formats (kept only for a gadget created, trimmed, bounded and listed at most
-  `MAX_ADMIN_ACTIVITY_OUTPUTS`), refused kinds and accounts writing nothing, the identity join with
-  an account not yet reported, each person's last day active and no finer time kept, the most active
-  people up to the limit with no next page, and names bounded by their text: one whose id and name
-  do not fit is listed by account alone and the list goes on, the first row included at the bound
-  and one past it.
+  account's sign-in is counted under its object id, and that the id then names it through
+  `usersOfAccounts()`.
+- `user-directory.test.ts` also covers `usersOfAccounts()`: accounts named by the user whose object
+  reported them (a stale sync's included), in order, with null for one not reported; an account
+  that is not an object id refused at a sync, writing nothing; more than `ADMIN_LIST_MAX_LIMIT`
+  refused; and names bounded by their text: one whose id and name do not fit is left unnamed and
+  the rest are still named, the first included at the bound and one past it.
+- `admin-activity.test.ts`: the activity report's store: counts per kind and UTC day with every day
+  listed, the split at UTC midnight, each person counted once over a window, an event dated after
+  today, the retention (an event dropped on arrival, stored rows pruned in batches and never
+  counted), output formats (kept only for a gadget created, trimmed, bounded and listed at most
+  `MAX_ADMIN_ACTIVITY_OUTPUTS`), refused kinds and accounts writing nothing, people listed by account
+  with their counts, each person's last day active and no finer time kept, and the most active
+  people up to the limit with no next page, `activeUsers` counting those past it.
 - `analytics.test.ts`: what every event counts toward the report, sign-ins told from sessions, every
   interaction, a gadget's format carried, a format named by a blueprint's id left uncounted (and
   `isRandomBlueprintId()` accepting every id `randomBlueprintId()` mints), no format in the
-  Pipelines record, and the count sent unawaited and dropped, never thrown, when the directory
+  Pipelines record, and the count sent unawaited and dropped, never thrown, when the store
   fails or cannot be reached.
 - `blueprints.test.ts` also covers an instantiation recording its gadget as created last: nothing
   when the owner's listing fails, and the one event when it succeeds.
-- `admin-api-impl.test.ts` also covers `getActivityReport()`: only the query's fields forwarded, the
-  defaults, nothing recorded, and a window or limit out of range refused before the directory.
+- `admin-api-impl.test.ts` also covers `getActivityReport()`: only the query's fields forwarded to
+  the store, the defaults, nothing recorded, the store's ranked accounts named through the directory
+  in order (an unnamed one left without `user`), and a window or limit out of range refused before
+  either is asked.
 
 Integration suites, in `packages/integration-tests/__tests__/`:
 
@@ -1042,8 +1063,9 @@ Integration suites, in `packages/integration-tests/__tests__/`:
   update proposal's chat counting neither; a format its blueprint does not declare counted without a
   name, its blueprint's id nowhere in the report; a workspace from a blueprint whose binding setup
   then fails (a binding that cannot be assigned) still counted, with its gadget; and one whose
-  initialization fails (its code deleted from the bucket) counted as nothing, and never in the
-  owner's list.
+  initialization fails (its code deleted from the bucket) counted as one `workspaceOpened` alone,
+  the open that creation performs before setup, with no `workspaceCreated` or `gadgetCreated`, and
+  never in the owner's list.
 - `workshop-admin-inspection.test.ts`: every admin method this surface adds refused to a non-admin;
   the directory; an inspection recorded apart from the workspace and absent from the owner's
   `listActions()` and `subscribeToActions()`; what the view withholds of what the owner reads, and
