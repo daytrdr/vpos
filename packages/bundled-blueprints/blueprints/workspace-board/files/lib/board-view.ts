@@ -4,8 +4,11 @@
 // Cards move by dragging (mouse or pen), by keyboard (Alt+arrows on a focused card), or from the
 // card's menu (its ⋯ button, the context menu, or M): to another state, up, down, top or bottom.
 // Columns move by dragging their header or from the column menu. Each move is one `moveCard` or
-// `moveState` op whose position is the neighbouring card the person saw, so a move made while
-// someone else reorders the column still lands next to that card.
+// `moveState` op that says everything the person saw: a card's move names the column it goes to
+// and the neighbouring card there, a column's the neighbouring column, both by id. The board puts
+// it exactly there, so a move made while someone else reorders the column still lands next to that
+// card; when that neighbour has moved away or gone, the board refuses the move as stale and the
+// person is told it was not moved, rather than it landing somewhere they did not choose.
 //
 // What this page adds (a card, a column) appears when the board has it, like anyone else's
 // addition: until then it is said where it was asked for ("Adding…"). A card's drop target is the
@@ -18,13 +21,17 @@
 // What is typed into a column's quick add is kept in this view's state, not in the box. Adding
 // takes the titles out of the box into a list of titles on their way, shown as "Adding…"; the box
 // holds only what has not been sent, and nothing that arrives replaces it. An add's answer touches
-// only its own titles: added, they go; refused, they go back to the front of the box. Closing the
-// box keeps its text, and titles whose column someone else deleted are shown in a notice over the
-// board, to put into another column or copy.
+// only its own titles: added, they go; refused, they go back to the front of the box. An add the
+// board did not answer is neither: it stays its own item under the column, "Not confirmed", with
+// Try again (the same edit, under its id) and Discard, and its titles never go back into the box,
+// where Enter would send them again as a new edit. Closing the box keeps its text, and titles
+// whose column someone else deleted are shown in a notice over the board, to put into another
+// column or copy (an unconfirmed add of that column goes to a page notice of its own).
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
-import { type App, type MenuEntry, ask, closeMenu, dueStatus, formatDue, iconButton, keeping, labelChip, personAvatar, showMenu, usable } from "./app.ts";
+import { type App, type MenuEntry, type Outcome, type Unconfirmed, ask, closeMenu, dueStatus, formatDue, iconButton, isUnconfirmed, keeping, labelChip, personAvatar, showMenu, usable } from "./app.ts";
 import { ICONS } from "./icons.ts";
+import { focusIn } from "./modal.ts";
 import { columnOf, matches } from "./model.ts";
 import { CATEGORY_NAMES } from "./palette.ts";
 import type { BoardOp, BoardState, Card, Category, Position } from "./protocol.ts";
@@ -48,6 +55,8 @@ interface ColumnParts {
   name: HTMLElement;
   count: HTMLElement;
   list: HTMLElement;
+  /** The column's adds the board did not answer. */
+  held: HTMLElement;
   quick: HTMLElement;
   empty: HTMLElement;
 }
@@ -96,10 +105,11 @@ export function moveOps(app: App, card: Card, move: "up" | "down" | "top" | "bot
   const shown = idsIn(app, card.state);
   const at = shown.indexOf(card.id);
   const rest = shown.filter((id) => id !== card.id);
-  if (move === "up") return at > 0 ? { op: "moveCard", id: card.id, before: shown[at - 1] } : null;
-  if (move === "down") return at >= 0 && at < shown.length - 1 ? { op: "moveCard", id: card.id, after: shown[at + 1] } : null;
-  if (move === "top") return at > 0 ? { op: "moveCard", id: card.id, at: "top" } : null;
-  if (move === "bottom") return at >= 0 && at < shown.length - 1 ? { op: "moveCard", id: card.id, at: "bottom" } : null;
+  const here = { op: "moveCard", id: card.id, state: card.state } as const;
+  if (move === "up") return at > 0 ? { ...here, before: shown[at - 1] } : null;
+  if (move === "down") return at >= 0 && at < shown.length - 1 ? { ...here, after: shown[at + 1] } : null;
+  if (move === "top") return at > 0 ? { ...here, at: "top" } : null;
+  if (move === "bottom") return at >= 0 && at < shown.length - 1 ? { ...here, at: "bottom" } : null;
   let target: BoardState | undefined;
   if (move === "left" || move === "right") {
     const column = states.findIndex((state) => state.id === card.state);
@@ -173,7 +183,7 @@ export function createBoardView(app: App): BoardView {
     // add box it opened) stays where it is.
     const now = document.activeElement;
     if (!active || now === active || (now && now !== document.body)) return;
-    if (usable(active)) return active.focus({ preventScroll: true });
+    if (usable(active)) return void focusIn(active, { preventScroll: true });
     if (focused) return focusAround(focused);
     if (focusedColumn !== null) focusColumnNear(focusedColumn, columnIndex);
   }
@@ -202,8 +212,8 @@ export function createBoardView(app: App): BoardView {
     const parts = state && columns.get(state.id);
     const first = parts?.list.querySelector<HTMLElement>(".card");
     const target = first ?? parts?.quick.querySelector<HTMLElement>("button, textarea") ?? addColumn;
-    if (usable(target)) target.focus();
-    else if (usable(root.querySelector(".card"))) root.querySelector<HTMLElement>(".card")!.focus();
+    if (usable(target)) focusIn(target);
+    else if (usable(root.querySelector(".card"))) focusIn(root.querySelector<HTMLElement>(".card"));
   }
 
   // Makes `parent`'s children exactly `wanted`, in order, moving only what is out of place.
@@ -222,7 +232,8 @@ export function createBoardView(app: App): BoardView {
     const list = el("div", { class: "cards", role: "list", "data-state": stateId });
     const empty = el("div", { class: "col-empty" });
     const quick = el("div", { class: "quick" });
-    const columnRoot = el("section", { class: "column", "data-state": stateId }, [head, list, quick]);
+    const held = el("div", { class: "held-adds" });
+    const columnRoot = el("section", { class: "column", "data-state": stateId }, [head, list, held, quick]);
     if (!app.state.readOnly) {
       head.append(iconButton("icon-btn", "Column options", ICONS.more, (event) => {
         event.stopPropagation();
@@ -234,7 +245,7 @@ export function createBoardView(app: App): BoardView {
         columnMenu(stateId, { x: event.clientX, y: event.clientY });
       });
     }
-    return { root: columnRoot, head, dot, name, count, list, quick, empty };
+    return { root: columnRoot, head, dot, name, count, list, held, quick, empty };
   }
 
   function drawColumn(parts: ColumnParts, state: BoardState): void {
@@ -260,7 +271,10 @@ export function createBoardView(app: App): BoardView {
       wanted.push(parts.empty);
     }
     sync(parts.list, wanted);
-    if (!app.state.readOnly) drawQuick(parts, state.id);
+    if (!app.state.readOnly) {
+      drawHeld(parts, state.id);
+      drawQuick(parts, state.id);
+    }
   }
 
   function cardElement(card: Card): HTMLElement {
@@ -330,7 +344,7 @@ export function createBoardView(app: App): BoardView {
   // say which one it was once it is deleted.
   function draftOf(stateId: string): QuickDraft {
     let draft = drafts.get(stateId);
-    if (!draft) drafts.set(stateId, (draft = { text: "", column: "", adding: [], note: null, bad: false }));
+    if (!draft) drafts.set(stateId, (draft = { text: "", column: "", adding: [], held: [], note: null, bad: false }));
     draft.column = app.state.meta.states.find((state) => state.id === stateId)?.name ?? draft.column;
     return draft;
   }
@@ -338,7 +352,7 @@ export function createBoardView(app: App): BoardView {
   // A draft with nothing in it and nothing on its way is forgotten.
   function tidy(stateId: string): void {
     const draft = drafts.get(stateId);
-    if (draft && !draft.adding.length && !draft.text.trim() && composerFor !== stateId) drafts.delete(stateId);
+    if (draft && !draft.adding.length && !draft.held.length && !draft.text.trim() && composerFor !== stateId) drafts.delete(stateId);
   }
 
   const lines = (text: string) => text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -376,7 +390,7 @@ export function createBoardView(app: App): BoardView {
       });
       add.addEventListener("click", () => {
         void submit(stateId);
-        input.focus();
+        focusIn(input);
       });
       input.addEventListener("keydown", (event) => {
         if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
@@ -395,7 +409,7 @@ export function createBoardView(app: App): BoardView {
       });
       composer = el("div", { class: "composer" }, [sending, input, note, el("div", { class: "composer-row" }, [hint, add, cancel])]);
       parts.quick.replaceChildren(composer);
-      input.focus();
+      focusIn(input);
     }
     const input = composer.querySelector("textarea")!;
     const note = composer.querySelector<HTMLElement>(".note")!;
@@ -449,17 +463,87 @@ export function createBoardView(app: App): BoardView {
     // The draft as it is now: the column may have been deleted, its titles put elsewhere.
     const now = draftOf(stateId);
     now.adding = now.adding.filter((each) => each !== batch);
+    settleAdd(stateId, batch, answer);
+  }
+
+  // What an add of `titles` to `stateId` came to: refused, the titles go back to the front of the
+  // box; not answered, they are held as their own item (see `holdAdd`); added, they go.
+  function settleAdd(stateId: string, titles: string[], answer: Outcome): void {
+    const now = draftOf(stateId);
     if (typeof answer === "string") {
-      now.text = [...batch, ...lines(now.text)].join("\n");
+      now.text = [...titles, ...lines(now.text)].join("\n");
       now.note = `Not added: ${answer}`;
       now.bad = true;
       render();
       return;
     }
-    app.announce(batch.length === 1 ? `Added "${batch[0]}".` : `Added ${batch.length} cards.`);
+    if (isUnconfirmed(answer)) {
+      holdAdd(stateId, titles, answer);
+      render();
+      return;
+    }
+    app.announce(titles.length === 1 ? `Added "${titles[0]}".` : `Added ${titles.length} cards.`);
     tidy(stateId);
     render();
     requestAnimationFrame(() => columns.get(stateId)?.list.lastElementChild?.scrollIntoView?.({ block: "nearest" }));
+  }
+
+  let heldSeq = 0;
+  // An add the board did not answer, kept under its column until it is settled: by Try again, by
+  // its change event or a snapshot listing it, or by Discard.
+  function holdAdd(stateId: string, titles: string[], edit: Unconfirmed): void {
+    const held: HeldAdd = { id: ++heldSeq, titles, edit, trying: false };
+    draftOf(stateId).held.push(held);
+    edit.onSettled((outcome) => {
+      if (!unhold(stateId, held)) return;
+      settleAdd(stateId, titles, outcome);
+    });
+  }
+
+  // Takes `held` off its column's list; answers whether it was there (it was not settled already).
+  function unhold(stateId: string, held: HeldAdd): boolean {
+    const draft = drafts.get(stateId);
+    if (!draft?.held.includes(held)) return false;
+    draft.held = draft.held.filter((each) => each !== held);
+    return true;
+  }
+
+  async function retryAdd(stateId: string, held: HeldAdd): Promise<void> {
+    held.trying = true;
+    render();
+    const answer = await held.edit.retry();
+    held.trying = false;
+    if (!unhold(stateId, held)) return;
+    settleAdd(stateId, held.titles, answer);
+  }
+
+  // The column's adds the board did not answer, each with Try again and Discard.
+  function drawHeld(parts: ColumnParts, stateId: string): void {
+    const list = drafts.get(stateId)?.held ?? [];
+    const sig = JSON.stringify(list.map((held) => [held.id, held.trying, held.edit.unconfirmed]));
+    if (parts.held.dataset.sig === sig) return;
+    parts.held.dataset.sig = sig;
+    keeping(parts.held, () => {
+      parts.held.replaceChildren(...list.map((held) => {
+        const named = held.titles.length === 1 ? `"${held.titles[0]}"` : `${held.titles.length} cards`;
+        const titles = el("textarea", { readonly: true, rows: String(Math.min(held.titles.length, 4)), "aria-label": `Titles not confirmed in ${draftOf(stateId).column}` });
+        titles.value = held.titles.join("\n");
+        return el("div", { class: "stranded held-add", role: "group", "aria-label": `Not confirmed: ${named}` }, [
+          el("strong", {}, [`Not confirmed: ${named}`]),
+          el("div", {}, [held.edit.unconfirmed.charAt(0).toUpperCase() + held.edit.unconfirmed.slice(1)]),
+          titles,
+          el("div", { class: "row" }, [
+            el("button", { class: "btn small primary", type: "button", disabled: held.trying, "data-keep": `held-retry:${held.id}`, onclick: () => void retryAdd(stateId, held) }, [held.trying ? "Trying again…" : "Try again"]),
+            el("button", { class: "btn small", type: "button", disabled: held.trying, "data-keep": `held-discard:${held.id}`, onclick: () => {
+              held.edit.discard();
+              unhold(stateId, held);
+              tidy(stateId);
+              render();
+            } }, ["Discard"]),
+          ]),
+        ]);
+      }));
+    }, parts.quick.querySelector<HTMLElement>("button, textarea") ?? undefined);
   }
 
   function openComposer(stateId: string): void {
@@ -474,7 +558,7 @@ export function createBoardView(app: App): BoardView {
     composerFor = null;
     if (was !== null) tidy(was);
     render();
-    if (refocus && was) columns.get(was)?.quick.querySelector<HTMLElement>(".quick-add")?.focus();
+    if (refocus && was) focusIn(columns.get(was)?.quick.querySelector<HTMLElement>(".quick-add"));
   }
 
   // Titles typed for a column someone else deleted: listed in a notice over the board, with a way to put
@@ -482,6 +566,11 @@ export function createBoardView(app: App): BoardView {
   // way to it join them if they are refused.
   function drawStranded(): void {
     const { meta } = app.state;
+    for (const [stateId, draft] of drafts) {
+      if (!draft.held.length || meta.states.some((state) => state.id === stateId)) continue;
+      for (const held of draft.held.splice(0)) app.hold(held.edit, held.titles.length === 1 ? `adding "${held.titles[0]}" to ${draft.column}` : `adding ${held.titles.length} cards to ${draft.column}`, held.titles.join("\n"));
+      tidy(stateId);
+    }
     const stranded = [...drafts].filter(([stateId, draft]) => draft.text.trim() && !meta.states.some((state) => state.id === stateId));
     const sig = JSON.stringify([stranded.map(([id, draft]) => [id, draft.text, draft.column]), meta.states.map((state) => [state.id, state.name])]);
     if (strandedBox.dataset.sig === sig) return;
@@ -500,7 +589,7 @@ export function createBoardView(app: App): BoardView {
           tidy(stateId);
           composerFor = target.value;
           render();
-          columns.get(target.value)?.quick.querySelector("textarea")?.focus();
+          focusIn(columns.get(target.value)?.quick.querySelector("textarea"));
         } }, ["Put them there"]);
         const discard = el("button", { class: "btn small", type: "button", "data-keep": `stranded-discard:${stateId}`, onclick: () => {
           draft.text = "";
@@ -520,6 +609,15 @@ export function createBoardView(app: App): BoardView {
 
   /* ── Moving by keyboard and menu ──────────────────────────────────────── */
 
+  // Sends a move of a card or a column. Refused (its neighbour moved away or went, say), the
+  // person is told it was not moved, and why.
+  async function sendMove(op: BoardOp): Promise<void> {
+    const what = op.op === "moveCard" ? `"${app.state.cards.get(op.id)?.title ?? "the card"}"` : op.op === "moveState" ? `the column ${app.state.meta.states.find((state) => state.id === op.id)?.name ?? ""}`.trim() : "it";
+    const answer = await app.attempt([op]);
+    if (isUnconfirmed(answer)) app.hold(answer, `moving ${what}`);
+    else if (typeof answer === "string") app.toast(`${what.charAt(0).toUpperCase() + what.slice(1)} was not moved: ${answer}`);
+  }
+
   async function move(id: string, how: Parameters<typeof moveOps>[2]): Promise<void> {
     const card = app.state.cards.get(id);
     if (!card || app.state.readOnly) return;
@@ -528,7 +626,7 @@ export function createBoardView(app: App): BoardView {
       if (typeof how === "object" && !app.state.meta.states.some((state) => state.id === how.state)) app.toast("That column was deleted: the card was not moved.");
       return;
     }
-    const pending = app.edit([op]);
+    const pending = sendMove(op);
     focusCard(id);
     const after = app.state.cards.get(id);
     if (after) {
@@ -584,7 +682,7 @@ export function createBoardView(app: App): BoardView {
   function focusCard(id: string): void {
     const target = cardEls.get(id)?.root;
     if (target?.isConnected) {
-      target.focus();
+      focusIn(target);
       target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     }
   }
@@ -626,49 +724,56 @@ export function createBoardView(app: App): BoardView {
 
   /* ── Columns ──────────────────────────────────────────────────────────── */
 
-  // A prompt's text that the board refused after its dialog was closed: kept in a notice, to open
-  // the dialog again with it.
-  const lateFor = (what: string, reopen: (text: string) => void) => (text: string, reason: string) =>
-    app.notice({ message: `${what} "${text.trim()}": ${reason}`, text, action: { label: "Open again", run: () => reopen(text) } });
+  // A prompt's text that the board refused (or did not answer) after its dialog was closed: kept in
+  // a notice. Refused, it can open the dialog again with it, which takes the notice away only if
+  // the dialog did open (its column may be gone); not answered, it is held as its own edit.
+  const lateFor = (what: string, held: string, reopen: (text: string) => boolean) => (text: string, answer: string | Unconfirmed) => {
+    if (isUnconfirmed(answer)) return app.hold(answer, `${held} "${text.trim()}"`, text);
+    app.notice({ message: `${what} "${text.trim()}": ${answer}`, text, action: { label: "Open again", run: () => reopen(text) } });
+  };
 
   // Asks for the name, and waits in the dialog for the board; refused (a name already taken, say),
   // the dialog stays with the name and why.
   async function newState(initial = ""): Promise<void> {
-    await ask("Name the new state", initial, { placeholder: "QA, Blocked, Released…", okLabel: "Add", busy: "Adding…", fallback: () => addColumn, late: lateFor("Not added: the state", (text) => void newState(text)) }, async (typed) => {
+    await ask("Name the new state", initial, { placeholder: "QA, Blocked, Released…", okLabel: "Add", busy: "Adding…", fallback: () => addColumn, late: lateFor("Not added: the state", "adding the state", (text) => (void newState(text), true)) }, async (typed) => {
       const name = typed.trim();
       if (!name) return "A state needs a name.";
       // In front of the first done state, as in progress: where most added columns go. Its menu changes either.
       const states = app.state.meta.states;
       const firstDone = states.findIndex((state) => state.category === "done");
-      const answer = await app.attempt([{ op: "addState", state: { name: name.slice(0, 40), category: "doing" }, index: firstDone < 0 ? states.length : firstDone }]);
-      if (typeof answer === "string") return answer;
+      const answer = await app.attempt([{ op: "addState", state: { name: name.slice(0, 40), category: "doing" }, ...(firstDone >= 0 && { before: states[firstDone].id }) }]);
+      if (typeof answer === "string" || isUnconfirmed(answer)) return answer;
       app.announce(`Added the state "${name}". Its menu sets what it means for the reports.`);
       return null;
     });
   }
 
-  function rename(stateId: string, initial: string): void {
+  // Asks for the column's new name; answers whether the dialog opened (the column is still there).
+  function rename(stateId: string, initial: string): boolean {
     const state = app.state.meta.states.find((each) => each.id === stateId);
-    if (!state) return;
-    void ask("Rename the state", initial, { okLabel: "Rename", busy: "Saving…", fallback: () => columnFallback(stateId), late: lateFor(`Not renamed: ${state.name} to`, (text) => rename(stateId, text)) }, async (typed) => {
+    if (!state) return false;
+    void ask("Rename the state", initial, { okLabel: "Rename", busy: "Saving…", fallback: () => columnFallback(stateId), late: lateFor(`Not renamed: ${state.name} to`, `renaming ${state.name} to`, (text) => rename(stateId, text)) }, async (typed) => {
       const name = typed.trim();
       if (!name) return "A state needs a name.";
       if (name === app.state.meta.states.find((each) => each.id === stateId)?.name) return null;
       const answer = await app.attempt([{ op: "updateState", id: stateId, name: name.slice(0, 40) }]);
-      return typeof answer === "string" ? answer : null;
+      return typeof answer === "string" || isUnconfirmed(answer) ? answer : null;
     });
+    return true;
   }
 
-  function setLimit(stateId: string, initial: string): void {
+  // Asks for the column's WIP limit; answers whether the dialog opened (the column is still there).
+  function setLimit(stateId: string, initial: string): boolean {
     const state = app.state.meta.states.find((each) => each.id === stateId);
-    if (!state) return;
-    void ask("Most cards this column should hold (empty for no limit)", initial, { okLabel: "Save", busy: "Saving…", fallback: () => columnFallback(stateId), late: lateFor(`Not saved: the WIP limit of ${state.name},`, (text) => setLimit(stateId, text)) }, async (typed) => {
+    if (!state) return false;
+    void ask("Most cards this column should hold (empty for no limit)", initial, { okLabel: "Save", busy: "Saving…", fallback: () => columnFallback(stateId), late: lateFor(`Not saved: the WIP limit of ${state.name},`, `setting the WIP limit of ${state.name} to`, (text) => setLimit(stateId, text)) }, async (typed) => {
       const trimmed = typed.trim();
       const limit = trimmed === "" ? null : Number(trimmed);
       if (limit !== null && (!Number.isInteger(limit) || limit < 1 || limit > 999)) return "A WIP limit is a whole number from 1 to 999.";
       const answer = await app.attempt([{ op: "updateState", id: stateId, wipLimit: limit }]);
-      return typeof answer === "string" ? answer : null;
+      return typeof answer === "string" || isUnconfirmed(answer) ? answer : null;
     });
+    return true;
   }
 
   function columnMenu(stateId: string, anchor: HTMLElement | { x: number; y: number }): void {
@@ -687,8 +792,8 @@ export function createBoardView(app: App): BoardView {
       { title: "Counts in reports as" },
       ...(["todo", "doing", "done"] as const).map((category): MenuEntry => ({ label: CATEGORY_NAMES[category], checked: state.category === category, onSelect: setCategory(category) })),
       { separator: true },
-      { label: "Move left", icon: ICONS.left, disabled: index === 0, onSelect: () => void app.edit([{ op: "moveState", id: stateId, index: index - 1 }]) },
-      { label: "Move right", icon: ICONS.right, disabled: index === states.length - 1, onSelect: () => void app.edit([{ op: "moveState", id: stateId, index: index + 1 }]) },
+      { label: "Move left", icon: ICONS.left, disabled: index === 0, onSelect: () => void sendMove({ op: "moveState", id: stateId, before: states[index - 1].id }) },
+      { label: "Move right", icon: ICONS.right, disabled: index === states.length - 1, onSelect: () => void sendMove({ op: "moveState", id: stateId, after: states[index + 1].id }) },
       { separator: true },
       {
         label: "Delete state…",
@@ -912,7 +1017,7 @@ export function createBoardView(app: App): BoardView {
     setTimeout(() => (justDragged = false), 0);
     if (gone) app.toast(drag.kind === "card" ? "That column was deleted while you dragged: the card was not moved." : "That column was deleted while you dragged it.");
     if (op) {
-      void app.edit([op]);
+      void sendMove(op);
       if (op.op === "moveCard") {
         const card = app.state.cards.get(op.id);
         const state = app.state.meta.states.find((each) => each.id === card?.state);
@@ -921,8 +1026,9 @@ export function createBoardView(app: App): BoardView {
     }
   }
 
-  // What the drop means: the card between the cards the placeholder ended up between, or the
-  // column at the placeholder's place among the others.
+  // What the drop means, by what the person saw: the card into the column it was dropped on, next
+  // to the card the placeholder ended up beside; or the column next to the column beside its
+  // placeholder.
   function dropOp(drag: Drag): BoardOp | null {
     if (drag.kind === "card") {
       const card = app.state.cards.get(drag.id);
@@ -940,12 +1046,15 @@ export function createBoardView(app: App): BoardView {
       const before = idsIn(app, card.state).filter((id) => id !== card.id);
       const was = idsIn(app, card.state).indexOf(card.id);
       if (state === card.state && at === was && before.join() === shown.join()) return null;
-      return { op: "moveCard", id: card.id, ...(state !== card.state && { state: state }), ...position };
+      return { op: "moveCard", id: card.id, state, ...position };
     }
     const order = [...root.children].flatMap((child) => (child === drag.placeholder ? [drag.id] : (child as HTMLElement).classList.contains("column") && child !== drag.source ? [(child as HTMLElement).dataset.state!] : []));
     const index = order.indexOf(drag.id);
-    const current = app.state.meta.states.findIndex((state) => state.id === drag.id);
-    return index < 0 || index === current ? null : { op: "moveState", id: drag.id, index };
+    if (index < 0 || order.length < 2) return null;
+    // Dropped back where it was among the columns.
+    const now = app.state.meta.states.map((state) => state.id).filter((id) => order.includes(id));
+    if (now.join() === order.join()) return null;
+    return index > 0 ? { op: "moveState", id: drag.id, after: order[index - 1] } : { op: "moveState", id: drag.id, before: order[1] };
   }
 
   function onCancel(): void {
@@ -999,6 +1108,15 @@ export function createBoardView(app: App): BoardView {
 /** The most titles one quick add sends at once (the rest stay in the box, to send next). */
 export const QUICK_ADD_MAX = 50;
 
+/** An add the board did not answer, kept under its column. */
+interface HeldAdd {
+  id: number;
+  titles: string[];
+  edit: Unconfirmed;
+  /** Being sent again. */
+  trying: boolean;
+}
+
 /** What is typed into a column's quick add, kept by the board view. */
 interface QuickDraft {
   /** What is in the box: typed and not sent. */
@@ -1007,6 +1125,8 @@ interface QuickDraft {
   column: string;
   /** The titles of each add on its way, oldest first. */
   adding: string[][];
+  /** The adds the board did not answer, oldest first. */
+  held: HeldAdd[];
   /** What the last add said (how many titles stay, or why it was refused). */
   note: string | null;
   bad: boolean;

@@ -1,6 +1,6 @@
 // The editor against the board's real Durable Object (files/server.ts), through the controllable
 // connection in wire.ts: what these check about lost answers, retries and edit identity is the
-// real server's answer, so they would fail if the server stopped remembering what it applied.
+// real server's answer, so they would fail if the server stopped remembering how it answered.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import client, { type Editor } from "../files/client.ts";
 import { closeMenu } from "../files/lib/app.ts";
@@ -107,23 +107,81 @@ describe("an edit whose answer is lost", () => {
     expect(titlesIn(S.backlog)).toEqual(["Mine"]);
   });
 
-  it("keeps its id once given up, so a retry and the sends still on their way apply it once", async () => {
+  it("given up, stays its own item and never goes back into the box: more typed and Enter adds it once (regression)", async () => {
     const board = await open();
     // The first send and both resends are lost on their way, and reach the board later.
     board.control.strandEdits = 3;
-    const box = quickAdd("Mine");
+    const box = quickAdd("Recover me");
     await tick(10_000);
     expect(board.control.sent).toHaveLength(3);
-    expect(box.value).toBe("Mine");
-    expect($(".composer .note")?.textContent).toBe("Not added: The board did not answer (Network connection lost). Trying again will not apply it twice.");
+    // Not in the box, where Enter would send it again as a new edit: an item of its own.
+    expect(box.value).toBe("");
+    const held = $(".held-add")!;
+    expect(held.querySelector("strong")!.textContent).toBe('Not confirmed: "Recover me"');
+    expect(held.textContent).toContain("The board did not answer (Network connection lost), so it is not known whether this was done.");
+    expect(held.querySelector("textarea")!.value).toBe("Recover me");
+    // The person types one more title and adds it: a new edit, of that title only.
+    type(box, "One more");
     key(box, "Enter");
     await tick(1_000);
-    expect(new Set(board.control.sent.map((each) => each.senderId)).size).toBe(1);
-    expect(titlesIn(S.backlog)).toEqual(["Mine"]);
+    expect(board.control.sent.map((each) => [each.senderId, each.ops.map((op) => (op as { card: { title: string } }).card.title)])).toEqual([
+      ...Array.from({ length: 3 }, () => [board.control.sent[0].senderId, ["Recover me"]]),
+      [expect.not.stringMatching(new RegExp(`^${board.control.sent[0].senderId}$`)), ["One more"]],
+    ]);
+    // The stranded sends land: once, and the held item is settled by the change event.
     board.release("edits");
     await tick(1_000);
+    expect((await cardTitles(board)).toSorted()).toEqual(["One more", "Recover me"]);
+    expect($(".held-add")).toBeNull();
+    expect(titlesIn(S.backlog).toSorted()).toEqual(["One more", "Recover me"]);
+  });
+
+  it("given up, is sent again by Try again under its own id only; Discard lets it go", async () => {
+    const board = await open();
+    board.control.failEdits = 3;
+    quickAdd("Mine");
+    await tick(10_000);
+    const first = board.control.sent[0].senderId;
+    button("Try again").click();
+    await tick(1_000);
+    expect(board.control.sent.map((each) => each.senderId)).toEqual(Array(4).fill(first));
     expect(await cardTitles(board)).toEqual(["Mine"]);
+    expect($(".held-add")).toBeNull();
     expect(titlesIn(S.backlog)).toEqual(["Mine"]);
+    // Another, given up and discarded: gone from the column, nothing sent for it again.
+    board.control.failEdits = 3;
+    quickAdd("Dropped");
+    await tick(10_000);
+    const sends = board.control.sent.length;
+    button("Discard").click();
+    await tick(1_000);
+    expect($(".held-add")).toBeNull();
+    expect(board.control.sent).toHaveLength(sends);
+    expect($<HTMLTextAreaElement>(".composer textarea")!.value).toBe("");
+  });
+
+  it("refused by the board and its answer lost, is settled as refused by the snapshot that remembers the refusal", async () => {
+    const board = await open();
+    $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    await tick();
+    const field = $<HTMLInputElement>('input[aria-label="Name of Review"]')!;
+    field.focus();
+    // Someone adds a state "QA", and this page does not hear of it.
+    board.control.dropEvents = true;
+    await board.other([{ op: "addState", state: { name: "QA", category: "doing" } }]);
+    board.control.dropEvents = false;
+    // The rename to "QA" reaches the board, which refuses it; the refusal is lost on its way back.
+    board.control.loseReplies = 1;
+    type(field, "QA");
+    field.dispatchEvent(new FocusEvent("blur"));
+    await tick(1_000);
+    // Settled by the snapshot, which remembers the refusal: not sent again, marked refused.
+    expect(board.control.sent).toHaveLength(1);
+    const now = $<HTMLInputElement>('input[aria-label="Name of Review"]')!;
+    expect(now.value).toBe("QA");
+    expect(now.getAttribute("aria-invalid")).toBe("true");
+    expect(now.title).toMatch(/already a state named "QA"/);
+    expect((await board.board()).meta.states.map((state) => state.name)).toContain("Review");
   });
 
   it("keeps its id for the card panel's \"Try again\"", async () => {
@@ -137,7 +195,7 @@ describe("an edit whose answer is lost", () => {
     type(box, "Second");
     box.dispatchEvent(new FocusEvent("blur"));
     await tick(10_000);
-    expect($(".notice")?.textContent).toContain("The board did not answer");
+    expect($(".notice")?.textContent).toContain("Your description is not confirmed.The board did not answer");
     button("Try again").click();
     await tick(1_000);
     expect(board.control.sent).toHaveLength(4);

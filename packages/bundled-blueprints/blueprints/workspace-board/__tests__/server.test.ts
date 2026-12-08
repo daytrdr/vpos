@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { APPLIED_KEPT, ExportHandler, Gadget, repair } from "../files/server.ts";
+import { ANSWERS_KEPT, ExportHandler, Gadget, repair } from "../files/server.ts";
 import { applyOps, parseOps, starterMeta } from "../files/lib/model.ts";
 import type { BoardEvent, Card, ChangeEvent, GadgetStub, Subscriber } from "../files/lib/protocol.ts";
 import { L, S } from "./starter.ts";
@@ -11,29 +11,61 @@ import { L, S } from "./starter.ts";
 const T = Date.UTC(2026, 5, 1, 9);
 
 // The board's Durable Object over in-memory storage that clones values in and out, as the
-// runtime's does. `puts` lists the keys of each write; `storage.fail`, when set, may throw to
-// refuse a write.
+// runtime's does, and commits writes as the runtime does: every put and delete issued with no
+// await between them is one atomic commit, made after the code that issued them yields, all of it
+// or (when one is refused) none. `puts` lists the keys of each committed put; `storage.fail`, when
+// set, may throw to refuse a write, which refuses its whole commit; `storage.crash`, when set,
+// stops the object at the commit it is asked about, as a machine failure would: that commit and
+// every later one are lost.
 function harness(stored = new Map<string, unknown>()) {
   const puts: string[][] = [];
   const deletes: string[][] = [];
-  const storage: { fail?: (op: string, keys: string[]) => void } = {};
+  const storage: { fail?: (op: string, keys: string[]) => void; crash?: (commit: number) => boolean } = {};
   let ready: Promise<unknown> = Promise.resolve();
+  type Write = { op: "put" | "delete"; keys: string[]; entries?: Record<string, unknown>; settle: (error?: unknown) => void };
+  let group: Write[] | null = null;
+  let commits = 0;
+  let crashed = false;
+  const write = (each: Omit<Write, "settle">) => new Promise<void>((resolve, reject) => {
+    if (!group) {
+      const current: Write[] = (group = []);
+      queueMicrotask(() => {
+        group = null;
+        if (crashed || storage.crash?.(++commits)) {
+          crashed = true;
+          return;
+        }
+        let refusal: unknown;
+        try {
+          for (const one of current) {
+            storage.fail?.(one.op, one.keys);
+            if (one.keys.length > 128) throw new Error(`too many keys in one ${one.op}`);
+          }
+        } catch (error) {
+          refusal = error;
+        }
+        if (refusal === undefined) {
+          for (const one of current) {
+            if (one.op === "put") {
+              for (const [key, value] of Object.entries(one.entries!)) stored.set(key, structuredClone(value));
+              puts.push(one.keys);
+            } else {
+              for (const key of one.keys) stored.delete(key);
+              deletes.push(one.keys);
+            }
+          }
+        }
+        for (const one of current) one.settle(refusal);
+      });
+    }
+    group.push({ ...each, settle: (error) => (error === undefined ? resolve() : reject(error)) });
+  });
   const state = {
     storage: {
       get: async (key: string) => structuredClone(stored.get(key)),
-      put: async (entries: Record<string, unknown>) => {
-        const keys = Object.keys(entries);
-        storage.fail?.("put", keys);
-        if (keys.length > 128) throw new Error("too many keys in one put");
-        for (const [key, value] of Object.entries(entries)) stored.set(key, structuredClone(value));
-        puts.push(keys);
-      },
-      delete: async (keys: string[]) => {
-        storage.fail?.("delete", keys);
-        for (const key of keys) stored.delete(key);
-        deletes.push(keys);
-      },
-      list: async ({ prefix, limit, startAfter }: { prefix: string; limit: number; startAfter?: string }) => {
+      put: (entries: Record<string, unknown>) => write({ op: "put", keys: Object.keys(entries), entries: structuredClone(entries) }),
+      delete: (keys: string[]) => write({ op: "delete", keys: [...keys] }),
+      list: async ({ prefix, limit, startAfter }: { prefix: string; limit?: number; startAfter?: string }) => {
         const keys = [...stored.keys()].filter((key) => key.startsWith(prefix) && (startAfter === undefined || key > startAfter)).toSorted().slice(0, limit);
         return new Map(keys.map((key) => [key, structuredClone(stored.get(key))]));
       },
@@ -177,10 +209,10 @@ describe("editing", () => {
     const { gadget } = await open();
     await gadget.addPerson("Ann Lee");
     await gadget.addLabel({ name: "Urgent", color: "red" });
-    const { created: [stateId] } = await gadget.addState({ name: "QA", category: "doing", wipLimit: 2 }, 4);
+    const { created: [stateId] } = await gadget.addState({ name: "QA", category: "doing", wipLimit: 2 }, { before: "Done" });
     const { created: [id] } = await gadget.addCard({ title: "Ship", state: "QA", assignees: ["Ann Lee"], labels: ["Urgent"], due: "2026-06-03" });
     await gadget.updateState(stateId, { name: "Testing" });
-    await gadget.moveState(stateId, 0);
+    await gadget.moveState(stateId, { at: "first" });
     await gadget.updateLabel((await gadget.getBoard()).labels.find((l) => l.name === "Urgent")!.id, { color: "orange" });
     const ann = (await gadget.getBoard()).people[0].id;
     await gadget.renamePerson(ann, "Ann Li");
@@ -197,6 +229,21 @@ describe("editing", () => {
     expect(board.labels.map((l) => l.name)).toEqual(["Feature", "Chore", "Urgent"]);
     expect(board.people).toEqual([]);
     expect(board.columns.find((c) => c.state === S.done)!.cards[0]).not.toHaveProperty("history");
+  });
+
+  it("places an agent's move exactly where it says, or refuses it as stale, telling nobody anything", async () => {
+    const { gadget } = await open();
+    const sub = subscriber();
+    await gadget.subscribe(sub.fn, { clientId: "a" });
+    const { created: [alpha, , charlie] } = await gadget.applyOps([{ op: "addCard", card: { title: "Alpha" } }, { op: "addCard", card: { title: "Bravo" } }, { op: "addCard", card: { title: "Charlie" } }]);
+    await gadget.moveCard(alpha, "Backlog", { after: charlie });
+    expect((await gadget.getBoard()).columns[0].cards.map((card) => card.title)).toEqual(["Bravo", "Charlie", "Alpha"]);
+    await gadget.moveCard(charlie, "Done");
+    const before = sub.changes().length;
+    await expect(gadget.moveCard(alpha, "Backlog", { before: charlie })).rejects.toThrow(/the board changed: the card "Charlie" is no longer in Backlog\. Nothing was changed\./);
+    await expect(gadget.moveState(S.backlog, { after: "Gone" })).rejects.toThrow(/there is no state "Gone"/);
+    expect(sub.changes()).toHaveLength(before);
+    expect((await gadget.getBoard()).columns[0].cards.map((card) => card.title)).toEqual(["Bravo", "Alpha"]);
   });
 
   it("filters cards for an agent, refusing an unknown filter", async () => {
@@ -238,7 +285,14 @@ describe("the README's examples (regression)", () => {
 
   it.each(examples.map((code, index) => [index + 1, code]))("runs example %i on a new board", async (_n, code) => {
     const { gadget } = await open();
-    await expect(new AsyncFunction("env", code as string)({ MY_BOARD: { rpc: gadget } })).resolves.not.toThrow();
+    const result = await new AsyncFunction("env", code as string)({ MY_BOARD: { rpc: gadget } });
+    // An example that says what it returns ("return x; // <JSON> on a new board") returns exactly that.
+    const claim = /\/\/ (.*) on a new board\s*$/.exec(code as string);
+    if (claim) expect(result).toEqual(JSON.parse(claim[1]));
+  });
+
+  it("checks what the examples claim", () => {
+    expect(examples.filter((code) => /on a new board\s*$/.test(code)).length).toBeGreaterThanOrEqual(3);
   });
 });
 
@@ -354,36 +408,79 @@ describe("an edit sent again under its sender id", () => {
     expect(await gadget.applyOps([{ op: "addCard", card: { title: "Once" } }], "page:2")).toMatchObject({ revision: 2, created: ["card-2"] });
   });
 
-  it("is applied once after a restart too, and the snapshot lists the page's applied edits", async () => {
+  it("is applied once after a restart too, and the snapshot lists how the page's edits were answered", async () => {
     const { gadget, stored } = await open();
     await gadget.applyOps([{ op: "addCard", card: { title: "One" } }], "page:1");
     await gadget.applyOps([{ op: "addState", state: { name: "QA", category: "doing" } }], "page:2");
     await gadget.applyOps([{ op: "addCard", card: { title: "Theirs" } }], "other:1");
+    await gadget.applyOps([{ op: "updateState", id: S.todo, wipLimit: null }], "page:3");
+    await expect(gadget.applyOps([{ op: "deleteCard", id: "card-9" }], "page:4")).rejects.toThrow(/no card "card-9"/);
     // The record is stored with the board, one key per sender.
-    expect(stored.get("applied:page")).toMatchObject({ edits: [{ senderId: "page:1" }, { senderId: "page:2" }] });
+    expect(stored.get("answered:page")).toMatchObject({ edits: [{ senderId: "page:1" }, { senderId: "page:2" }, { senderId: "page:3" }, { senderId: "page:4" }] });
     const restarted = await open(stored);
     expect(await restarted.gadget.applyOps([{ op: "addCard", card: { title: "One" } }], "page:1")).toMatchObject({ revision: 1, created: ["card-1"], change: null });
     const snapshot = await restarted.gadget.subscribe(subscriber().fn, { clientId: "page" });
-    expect(snapshot.applied).toEqual([
+    expect(snapshot.answered).toEqual([
       { senderId: "page:1", revision: 1, created: ["card-1"] },
       { senderId: "page:2", revision: 2, created: ["state-6"] },
+      { senderId: "page:3", revision: 3, created: [] },
+      { senderId: "page:4", revision: 3, created: [], refused: 'ops[0] (deleteCard): there is no card "card-9".' },
     ]);
     expect(snapshot.cards.filter((card) => card.title === "One")).toHaveLength(1);
   });
 
-  it("is not recorded when the board refuses it, so a retry is checked against the board as it is then", async () => {
+  it("is answered the same when it changed nothing, so a retry cannot undo a later edit (regression)", async () => {
+    const { gadget } = await open();
+    // A WIP limit cleared on a column that has none: accepted, and nothing changes.
+    const first = await gadget.applyOps([{ op: "updateState", id: S.todo, wipLimit: null }], "page:1");
+    expect(first).toMatchObject({ revision: 0, created: [], conflicts: [], change: null });
+    // Its answer was lost; meanwhile someone else sets a limit of 5.
+    await gadget.applyOps([{ op: "updateState", id: S.todo, wipLimit: 5 }], "other:1");
+    // The page sends it again: answered as before, and the 5 stays.
+    expect(await gadget.applyOps([{ op: "updateState", id: S.todo, wipLimit: null }], "page:1")).toEqual({ revision: 0, created: [], conflicts: [], change: null });
+    expect((await gadget.snapshot()).meta.states.find((state) => state.id === S.todo)!.wipLimit).toBe(5);
+  });
+
+  it("is answered the same conflict, though the text it was based on is back", async () => {
+    const { gadget } = await open();
+    const { created: [id] } = await gadget.addCard({ title: "x" });
+    await gadget.updateCard(id, { description: "Theirs" });
+    const first = await gadget.applyOps([{ op: "updateCard", id, description: "Mine", was: { description: "" } }], "page:1");
+    expect(first.conflicts).toEqual([{ id, field: "description", current: "Theirs" }]);
+    await gadget.updateCard(id, { description: "" });
+    expect(await gadget.applyOps([{ op: "updateCard", id, description: "Mine", was: { description: "" } }], "page:1")).toEqual({ ...first, change: null });
+    expect((await gadget.getCard(id)).description).toBe("");
+  });
+
+  it("is refused the same again when the board refused it, though the board would take it now", async () => {
     const { gadget, stored } = await open();
     await expect(gadget.applyOps([{ op: "updateLabel", id: L.bug, name: "Feature" }], "page:1")).rejects.toThrow(/already a label named "Feature"/);
-    expect(stored.has("applied:page")).toBe(false);
+    expect(stored.get("answered:page")).toMatchObject({ edits: [{ senderId: "page:1", refused: expect.stringMatching(/already a label named "Feature"/) }] });
     await gadget.applyOps([{ op: "updateLabel", id: L.feature, name: "Feature work" }], "other:1");
-    expect(await gadget.applyOps([{ op: "updateLabel", id: L.bug, name: "Feature" }], "page:1")).toMatchObject({ revision: 2 });
+    const again = gadget.applyOps([{ op: "updateLabel", id: L.bug, name: "Feature" }], "page:1");
+    await expect(again).rejects.toThrow(/already a label named "Feature"/);
+    await expect(again).rejects.toHaveProperty("name", "BoardError");
+    expect((await gadget.snapshot()).meta.labels.find((label) => label.id === L.bug)!.name).toBe("Bug");
+    // A batch refused before it queues (malformed) is refused the same whenever it is sent: nothing to remember.
+    await expect(gadget.applyOps([{ op: "teleport" }] as never, "page:2")).rejects.toThrow(/unknown op/);
+    expect((stored.get("answered:page") as { edits: unknown[] }).edits).toHaveLength(1);
+  });
+
+  it("is stored with its answer in one commit: stopped there, neither is kept", async () => {
+    const { gadget, stored, storage } = await open();
+    storage.crash = () => true;
+    void gadget.applyOps([{ op: "addCard", card: { title: "Lost" } }], "page:1");
+    for (let i = 0; i < 5; i++) await flush();
+    const restarted = await open(stored);
+    expect((await restarted.gadget.snapshot()).cards).toEqual([]);
+    expect(stored.has("answered:page")).toBe(false);
   });
 
   it("is applied again, as a new edit, past the bound of what is remembered", async () => {
     const { gadget, stored } = await open();
-    for (let n = 1; n <= APPLIED_KEPT.perSender + 1; n++) await gadget.applyOps([{ op: "updateLabel", id: L.bug, name: `Bug ${n}` }], `page:${n}`);
-    const record = stored.get("applied:page") as { edits: { senderId: string }[] };
-    expect(record.edits).toHaveLength(APPLIED_KEPT.perSender);
+    for (let n = 1; n <= ANSWERS_KEPT.perSender + 1; n++) await gadget.applyOps([{ op: "updateLabel", id: L.bug, name: `Bug ${n}` }], `page:${n}`);
+    const record = stored.get("answered:page") as { edits: { senderId: string }[] };
+    expect(record.edits).toHaveLength(ANSWERS_KEPT.perSender);
     expect(record.edits[0].senderId).toBe("page:2");
     // The oldest is forgotten: sent again, it is applied again.
     const replayed = await gadget.applyOps([{ op: "updateLabel", id: L.bug, name: "Bug 1" }], "page:1");
@@ -393,15 +490,15 @@ describe("an edit sent again under its sender id", () => {
 
   it("forgets the senders that edited least recently, after a restart in the same order", async () => {
     const { gadget, stored } = await open();
-    for (let n = 1; n <= APPLIED_KEPT.senders; n++) await gadget.applyOps([{ op: "updateLabel", id: L.bug, name: `Bug ${n}` }], `page${String(n).padStart(2, "0")}:1`);
+    for (let n = 1; n <= ANSWERS_KEPT.senders; n++) await gadget.applyOps([{ op: "updateLabel", id: L.bug, name: `Bug ${n}` }], `page${String(n).padStart(2, "0")}:1`);
     // page01 edits again, so page02 is now the one that edited least recently.
     await gadget.applyOps([{ op: "updateLabel", id: L.bug, name: "Again" }], "page01:2");
     const restarted = await open(stored);
     await restarted.gadget.applyOps([{ op: "updateLabel", id: L.bug, name: "New" }], "newcomer:1");
-    expect(stored.has("applied:page02")).toBe(false);
-    expect(stored.has("applied:page01")).toBe(true);
-    expect(stored.has("applied:newcomer")).toBe(true);
-    expect([...stored.keys()].filter((key) => key.startsWith("applied:"))).toHaveLength(APPLIED_KEPT.senders);
+    expect(stored.has("answered:page02")).toBe(false);
+    expect(stored.has("answered:page01")).toBe(true);
+    expect(stored.has("answered:newcomer")).toBe(true);
+    expect([...stored.keys()].filter((key) => key.startsWith("answered:"))).toHaveLength(ANSWERS_KEPT.senders);
   });
 
   it("keeps a sender's record under the size a stored value may have", async () => {
@@ -410,8 +507,8 @@ describe("an edit sent again under its sender id", () => {
       const { created } = await gadget.applyOps(Array.from({ length: 200 }, (_, i) => ({ op: "addCard" as const, card: { title: `c${n}-${i}` } })), `page:${n}`);
       await gadget.applyOps(created.map((id) => ({ op: "deleteCard" as const, id })), `other:${n}`);
     }
-    const record = stored.get("applied:page") as { edits: { senderId: string }[] };
-    expect(JSON.stringify(record).length).toBeLessThanOrEqual(APPLIED_KEPT.chars + 100);
+    const record = stored.get("answered:page") as { edits: { senderId: string }[] };
+    expect(JSON.stringify(record).length).toBeLessThanOrEqual(ANSWERS_KEPT.chars + 100);
     expect(record.edits.at(-1)!.senderId).toBe("page:30");
     expect(record.edits.length).toBeLessThan(30);
   });
@@ -532,6 +629,44 @@ describe("loading a stored board", () => {
     // The next card added gets an id no key or card has held.
     const { created } = await gadget.addCard({ title: "Next" });
     expect(created).toEqual(["card-4"]);
+  });
+
+  it("repairs in one commit: a start stopped part way stores all of the repair or none, so no card is live twice (regression)", async () => {
+    const damaged = () => {
+      const meta = starterMeta();
+      meta.next.card = 2;
+      meta.order[S.backlog] = ["card-1"];
+      return new Map<string, unknown>([
+        ["meta", meta],
+        ["card:card-1", storedCard("card-1", S.backlog)],
+        // A copy of card-1 under card-2's key: repair gives it a new key and deletes this one.
+        ["card:card-2", { ...storedCard("card-1", S.backlog), title: "Under the wrong key" }],
+      ]);
+    };
+    for (const stopAt of [1, 2]) {
+      const stored = damaged();
+      const first = harness(stored);
+      first.storage.crash = (commit) => commit >= stopAt;
+      for (let i = 0; i < 10; i++) await flush();
+      // Stopped at the first commit, nothing of the repair is stored; past it, all of it is.
+      expect(stored.has("card:card-2")).toBe(stopAt === 1);
+      const { gadget } = await open(stored);
+      const cards = (await gadget.snapshot()).cards;
+      expect(cards.map((card) => card.title).toSorted()).toEqual(["Under the wrong key", "card-1"]);
+      expect(new Set(cards.map((card) => card.id)).size).toBe(2);
+    }
+  });
+
+  it("keeps each count past the ids the remembered answers name, so a retry's answer never names another's thing (regression)", async () => {
+    const { gadget, stored } = await open();
+    const { created: [id] } = await gadget.applyOps([{ op: "addCard", card: { title: "Mine" } }], "page:1");
+    await gadget.deleteCard(id);
+    // Storage damaged: the count goes back, and card-1 is named only by page:1's remembered answer.
+    (stored.get("meta") as { next: { card: number } }).next.card = 1;
+    const again = await open(stored);
+    expect((await again.gadget.addCard({ title: "Someone else's" })).created).toEqual(["card-2"]);
+    expect((await again.gadget.applyOps([{ op: "addCard", card: { title: "Mine" } }], "page:1")).created).toEqual([id]);
+    expect(repair(starterMeta(), new Map(), T, ["card-7", "label-9"]).meta.next).toMatchObject({ card: 8, label: 10 });
   });
 
   it("changes nothing on a board that is whole", () => {

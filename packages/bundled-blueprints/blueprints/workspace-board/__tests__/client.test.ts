@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import client, { type Editor } from "../files/client.ts";
 import { closeMenu } from "../files/lib/app.ts";
 import { applyOps, starterMeta } from "../files/lib/model.ts";
-import type { AppliedEdit, BoardData, BoardEvent, BoardOp, ChangeEvent, EditResult, GadgetStub, PresenceMessage, Snapshot, Subscriber } from "../files/lib/protocol.ts";
+import type { AnsweredEdit, BoardData, BoardEvent, BoardOp, ChangeEvent, EditResult, GadgetStub, PresenceMessage, Snapshot, Subscriber } from "../files/lib/protocol.ts";
 import { L, S } from "./starter.ts";
 
 const NOW = new Date(2026, 5, 10, 12).getTime();
@@ -20,18 +20,18 @@ function fakeGadget() {
   let data: BoardData = { meta: starterMeta(), cards: new Map() };
   // `seq` numbers events the way an earlier server did, from 0 again after each restart; the editor
   // must not trust it. `delay` holds each edit back that long before it is applied; `answerDelay`
-  // applies it at once and holds back only the answer. `applied` records every edit applied with a
+  // applies it at once and holds back only the answer. `answered` records every edit applied with a
   // sender id, which `subscribe` reports to the page whose client id it starts with. The real
-  // server's record of applied edits, and its replay of a retried one, are checked against the real
+  // server's record of answered edits, and its replay of a retried one, are checked against the real
   // server class in server.test.ts and editor-server.test.ts; this fake only reports them.
-  const state = { subscriber: undefined as Subscriber | undefined, seq: 0, subscribes: 0, refuse: null as string | null, sent: [] as BoardOp[][], presence: [] as unknown[], delay: 0, answerDelay: 0, applied: [] as AppliedEdit[] };
+  const state = { subscriber: undefined as Subscriber | undefined, seq: 0, subscribes: 0, refuse: null as string | null, sent: [] as BoardOp[][], presence: [] as unknown[], delay: 0, answerDelay: 0, answered: [] as AnsweredEdit[] };
   const emit = (event: BoardEvent) => state.subscriber?.(structuredClone(event));
   // Applies ops as the server does and tells the subscriber; `lost` numbers the change and drops it.
   const commit = (ops: BoardOp[], senderId?: string, lost = false): EditResult => {
     const result = applyOps(data, ops, { now: Date.now() });
     if (result.conflicts.length) return { revision: data.meta.revision, created: [], conflicts: result.conflicts, change: null };
     data = result.data;
-    if (senderId) state.applied.push({ senderId, revision: data.meta.revision, created: result.created });
+    if (senderId) state.answered.push({ senderId, revision: data.meta.revision, created: result.created });
     const change = {
       type: "change",
       seq: ++state.seq,
@@ -50,7 +50,7 @@ function fakeGadget() {
     subscribe: async (callback, client) => {
       state.subscriber = callback;
       state.subscribes++;
-      return { ...snapshot(), applied: state.applied.filter((edit) => edit.senderId.startsWith(`${client?.clientId}:`)) };
+      return { ...snapshot(), answered: state.answered.filter((edit) => edit.senderId.startsWith(`${client?.clientId}:`)) };
     },
     heartbeat: async () => ({ revision: data.meta.revision, seq: state.seq, subscribed: state.subscriber !== undefined }) as Awaited<ReturnType<GadgetStub["heartbeat"]>>,
     setPresence: async (_clientId, presence) => void state.presence.push(presence),
@@ -337,7 +337,7 @@ describe("moving cards", () => {
     expect(titlesIn(S.todo)).toEqual([]);
     expect(titlesIn(S.backlog)).toEqual(["A", "B", "C"]);
     expect($(".toast")?.hidden).toBe(false);
-    expect($(".toast")?.textContent).toBe('no card "x".');
+    expect($(".toast")?.textContent).toBe('"A" was not moved: no card "x".');
   });
 });
 
@@ -610,7 +610,7 @@ describe("review regressions", () => {
 
   it("drops a dragged column where it is on screen after the columns were reordered", async () => {
     const fake = await open();
-    fake.commit([{ op: "moveState", id: S.backlog, index: 3 }], "other");
+    fake.commit([{ op: "moveState", id: S.backlog, after: S.review }], "other");
     expect($$(".board > .column .col-name").map((each) => each.textContent)).toEqual(["To do", "In progress", "Review", "Backlog", "Done"]);
     // Columns 300px apart, in the order they are on screen.
     vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
@@ -623,7 +623,8 @@ describe("review regressions", () => {
     pointer("pointermove", window, 10, 20);
     pointer("pointerup", window, 10, 20);
     await tick();
-    expect(fake.state.sent.at(-1)?.[0]).toMatchObject({ op: "moveState", index: 0 });
+    // Named by the column it now goes before, not by a place that a column deleted meanwhile would shift.
+    expect(fake.state.sent.at(-1)?.[0]).toEqual({ op: "moveState", id: S.done, before: S.todo });
     expect(fake.data().meta.states.map((state) => state.id)).toEqual([S.done, S.todo, S.doing, S.review, S.backlog]);
   });
 
@@ -1435,8 +1436,87 @@ describe("where focus goes", () => {
     const fake = await open();
     const options = $<HTMLButtonElement>(`.column[data-state="${S.review}"] .col-head button`)!;
     options.focus();
-    fake.commit([{ op: "moveState", id: S.review, index: 0 }], "other");
+    fake.commit([{ op: "moveState", id: S.review, at: "first" }], "other");
     expect(document.activeElement).toBe(options);
+  });
+});
+
+describe("the fifth review's rules (regression)", () => {
+  it("names the column in every keyboard move, so a card someone else moved is not followed there", async () => {
+    const fake = await three();
+    key(cardEl("A"), "ArrowDown", { altKey: true });
+    await tick();
+    expect(fake.state.sent.at(-1)).toEqual([{ op: "moveCard", id: fake.card("A").id, state: S.backlog, after: fake.card("B").id }]);
+    key(cardEl("C"), "ArrowUp", { altKey: true, shiftKey: true });
+    await tick();
+    expect(fake.state.sent.at(-1)).toEqual([{ op: "moveCard", id: fake.card("C").id, state: S.backlog, at: "top" }]);
+  });
+
+  it("closes the Person prompt with the card panel when someone deletes the card, keeping what was typed, with focus nowhere behind it", async () => {
+    const fake = await withCard();
+    $<HTMLButtonElement>('.panel button[data-keep="add-person"]')!.click();
+    const input = $<HTMLInputElement>(".prompt-card input")!;
+    type(input, "Zed Typed");
+    fake.commit([{ op: "deleteCard", id: fake.card("Plan").id }], "other");
+    await tick();
+    expect($(".prompt-card")).toBeNull();
+    expect($(".panel")).toBeNull();
+    const kept = $$(".notices .stranded").find((each) => each.querySelector("textarea")?.value === "Zed Typed");
+    expect(kept?.querySelector("strong")?.textContent).toBe("Zed Typed was not assigned: It was closed with what it was opened from, before it was sent.");
+    expect(document.activeElement?.closest(".panel, .prompt-card")).toBeNull();
+  });
+
+  it("keeps a refused rename's notice when Open again cannot open, because its column is gone", async () => {
+    const fake = await open();
+    $<HTMLButtonElement>(`.column[data-state="${S.review}"] [aria-label="Column options"]`)!.click();
+    menuItem("Rename…").click();
+    fake.state.delay = 1_000;
+    const input = $<HTMLInputElement>(".prompt-card input")!;
+    type(input, "Checking");
+    key(input, "Enter");
+    await tick();
+    $$<HTMLButtonElement>(".prompt-card button").find((each) => each.textContent === "Close")!.click();
+    fake.commit([{ op: "deleteState", id: S.review }], "other");
+    await tick(1_000);
+    const notice = () => $$(".notices .stranded").find((each) => each.querySelector("textarea")?.value === "Checking");
+    expect(notice()?.querySelector("strong")?.textContent).toMatch(/^Not renamed: Review to "Checking": /);
+    $$<HTMLButtonElement>("button").find((each) => each.textContent === "Open again" && notice()?.contains(each))!.click();
+    expect($(".prompt-card")).toBeNull();
+    expect(notice()).toBeDefined();
+  });
+
+  it("keeps a Settings name the board refused after Settings closed, in its field when Settings opens again", async () => {
+    const fake = await open();
+    $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    await tick();
+    fake.state.delay = 1_000;
+    const field = $<HTMLInputElement>('input[aria-label="Name of Review"]')!;
+    type(field, "QA");
+    field.dispatchEvent(new FocusEvent("blur"));
+    key(document.body, "Escape");
+    fake.state.refuse = 'ops[0] (updateState): there is already a state named "QA".';
+    await tick(1_000);
+    expect($(".panel")).toBeNull();
+    $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    await tick();
+    const again = $<HTMLInputElement>(`input[data-keep="state-name:${S.review}"]`)!;
+    expect(again.value).toBe("QA");
+    expect(again.getAttribute("aria-invalid")).toBe("true");
+  });
+
+  it("moves a WIP limit typed for a column someone deletes into a notice, to copy", async () => {
+    const fake = await open();
+    $<HTMLButtonElement>('button[title^="Board settings"]')!.click();
+    await tick();
+    const limit = $<HTMLInputElement>('input[aria-label="WIP limit of In progress"]')!;
+    limit.focus();
+    type(limit, "7");
+    fake.commit([{ op: "deleteState", id: S.doing }], "other");
+    limit.blur();
+    await tick();
+    const kept = $$(".notices .stranded").find((each) => each.querySelector("textarea")?.value === "7");
+    expect(kept?.querySelector("strong")?.textContent).toBe("The WIP limit of In progress was not saved: someone else deleted it.");
+    expect(fake.state.sent).toEqual([]);
   });
 });
 

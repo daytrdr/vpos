@@ -1,16 +1,20 @@
 // The side panels beside the board other than a card's: Board settings (states, labels, people)
 // and the archive. Each redraws from the state when the board changes, keeping focus on the
 // control in use, except while one of its text fields is being typed in, which it redraws after.
-// Each name and WIP limit is a `FieldSaver` (saver.ts) kept by the panel across redraws: what is
-// sent is compared with what the board last confirmed, never with what the field first showed,
-// and a value the board refuses stays in its field, marked, until it is changed or Escape puts
-// the stored one back. Something added (a state, a label, a person) appears once the board has
-// it; its button says "Adding…" meanwhile, and a second press waits for it.
+// Each name and WIP limit is a `FieldSaver` (saver.ts) kept by the page, not the panel, so that it
+// outlives both the panel and its row: what is sent is compared with what the board last
+// confirmed, never with what the field first showed, and a value the board refuses (or does not
+// answer) stays in its field, marked, until it is changed or Escape puts the stored one back,
+// whether the panel was open when the answer came or is opened again later. A field whose state,
+// label or person someone else deleted can never take its text back: unsaved, the text goes to a
+// notice (`strandSettings`). Something added (a state, a label, a person) appears once the board
+// has it; its button says "Adding…" meanwhile, and a second press waits for it; one the board did
+// not answer is held in a notice of its own, never put back in the box to be sent again as new.
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
-import { type App, type MenuEntry, closeMenu, iconButton, keeping, labelChip, personAvatar, showMenu } from "./app.ts";
+import { type App, type MenuEntry, type Outcome, closeMenu, iconButton, isUnconfirmed, keeping, labelChip, personAvatar, showMenu } from "./app.ts";
 import { ICONS } from "./icons.ts";
-import { openModal } from "./modal.ts";
+import { focusIn, openModal } from "./modal.ts";
 import { columnOf, stateName } from "./model.ts";
 import { CATEGORY_NAMES, LABEL_COLORS } from "./palette.ts";
 import type { BoardOp, Category, LabelColor } from "./protocol.ts";
@@ -71,10 +75,53 @@ function redrawer(body: HTMLElement, draw: () => void): () => void {
   };
 }
 
-// An answer to a settings edit as a field's save takes it.
+// An answer to a settings edit as a field's save takes it; one the board did not answer keeps the
+// way to send it again under its id.
+function answerOf(outcome: Outcome): SaveAnswer {
+  if (typeof outcome === "string") return { refused: outcome };
+  if (isUnconfirmed(outcome)) return { unconfirmed: outcome.unconfirmed, retry: async () => answerOf(await outcome.retry()) };
+  return { ok: true };
+}
+
 async function saved(app: App, ops: BoardOp[]): Promise<SaveAnswer> {
-  const answer = await app.attempt(ops);
-  return typeof answer === "string" ? { refused: answer } : { ok: true };
+  return answerOf(await app.attempt(ops));
+}
+
+/** What Board settings keeps for the page, whether or not the panel is open. */
+interface SettingsDrafts {
+  /** Each field's saver by its key, with what it names and whether that is still on the board. */
+  savers: Map<string, { saver: FieldSaver; what: string; exists: () => boolean }>;
+  /** What is being added (a state, a label, a person), until the board has it. */
+  adding: Set<"state" | "label" | "person">;
+  /** The new person's name, until the board has them, and whether it was refused. */
+  newPerson: string;
+  newPersonRefused: boolean;
+  /** The open panel's redraw, if it is open. */
+  render: (() => void) | null;
+}
+
+const settingsDrafts = new WeakMap<App, SettingsDrafts>();
+
+function settingsOf(app: App): SettingsDrafts {
+  let kept = settingsDrafts.get(app);
+  if (!kept) settingsDrafts.set(app, (kept = { savers: new Map(), adding: new Set(), newPerson: "", newPersonRefused: false, render: null }));
+  return kept;
+}
+
+/**
+ * Moves the unsaved text of each settings field whose state, label or person someone else deleted
+ * into a notice, where it can be copied: it can never go back into its field. Called on every redraw.
+ */
+export function strandSettings(app: App): void {
+  const { savers } = settingsOf(app);
+  for (const [key, { saver, what, exists }] of savers) {
+    if (exists()) continue;
+    savers.delete(key);
+    if (!saver.unsaved) continue;
+    const text = saver.text;
+    saver.drop();
+    app.notice({ message: `${what} was not saved: someone else deleted it.`, text });
+  }
 }
 
 // A text field drawn from `saver`, found again by `key`, that saves when Enter is pressed or it
@@ -122,15 +169,13 @@ function showSaver(input: HTMLInputElement, saver: FieldSaver): void {
 /* ── Board settings ─────────────────────────────────────────────────────── */
 
 export function openSettings(app: App, onClose: () => void, opener: HTMLElement | null, tab: "states" | "labels" | "people" = "states"): SidePanel {
-  const { panel, body, close, head } = frame("Board settings", onClose, opener);
+  const kept = settingsOf(app);
+  const { panel, body, close, head } = frame("Board settings", () => {
+    kept.render = null;
+    onClose();
+  }, opener);
   let current = tab;
-  // Each field's saver, by its key, for as long as the panel is open.
-  const savers = new Map<string, FieldSaver>();
-  // What is being added (a state, a label, a person), until the board has it.
-  const adding = new Set<"state" | "label" | "person">();
-  // The new person's name, kept across redraws until the board has them, and why it was refused.
-  let newPerson = "";
-  let newPersonRefused = false;
+  const { savers, adding } = kept;
   const tabs = el("div", { class: "seg", role: "tablist", "aria-label": "Settings" });
   head.insertBefore(tabs, head.lastElementChild);
 
@@ -140,44 +185,62 @@ export function openSettings(app: App, onClose: () => void, opener: HTMLElement 
     body.replaceChildren(...(current === "states" ? states() : current === "labels" ? labels() : people()));
   });
   const render = redrawer(body, draw);
+  kept.render = render;
 
-  // The saver of the field `key`, made once, following the board's `value`. A refusal is said in a
-  // toast and redraws the panel, which marks the field.
-  function saverFor(key: string, value: string, what: string, send: (value: string) => Promise<SaveAnswer>, prepare?: (typed: string) => Prepared): FieldSaver {
-    let saver = savers.get(key);
+  // The saver of the field `key`, made once for the page, following the board's `value`. A refusal
+  // (or no answer) is said in a toast and redraws the panel if it is open, which marks the field;
+  // closed, the field is marked when it is opened again. `exists` says whether what it names is
+  // still on the board (see `strandSettings`).
+  function saverFor(key: string, value: string, what: string, exists: () => boolean, send: (value: string) => Promise<SaveAnswer>, prepare?: (typed: string) => Prepared): FieldSaver {
+    let saver = savers.get(key)?.saver;
     if (!saver) {
-      saver = new FieldSaver(value, {
+      const made: FieldSaver = new FieldSaver(value, {
         prepare: prepare ?? ((typed) => (typed.trim() ? { value: typed.trim() } : { revert: true })),
         send: (next) => send(next),
         changed: () => {
-          if (saver!.error !== null) app.toast(`${what} was not saved: ${saver!.error} What you typed is kept in the field.`);
+          // Taken to a notice already (what it names was deleted).
+          if (savers.get(key)?.saver !== made) return;
+          if (made.held) app.toast(`${what} is not confirmed: ${made.error} What you typed is kept in the field; saving it again sends the same edit.`);
+          else if (made.error !== null) app.toast(`${what} was not saved: ${made.error} What you typed is kept in the field.`);
           // Its box now, even while a redraw waits for focus to leave another field.
-          const box = body.querySelector<HTMLInputElement>(`input[data-keep="${key}"]`);
-          if (box) showSaver(box, saver!);
-          render();
+          const box = document.querySelector<HTMLInputElement>(`.panel input[data-keep="${key}"]`);
+          if (box) showSaver(box, made);
+          kept.render?.();
         },
       });
-      savers.set(key, saver);
+      saver = made;
+      savers.set(key, { saver, what, exists });
     }
     saver.follow(value);
     return saver;
   }
 
-  // Adds something, once at a time per kind; `then` is given what the board created.
+  // Adds something, once at a time per kind; `then` is given what the board created, if the panel
+  // is still open. Not answered, it is held in a notice (see `App.edit`).
   async function add(kind: "state" | "label" | "person", ops: BoardOp[], then?: (created: string[]) => void): Promise<void> {
     if (adding.has(kind)) return;
     adding.add(kind);
     draw();
     const answer = await app.edit(ops);
     adding.delete(kind);
-    render();
-    if (answer) then?.(answer.created);
+    kept.render?.();
+    if (answer && kept.render === render) then?.(answer.created);
+  }
+
+  // Moves a state next to the one the person saw beside it; refused (that one was deleted
+  // meanwhile, say), they are told it was not moved.
+  async function moveState(id: string, position: { before: string } | { after: string }): Promise<void> {
+    const name = app.state.meta.states.find((state) => state.id === id)?.name ?? "the state";
+    const answer = await app.attempt([{ op: "moveState", id, ...position }]);
+    if (typeof answer === "string") app.toast(`${name} was not moved: ${answer}`);
+    else if (isUnconfirmed(answer)) app.hold(answer, `moving the state ${name}`);
   }
 
   // Once the board has something added, its name field, to name it.
   const selectName = (key: string) => () => {
     draw();
-    body.querySelector<HTMLInputElement>(`[data-keep="${key}"]`)?.select();
+    const box = body.querySelector<HTMLInputElement>(`[data-keep="${key}"]`);
+    if (focusIn(box)) box!.select();
   };
 
   function states(): HTMLElement[] {
@@ -187,8 +250,9 @@ export function openSettings(app: App, onClose: () => void, opener: HTMLElement 
       const category = el("select", { class: "field", "aria-label": `What ${state.name} means`, "data-keep": `state-category:${state.id}` });
       for (const cat of ["todo", "doing", "done"] as const) category.append(el("option", { value: cat, selected: cat === state.category }, [CATEGORY_NAMES[cat]]));
       category.addEventListener("change", () => void app.edit([{ op: "updateState", id: state.id, category: category.value as Category }]));
-      const name = saverFor(`state-name:${state.id}`, state.name, `The name of ${state.name}`, (value) => saved(app, [{ op: "updateState", id: state.id, name: value }]));
-      const limit = saverFor(`state-limit:${state.id}`, state.wipLimit === null ? "" : String(state.wipLimit), `The WIP limit of ${state.name}`, (value) => saved(app, [{ op: "updateState", id: state.id, wipLimit: value === "" ? null : Number(value) }]), (typed) => {
+      const live = () => app.state.meta.states.some((each) => each.id === state.id);
+      const name = saverFor(`state-name:${state.id}`, state.name, `The name of ${state.name}`, live, (value) => saved(app, [{ op: "updateState", id: state.id, name: value }]));
+      const limit = saverFor(`state-limit:${state.id}`, state.wipLimit === null ? "" : String(state.wipLimit), `The WIP limit of ${state.name}`, live, (value) => saved(app, [{ op: "updateState", id: state.id, wipLimit: value === "" ? null : Number(value) }]), (typed) => {
         const text = typed.trim();
         if (text === "") return { value: "" };
         const value = Number(text);
@@ -206,8 +270,8 @@ export function openSettings(app: App, onClose: () => void, opener: HTMLElement 
         savingInput(name, `state-name:${state.id}`, `Name of ${state.name}`, 40),
         category,
         savingInput(limit, `state-limit:${state.id}`, `WIP limit of ${state.name}`, 3, { class: "field narrow", type: "number", min: "1", max: "999", placeholder: "No limit" }),
-        keyed(iconButton("icon-btn", `Move ${state.name} left`, ICONS.left, () => index > 0 && void app.edit([{ op: "moveState", id: state.id, index: index - 1 }])), `state-left:${state.id}`),
-        keyed(iconButton("icon-btn", `Move ${state.name} right`, ICONS.right, () => index < meta.states.length - 1 && void app.edit([{ op: "moveState", id: state.id, index: index + 1 }])), `state-right:${state.id}`),
+        keyed(iconButton("icon-btn", `Move ${state.name} left`, ICONS.left, () => index > 0 && void moveState(state.id, { before: meta.states[index - 1].id })), `state-left:${state.id}`),
+        keyed(iconButton("icon-btn", `Move ${state.name} right`, ICONS.right, () => index < meta.states.length - 1 && void moveState(state.id, { after: meta.states[index + 1].id })), `state-right:${state.id}`),
         remove,
       ]);
     });
@@ -230,7 +294,7 @@ export function openSettings(app: App, onClose: () => void, opener: HTMLElement 
       const used = [...cards.values()].filter((card) => card.labels.includes(label.id)).length;
       const swatch = el("button", { class: "swatch", type: "button", title: `Colour: ${label.color}`, "aria-label": `Colour of ${label.name}: ${label.color}`, "data-keep": `label-color:${label.id}`, style: { background: `var(--lbl-${label.color}-dot)` } });
       swatch.addEventListener("click", () => colorMenu(swatch, label.color, (color) => void app.edit([{ op: "updateLabel", id: label.id, color }])));
-      const name = saverFor(`label-name:${label.id}`, label.name, `The name of ${label.name}`, (value) => saved(app, [{ op: "updateLabel", id: label.id, name: value }]));
+      const name = saverFor(`label-name:${label.id}`, label.name, `The name of ${label.name}`, () => app.state.meta.labels.some((each) => each.id === label.id), (value) => saved(app, [{ op: "updateLabel", id: label.id, name: value }]));
       return el("div", { class: "row-edit" }, [
         swatch,
         savingInput(name, `label-name:${label.id}`, `Name of ${label.name}`, 40),
@@ -259,7 +323,7 @@ export function openSettings(app: App, onClose: () => void, opener: HTMLElement 
     const { meta, cards } = app.state;
     const rows = meta.people.map((person) => {
       const assigned = [...cards.values()].filter((card) => !card.archived && card.assignees.includes(person.id)).length;
-      const name = saverFor(`person-name:${person.id}`, person.name, `The name of ${person.name}`, (value) => saved(app, [{ op: "updatePerson", id: person.id, name: value }]));
+      const name = saverFor(`person-name:${person.id}`, person.name, `The name of ${person.name}`, () => app.state.meta.people.some((each) => each.id === person.id), (value) => saved(app, [{ op: "updatePerson", id: person.id, name: value }]));
       return el("div", { class: "row-edit" }, [
         personAvatar(person, "lg"),
         savingInput(name, `person-name:${person.id}`, `Name of ${person.name}`, 60),
@@ -268,19 +332,20 @@ export function openSettings(app: App, onClose: () => void, opener: HTMLElement 
       ]);
     });
     const busy = adding.has("person");
-    const nameBox = el("input", { class: "field", placeholder: "Name", "aria-label": "New person's name", maxlength: "60", value: newPerson, readonly: busy, "data-keep": "new-person" });
-    if (newPersonRefused) nameBox.setAttribute("aria-invalid", "true");
+    const nameBox = el("input", { class: "field", placeholder: "Name", "aria-label": "New person's name", maxlength: "60", value: kept.newPerson, readonly: busy, "data-keep": "new-person" });
+    if (kept.newPersonRefused) nameBox.setAttribute("aria-invalid", "true");
     nameBox.addEventListener("input", () => {
-      newPerson = nameBox.value;
-      newPersonRefused = false;
+      kept.newPerson = nameBox.value;
+      kept.newPersonRefused = false;
       nameBox.removeAttribute("aria-invalid");
     });
-    // The name stays in the box until the board has the person; refused, it stays, marked.
+    // The name stays in the box until the board has the person; refused, it stays, marked. Not
+    // answered, it leaves the box for a notice of its own, whose Try again sends the same edit.
     const addPerson = async () => {
       const value = nameBox.value.trim();
       if (!value || adding.has("person")) return;
       if (app.state.meta.people.some((person) => person.name.toLowerCase() === value.toLowerCase())) {
-        newPersonRefused = true;
+        kept.newPersonRefused = true;
         nameBox.setAttribute("aria-invalid", "true");
         return app.toast(`${value} is already on the board.`);
       }
@@ -290,12 +355,13 @@ export function openSettings(app: App, onClose: () => void, opener: HTMLElement 
       adding.delete("person");
       if (typeof answer === "string") {
         app.toast(`${value} was not added: ${answer}`);
-        newPersonRefused = true;
+        kept.newPersonRefused = true;
       } else {
-        if (newPerson.trim() === value) newPerson = "";
-        app.announce(`Added ${value}.`);
+        if (kept.newPerson.trim() === value) kept.newPerson = "";
+        if (isUnconfirmed(answer)) app.hold(answer, `adding ${value}`, value);
+        else app.announce(`Added ${value}.`);
       }
-      draw();
+      if (kept.render === render) draw();
     };
     nameBox.addEventListener("keydown", (event) => event.key === "Enter" && void addPerson());
     return [
@@ -306,7 +372,7 @@ export function openSettings(app: App, onClose: () => void, opener: HTMLElement 
   }
 
   draw();
-  body.querySelector<HTMLElement>("input, select, button")?.focus();
+  focusIn(body.querySelector<HTMLElement>("input, select, button"));
   return { kind: "settings", render, close };
 }
 
@@ -327,7 +393,7 @@ export function colorMenu(anchor: HTMLElement, current: LabelColor, pick: (color
     onSelect: () => {
       closeMenu();
       pick(color.id);
-      anchor.focus();
+      focusIn(anchor);
     },
   })), "Label colour");
 }
@@ -382,6 +448,6 @@ export function openArchive(app: App, onClose: () => void, opener: HTMLElement |
   // A row gone from the list (restored, deleted, by anyone) leaves focus in the search box.
   const render = redrawer(list, () => keeping(list, draw, search));
   draw();
-  search.focus();
+  focusIn(search);
   return { kind: "archive", render, close };
 }

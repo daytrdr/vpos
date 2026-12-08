@@ -77,7 +77,7 @@ export function wire(Gadget: GadgetClass, stored = new Map<string, unknown>()) {
     holdEdits: false,
     /** Edits are applied, and their replies wait. */
     holdReplies: false,
-    /** This many next edits are applied, and then their reply (once released, when held) fails as a lost connection would. */
+    /** This many next edits reach the board, and then their answer (once released, when held), a refusal too, fails as a lost connection would. */
     loseReplies: 0,
     /** This many next edits fail as a lost connection would, without reaching the server. */
     failEdits: 0,
@@ -143,9 +143,13 @@ export function wire(Gadget: GadgetClass, stored = new Map<string, unknown>()) {
           }
           const lose = control.loseReplies > 0;
           if (lose) control.loseReplies--;
-          const result = await call(() => server.gadget.applyOps(ops, senderId));
+          // The answer, a refusal too, is lost on its way back when `lose`.
+          const result = await call(() => server.gadget.applyOps(ops, senderId)).catch((error: unknown) => {
+            if (!lose) throw error;
+            return null;
+          });
           if (control.holdReplies) await new Promise<void>((resolve) => control.heldReplies.push(resolve));
-          if (lose) throw new Error("Network connection lost.");
+          if (lose || !result) throw new Error("Network connection lost.");
           return result;
         };
       }

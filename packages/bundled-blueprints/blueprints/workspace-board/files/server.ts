@@ -9,7 +9,7 @@ import { boardCsv } from "./lib/csv.ts";
 import { RANGES, calendarFor, computeMetrics } from "./lib/metrics.ts";
 import { BoardError, LIMITS, applyOps, columnOf, isId, matches, parseOps, record, starterMeta, summarize } from "./lib/model.ts";
 import type {
-  AppliedEdit,
+  AnsweredEdit,
   BoardData,
   Kind,
   BoardMeta,
@@ -32,6 +32,7 @@ import type {
   Position,
   Pulse,
   Snapshot,
+  StatePosition,
   Subscriber,
 } from "./lib/protocol.ts";
 
@@ -40,31 +41,38 @@ import type {
 const META_KEY = "meta";
 const CARD_PREFIX = "card:";
 const cardKey = (id: string) => CARD_PREFIX + id;
-// What each sender's edits were, to answer a retry of one (see `EditResult`): one key per sender.
-const APPLIED_PREFIX = "applied:";
+// How the board answered each sender's edits, to answer a retry of one the same (see `EditResult`): one key per sender.
+const ANSWERED_PREFIX = "answered:";
 /** The most text the board keeps, as JSON, cards and all: an edit that would pass it is refused. */
 const MAX_BOARD_CHARS = 3_000_000;
 // The storage API reads, writes and deletes at most 128 keys in one call.
 const KEY_BATCH = 100;
 const LIST_PAGE = 500;
 /**
- * How many applied edits are remembered for each sender (the newest, and no more than fit in
+ * How many answered edits are remembered for each sender (the newest, and no more than fit in
  * `chars` of JSON, well under the 128 KiB a stored value may hold), and for how many senders (those
- * that edited last). A retry of an edit older than that, or from a sender forgotten, is applied
- * again as a new edit: a page has far fewer edits than that unanswered at once.
+ * that edited last). A retry of an edit older than that, or from a sender forgotten, is taken as a
+ * new edit: a page has far fewer edits than that unanswered at once.
  */
-export const APPLIED_KEPT = { perSender: 100, senders: 50, chars: 60_000 };
+export const ANSWERS_KEPT = { perSender: 100, senders: 50, chars: 60_000 };
 
-/** A sender's applied edits as stored: the board's revision after its last one, and the edits, oldest first. */
-interface AppliedRecord {
+/** A sender's answered edits as stored: the board's revision at its last one, and the edits, oldest first. */
+interface AnsweredRecord {
   at: number;
-  edits: AppliedEdit[];
+  edits: AnsweredEdit[];
 }
 
 // Who sent an edit named `senderId`: the part before its last colon (a page's client id), or all of it.
 function senderOf(senderId: string): string {
   const colon = senderId.lastIndexOf(":");
   return colon > 0 ? senderId.slice(0, colon) : senderId;
+}
+
+/** The senders' records with one more answer, and the writes and deletes that store them. */
+interface Remembered {
+  answered: Map<string, AnsweredRecord>;
+  writes: [string, AnsweredRecord][];
+  deletes: string[];
 }
 
 /** Who an open editor is, as the others are told: kept up to date by `setPresence`. */
@@ -87,9 +95,11 @@ const charsOf = (value: unknown) => JSON.stringify(value).length;
 
 /**
  * The board as storage held it, made consistent again in case storage was damaged (a value changed
- * by hand, a write that never finished). `cards` is keyed by the id in each card's storage key.
+ * by hand). `cards` is keyed by the id in each card's storage key; `named` is every other id
+ * storage holds (the ids the remembered answers say their edits created).
  * Afterwards: each kind's count is past every id of that kind stored anywhere (storage keys, cards,
- * archived cards, histories, kept time, columns), so that no id is given twice and no new card's
+ * archived cards, histories, kept time, columns, remembered answers), so that no id is given twice
+ * (a retry answered from memory names only what its edit made) and no new card's
  * write lands on a key that holds another; a card whose key does not name its own id is given a
  * new id past the count, so that each card is stored once under its id (`moved` lists the keys
  * given up); each card not archived is in exactly one column, its own state's, which is a state
@@ -98,15 +108,16 @@ const charsOf = (value: unknown) => JSON.stringify(value).length;
  * Changes `cards` in place; answers the board's meta, whether it changed, the ids of the cards it
  * changed, and the old keys of the cards it gave new ids, to be written back.
  */
-export function repair(meta: BoardMeta, cards: Map<string, Card>, now: number): { meta: BoardMeta; metaChanged: boolean; changed: string[]; moved: string[] } {
+export function repair(meta: BoardMeta, cards: Map<string, Card>, now: number, named: Iterable<string> = []): { meta: BoardMeta; metaChanged: boolean; changed: string[]; moved: string[] } {
   const fixed = structuredClone(meta);
   const changed = new Set<string>();
   const moved: string[] = [];
   // Every id stored anywhere, whatever it is stored as, so that no count gives one out again:
   // each card's key and its own id, a card's state, labels and people (before the ones the board
-  // lacks are dropped below), the states in its history and kept time, and the columns' keys and
-  // the cards they name.
+  // lacks are dropped below), the states in its history and kept time, the columns' keys and
+  // the cards they name, and what the remembered answers say was created.
   const referenced = new Set<string>([
+    ...named,
     ...[...fixed.states, ...fixed.retired].map((state) => state.id),
     ...fixed.labels.map((label) => label.id),
     ...fixed.people.map((person) => person.id),
@@ -187,8 +198,8 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   #chars = 0;
   // The editors' subscriptions by client id.
   #editors = new Map<string, Subscriber>();
-  // Each sender's applied edits, as stored under `applied:<sender>` (see `APPLIED_KEPT`).
-  #applied = new Map<string, AppliedRecord>();
+  // How the board answered each sender's edits, as stored under `answered:<sender>` (see `ANSWERS_KEPT`).
+  #answered = new Map<string, AnsweredRecord>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -210,15 +221,18 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
       }
       if (page.size < LIST_PAGE) break;
     }
-    const applied = await this.ctx.storage.list<AppliedRecord>({ prefix: APPLIED_PREFIX });
+    const answered = await this.ctx.storage.list<AnsweredRecord>({ prefix: ANSWERED_PREFIX });
     // In the order the senders last edited (storage lists them by key), the order eviction goes by.
-    this.#applied = new Map([...applied].toSorted(([, a], [, b]) => a.at - b.at).map(([key, record]) => [key.slice(APPLIED_PREFIX.length), record]));
-    const repaired = repair(meta, cards, Date.now());
+    this.#answered = new Map([...answered].toSorted(([, a], [, b]) => a.at - b.at).map(([key, record]) => [key.slice(ANSWERED_PREFIX.length), record]));
+    const repaired = repair(meta, cards, Date.now(), [...this.#answered.values()].flatMap((record) => record.edits.flatMap((edit) => edit.created)));
     if (repaired.metaChanged || repaired.changed.length || repaired.moved.length) {
       const writes = [[META_KEY, repaired.meta] as const, ...repaired.changed.map((id) => [cardKey(id), cards.get(id)] as const)];
-      // The new keys are written before the old ones go, so a start that stops between them loses nothing.
-      await Promise.all(chunks(writes, KEY_BATCH).map((batch) => this.ctx.storage.put(Object.fromEntries(batch))));
-      await Promise.all(chunks(repaired.moved.map(cardKey), KEY_BATCH).map((batch) => this.ctx.storage.delete(batch)));
+      // Every put and delete issued together, with no await between them: the runtime commits
+      // them as one, so a start that stops part way stores all of the repair or none of it.
+      await Promise.all([
+        ...chunks(writes, KEY_BATCH).map((batch) => this.ctx.storage.put(Object.fromEntries(batch))),
+        ...chunks(repaired.moved.map(cardKey), KEY_BATCH).map((batch) => this.ctx.storage.delete(batch)),
+      ]);
     }
     this.#data = { meta: repaired.meta, cards };
     this.#sizes = new Map([...cards].map(([id, card]) => [id, charsOf(card)]));
@@ -231,59 +245,57 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
 
   /* ── Editing ──────────────────────────────────────────────────────────── */
 
-  // Every edit goes through here, in the queue's order. The batch is checked before it queues; it
-  // is applied to the board as the edits before it left it, with the server's clock; what it
-  // changed, and the record of it under its sender id, are written in one batch of storage calls
-  // issued together (which the runtime commits atomically), and only then taken as the board and
-  // told to the editors. An edit whose sender id names one already applied is not applied again.
+  // Every edit goes through here, in the queue's order. The batch is checked before it queues (a
+  // malformed one is refused there, the same each time it is sent); it is applied to the board as
+  // the edits before it left it, with the server's clock; what it changed, and the record of the
+  // answer under its sender id, are written in one batch of storage calls issued together (which
+  // the runtime commits atomically), and only then taken as the board and told to the editors. An
+  // edit under a sender id is answered once: whether it changed the board, changed nothing, met a
+  // conflict or was refused, the answer is remembered (see `ANSWERS_KEPT`), and the same id sent
+  // again gets the same answer without being applied again.
   async #edit(input: unknown, senderId?: unknown): Promise<EditResult> {
     const ops = parseOps(input);
     const sender = typeof senderId === "string" && senderId ? senderId.slice(0, 100) : undefined;
     return this.mutations.run(async () => {
-      const done = sender === undefined ? undefined : this.#applied.get(senderOf(sender))?.edits.find((each) => each.senderId === sender);
-      if (done) return { revision: done.revision, created: done.created, conflicts: [], change: null };
-      const result = applyOps(this.#data, ops, { now: Date.now() });
-      const revision = result.data.meta.revision;
-      if (result.conflicts.length) return { revision, created: [], conflicts: result.conflicts, change: null };
-      if (result.data === this.#data) return { revision, created: result.created, conflicts: [], change: null };
-      const { meta, cards } = result.data;
-
-      const sizes = new Map(this.#sizes);
-      for (const id of result.changed) sizes.set(id, charsOf(cards.get(id)));
-      for (const id of result.removed) sizes.delete(id);
-      const chars = charsOf(meta) + [...sizes.values()].reduce((sum, each) => sum + each, 0);
-      if (chars > MAX_BOARD_CHARS && chars > this.#chars) {
-        throw new BoardError(`The board is too large to save this: it would hold ${chars.toLocaleString("en-US")} characters, more than ${MAX_BOARD_CHARS.toLocaleString("en-US")}. Shorten descriptions or delete archived cards.`);
+      const done = sender === undefined ? undefined : this.#answered.get(senderOf(sender))?.edits.find((each) => each.senderId === sender);
+      if (done) {
+        if (done.refused !== undefined) throw new BoardError(done.refused);
+        return { revision: done.revision, created: done.created, conflicts: done.conflicts ?? [], change: null };
       }
-
-      const writes: (readonly [string, unknown])[] = [[META_KEY, meta], ...result.changed.map((id) => [cardKey(id), cards.get(id)] as const)];
-      const forgotten: string[] = [];
-      const applied = new Map(this.#applied);
-      if (sender !== undefined) {
-        const from = senderOf(sender);
-        const kept = applied.get(from)?.edits ?? [];
-        const edits = [...kept, { senderId: sender, revision, created: result.created }].slice(-APPLIED_KEPT.perSender);
-        while (edits.length > 1 && JSON.stringify(edits).length > APPLIED_KEPT.chars) edits.shift();
-        const record: AppliedRecord = { at: revision, edits };
-        applied.delete(from);
-        applied.set(from, record);
-        writes.push([APPLIED_PREFIX + from, record]);
-        // The senders that edited least recently are forgotten past the bound (the map is in the order they last edited).
-        for (const old of [...applied.keys()].slice(0, Math.max(0, applied.size - APPLIED_KEPT.senders))) {
-          applied.delete(old);
-          forgotten.push(APPLIED_PREFIX + old);
+      let result: ReturnType<typeof applyOps>;
+      let sizes = this.#sizes;
+      let chars = this.#chars;
+      try {
+        result = applyOps(this.#data, ops, { now: Date.now() });
+        if (!result.conflicts.length && result.data !== this.#data) {
+          sizes = new Map(this.#sizes);
+          for (const id of result.changed) sizes.set(id, charsOf(result.data.cards.get(id)));
+          for (const id of result.removed) sizes.delete(id);
+          chars = charsOf(result.data.meta) + [...sizes.values()].reduce((sum, each) => sum + each, 0);
+          if (chars > MAX_BOARD_CHARS && chars > this.#chars) {
+            throw new BoardError(`The board is too large to save this: it would hold ${chars.toLocaleString("en-US")} characters, more than ${MAX_BOARD_CHARS.toLocaleString("en-US")}. Shorten descriptions or delete archived cards.`);
+          }
         }
+      } catch (error) {
+        if (sender !== undefined && error instanceof BoardError) {
+          await this.#store([], [], this.#remember({ senderId: sender, revision: this.#data.meta.revision, created: [], refused: error.message }));
+        }
+        throw error;
       }
-      const calls = [
-        ...chunks(writes, KEY_BATCH).map((batch) => this.ctx.storage.put(Object.fromEntries(batch))),
-        ...chunks([...result.removed.map(cardKey), ...forgotten], KEY_BATCH).map((batch) => this.ctx.storage.delete(batch)),
-      ];
-      await Promise.all(calls);
+      const revision = result.data.meta.revision;
+      const changed = !result.conflicts.length && result.data !== this.#data;
+      const created = changed ? result.created : [];
+      const remembered = sender === undefined ? undefined : this.#remember({ senderId: sender, revision, created, ...(result.conflicts.length > 0 && { conflicts: result.conflicts }) });
+      if (!changed) {
+        if (remembered) await this.#store([], [], remembered);
+        return { revision, created, conflicts: result.conflicts, change: null };
+      }
+      const { meta, cards } = result.data;
+      await this.#store([[META_KEY, meta], ...result.changed.map((id) => [cardKey(id), cards.get(id)] as const)], result.removed.map(cardKey), remembered);
 
       this.#data = result.data;
       this.#sizes = sizes;
       this.#chars = chars;
-      this.#applied = applied;
       const change: ChangeEvent = {
         type: "change",
         revision,
@@ -298,9 +310,41 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     });
   }
 
+  // The senders' records with `answer` added to its sender's, the oldest forgotten past the bounds.
+  #remember(answer: AnsweredEdit): Remembered {
+    const answered = new Map(this.#answered);
+    const from = senderOf(answer.senderId);
+    const edits = [...(answered.get(from)?.edits ?? []), answer].slice(-ANSWERS_KEPT.perSender);
+    while (edits.length > 1 && JSON.stringify(edits).length > ANSWERS_KEPT.chars) edits.shift();
+    const record: AnsweredRecord = { at: answer.revision, edits };
+    answered.delete(from);
+    answered.set(from, record);
+    // The senders that edited least recently are forgotten past the bound (the map is in the order they last edited).
+    const deletes: string[] = [];
+    for (const old of [...answered.keys()].slice(0, Math.max(0, answered.size - ANSWERS_KEPT.senders))) {
+      answered.delete(old);
+      deletes.push(ANSWERED_PREFIX + old);
+    }
+    return { answered, writes: [[ANSWERED_PREFIX + from, record]], deletes };
+  }
+
+  // Stores `writes` and `deletes`, with the answer remembered if there is one, as one commit: every
+  // put and delete issued together with no await between them, which the runtime submits
+  // atomically (all of them are stored, or none). Only once it is stored is the answer remembered here.
+  async #store(writes: (readonly [string, unknown])[], deletes: string[], remembered?: Remembered): Promise<void> {
+    const puts = [...writes, ...(remembered?.writes ?? [])];
+    const gone = [...deletes, ...(remembered?.deletes ?? [])];
+    await Promise.all([
+      ...chunks(puts, KEY_BATCH).map((batch) => this.ctx.storage.put(Object.fromEntries(batch))),
+      ...chunks(gone, KEY_BATCH).map((batch) => this.ctx.storage.delete(batch)),
+    ]);
+    if (remembered) this.#answered = remembered.answered;
+  }
+
   /**
    * Apply a batch of operations: all of them, or none when one is refused (see README.md). With
-   * `senderId`, a batch the board already applied under that id is not applied again.
+   * `senderId`, a batch the board already answered under that id is answered the same again, and
+   * not applied again.
    */
   applyOps(ops: BoardOp[], senderId?: string): Promise<EditResult> {
     return this.#edit(ops, senderId);
@@ -316,7 +360,10 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     return this.#edit([{ op: "updateCard", ...(patch ?? {}), id }]);
   }
 
-  /** Move a card to `state` (default: its own column), where `position` says (default: the bottom). */
+  /**
+   * Move a card to `state` (default: its own column), where `position` says (default: the bottom).
+   * A position by a neighbour that is no longer in that column is refused as stale (see `Position`).
+   */
   moveCard(id: string, state?: string, position?: Position): Promise<EditResult> {
     return this.#edit([{ op: "moveCard", id, ...(state !== undefined && { state }), ...(position ?? {}) }]);
   }
@@ -325,24 +372,26 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     return this.#edit([{ op: "archiveCard", id }]);
   }
 
-  restoreCard(id: string, state?: string): Promise<EditResult> {
-    return this.#edit([{ op: "restoreCard", id, ...(state !== undefined && { state }) }]);
+  restoreCard(id: string, state?: string, position?: Position): Promise<EditResult> {
+    return this.#edit([{ op: "restoreCard", id, ...(state !== undefined && { state }), ...(position ?? {}) }]);
   }
 
   deleteCard(id: string): Promise<EditResult> {
     return this.#edit([{ op: "deleteCard", id }]);
   }
 
-  addState(state: { name: string; category: Category; wipLimit?: number | null }, index?: number): Promise<EditResult> {
-    return this.#edit([{ op: "addState", state, ...(index !== undefined && { index }) }]);
+  /** Add a state where `position` says (default: last); `result.created[0]` is its id. */
+  addState(state: { name: string; category: Category; wipLimit?: number | null }, position?: StatePosition): Promise<EditResult> {
+    return this.#edit([{ op: "addState", state, ...(position ?? {}) }]);
   }
 
   updateState(id: string, patch: { name?: string; category?: Category; wipLimit?: number | null }): Promise<EditResult> {
     return this.#edit([{ op: "updateState", ...(patch ?? {}), id }]);
   }
 
-  moveState(id: string, index: number): Promise<EditResult> {
-    return this.#edit([{ op: "moveState", id, index }]);
+  /** Move a state before or after another, or first or last (see `StatePosition`). */
+  moveState(id: string, position: StatePosition): Promise<EditResult> {
+    return this.#edit([{ op: "moveState", id, ...(position ?? {}) }]);
   }
 
   deleteState(id: string, moveTo?: string): Promise<EditResult> {
@@ -496,10 +545,10 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
     }
     const handle = this.subscribers.add(callback, present);
     if (who.clientId) this.#editors.set(who.clientId, handle);
-    // Read in the edits' queue, so that the board is as of an event's revision, and holds every edit `applied` names.
+    // Read in the edits' queue, so that the board is as of an event's revision, and holds every edit `answered` names.
     return this.mutations.run(async () => ({
       ...(await this.snapshot()),
-      ...(who.clientId && { applied: this.#applied.get(who.clientId)?.edits ?? [] }),
+      ...(who.clientId && { answered: this.#answered.get(who.clientId)?.edits ?? [] }),
     }));
   }
 

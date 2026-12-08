@@ -19,6 +19,7 @@ import type {
   LabelColor,
   Person,
   Position,
+  StatePosition,
   SpentTime,
   Transition,
 } from "./protocol.ts";
@@ -201,11 +202,6 @@ function wipLimit(value: unknown, where: string): number | null {
   return value as number;
 }
 
-function index(value: unknown, where: string): number {
-  if (!Number.isInteger(value) || (value as number) < 0 || (value as number) > 100_000) fail(where, "expected a whole number from 0.");
-  return value as number;
-}
-
 /** Whether `value` is a calendar date written `YYYY-MM-DD`, between 1970 and 9999. */
 export function isDate(value: unknown): value is string {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -220,19 +216,22 @@ function due(value: unknown, where: string): string | null {
   return value;
 }
 
-const POSITION_KEYS = ["before", "after", "at", "index"] as const;
+const POSITION_KEYS = ["before", "after", "at"] as const;
 
-function position(value: Obj, where: string): Position {
-  const out: Position = {};
-  if (value.before !== undefined) out.before = cardRef(value.before, `${where}.before`);
-  if (value.after !== undefined) out.after = cardRef(value.after, `${where}.after`);
+// A card's place (`ends` "top" and "bottom") or a state's ("first" and "last"): at most one of its keys.
+function position<P extends Position | StatePosition>(value: Obj, where: string, anchor: (value: unknown, where: string) => string, ends: readonly [string, string]): P {
+  const given = POSITION_KEYS.filter((key) => value[key] !== undefined);
+  if (given.length > 1) fail(where, `takes one of before, after and at, not ${given.join(" and ")}.`);
+  if (value.before !== undefined) return { before: anchor(value.before, `${where}.before`) } as P;
+  if (value.after !== undefined) return { after: anchor(value.after, `${where}.after`) } as P;
   if (value.at !== undefined) {
-    if (value.at !== "top" && value.at !== "bottom") fail(`${where}.at`, 'expected "top" or "bottom".');
-    out.at = value.at;
+    if (!ends.includes(value.at as string)) fail(`${where}.at`, `expected "${ends[0]}" or "${ends[1]}".`);
+    return { at: value.at } as P;
   }
-  if (value.index !== undefined) out.index = index(value.index, `${where}.index`);
-  return out;
+  return {} as P;
 }
+const cardPosition = (value: Obj, where: string) => position<Position>(value, where, cardRef, ["top", "bottom"]);
+const statePosition = (value: Obj, where: string) => position<StatePosition>(value, where, ref, ["first", "last"]);
 
 /**
  * The batch `input` describes, checked field by field: any operation that is unknown, malformed,
@@ -262,7 +261,7 @@ export function parseOps(input: unknown): BoardOp[] {
             ...(card.state !== undefined && { state: ref(card.state, `${w}.card.state`) }),
           },
           ...local(op, w),
-          ...position(op, w),
+          ...cardPosition(op, w),
         };
       }
       case "updateCard": {
@@ -291,11 +290,11 @@ export function parseOps(input: unknown): BoardOp[] {
       }
       case "moveCard": {
         const op = shape(raw, w, ["op", "id", "state", ...POSITION_KEYS]);
-        return { op: "moveCard", id: cardRef(op.id, `${w}.id`), ...(op.state !== undefined && { state: ref(op.state, `${w}.state`) }), ...position(op, w) };
+        return { op: "moveCard", id: cardRef(op.id, `${w}.id`), ...(op.state !== undefined && { state: ref(op.state, `${w}.state`) }), ...cardPosition(op, w) };
       }
       case "restoreCard": {
         const op = shape(raw, w, ["op", "id", "state", ...POSITION_KEYS]);
-        return { op: "restoreCard", id: cardRef(op.id, `${w}.id`), ...(op.state !== undefined && { state: ref(op.state, `${w}.state`) }), ...position(op, w) };
+        return { op: "restoreCard", id: cardRef(op.id, `${w}.id`), ...(op.state !== undefined && { state: ref(op.state, `${w}.state`) }), ...cardPosition(op, w) };
       }
       case "archiveCard":
       case "deleteCard": {
@@ -308,7 +307,7 @@ export function parseOps(input: unknown): BoardOp[] {
         return { op: raw.op, id: ref(op.id, `${w}.id`) };
       }
       case "addState": {
-        const op = shape(raw, w, ["op", "state", "index", "as"]);
+        const op = shape(raw, w, ["op", "state", "as", ...POSITION_KEYS]);
         const state = shape(op.state, `${w}.state`, ["id", "name", "category", "wipLimit"]);
         noId(state, `${w}.state`);
         return {
@@ -318,7 +317,7 @@ export function parseOps(input: unknown): BoardOp[] {
             category: category(state.category, `${w}.state.category`),
             ...(state.wipLimit !== undefined && { wipLimit: wipLimit(state.wipLimit, `${w}.state.wipLimit`) }),
           },
-          ...(op.index !== undefined && { index: index(op.index, `${w}.index`) }),
+          ...statePosition(op, w),
           ...local(op, w),
         };
       }
@@ -333,8 +332,8 @@ export function parseOps(input: unknown): BoardOp[] {
         };
       }
       case "moveState": {
-        const op = shape(raw, w, ["op", "id", "index"]);
-        return { op: "moveState", id: ref(op.id, `${w}.id`), index: index(op.index, `${w}.index`) };
+        const op = shape(raw, w, ["op", "id", ...POSITION_KEYS]);
+        return { op: "moveState", id: ref(op.id, `${w}.id`), ...statePosition(op, w) };
       }
       case "deleteState": {
         const op = shape(raw, w, ["op", "id", "moveTo"]);
@@ -460,17 +459,30 @@ function addSpent(spent: SpentTime[], state: string, cat: Category, ms: number, 
   else spent.push({ state, cat, ms, ...(afterShip && { afterShip: true as const }) });
 }
 
-/** Put `cardId` into `list` where `position` says, taking it out of where it was first. */
-export function place(list: string[], cardId: string, position: Position): string[] {
-  const rest = list.filter((each) => each !== cardId);
-  let at = rest.length;
-  if (position.before !== undefined && rest.includes(position.before)) at = rest.indexOf(position.before);
-  else if (position.after !== undefined && rest.includes(position.after)) at = rest.indexOf(position.after) + 1;
-  else if (position.index !== undefined) at = Math.min(position.index, rest.length);
-  else if (position.at === "top") at = 0;
-  rest.splice(at, 0, cardId);
+/**
+ * `list` with `id` put where `position` says (taken out of where it was first): right before or
+ * after its anchor, at the top (or first), or at the bottom (or last) when nothing is said. `null`
+ * when the anchor is not in `list`: the place asked for is not there, and nowhere else is it.
+ */
+export function place(list: readonly string[], id: string, position: Position | StatePosition): string[] | null {
+  const rest = list.filter((each) => each !== id);
+  const anchor = position.before ?? position.after;
+  let at = position.at === "top" || position.at === "first" ? 0 : rest.length;
+  if (anchor !== undefined) {
+    if (!rest.includes(anchor)) return null;
+    at = rest.indexOf(anchor) + (position.before !== undefined ? 0 : 1);
+  }
+  rest.splice(at, 0, id);
   return rest;
 }
+
+/**
+ * How a refusal of a stale edit starts (after the op it names): one whose place was given by a
+ * neighbour that is no longer there. A move or an add says where it goes by what was next to it
+ * when it was sent; when that has moved or gone, the board refuses it rather than put it anywhere
+ * else.
+ */
+export const STALE = "the board changed:";
 
 function same(a: string, b: string): boolean {
   return a.trim().toLowerCase() === b.trim().toLowerCase();
@@ -533,11 +545,33 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
     return found;
   };
   const stateOf = (key: string, where: string) => lookup<BoardState>("state", key, where);
-  const anchor = (position: Position, where: string): Position => ({
-    ...position,
-    ...(position.before !== undefined && { before: cardId(position.before, where) }),
-    ...(position.after !== undefined && { after: cardId(position.after, where) }),
-  });
+  // Puts card `id` into `state`'s column where `position` says, or refuses the edit as stale.
+  const putCard = (id: string, state: BoardState, position: Position, where: string) => {
+    const key = position.before ?? position.after;
+    const anchor = key === undefined ? undefined : cardId(key, where);
+    if (anchor === id) throw new BoardError(`${where}: a card cannot be placed next to itself.`);
+    const placed = place(column(state.id), id, anchor === undefined ? position : position.before !== undefined ? { before: anchor } : { after: anchor });
+    if (placed) return void (meta.order[state.id] = placed);
+    const other = cards.get(anchor!);
+    const which = other ? `the card "${other.title}"` : `card "${anchor}"`;
+    throw new BoardError(`${where}: ${STALE} ${which} is no longer in ${state.name}${other || !wasGiven(meta, "card", anchor!) ? "" : " (it was deleted)"}. Nothing was changed.`);
+  };
+  // Puts `state` among the columns where `position` says, or refuses the edit as stale.
+  const putState = (state: BoardState, position: StatePosition, where: string) => {
+    const key = position.before ?? position.after;
+    let anchor: string | undefined;
+    if (key !== undefined) {
+      const found = find<BoardState>(meta, "state", unlocal("state", key, where));
+      if (typeof found === "string") {
+        if (!/was deleted/.test(found)) throw new BoardError(`${where}: ${found}`);
+        throw new BoardError(`${where}: ${STALE} ${found.replace(/\.$/, "")}, so it is not beside it any more. Nothing was changed.`);
+      }
+      if (found.id === state.id) throw new BoardError(`${where}: a state cannot be placed next to itself.`);
+      anchor = found.id;
+    }
+    const ids = place(meta.states.map((each) => each.id), state.id, anchor === undefined ? position : position.before !== undefined ? { before: anchor } : { after: anchor })!;
+    meta.states = ids.map((id) => (id === state.id ? state : meta.states.find((each) => each.id === id)!));
+  };
   const column = (stateId: string): string[] => columnOf(meta, stateId);
   const unique = <T extends { id: string; name: string }>(list: T[], wanted: string, self: string | null, kind: string, where: string) => {
     if (list.some((each) => each.id !== self && same(each.name, wanted))) throw new BoardError(`${where}: there is already a ${kind} named "${wanted}".`);
@@ -576,7 +610,7 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
         cards.set(cardId_, fresh);
         touched.add(cardId_);
         addedHere.add(cardId_);
-        meta.order[state.id] = place(column(state.id), cardId_, anchor(op, w));
+        putCard(cardId_, state, op, w);
         remember(op.as, "card", cardId_, w);
         break;
       }
@@ -617,7 +651,7 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
           record(c, target.id, target.category, false, now);
           c.state = target.id;
         }
-        meta.order[target.id] = place(column(target.id), c.id, anchor(op, w));
+        putCard(c.id, target, op, w);
         break;
       }
       case "archiveCard": {
@@ -637,7 +671,7 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
         c.archived = false;
         c.state = target.id;
         record(c, target.id, target.category, false, now);
-        meta.order[target.id] = place(column(target.id), c.id, anchor(op, w));
+        putCard(c.id, target, op, w);
         break;
       }
       case "deleteCard": {
@@ -653,7 +687,8 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
         unique(meta.states, op.state.name, null, "state", w);
         const stateId = mint("state", (id) => meta.states.some((s) => s.id === id) || meta.retired.some((s) => s.id === id));
         const state: BoardState = { id: stateId, name: op.state.name, category: op.state.category, wipLimit: op.state.wipLimit ?? null };
-        meta.states.splice(Math.min(op.index ?? meta.states.length, meta.states.length), 0, state);
+        meta.states.push(state);
+        putState(state, op, w);
         meta.order[stateId] = [];
         remember(op.as, "state", stateId, w);
         break;
@@ -674,10 +709,7 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
         break;
       }
       case "moveState": {
-        const state = stateOf(op.id, w);
-        const rest = meta.states.filter((s) => s !== state);
-        rest.splice(Math.min(op.index, rest.length), 0, state);
-        meta.states = rest;
+        putState(stateOf(op.id, w), op, w);
         break;
       }
       case "deleteState": {
@@ -695,7 +727,7 @@ export function applyOps(data: BoardData, ops: BoardOp[], context: ApplyContext)
           const c = card(id, w);
           record(c, target!.id, target!.category, false, now);
           c.state = target!.id;
-          meta.order[target!.id] = place(column(target!.id), id, { at: "bottom" });
+          meta.order[target!.id] = [...column(target!.id), id];
         }
         delete meta.order[state.id];
         meta.states = meta.states.filter((s) => s !== state);

@@ -118,14 +118,34 @@ Cards:
 - `updateCard(id, { title?, description?, due?, labels?, addLabels?, removeLabels?, assignees?, addAssignees?, removeAssignees?, was? })`
   — `labels`/`assignees` replace the lists; `add…`/`remove…` change them.
   Different fields edited at the same time by different people both land.
-- `moveCard(id, state?, position?)` — to another column, or within its own.
-- `archiveCard(id)`, `restoreCard(id, state?)` (to the state it was
-  archived from, or the first not-started state if that was deleted),
+- `moveCard(id, state?, position?)` — to another column, or within its own
+  (when `state` is left out).
+- `archiveCard(id)`, `restoreCard(id, state?, position?)` (to the state it
+  was archived from, or the first not-started state if that was deleted),
   `deleteCard(id)`.
 
-A **position** is one of `{ before: cardId }`, `{ after: cardId }`,
-`{ at: "top" | "bottom" }`, `{ index }` (0-based, without the card itself).
-An anchor card no longer in the column falls back to `at`, then the bottom.
+A **position** is one of `{ before: cardId }`, `{ after: cardId }` and
+`{ at: "top" | "bottom" }`; none means the bottom. A neighbour (`before` or
+`after`) is the card you saw beside the place: the card goes right next to
+it, in the column the call names. **Stale**: when that card is no longer in
+that column (someone moved, archived or deleted it since you looked), the
+call is refused with a reason starting `the board changed:`, and nothing
+changes; it is never put somewhere else instead. Read the board again and
+choose again. A move that leaves out `state` is in the card's column as it
+is now, so a neighbour in the column the card was in before someone else
+moved it is stale too.
+
+```js
+const board = env.MY_BOARD.rpc;
+const { created: [alpha, bravo] } = await board.applyOps([
+  { op: "addCard", card: { title: "Alpha" } },
+  { op: "addCard", card: { title: "Bravo" } },
+]);
+// Someone moves Bravo to Done; this call still places Alpha after Bravo in the Backlog.
+await board.moveCard(bravo, "Done");
+const why = await board.moveCard(alpha, "Backlog", { after: bravo }).then(() => null, (error) => error.message);
+return [why.includes("the board changed:"), (await board.getCard(alpha)).state]; // [true, "state-1"] on a new board
+```
 
 ```js
 const board = env.MY_BOARD.rpc;
@@ -141,11 +161,14 @@ await board.updateCard(id, { addLabels: ["Feature"], description: "Redirect loop
 
 States, labels and people:
 
-- `addState({ name, category, wipLimit? }, index?)` (`created[0]` is its id),
-  `updateState(id, { name?, category?, wipLimit? })`,
-  `moveState(id, index)`, `deleteState(id, moveTo?)` — a state holding cards
-  needs `moveTo`, the state they go to. A card archived from a deleted state
-  is restored to the first not-started state.
+- `addState({ name, category, wipLimit? }, position?)` (`created[0]` is its
+  id), `updateState(id, { name?, category?, wipLimit? })`,
+  `moveState(id, position)`, `deleteState(id, moveTo?)` — a state holding
+  cards needs `moveTo`, the state they go to. A card archived from a deleted
+  state is restored to the first not-started state. A state's **position**
+  is one of `{ before: state }`, `{ after: state }` (by id or name) and
+  `{ at: "first" | "last" }`; none means last. A neighbour deleted since is
+  stale, as for cards.
 - `addLabel({ name, color })`, `updateLabel(id, { name?, color? })`,
   `deleteLabel(id)` (taken off every card).
 - `addPerson(name)`, `renamePerson(id, name)`, `removePerson(id)` (taken off every card).
@@ -155,7 +178,7 @@ Several at once — the ops are the methods above as objects:
 ```js
 const board = env.MY_BOARD.rpc;
 const { created } = await board.applyOps([
-  { op: "addState", state: { name: "QA", category: "doing", wipLimit: 3 }, index: 3, as: "qa" },
+  { op: "addState", state: { name: "QA", category: "doing", wipLimit: 3 }, before: "Review", as: "qa" },
   { op: "addLabel", label: { name: "Urgent", color: "orange" } },
   { op: "addCard", card: { title: "Test the export", state: "$qa", labels: ["Urgent"] }, at: "top", as: "test" },
   { op: "addCard", card: { title: "Fix what the test finds", state: "QA" }, after: "$test" },
@@ -166,8 +189,8 @@ return created; // ["state-6", "label-4", "card-1", "card-2"] on a new board
 Ops: `addCard` (`card`, plus position fields), `updateCard` (`id` plus the
 patch fields), `moveCard` (`id`, `state?`, position fields), `archiveCard`,
 `restoreCard` (`id`, `state?`, position fields), `deleteCard`, `addState`
-(`state`, `index?`), `updateState` (`id` plus fields), `moveState` (`id`,
-`index`), `deleteState` (`id`, `moveTo?`), `addLabel` (`label`),
+(`state`, position fields), `updateState` (`id` plus fields), `moveState`
+(`id`, position fields), `deleteState` (`id`, `moveTo?`), `addLabel` (`label`),
 `updateLabel` (`id` plus fields), `deleteLabel`, `addPerson` (`person: { name }`),
 `updatePerson` (`id`, `name`), `removePerson`. An op with a field it does not
 take is refused. The four add ops take `as` (1–40 letters, digits, `_` or
@@ -179,23 +202,28 @@ to compare with yet), without `conflicts`: leave `was` out there.
 
 **Sending again.** `applyOps(ops, senderId)` names the batch: `senderId` is
 `<who>:<n>`, where `<who>` is the same for all your edits and `n` differs for
-each. A batch sent again under a `senderId` the board already applied is not
-applied again: the answer is the first one's `revision` and `created`, with
-`change: null`. So when an answer is lost (the call failed and you cannot tell
-whether the edit landed), send the same batch under the same id. The board
-remembers the last 100 applied edits of each of the 50 senders that edited
-most recently (and fewer when their answers are long: a batch that adds 200
-cards counts for more); past that, a batch sent again is applied again, as
-a new edit. A refused batch is not remembered, so sending it again checks it
-again against the board as it is then.
+each. The board answers each `senderId` once and remembers the answer,
+whatever it was: the edit changed the board, changed nothing (a WIP limit
+cleared on a column without one), met a conflict, or was refused. A batch
+sent again under a `senderId` the board remembers is not applied again: it
+gets the same answer (`revision`, `created` and `conflicts`, with
+`change: null`), or the same refusal, even if the board would answer it
+differently now. So when an answer is lost (the call failed and you cannot
+tell whether the edit landed), send the same batch under the same id, never
+under a new one. The board remembers the last 100 answers of each of the 50
+senders that edited most recently (and fewer when their answers are long: a
+batch that adds 200 cards counts for more); past that, a batch sent again is
+taken as a new edit. A batch refused as malformed (an unknown op, a field it
+does not take) is refused before it is answered under its id, and is refused
+the same way whenever it is sent.
 
 ```js
 const board = env.MY_BOARD.rpc;
 const batch = [{ op: "addCard", card: { title: "Write the release notes" } }];
 const first = await board.applyOps(batch, "release-script:1");
-// Sent again (its answer was lost, say): not added twice.
+// Sent again (its answer was lost, say): answered the same, and not added twice.
 const again = await board.applyOps(batch, "release-script:1");
-return [first.created, again.created]; // [["card-1"], ["card-1"]] on a new board
+return [first.created, again.created, (await board.listCards()).length]; // [["card-1"], ["card-1"], 1] on a new board
 ```
 
 **Compare-and-set.** `updateCard`'s `was: { title?, description?, due? }`
@@ -330,10 +358,10 @@ counting when the object restarts, and an editor takes changes in that
 order, reads the board again on a gap, and on a heartbeat whose revision is
 not its own. Each `change` names the `senderId` it was sent under, if any,
 and `created`, the ids it added. The answer to `subscribe` also lists, as
-`applied`, the edits the board remembers applying for that client id (those
-whose `senderId` is `<clientId>:<n>`; see **Sending again**), each as
-`{ senderId, revision, created }`: an editor whose answer or change event was
-lost takes an edit listed there as done. `setPresence(clientId,
+`answered`, the answers the board remembers for that client id's edits
+(those whose `senderId` is `<clientId>:<n>`; see **Sending again**), each as
+`{ senderId, revision, created, conflicts?, refused? }`: an editor whose
+answer or change event was lost takes an edit listed there as answered so. `setPresence(clientId,
 { name?, color?, cardId? })` says which card a viewer has open, and
 `heartbeat(clientId)` whether the server still has the subscription. Agents
 need none of this: their edits reach every open editor by themselves.
@@ -369,32 +397,48 @@ or shorten descriptions to make room.
   and `getMetrics` both call `computeMetrics`.
 - Storage: `meta` (states, labels, people, column order, deleted states,
   the next number of each kind of id, revision), `card:<id>` per card, and
-  `applied:<sender>` per sender, its applied edits (`APPLIED_KEPT` bounds
-  them). An edit's writes, its sender's record among them, are issued
-  together, in batches of at most 100 keys, so the runtime commits them as
-  one: an edit is never stored without the record that it was applied.
-  Loading checks the stored board in case
-  storage was damaged (`repair`): every card not archived ends up in its
-  own state's column, a card whose state is gone is moved (with a history
-  entry) to the first state, cards keep only labels and people the board
-  has, and each kind's count stays past every id stored anywhere (storage
-  keys, cards, archived cards, histories, kept time, columns), even one a
-  card is cleared of. A card stored under a key that is not its own id gets
-  a new id past all of those and is stored under it, and the old key is
-  deleted, so no write lands on a key that holds something else. Anything it
-  fixes is written back.
+  `answered:<sender>` per sender, how the board answered its edits
+  (`ANSWERS_KEPT` bounds them). Every write the server makes is one commit:
+  its puts and deletes are issued together, in batches of at most 100 keys,
+  with no `await` between them, which Durable Object storage submits
+  atomically ("automatic write coalescing": all of them are stored, or none,
+  even on a machine failure). So an edit is never stored without the record
+  of its answer, nor that record without the edit, and a repair is stored
+  whole or not at all. Loading checks the stored board in case storage was
+  damaged (`repair`): every card not archived ends up in its own state's
+  column, a card whose state is gone is moved (with a history entry) to the
+  first state, cards keep only labels and people the board has, and each
+  kind's count stays past every id stored anywhere (storage keys, cards,
+  archived cards, histories, kept time, columns, and the ids the remembered
+  answers say their edits created, so that a retry answered from memory
+  never names something else), even one a card is cleared of. A card stored
+  under a key that is not its own id gets a new id past all of those and is
+  stored under it, and the old key is deleted in the same commit, so no
+  write lands on a key that holds something else and no card is ever stored
+  twice. Anything it fixes is written back.
 - Every id comes from `applyOps`, from the counts in `meta.next`; nothing
   takes one from outside. `find` resolves a state, label or person
   reference: text in the shape of an id (`idShaped`) is looked up only as an
   id, anything else only as a name. The editor never draws something under
   an id the server has not given: an add shows "Adding…" where it was asked
   for, and the thing appears with the server's change.
-- The editor sends each edit as `<clientId>:<n>` and takes it as done at the
-  first of its answer, its own change event, or a snapshot whose `applied`
-  lists it; an answer that fails after that is ignored. One that fails
-  before it with the outcome unknown is settled by reading the board again,
-  then by sending the edit again under the same id (twice at most); given up
-  after that, the same ops sent again (a "Try again") go under that id too.
+- The editor sends each edit as `<clientId>:<n>` and takes it as answered
+  at the first of its answer, its own change event, or a snapshot whose
+  `answered` lists it; an answer that fails after that is ignored. One that
+  fails before it with the outcome unknown is settled by reading the board
+  again, then by sending the edit again under the same id (twice at most).
+  Given up after that, it is `Unconfirmed` (`lib/app.ts`): the control that
+  sent it shows it as not confirmed, as its own item (quick add: under the
+  column; a field: marked, its text kept; anything else: a notice), with Try
+  again, which sends it under the same id, and Discard. Its text is never
+  put back where Enter would send it as a new edit, and nothing whose
+  outcome is unknown is ever sent under a new id. Its change event or a
+  snapshot listing it settles it.
+- Every move says everything the person saw: a card's names its column and
+  the card beside the place it was dropped, a column's the column beside
+  it, both by id (`state` is sent even within a column). A move whose
+  neighbour has moved away or gone is refused as stale, and the page says
+  the card or column was not moved.
 - A card drag lands where the pointer is at release, in the board as it is
   laid out then (it is placed again whenever the board scrolls under it). A
   column's drop area is its whole width down the full height of the board's
@@ -408,10 +452,16 @@ or shorten descriptions to make room.
   someone else deleted are shown in a notice over the board, to put into
   another column.
 - One dialog at a time keeps Tab and hears Escape: the top one
-  (`lib/modal.ts`). The name dialogs (Add state, Rename, WIP limit, Person)
-  stay open, read-only, saying "Adding…" or "Saving…" until the board
-  answers, and show its refusal with the text; one closed meanwhile leaves
-  a refusal in a notice that keeps the text and opens the dialog again.
+  (`lib/modal.ts`), and nothing focuses anything outside it while it is
+  open (every focus goes through `focusIn`). A dialog opened over another
+  (Person over the card panel) closes with it, and what was typed in it goes
+  to a notice. The name dialogs (Add state, Rename, WIP limit, Person) stay
+  open, read-only, saying "Adding…" or "Saving…" until the board answers,
+  and show its refusal with the text; not answered, they hold the edit with
+  Try again and Discard. One closed meanwhile leaves a refusal in a notice
+  that keeps the text and opens the dialog again (the notice goes only once
+  the dialog did open: not when its column is gone), or an unanswered edit
+  in a notice of its own.
 - Every field edited in place (a card's title and description, Settings'
   names and WIP limits, the name in "Who are you?") saves through one
   `FieldSaver` (`lib/saver.ts`): saves go one after another, each compared

@@ -139,16 +139,27 @@ export interface BoardData {
 /* ── Operations ─────────────────────────────────────────────────────────── */
 
 /**
- * Where a card goes in its column: before or after another card of that column, or at the top or
- * bottom. An anchor that is no longer in the column (someone moved it meanwhile) falls back to
- * `at`, and then to the bottom.
+ * Where a card goes in its column: right before or right after another card of that column (its
+ * anchor), or at the top or bottom; one of them at most, and the bottom when none is given. An
+ * anchor is the neighbour the sender saw: when it is no longer in that column (someone moved,
+ * archived or deleted it meanwhile), the edit is refused as stale (its reason starts with `STALE`
+ * in model.ts) and nothing is changed; it is never put somewhere else instead.
  */
 export interface Position {
   before?: string;
   after?: string;
   at?: "top" | "bottom";
-  /** A 0-based index in the column, counted without the card itself; clamped. */
-  index?: number;
+}
+
+/**
+ * Where a state goes among the columns: right before or right after another state (by id or
+ * name), or first or last; one of them at most, and last when none is given. An anchor state that
+ * was deleted meanwhile makes the edit stale, as for `Position`.
+ */
+export interface StatePosition {
+  before?: string;
+  after?: string;
+  at?: "first" | "last";
 }
 
 /** A card as `addCard` takes it. States, labels and people may be named by id or by name. */
@@ -194,9 +205,9 @@ export type BoardOp =
   | { op: "archiveCard"; id: string }
   | ({ op: "restoreCard"; id: string; state?: string } & Position)
   | { op: "deleteCard"; id: string }
-  | { op: "addState"; state: { name: string; category: Category; wipLimit?: number | null }; index?: number; as?: string }
+  | ({ op: "addState"; state: { name: string; category: Category; wipLimit?: number | null }; as?: string } & StatePosition)
   | { op: "updateState"; id: string; name?: string; category?: Category; wipLimit?: number | null }
-  | { op: "moveState"; id: string; index: number }
+  | ({ op: "moveState"; id: string } & StatePosition)
   | { op: "deleteState"; id: string; moveTo?: string }
   | { op: "addLabel"; label: { name: string; color: LabelColor }; as?: string }
   | { op: "updateLabel"; id: string; name?: string; color?: LabelColor }
@@ -233,9 +244,10 @@ export interface ChangeEvent {
 }
 
 /**
- * What an edit answers. An edit sent again with the `senderId` of one the board already applied
- * (a retry after its answer was lost) is not applied again: it answers that edit's `revision` and
- * `created` again, with `change: null`.
+ * What an edit answers. An edit sent again with the `senderId` of one the board already answered
+ * (a retry after its answer was lost) is not applied again: it gets the same answer again, with
+ * `change: null` (the same `revision`, `created` and `conflicts`, or the same refusal), whether
+ * the first send changed the board, changed nothing, or was refused.
  */
 export interface EditResult {
   /** The board's revision after the edit; with conflicts, the revision whose text they report. */
@@ -267,12 +279,17 @@ export type BoardEvent = ChangeEvent | { type: "presence"; presence: PresenceMes
 /** The callback an editor subscribes with. */
 export type Subscriber = (event: BoardEvent) => void;
 
-/** An edit the board applied, as it remembers it to answer a retry of it (see `EditResult`). */
-export interface AppliedEdit {
+/** How the board answered an edit sent under a `senderId`, as it remembers it to answer a retry the same (see `EditResult`). */
+export interface AnsweredEdit {
   senderId: string;
-  /** The board's revision after it. */
+  /** The board's revision after it (the revision it was answered at, when it changed nothing). */
   revision: number;
+  /** What it created: empty unless it changed the board. */
   created: string[];
+  /** Present when it met a conflict, and so changed nothing. */
+  conflicts?: Conflict[];
+  /** Present when the board refused it: why, as the refusal said. */
+  refused?: string;
 }
 
 /** What `subscribe` answers: the board as of `meta.revision`, the revision of the last event it already holds. */
@@ -281,12 +298,13 @@ export interface Snapshot {
   /** Every card, archived ones included (the reports read them). */
   cards: Card[];
   /**
-   * From `subscribe` only: the subscriber's own edits this board holds that it still remembers
-   * (those whose `senderId` is its `clientId`, a colon and a number), so that an edit whose answer
-   * and change event were both lost is known to have been applied. Stored with the board, so a
-   * restart keeps them; see `APPLIED_KEPT` in server.ts for how many.
+   * From `subscribe` only: how the board answered the subscriber's own edits, those it still
+   * remembers (whose `senderId` is its `clientId`, a colon and a number), so that an edit whose
+   * answer and change event were both lost is known to be settled, and how. Every edit the board
+   * holds is among them until forgotten. Stored with the board, so a restart keeps them; see
+   * `ANSWERS_KEPT` in server.ts for how many.
    */
-  applied?: AppliedEdit[];
+  answered?: AnsweredEdit[];
 }
 
 /** What `heartbeat` answers. */
@@ -408,18 +426,19 @@ export interface GadgetStub {
   describe(): Promise<unknown>;
   /**
    * Apply a batch. `senderId` names the edit, as the sender's id, a colon and the edit's number:
-   * an edit the board has applied under that name is not applied again (see `EditResult`).
+   * an edit the board has answered under that name is answered the same again, and not applied
+   * again (see `EditResult`).
    */
   applyOps(ops: BoardOp[], senderId?: string): Promise<EditResult>;
   addCard(card: CardInput, position?: Position): Promise<EditResult>;
   updateCard(id: string, patch: CardPatch): Promise<EditResult>;
   moveCard(id: string, state?: string, position?: Position): Promise<EditResult>;
   archiveCard(id: string): Promise<EditResult>;
-  restoreCard(id: string, state?: string): Promise<EditResult>;
+  restoreCard(id: string, state?: string, position?: Position): Promise<EditResult>;
   deleteCard(id: string): Promise<EditResult>;
-  addState(state: { name: string; category: Category; wipLimit?: number | null }, index?: number): Promise<EditResult>;
+  addState(state: { name: string; category: Category; wipLimit?: number | null }, position?: StatePosition): Promise<EditResult>;
   updateState(id: string, patch: { name?: string; category?: Category; wipLimit?: number | null }): Promise<EditResult>;
-  moveState(id: string, index: number): Promise<EditResult>;
+  moveState(id: string, position: StatePosition): Promise<EditResult>;
   deleteState(id: string, moveTo?: string): Promise<EditResult>;
   addLabel(label: { name: string; color: LabelColor }): Promise<EditResult>;
   updateLabel(id: string, patch: { name?: string; color?: LabelColor }): Promise<EditResult>;

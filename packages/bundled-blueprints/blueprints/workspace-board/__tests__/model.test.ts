@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { BoardError, LIMITS, applyOps, entryAt, matches, parseOps, place, starterMeta } from "../files/lib/model.ts";
+import { BoardError, LIMITS, STALE, applyOps, entryAt, matches, parseOps, place, starterMeta } from "../files/lib/model.ts";
 import type { BoardData, BoardOp } from "../files/lib/protocol.ts";
 import { L, S } from "./starter.ts";
 
@@ -43,8 +43,11 @@ describe("parseOps", () => {
     ["a WIP limit of zero", [{ op: "updateState", id: S.doing, wipLimit: 0 }], /from 1 to 999/],
     ["a fractional WIP limit", [{ op: "updateState", id: S.doing, wipLimit: 2.5 }], /from 1 to 999/],
     ["an unknown category", [{ op: "updateState", id: S.doing, category: "blocked" }], /"todo", "doing" or "done"/],
-    ["a negative index", [{ op: "moveState", id: S.doing, index: -1 }], /whole number from 0/],
+    ["an index, which a position no longer takes", [{ op: "moveState", id: S.doing, index: 0 }], /unknown field "index"/],
+    ["a card position by index", [{ op: "moveCard", id: "card-1", index: 0 }], /unknown field "index"/],
+    ["two places at once", [{ op: "moveCard", id: "card-1", before: "card-1", at: "top" }], /one of before, after and at, not before and at/],
     ["a bad position", [{ op: "moveCard", id: "card-1", at: "middle" }], /"top" or "bottom"/],
+    ["a state's place said as a card's", [{ op: "moveState", id: S.doing, at: "top" }], /"first" or "last"/],
     ["too many labels on a card", [{ op: "addCard", card: { title: "x", labels: Array(21).fill("Bug") } }], /at most 20/],
     ["a name used as a reference that is too long", [{ op: "moveCard", id: "card-1", state: "x".repeat(61) }], /at most 60/],
     ["an op that is not an object", ["addCard"], /expected an object/],
@@ -149,15 +152,31 @@ describe("applyOps", () => {
       expect(data.cards.get("card-1")).toMatchObject({ labels: [L.feature, L.chore], assignees: ["person-2"] });
     });
 
-    it("places a card before or after another, at an index, at the top or bottom, falling back to the bottom", () => {
+    it("places a card right before or after another, or at the top or bottom, and nowhere when its anchor is not there", () => {
       expect(place(["a", "b", "c"], "x", { before: "b" })).toEqual(["a", "x", "b", "c"]);
       expect(place(["a", "b", "c"], "x", { after: "b" })).toEqual(["a", "b", "x", "c"]);
       expect(place(["a", "b", "c"], "x", { at: "top" })).toEqual(["x", "a", "b", "c"]);
-      expect(place(["a", "b", "c"], "x", { index: 1 })).toEqual(["a", "x", "b", "c"]);
-      expect(place(["a", "b", "c"], "x", { index: 99 })).toEqual(["a", "b", "c", "x"]);
-      expect(place(["a", "b", "c"], "x", { before: "gone" })).toEqual(["a", "b", "c", "x"]);
-      expect(place(["a", "b", "c"], "x", { before: "gone", at: "top" })).toEqual(["x", "a", "b", "c"]);
+      expect(place(["a", "b", "c"], "x", {})).toEqual(["a", "b", "c", "x"]);
       expect(place(["a", "x", "b"], "x", { after: "b" })).toEqual(["a", "b", "x"]);
+      // No fallback: the place asked for is not there.
+      expect(place(["a", "b", "c"], "x", { before: "gone" })).toBeNull();
+    });
+
+    it("refuses a move whose neighbour is no longer in the column it names as stale, changing nothing (regression)", () => {
+      // Alpha (card-1) was dropped below Charlie (card-3) in Backlog while someone moved Charlie to Done.
+      const data = run(withCards(3), [{ op: "moveCard", id: "card-3", state: S.done }]).data;
+      expect(() => run(data, [{ op: "moveCard", id: "card-1", state: S.backlog, after: "card-3" }])).toThrow(new BoardError(`ops[0] (moveCard): ${STALE} the card "Card 3" is no longer in Backlog. Nothing was changed.`));
+      // Named by a neighbour that was deleted, it says so.
+      const deleted = run(data, [{ op: "deleteCard", id: "card-3" }]).data;
+      expect(() => run(deleted, [{ op: "moveCard", id: "card-1", state: S.backlog, before: "card-3" }])).toThrow(/the board changed: card "card-3" is no longer in Backlog \(it was deleted\)/);
+      // Its own column, when the move names none: a card someone else moved is not followed there.
+      const moved = run(withCards(3), [{ op: "moveCard", id: "card-1", state: S.todo, at: "top" }]).data;
+      expect(() => run(moved, [{ op: "moveCard", id: "card-1", after: "card-3" }])).toThrow(/the board changed: the card "Card 3" is no longer in To do/);
+      // Saying its column, it goes exactly where it was dropped.
+      expect(run(moved, [{ op: "moveCard", id: "card-1", state: S.backlog, after: "card-3" }]).data.meta.order[S.backlog]).toEqual(["card-2", "card-3", "card-1"]);
+      expect(() => run(moved, [{ op: "moveCard", id: "card-1", state: S.backlog, after: "card-1" }])).toThrow(/next to itself/);
+      // An add next to a card that has gone is stale too.
+      expect(() => run(data, [{ op: "addCard", card: { title: "x", state: S.backlog }, after: "card-3" }])).toThrow(/the board changed/);
     });
 
     it("moves within and between columns, recording a transition only between", () => {
@@ -165,7 +184,7 @@ describe("applyOps", () => {
       data = run(data, [{ op: "moveCard", id: "card-3", at: "top" }]).data;
       expect(column(data, S.backlog)).toEqual(["card-3", "card-1", "card-2"]);
       expect(data.cards.get("card-3")!.history).toHaveLength(1);
-      data = run(data, [{ op: "moveCard", id: "card-1", state: "Review", before: "card-99" }], T + 10).data;
+      data = run(data, [{ op: "moveCard", id: "card-1", state: "Review", at: "top" }], T + 10).data;
       expect(column(data, S.backlog)).toEqual(["card-3", "card-2"]);
       expect(column(data, S.review)).toEqual(["card-1"]);
       expect(data.cards.get("card-1")!.history.at(-1)).toEqual({ at: T + 10, state: S.review, cat: "doing" });
@@ -218,15 +237,29 @@ describe("applyOps", () => {
 
   describe("states", () => {
     it("adds, renames, limits and reorders states, refusing a name already taken", () => {
-      const added = run(fresh(), [{ op: "addState", state: { name: "QA", category: "doing", wipLimit: 3 }, index: 3 }]);
+      const added = run(fresh(), [{ op: "addState", state: { name: "QA", category: "doing", wipLimit: 3 }, before: S.review }]);
       expect(added.created).toEqual(["state-6"]);
       let data = added.data;
       expect(data.meta.states.map((s) => s.id)).toEqual([S.backlog, S.todo, S.doing, "state-6", S.review, S.done]);
       expect(data.meta.order["state-6"]).toEqual([]);
-      data = run(data, [{ op: "updateState", id: "state-6", name: "Testing", wipLimit: null }, { op: "moveState", id: "Testing", index: 0 }]).data;
+      data = run(data, [{ op: "updateState", id: "state-6", name: "Testing", wipLimit: null }, { op: "moveState", id: "Testing", at: "first" }]).data;
       expect(data.meta.states[0]).toEqual({ id: "state-6", name: "Testing", category: "doing", wipLimit: null });
       expect(() => run(data, [{ op: "updateState", id: "state-6", name: "done" }])).toThrow(/already a state named "done"/);
       expect(() => run(data, [{ op: "addState", state: { name: "BACKLOG", category: "todo" } }])).toThrow(/already a state/);
+    });
+
+    it("moves a state next to the one named, and refuses as stale a move next to one deleted meanwhile (regression)", () => {
+      let data = fresh();
+      // Dropped between Review and Done; added last with nothing said.
+      data = run(data, [{ op: "moveState", id: S.backlog, after: S.review }, { op: "addState", state: { name: "Later", category: "todo" } }]).data;
+      expect(data.meta.states.map((s) => s.name)).toEqual(["To do", "In progress", "Review", "Backlog", "Done", "Later"]);
+      data = run(data, [{ op: "moveState", id: "Later", before: "To do" }, { op: "moveState", id: S.done, at: "last" }]).data;
+      expect(data.meta.states.map((s) => s.name)).toEqual(["Later", "To do", "In progress", "Review", "Backlog", "Done"]);
+      // A column deleted before the drop lands does not shift where it goes: it is refused.
+      const without = run(data, [{ op: "deleteState", id: S.doing }]).data;
+      expect(() => run(without, [{ op: "moveState", id: S.backlog, after: S.doing }])).toThrow(/ops\[0\] \(moveState\): the board changed: state "state-3" was deleted, so it is not beside it any more\. Nothing was changed\./);
+      expect(() => run(without, [{ op: "moveState", id: S.backlog, after: "Nowhere" }])).toThrow(/there is no state "Nowhere"/);
+      expect(() => run(without, [{ op: "moveState", id: S.backlog, after: S.backlog }])).toThrow(/next to itself/);
     });
 
     it("refuses more than the limit", () => {
@@ -269,7 +302,7 @@ describe("applyOps", () => {
       let data = run(withCards(1), [{ op: "addPerson", person: { name: "Ann Lee" }, as: "ann" }, { op: "updateCard", id: "card-1", labels: [L.bug], assignees: ["$ann"] }]).data;
       data = run(data, [
         { op: "updateState", id: "in progress", wipLimit: 2 },
-        { op: "moveState", id: "Review", index: 0 },
+        { op: "moveState", id: "Review", at: "first" },
         { op: "deleteState", id: "TO DO", moveTo: "Backlog" },
         { op: "updateLabel", id: "Feature", color: "green" },
         { op: "deleteLabel", id: "Bug" },

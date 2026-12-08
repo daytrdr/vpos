@@ -1,8 +1,12 @@
 // The page's modal dialogs -- the card panel, the settings and archive panels, and one-line
 // prompts -- and the one place that decides which is on top, where Tab goes, what Escape does, and
-// where focus goes when one closes. A dialog opened over another (a prompt over the card panel) is
-// on top until it closes; only the top one keeps Tab and hears Escape, so two dialogs never fight
-// over focus. Menus keep their own keys while open.
+// where focus goes. A dialog opened over another (a prompt over the card panel) is on top until it
+// closes; only the top one keeps Tab and hears Escape, so two dialogs never fight over focus. A
+// dialog opened over another belongs to it: it closes first when that one closes, and is told so
+// (`onParentClose`), to keep what was typed in it. Nothing else on the page moves focus itself: it
+// asks `focusIn`, which refuses to focus anything outside the top dialog while one is open (a menu
+// over it aside), so focus never lands behind a dialog where Enter would act unseen. Menus keep
+// their own keys while open.
 
 /** What can take focus: the controls `keeping` and the Tab trap look for. */
 export const KEPT = "button, input, select, textarea, summary, a[href], [tabindex]";
@@ -39,6 +43,9 @@ interface Entry {
   onEscape: () => void;
   opener: HTMLElement | null;
   fallback?: () => HTMLElement | null | undefined;
+  /** The dialog that was on top when this one opened: this one closes with it. */
+  parent: Entry | null;
+  onParentClose?: () => void;
 }
 
 const stack: Entry[] = [];
@@ -59,6 +66,19 @@ export function topModal(): HTMLElement | null {
 /** Whether a modal dialog is open. */
 export function modalOpen(): boolean {
   return live().length > 0;
+}
+
+/**
+ * Focus `element`, unless a dialog is open that it is not in (or a menu over it): then focus
+ * stays where the dialog has it, and the element is not focused. Every focus the page moves goes
+ * through here. Answers whether `element` has focus now.
+ */
+export function focusIn(element: HTMLElement | null | undefined, options?: FocusOptions): boolean {
+  if (!element) return false;
+  const top = topModal();
+  if (top && !top.contains(element) && !element.closest(".menu")) return false;
+  element.focus(options);
+  return document.activeElement === element;
 }
 
 // Tab and Shift+Tab go round the top dialog's controls, from its last to its first and back, and
@@ -103,9 +123,11 @@ function listen(on: boolean): void {
 /**
  * Make `element` (already on the page) a modal dialog: Tab stays in it and Escape calls `onEscape`
  * while it is on top. `opener` is where focus goes back to when it closes (by default what has
- * focus now); `fallback` where it goes when that is gone.
+ * focus now); `fallback` where it goes when that is gone. Opened over another dialog, it belongs
+ * to that one: when that one closes, this one is closed first, by `onParentClose` (which closes
+ * it, keeping what it holds) or else at once, without moving focus.
  */
-export function openModal(element: HTMLElement, options: { onEscape: () => void; opener?: HTMLElement | null; fallback?: () => HTMLElement | null | undefined }): Modal {
+export function openModal(element: HTMLElement, options: { onEscape: () => void; opener?: HTMLElement | null; fallback?: () => HTMLElement | null | undefined; onParentClose?: () => void }): Modal {
   const opener = options.opener !== undefined ? options.opener : document.activeElement instanceof HTMLElement ? document.activeElement : null;
   if (!element.hasAttribute("tabindex")) element.tabIndex = -1;
   let open = true;
@@ -117,6 +139,11 @@ export function openModal(element: HTMLElement, options: { onEscape: () => void;
     close({ focus = true } = {}) {
       if (!open) return;
       open = false;
+      // What was opened over it closes with it, the newest first.
+      for (const child of live().filter((each) => each.parent === entry).toReversed()) {
+        if (child.onParentClose) child.onParentClose();
+        if (child.modal.open) child.modal.close({ focus: false });
+      }
       const at = stack.findIndex((each) => each.modal === modal);
       // Not found: its element left the page first and `live` dropped it; nothing was opened over it since.
       const wasTop = at < 0 || at === stack.length - 1;
@@ -128,7 +155,15 @@ export function openModal(element: HTMLElement, options: { onEscape: () => void;
       else if (now) (tabbable(now.element)[0] ?? now.element).focus();
     },
   };
-  const entry: Entry = { modal, element, onEscape: options.onEscape, opener, ...(options.fallback && { fallback: options.fallback }) };
+  const entry: Entry = {
+    modal,
+    element,
+    onEscape: options.onEscape,
+    opener,
+    parent: live().at(-1) ?? null,
+    ...(options.fallback && { fallback: options.fallback }),
+    ...(options.onParentClose && { onParentClose: options.onParentClose }),
+  };
   if (!live().length) listen(true);
   stack.push(entry);
   return modal;

@@ -8,10 +8,16 @@
 // after another, each based on what the one before saved, and what a save sends is compared with
 // that base, never with what the field first showed: renaming Backlog to One and back to Backlog
 // before the first answer sends both. A refusal or a conflict keeps the text, with why, until the
-// field is typed in, saved again or put back.
+// field is typed in, saved again or put back. A save the board did not answer is held as it was
+// sent: the text stays, marked, and saving the same text again sends that same edit again under its
+// id (`retry`), never a new one; typing something else makes the next save a new edit, which
+// replaces it. The board showing the held text settles it.
 
-/** What a save answers: done, refused (why), or in conflict with someone else's edit (theirs, as of `revision`). */
-export type SaveAnswer = { ok: true } | { refused: string } | { conflict: string | null; revision: number };
+/**
+ * What a save answers: done, refused (why), in conflict with someone else's edit (theirs, as of
+ * `revision`), or not answered (why), with the way to send that same edit again.
+ */
+export type SaveAnswer = { ok: true } | { refused: string } | { conflict: string | null; revision: number } | { unconfirmed: string; retry(): Promise<SaveAnswer> };
 
 /** What a field does with what is typed before it is sent. */
 export type Prepared =
@@ -41,6 +47,8 @@ export class FieldSaver {
   error: string | null = null;
   /** Someone else's text that the last save met, as of `revision`; the field waits for the person's choice. */
   conflict: { current: string | null; revision: number } | null = null;
+  // The save the board did not answer: what it sent, against what, and how to send it again.
+  #held: { value: string; was: string; retry: () => Promise<SaveAnswer> } | null = null;
   // Keystrokes, and how many of them the board has (saved, or given up for its text).
   #typed = 0;
   #settled = 0;
@@ -58,7 +66,12 @@ export class FieldSaver {
     return this.#typed !== this.#settled;
   }
 
-  /** Anything typed that the board does not have: unsaved, refused, or in conflict. */
+  /** Whether the last save went unanswered (`error` says so): saving the same text again sends it again under its id. */
+  get held(): boolean {
+    return this.#held !== null;
+  }
+
+  /** Anything typed that the board does not have: unsaved, refused, unanswered, or in conflict. */
   get unsaved(): boolean {
     return this.dirty || this.conflict !== null || this.error !== null;
   }
@@ -75,14 +88,22 @@ export class FieldSaver {
     this.error = null;
   }
 
-  /** The board's text now: a field not edited, and not waiting on a conflict, shows it. */
+  /**
+   * The board's text now: a field not edited, and not waiting on a conflict, shows it. The board
+   * showing the text of a save it did not answer settles that save.
+   */
   follow(boardText: string): void {
+    if (this.#held && boardText === this.#held.value && this.text === boardText) {
+      this.#held = null;
+      this.#taken(boardText, this.#typed);
+    }
     if (!this.dirty && !this.conflict) this.text = this.base = boardText;
   }
 
   /** Put the board's text back and give up what was typed (Escape, "Use theirs" with `theirs`, discarding). */
   revert(theirs?: string): void {
     this.#settled = this.#typed;
+    this.#held = null;
     this.error = null;
     this.conflict = null;
     if (theirs !== undefined) this.base = theirs;
@@ -128,9 +149,16 @@ export class FieldSaver {
       this.#options.changed?.();
       return;
     }
-    const answer = await this.#options.send(value, was);
+    // The same text against the same base as a save the board did not answer is that save, sent
+    // again under its id; anything else is a new edit, which replaces it.
+    const held = this.#held;
+    this.#held = null;
+    const answer = held && held.value === value && held.was === was ? await held.retry() : await this.#options.send(value, was);
     if (this.#dropped) return;
-    if ("refused" in answer) this.error = answer.refused;
+    if ("unconfirmed" in answer) {
+      this.error = answer.unconfirmed;
+      this.#held = { value, was, retry: answer.retry };
+    } else if ("refused" in answer) this.error = answer.refused;
     else if ("conflict" in answer) {
       this.error = null;
       this.conflict = { current: answer.conflict, revision: answer.revision };

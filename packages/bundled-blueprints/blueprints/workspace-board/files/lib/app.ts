@@ -5,7 +5,7 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import { ICONS } from "./icons.ts";
-import { KEPT, openModal, usable } from "./modal.ts";
+import { KEPT, focusIn, openModal, usable } from "./modal.ts";
 import type { BoardMeta, BoardOp, Card, EditResult, GadgetStub, Label, Person } from "./protocol.ts";
 
 /**
@@ -38,17 +38,27 @@ export interface App {
   state: AppState;
   gadget: GadgetStub;
   clientId: string;
-  /** Send `ops` (shown at once unless they add something); resolves once the board has them, or `null` when it refused (said in a toast). */
+  /**
+   * Send `ops` (shown at once unless they add something); resolves once the board has them, or
+   * `null` when it refused (said in a toast) or did not answer (kept in a notice: see `hold`).
+   */
   edit(ops: BoardOp[]): Promise<EditResult | null>;
   /**
-   * As `edit`, but a refusal is answered (as its reason) instead of said in a toast, for a control
-   * that shows it beside the text. Resolves once the edit's outcome is known: its answer, its own
-   * change event or a snapshot listing it, whichever comes first, confirms it; a failed answer
-   * that leaves the outcome unknown (the connection broke) is settled by reading the board again.
+   * As `edit`, but the outcome is answered for the control that sent it to show: the board's
+   * answer, why it refused, or `Unconfirmed` when the board did not answer. Resolves once the
+   * outcome is known: its answer, its own change event or a snapshot listing it, whichever comes
+   * first, confirms it; a failed answer that leaves the outcome unknown (the connection broke) is
+   * settled by reading the board again, then by sending it again under the same id, and only then
+   * answered `Unconfirmed`.
    */
-  attempt(ops: BoardOp[]): Promise<EditResult | string>;
+  attempt(ops: BoardOp[]): Promise<Outcome>;
   /** Keep `text` and why it was refused where the person will see it, with what can be done (see `Notice`). */
   notice(notice: Notice): void;
+  /**
+   * Keep an edit the board did not answer in a notice of its own ("Not confirmed: `what`"), with
+   * `text` if it carries typed text, Try again (under its id) and Discard, until it is settled.
+   */
+  hold(edit: Unconfirmed, what: string, text?: string): void;
   /** The board's revision as the server last told this page (without this page's unanswered edits). */
   synced(): number;
   openCard(id: string): void;
@@ -63,14 +73,48 @@ export interface App {
   focusSearch(): void;
 }
 
-/** Text an edit lost on its way (a prompt closed before the board refused it), kept on screen until dismissed. */
+/**
+ * Text an edit lost on its way (a prompt closed before the board refused it, a field whose row was
+ * deleted), kept on screen, selectable, until dismissed.
+ */
 export interface Notice {
   /** What was not done, and why. */
   message: string;
   /** What was typed, to copy or use again. */
   text: string;
-  /** Something to do with it, such as opening the dialog again with it. */
-  action?: { label: string; run: () => void };
+  /**
+   * Something to do with it, such as opening the dialog again with it. `run` answers whether it
+   * happened (the dialog opened); only then does the notice go.
+   */
+  action?: { label: string; run: () => boolean };
+}
+
+/**
+ * An edit given up with its outcome unknown: the board did not answer, and sending it again under
+ * its id did not settle it either. The board may or may not have it. It is never sent again under
+ * another id, and its text is never put back into a field to be sent as something new: it stays
+ * its own thing, which `retry` sends again under its id (the board answers a retry as it answered
+ * the first send, while it remembers it; see README.md, "Sending again"). A board that turns out
+ * to have answered it after all (its change event, or a snapshot that lists it) settles it, and
+ * `onSettled` is told.
+ */
+export interface Unconfirmed {
+  /** Why it is not known, as a person reads it. */
+  unconfirmed: string;
+  /** Send it again under its id: answers as `App.attempt` does. */
+  retry(): Promise<Outcome>;
+  /** Called once if the board's answer turns up after all. */
+  onSettled(listener: (outcome: EditResult | string) => void): void;
+  /** Stop waiting for it: an answer that turns up later is ignored. */
+  discard(): void;
+}
+
+/** How an edit ended: the board's answer, why it refused, or that it did not answer. */
+export type Outcome = EditResult | string | Unconfirmed;
+
+/** Whether `outcome` is an edit the board did not answer. */
+export function isUnconfirmed(outcome: unknown): outcome is Unconfirmed {
+  return typeof outcome === "object" && outcome !== null && "unconfirmed" in outcome;
 }
 
 /* ── People and labels ──────────────────────────────────────────────────── */
@@ -182,28 +226,32 @@ export function keeping(container: HTMLElement, draw: () => void, fallback?: HTM
   const now = document.activeElement;
   if (focus === undefined && now !== active && usable(now) && container.contains(now)) return;
   const target = findOne(container, focused, KEPT);
-  if (usable(target)) return target.focus({ preventScroll: true });
-  if (usable(fallback)) return fallback.focus({ preventScroll: true });
+  if (usable(target) && focusIn(target, { preventScroll: true })) return;
+  if (usable(fallback) && focusIn(fallback, { preventScroll: true })) return;
   const home = container.closest<HTMLElement>("[role='dialog']") ?? container;
   if (!home.hasAttribute("tabindex")) home.tabIndex = -1;
-  home.focus({ preventScroll: true });
+  focusIn(home, { preventScroll: true });
 }
 
 /**
  * Ask for one line of text in a modal dialog, and hand it to `submit`, which answers `null` once
- * the board has it, or why it cannot. The dialog stays open until then, saying `busy` ("Adding…"),
- * with the text read-only, so what the answer is about is what is shown; refused, the text stays,
- * with the reason under it. Cancel and Escape discard the text; while the board has not answered
- * they only close the dialog (the button says Close), and if the answer then is a refusal, `late`
- * is told the text and why, to keep them somewhere the person will see. Tab stays in the dialog,
- * and focus goes back where it was when it closes (or to `fallback()` when that is gone).
- * Answers whether the board has the text.
+ * the board has it, why it cannot, or `Unconfirmed` when the board did not answer. The dialog stays
+ * open until then, saying `busy` ("Adding…"), with the text read-only, so what the answer is about
+ * is what is shown; refused, the text stays, with the reason under it. Not answered, the dialog
+ * says so and holds the edit as it was sent: the text stays read-only, Try again sends it again
+ * under its id, and Discard gives it up and lets the text be changed. Cancel and Escape discard
+ * the text; while the board has not answered they only close the dialog (the button says Close),
+ * and if the answer then is a refusal or no answer, `late` is told the text and the answer, to keep
+ * them somewhere the person will see; so is an edit held when the dialog closes. Opened over another
+ * dialog (the card panel), it closes when that one does, and what was typed goes to `late`. Tab
+ * stays in the dialog, and focus goes back where it was when it closes (or to `fallback()` when that
+ * is gone). Answers whether the board has the text.
  */
 export function ask(
   message: string,
   initial: string,
-  options: { okLabel: string; busy: string; placeholder?: string; fallback?: () => HTMLElement | null | undefined; late?: (text: string, reason: string) => void },
-  submit: (value: string) => Promise<string | null> | string | null,
+  options: { okLabel: string; busy: string; placeholder?: string; fallback?: () => HTMLElement | null | undefined; late?: (text: string, answer: string | Unconfirmed) => void },
+  submit: (value: string) => Promise<string | null | Unconfirmed> | string | null,
 ): Promise<boolean> {
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   // A redraw may have drawn the opener anew meanwhile: found again by its `data-keep`.
@@ -220,9 +268,24 @@ export function ask(
     ]);
     const overlay = el("div", { class: "prompt-overlay" }, [card]);
     let busy = false;
+    // The edit sent that the board did not answer, held as it was sent.
+    let held: Unconfirmed | null = null;
     let settled = false;
     document.body.append(overlay);
-    const modal = openModal(card, { onEscape: () => dismiss(), opener, fallback: () => openerNow() ?? options.fallback?.() });
+    const modal = openModal(card, {
+      onEscape: () => dismiss(),
+      opener,
+      fallback: () => openerNow() ?? options.fallback?.(),
+      // Closed with what it was opened from: what was typed is kept by `late`.
+      onParentClose: () => {
+        const text = input.value;
+        overlay.remove();
+        modal.close({ focus: false });
+        if (held) options.late?.(text, held);
+        else if (!busy && text.trim() && text !== initial) options.late?.(text, "It was closed with what it was opened from, before it was sent.");
+        if (!busy) finish(false);
+      },
+    });
     const finish = (has: boolean) => {
       if (settled) return;
       settled = true;
@@ -233,47 +296,85 @@ export function ask(
       overlay.remove();
       modal.close();
     };
-    // Cancel, Escape, or Close while the board has not answered.
+    // Cancel, Escape, or Close while the board has not answered. An edit held goes to `late`.
     const dismiss = () => {
+      const text = input.value;
       hide();
+      if (held) {
+        options.late?.(text, held);
+        held = null;
+      }
       if (!busy) finish(false);
     };
     const draw = () => {
-      input.readOnly = busy;
+      input.readOnly = busy || held !== null;
       ok.disabled = busy;
-      cancel.textContent = busy ? "Close" : "Cancel";
+      ok.textContent = held ? "Try again" : options.okLabel;
+      cancel.textContent = busy ? "Close" : held ? "Discard" : "Cancel";
       status.textContent = busy ? options.busy : "";
     };
     const send = async () => {
       if (busy) return;
       const text = input.value;
+      const retrying = held;
       busy = true;
       error.hidden = true;
       draw();
-      let reason: string | null;
+      let answer: string | null | Unconfirmed;
       try {
-        reason = await submit(text);
+        if (retrying) {
+          const outcome = await retrying.retry();
+          answer = typeof outcome === "string" || isUnconfirmed(outcome) ? outcome : null;
+        } else {
+          answer = await submit(text);
+        }
       } catch (thrown) {
-        reason = thrown instanceof Error ? thrown.message : String(thrown);
+        answer = thrown instanceof Error ? thrown.message : String(thrown);
       }
       busy = false;
-      if (reason === null) {
+      held = null;
+      if (answer === null) {
         hide();
         return finish(true);
       }
-      const said = reason.charAt(0).toUpperCase() + reason.slice(1);
       if (!modal.open) {
-        options.late?.(text, said);
+        options.late?.(text, typeof answer === "string" ? capital(answer) : answer);
         return finish(false);
       }
+      if (isUnconfirmed(answer)) {
+        held = answer;
+        // Answered after all (its change event, or a snapshot that lists it): settled here too.
+        answer.onSettled((outcome) => {
+          if (held !== answer || !modal.open) return;
+          held = null;
+          if (typeof outcome !== "string") {
+            hide();
+            return finish(true);
+          }
+          draw();
+          shown(capital(outcome));
+        });
+      }
       draw();
+      shown(capital(typeof answer === "string" ? answer : `Not confirmed: ${answer.unconfirmed}`));
+    };
+    const shown = (said: string) => {
       error.textContent = said;
       error.hidden = false;
       input.setAttribute("aria-invalid", "true");
-      input.focus();
+      focusIn(input);
     };
     ok.addEventListener("click", () => void send());
-    cancel.addEventListener("click", dismiss);
+    cancel.addEventListener("click", () => {
+      if (!held) return dismiss();
+      // Discard: the edit is given up, and the text is the person's to change.
+      held.discard();
+      held = null;
+      error.hidden = true;
+      input.removeAttribute("aria-invalid");
+      draw();
+      focusIn(input);
+    });
     input.addEventListener("input", () => {
       error.hidden = true;
       input.removeAttribute("aria-invalid");
@@ -285,10 +386,12 @@ export function ask(
       }
     });
     draw();
-    input.focus();
+    focusIn(input);
     input.select();
   });
 }
+
+const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
 /* ── Menus ──────────────────────────────────────────────────────────────── */
 
@@ -318,7 +421,7 @@ export function showMenu(anchor: HTMLElement | { x: number; y: number }, entries
   closeMenu();
   const back = () => {
     const home = anchor instanceof HTMLElement && usable(anchor) ? anchor : opener;
-    if (usable(home)) home.focus();
+    if (usable(home)) focusIn(home);
   };
   const items: HTMLButtonElement[] = [];
   const root = el("div", { class: "menu", role: "menu", "aria-label": label });
@@ -371,7 +474,7 @@ export function showMenu(anchor: HTMLElement | { x: number; y: number }, entries
       if ((document.activeElement as HTMLElement | null)?.tagName === "INPUT" && event.key === "ArrowUp") return;
       event.preventDefault();
       const next = event.key === "ArrowDown" ? (at + 1) % enabled.length : (at - 1 + enabled.length) % enabled.length;
-      enabled[next < 0 ? 0 : next]?.focus();
+      focusIn(enabled[next < 0 ? 0 : next]);
     } else if (event.key === "Tab") {
       event.preventDefault();
       close();
@@ -392,7 +495,7 @@ export function showMenu(anchor: HTMLElement | { x: number; y: number }, entries
   document.addEventListener("pointerdown", onDown, true);
   document.addEventListener("keydown", onKey, true);
   const first = root.querySelector<HTMLElement>("input") ?? items.find((item) => !item.disabled);
-  first?.focus();
+  focusIn(first);
   return root;
 }
 

@@ -16,17 +16,20 @@
 // refused or in conflict, the panel stays open with the text and says why. Whether a way out or
 // any other action is under way is the panel's state, which every redraw reads, never a property of
 // a button a redraw replaces. A card someone else deletes leaves its typed text in the panel, to
-// copy, until the person closes it.
+// copy, until the person closes it (a closed panel never holds unsaved text: every way out but
+// discarding waits until the board has it). A prompt opened from the panel (Person) closes with it,
+// and what was typed into it goes to a notice. A save the board did not answer is held by its field
+// (see saver.ts): Try again sends that same edit again under its id.
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
-import { type App, ask, avatar, formatMoment, iconButton, keeping, personAvatar, usable } from "./app.ts";
+import { type App, type Outcome, ask, avatar, formatMoment, iconButton, isUnconfirmed, keeping, personAvatar, usable } from "./app.ts";
 import { ICONS } from "./icons.ts";
 import { cycleTime, formatDuration, leadTime } from "./metrics.ts";
-import { openModal } from "./modal.ts";
+import { focusIn, openModal } from "./modal.ts";
 import { categoryOf, stateName } from "./model.ts";
 import { CATEGORY_NAMES } from "./palette.ts";
 import type { Card, Transition } from "./protocol.ts";
-import { FieldSaver } from "./saver.ts";
+import { FieldSaver, type SaveAnswer } from "./saver.ts";
 
 /** How long after the last keystroke typed text is saved. */
 export const TEXT_SAVE_MS = 700;
@@ -67,22 +70,25 @@ function draftFor(app: App, cardId: string): Draft {
       app.toast("A card needs a title.");
       return { revert: true };
     },
-    send: async (value, was) => {
-      const answer = await app.attempt([{ op: "updateCard", id: cardId, [field]: value, was: { [field]: was } }]);
-      if (typeof answer === "string") return { refused: answer };
-      const conflict = answer.conflicts.find((each) => each.field === field);
-      return conflict ? { conflict: conflict.current, revision: answer.revision } : { ok: true };
-    },
+    send: async (value, was) => answerOf(field)(await app.attempt([{ op: "updateCard", id: cardId, [field]: value, was: { [field]: was } }])),
     changed: () => {
       if (draft.panel) return draft.panel.render();
       const named = `Your ${field} of "${app.state.cards.get(cardId)?.title ?? draft.fields.title.text}"`;
       const each = draft.fields[field];
-      if (each.error !== null) app.toast(`${named} did not save: ${each.error} It is kept: open the card to try again.`);
+      if (each.held) app.toast(`${named} is not confirmed: ${each.error} It is kept: open the card to try again.`);
+      else if (each.error !== null) app.toast(`${named} did not save: ${each.error} It is kept: open the card to try again.`);
       else if (each.conflict) app.toast(`${named} did not save: someone else changed it meanwhile. It is kept: open the card to choose.`);
       // A closed panel's draft is forgotten once nothing is left in it.
       if (!FIELDS.some((one) => draft.fields[one].unsaved) && draftsOf(app).get(cardId) === draft) draftsOf(app).delete(cardId);
     },
   });
+  // A save's outcome as the field takes it; one the board did not answer keeps the way to send it again.
+  const answerOf = (field: TextField) => function answer(outcome: Outcome): SaveAnswer {
+    if (typeof outcome === "string") return { refused: outcome };
+    if (isUnconfirmed(outcome)) return { unconfirmed: outcome.unconfirmed, retry: async () => answer(await outcome.retry()) };
+    const conflict = outcome.conflicts.find((each) => each.field === field);
+    return conflict ? { conflict: conflict.current, revision: outcome.revision } : { ok: true };
+  };
   const draft: Draft = { fields: { title: saver("title"), description: saver("description") }, taken: {}, panel: null };
   draftsOf(app).set(cardId, draft);
   return draft;
@@ -220,8 +226,8 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     }
     if (refused && !conflict) {
       notice.replaceChildren(
-        el("strong", {}, [`Your ${refused} did not save.`]),
-        el("div", {}, [savers[refused].error!]),
+        el("strong", {}, [savers[refused].held ? `Your ${refused} is not confirmed.` : `Your ${refused} did not save.`]),
+        el("div", {}, [savers[refused].error!.charAt(0).toUpperCase() + savers[refused].error!.slice(1)]),
         el("div", {}, ["It is still in the box: change it, or try again."]),
         el("div", { class: "row" }, [
           el("button", { class: "btn small primary", type: "button", "data-keep": "retry", disabled: !editable(), onclick: () => {
@@ -369,7 +375,7 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     dueInput.disabled = locked;
     const clearDue = current.due ? iconButton("icon-btn", "Clear the due date", ICONS.close, () => {
       void app.edit([{ op: "updateCard", id: cardId, due: null }]);
-      dueInput.focus();
+      focusIn(dueInput);
     }) : null;
     if (clearDue) clearDue.disabled = locked;
 
@@ -436,7 +442,14 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
       placeholder: "Name",
       okLabel: "Assign",
       busy: "Assigning…",
-      late: (text, reason) => app.notice({ message: `${text.trim()} was not assigned: ${reason}`, text, action: { label: "Open the card", run: () => app.openCard(cardId) } }),
+      late: (text, answer) => {
+        if (isUnconfirmed(answer)) return app.hold(answer, `assigning ${text.trim()}`, text);
+        app.notice({ message: `${text.trim()} was not assigned: ${answer}`, text, action: { label: "Open the card", run: () => {
+          if (!app.state.cards.has(cardId)) return false;
+          app.openCard(cardId);
+          return true;
+        } } });
+      },
     }, async (typed) => {
       const name = typed.trim();
       if (!name) return null;
@@ -444,7 +457,7 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
       const answer = await app.attempt(existing
         ? [{ op: "updateCard", id: cardId, addAssignees: [existing.id] }]
         : [{ op: "addPerson", person: { name: name.slice(0, 60) }, as: "new" }, { op: "updateCard", id: cardId, addAssignees: ["$new"] }]);
-      return typeof answer === "string" ? answer : null;
+      return typeof answer === "string" || isUnconfirmed(answer) ? answer : null;
     });
   }
 
@@ -483,10 +496,11 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
           const titleNow = card()?.title ?? "";
           const answer = await Promise.race([app.attempt([{ op: "archiveCard", id: cardId }]), whenClosed.then(() => null)]);
           if (closed || answer === null) return true;
-          if (typeof answer === "string") {
+          if (typeof answer === "string" || isUnconfirmed(answer)) {
             exit = null;
             render("archive-toggle");
-            app.toast(`The card was not archived: ${answer}`);
+            if (isUnconfirmed(answer)) app.hold(answer, `archiving "${titleNow}"`);
+            else app.toast(`The card was not archived: ${answer}`);
             return false;
           }
           app.announce(`Archived "${titleNow}".`);
@@ -542,7 +556,7 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     render();
     if (gone) return;
     const field = FIELDS.find((each) => savers[each].conflict) ?? FIELDS.find((each) => savers[each].error !== null);
-    (notice.querySelector<HTMLElement>("button") ?? (field ? boxes[field] : panel)).focus();
+    focusIn(notice.querySelector<HTMLElement>("button") ?? (field ? boxes[field] : panel));
   }
 
   // The one way out that gives up what is typed and not saved (a save already on its way may
@@ -566,12 +580,12 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     scrim.remove();
     panel.remove();
     const back = usable(returnFocus);
-    if (back) returnFocus.focus();
+    if (back) focusIn(returnFocus);
     onClose(!back);
   }
 
   render();
-  title.focus();
+  focusIn(title);
   title.setSelectionRange(title.value.length, title.value.length);
   return { cardId, render: () => render(), flush, requestClose, close };
 }

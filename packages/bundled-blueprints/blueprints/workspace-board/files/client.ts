@@ -10,22 +10,24 @@
 // confirmed by whichever comes first of its answer, its own change event, or a snapshot that lists
 // it; an answer that fails after that is ignored. One that fails before it with the outcome unknown
 // (the connection broke) is settled by reading the board again, and, when the board does not list
-// it, by sending it again under the same id; given up after that, it keeps its id for a person's
-// "Try again" of the same ops. The server applies one id at most once (see `EditResult`), so
-// neither resend can apply an edit twice. The parts it assembles are in
+// it, by sending it again under the same id. Given up after that, it is `Unconfirmed` (lib/app.ts):
+// its own thing, shown as not confirmed by the control that sent it, whose Try again sends it again
+// under that same id, never a new one, and which its change event or a snapshot listing it settles
+// if either turns up. The server answers one id once and remembers its answer (see `EditResult`),
+// so no resend of a remembered edit applies it twice. The parts it assembles are in
 // lib/: the board (board-view.ts), the card panel (card-panel.ts), the settings and archive panels
 // (panels.ts) and the reports (reports-view.ts).
 
 import { el, icon, PROMPT_STYLES } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import { type Collaborator, PresenceReporter, PresenceRoster, collaboratorFor } from "@gadgets/bundled-blueprints/libraries/sync/client";
-import { type App, type AppState, type Here, type MenuEntry, type Notice, avatar, closeMenu, iconButton, personColor, showMenu } from "./lib/app.ts";
+import { type App, type AppState, type Here, type MenuEntry, type Notice, type Outcome, type Unconfirmed, avatar, closeMenu, iconButton, isUnconfirmed, personColor, showMenu } from "./lib/app.ts";
 import { type BoardView, createBoardView } from "./lib/board-view.ts";
 import { type CardPanel, openCardPanel } from "./lib/card-panel.ts";
 import { ICONS } from "./lib/icons.ts";
-import { modalOpen } from "./lib/modal.ts";
-import { BoardError, applyOps, parseOps, starterMeta } from "./lib/model.ts";
-import { type SidePanel, openArchive, openSettings } from "./lib/panels.ts";
-import { FieldSaver } from "./lib/saver.ts";
+import { focusIn, modalOpen } from "./lib/modal.ts";
+import { BoardError, applyOps, parseOps, starterMeta, wasGiven } from "./lib/model.ts";
+import { type SidePanel, openArchive, openSettings, strandSettings } from "./lib/panels.ts";
+import { FieldSaver, type SaveAnswer } from "./lib/saver.ts";
 import type { BoardData, BoardEvent, BoardOp, ChangeEvent, EditResult, GadgetHost, GadgetStub, PresenceMessage, Snapshot, Viewing } from "./lib/protocol.ts";
 import { type ReportsView, createReportsView } from "./lib/reports-view.ts";
 import { APP_CSS } from "./lib/styles.ts";
@@ -37,8 +39,6 @@ const GAP_MS = 2_000;
 const TOAST_MS = 5_000;
 /** How many times an edit whose answer was lost is sent again, under its id, before it is given up. */
 const RESENDS = 2;
-/** How many given-up edits keep their id for a person's retry of the same ops. */
-const UNSETTLED_KEPT = 20;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -51,7 +51,7 @@ interface Pending {
   shown: boolean;
   done: boolean;
   /** Settle it with its outcome, once: the first of its answer, its event or a snapshot listing it. */
-  finish(outcome: EditResult | string, quiet?: boolean): void;
+  finish(outcome: Outcome, quiet?: boolean): void;
 }
 
 /** The running editor: `stop` ends its timers and listeners. */
@@ -98,10 +98,9 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
   let server: BoardData = { meta: state.meta, cards: state.cards };
   const pending: Pending[] = [];
   let edits = 0;
-  // Edits given up with their outcome unknown, by their ops, to the number they were sent under: a
-  // retry of the same ops goes under it again, so the board applies it once whichever of the two
-  // reaches it.
-  const unsettled = new Map<string, number>();
+  // Edits given up with their outcome unknown, by number, until settled or discarded: their change
+  // event or a snapshot that lists them settles them (see `Unconfirmed`).
+  const unconfirmed = new Map<number, (outcome: EditResult | string) => void>();
   let stopped = false;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   let cardPanel: CardPanel | null = null;
@@ -203,10 +202,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
         return { ok: true };
       }
       // Who this is becomes known once the board has said which id it gave.
-      const answer = await attempt([{ op: "addPerson", person: { name: value } }]);
-      if (typeof answer === "string") return { refused: answer };
-      if (answer.created[0]) becomeMe(answer.created[0]);
-      return { ok: true };
+      return joined(await attempt([{ op: "addPerson", person: { name: value } }]));
     },
     changed: () => {
       // Added: the box is empty for next time. Refused: the menu opens again with the name and why,
@@ -216,6 +212,17 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
       else toast(`You were not added: ${typedName.error} Your name is kept in the You menu.`);
     },
   });
+
+  // The answer to adding this viewer as a person, as the name's saver takes it.
+  function joined(answer: Outcome): SaveAnswer {
+    if (typeof answer === "string") return { refused: answer };
+    if (isUnconfirmed(answer)) {
+      answer.onSettled((outcome) => typeof outcome !== "string" && outcome.created[0] && becomeMe(outcome.created[0]));
+      return { unconfirmed: answer.unconfirmed, retry: async () => joined(await answer.retry()) };
+    }
+    if (answer.created[0]) becomeMe(answer.created[0]);
+    return { ok: true };
+  }
 
   function identityMenu(): void {
     const name = el("input", { class: "field", placeholder: "Your name", "aria-label": "Your name", maxlength: "60", value: typedName.text });
@@ -278,7 +285,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     if (!entries.length) entries.push({ title: kind === "labels" ? "No labels yet" : "Nobody on the board yet" });
     if (chosen.size) entries.push({ separator: true }, { label: "Clear", onSelect: () => { chosen.clear(); refresh(); } });
     const menu = showMenu(anchor, entries, kind === "labels" ? "Filter by label" : "Filter by assignee");
-    if (focus !== undefined) [...menu.querySelectorAll<HTMLElement>(".menu-item")].find((item) => item.querySelector(".grow")?.textContent === focus)?.focus();
+    if (focus !== undefined) focusIn([...menu.querySelectorAll<HTMLElement>(".menu-item")].find((item) => item.querySelector(".grow")?.textContent === focus));
   }
 
   /* ── The app the parts are handed ─────────────────────────────────────── */
@@ -296,9 +303,10 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     announce,
     viewersOf,
     notice,
+    hold,
     focusSearch: () => {
       if (state.view !== "board") setView("board");
-      search.focus();
+      focusIn(search);
     },
   };
   const board: BoardView = createBoardView(app);
@@ -331,12 +339,15 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
 
   function refresh(): void {
     if (stopped) return;
-    // A person who was removed from the board is a guest again.
-    if (state.me !== null && !state.meta.people.some((person) => person.id === state.me)) state.me = null;
+    // A person who was removed from the board is a guest again; one the board gave an id the page
+    // has not heard of yet (its answer came before its change) stays chosen.
+    if (state.me !== null && wasGiven(state.meta, "person", state.me) && !state.meta.people.some((person) => person.id === state.me)) state.me = null;
     for (const kind of ["labels", "people"] as const) {
       const known = new Set((kind === "labels" ? state.meta.labels : state.meta.people).map((each) => each.id));
       for (const id of state.filter[kind]) if (!known.has(id)) state.filter[kind].delete(id);
     }
+    // Settings text whose state, label or person someone else deleted goes to a notice.
+    strandSettings(app);
     drawToolbar();
     drawPresence();
     const shown = state.view === "board" ? board.root : reports.root;
@@ -364,7 +375,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
       // What opened it is gone (the card was archived or deleted): focus goes to the board.
       if (lostFocus) {
         if (state.view === "board") board.focusNear(id);
-        else viewButtons.reports.focus();
+        else focusIn(viewButtons.reports);
       }
     });
     cardPanel = panel;
@@ -392,7 +403,8 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     setTimeout(() => (live.textContent = message), 30);
   }
 
-  // Text an edit lost on its way, with why and what can be done, until it is used or dismissed.
+  // Text an edit lost on its way, with why and what can be done, until it is used or dismissed. Its
+  // action removes it only once it has happened (the dialog it opens did open).
   function notice({ message, text, action }: Notice): void {
     const box = el("textarea", { readonly: true, rows: String(Math.min(4, text.split("\n").length)), "aria-label": "What you typed" });
     box.value = text;
@@ -400,11 +412,97 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
       el("strong", {}, [message]),
       box,
       el("div", { class: "row" }, [
-        action ? el("button", { class: "btn small primary", type: "button", onclick: () => { item.remove(); action.run(); } }, [action.label]) : null,
-        el("button", { class: "btn small", type: "button", onclick: () => item.remove() }, ["Dismiss"]),
+        action ? el("button", { class: "btn small primary", type: "button", onclick: () => action.run() && drop(item) }, [action.label]) : null,
+        el("button", { class: "btn small", type: "button", onclick: () => drop(item) }, ["Dismiss"]),
       ]),
     ]);
     notices.append(item);
+  }
+
+  // Takes a notice off the page; focus in it goes to the next one, if any.
+  function drop(item: HTMLElement): void {
+    const had = item.contains(document.activeElement);
+    const next = item.nextElementSibling ?? item.previousElementSibling;
+    item.remove();
+    if (had) focusIn(next?.querySelector<HTMLElement>("button"));
+  }
+
+  // An edit the board did not answer, in a notice of its own until it is settled: Try again sends it
+  // again under its id; Discard gives it up. Its change event or a snapshot listing it settles it.
+  function hold(edit: Unconfirmed, what: string, text?: string): void {
+    const title = el("strong");
+    const why = el("div");
+    const again = el("button", { class: "btn small primary", type: "button" }, ["Try again"]);
+    const discard = el("button", { class: "btn small", type: "button" }, ["Discard"]);
+    const box = text === undefined ? null : el("textarea", { readonly: true, rows: String(Math.min(4, text.split("\n").length)), "aria-label": "What you typed" });
+    if (box) box.value = text!;
+    const item: HTMLElement = el("div", { class: "stranded", role: "group" }, [title, why, box, el("div", { class: "row" }, [again, discard])]);
+    let current = edit;
+    const show = (heading: string, reason: string) => {
+      title.textContent = heading;
+      why.textContent = reason;
+      item.setAttribute("aria-label", `${heading} ${reason}`);
+    };
+    const settled = (outcome: EditResult | string) => {
+      if (!item.isConnected) return;
+      if (typeof outcome !== "string") {
+        announce(`Done: ${what}.`);
+        return drop(item);
+      }
+      // Refused: said, with the text if there is any, until dismissed.
+      show(`Not done: ${what}.`, outcome);
+      again.remove();
+      discard.textContent = "Dismiss";
+      current = { ...current, discard: () => undefined };
+    };
+    const watch = (each: Unconfirmed) => {
+      current = each;
+      show(`Not confirmed: ${what}.`, each.unconfirmed);
+      each.onSettled(settled);
+    };
+    again.addEventListener("click", async () => {
+      again.disabled = true;
+      again.textContent = "Trying again…";
+      const answer = await current.retry();
+      again.disabled = false;
+      again.textContent = "Try again";
+      if (isUnconfirmed(answer)) watch(answer);
+      else settled(answer);
+    });
+    discard.addEventListener("click", () => {
+      current.discard();
+      drop(item);
+    });
+    watch(edit);
+    notices.append(item);
+  }
+
+  // What `ops` do, as the person would say it, for a notice about them.
+  function describe(ops: BoardOp[]): string {
+    const op = ops[0];
+    const card = (id: string) => `"${state.cards.get(id)?.title ?? "a card"}"`;
+    const named = (list: { id: string; name: string }[], id: string, kind: string) => `the ${kind} ${list.find((each) => each.id === id)?.name ?? ""}`.trim();
+    const what = (() => {
+      switch (op.op) {
+        case "addCard": return `adding "${op.card.title}"`;
+        case "updateCard": return `the change to ${card(op.id)}`;
+        case "moveCard": return `moving ${card(op.id)}`;
+        case "archiveCard": return `archiving ${card(op.id)}`;
+        case "restoreCard": return `restoring ${card(op.id)}`;
+        case "deleteCard": return `deleting ${card(op.id)}`;
+        case "addState": return `adding the state ${op.state.name}`;
+        case "updateState": return `the change to ${named(state.meta.states, op.id, "state")}`;
+        case "moveState": return `moving ${named(state.meta.states, op.id, "state")}`;
+        case "deleteState": return `deleting ${named(state.meta.states, op.id, "state")}`;
+        case "addLabel": return `adding the label ${op.label.name}`;
+        case "updateLabel": return `the change to ${named(state.meta.labels, op.id, "label")}`;
+        case "deleteLabel": return `deleting ${named(state.meta.labels, op.id, "label")}`;
+        case "addPerson": return `adding ${op.person.name}`;
+        case "updatePerson": return `renaming ${named(state.meta.people, op.id, "person")}`;
+        case "removePerson": return `removing ${named(state.meta.people, op.id, "person")}`;
+      }
+    })();
+    return ops.length > 1 ? `${what} and ${ops.length - 1} more` : what;
   }
 
   /* ── Edits ────────────────────────────────────────────────────────────── */
@@ -429,13 +527,15 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
 
   async function edit(ops: BoardOp[]): Promise<EditResult | null> {
     const answer = await attempt(ops);
-    if (typeof answer !== "string") return answer;
-    toast(answer);
+    if (typeof answer === "string") toast(answer);
+    else if (isUnconfirmed(answer)) hold(answer, describe(ops));
+    else return answer;
     return null;
   }
 
-  // Send `ops`: the board's answer once the edit's outcome is known, or why it was refused.
-  function attempt(ops: BoardOp[]): Promise<EditResult | string> {
+  // Send `ops` as a new edit: the board's answer once its outcome is known, why it was refused, or
+  // `Unconfirmed` when the board did not answer.
+  function attempt(ops: BoardOp[]): Promise<Outcome> {
     if (state.readOnly) return Promise.resolve("The board is read-only here.");
     let parsed: BoardOp[];
     try {
@@ -444,15 +544,17 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     } catch (error) {
       return Promise.resolve(reasonOf(error));
     }
-    const key = JSON.stringify(parsed);
-    const n = unsettled.get(key) ?? ++edits;
-    unsettled.delete(key);
+    return send(parsed, ++edits);
+  }
+
+  // Sends edit `n` (a new one, or one given up and tried again under its id).
+  function send(ops: BoardOp[], n: number): Promise<Outcome> {
     // Something added has an id only once the board gives it one: it shows when the board has it.
-    const shown = !parsed.some((op) => op.op === "addCard" || op.op === "addState" || op.op === "addLabel" || op.op === "addPerson");
+    const shown = !ops.some((op) => op.op === "addCard" || op.op === "addState" || op.op === "addLabel" || op.op === "addPerson");
     return new Promise((resolve) => {
       const entry: Pending = {
         n,
-        ops: parsed,
+        ops,
         shown,
         done: false,
         finish(outcome, quiet = false) {
@@ -485,7 +587,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
         const result = await gadget.applyOps(entry.ops, `${clientId}:${entry.n}`);
         if (result.change) takeChange(result.change);
         // An answer about a revision this page has not seen (a conflict, or a retry the board had
-        // already applied): it missed an event.
+        // already answered): it missed an event.
         else if (result.revision > server.meta.revision) void connect();
         return entry.finish(result);
       } catch (error) {
@@ -495,11 +597,27 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
         await connect();
         if (entry.done || stopped) return;
         if (sends < RESENDS) continue;
-        unsettled.set(JSON.stringify(entry.ops), entry.n);
-        if (unsettled.size > UNSETTLED_KEPT) unsettled.delete(unsettled.keys().next().value!);
-        return entry.finish(`The board did not answer (${reasonOf(error).replace(/\.$/, "")}). Trying again will not apply it twice.`);
+        return entry.finish(givenUp(entry, reasonOf(error)));
       }
     }
+  }
+
+  // Edit `entry`, given up with its outcome unknown: kept by its number until it is settled.
+  function givenUp(entry: Pending, why: string): Unconfirmed {
+    const listeners: ((outcome: EditResult | string) => void)[] = [];
+    unconfirmed.set(entry.n, (outcome) => {
+      unconfirmed.delete(entry.n);
+      for (const listener of listeners) listener(outcome);
+    });
+    return {
+      unconfirmed: `the board did not answer (${why.replace(/\.$/, "")}), so it is not known whether this was done. Trying again sends the same edit, which the board does not apply twice if it is among the recent edits it remembers from this page.`,
+      retry: () => {
+        unconfirmed.delete(entry.n);
+        return send(entry.ops, entry.n);
+      },
+      onSettled: (listener) => void listeners.push(listener),
+      discard: () => void unconfirmed.delete(entry.n),
+    };
   }
 
   /* ── Events from the server ───────────────────────────────────────────── */
@@ -557,17 +675,21 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     for (const card of event.cards) cards.set(card.id, card);
     for (const id of event.removed) cards.delete(id);
     server = { meta: event.meta ?? { ...server.meta, revision: event.revision }, cards };
-    // This page's own edit is now in the server's board: it is confirmed.
-    pending.find((each) => event.senderId === `${clientId}:${each.n}`)?.finish({ revision: event.revision, created: event.created ?? [], conflicts: [], change: event }, true);
+    // This page's own edit is now in the server's board: it is confirmed, or settled if it was given up.
+    const result: EditResult = { revision: event.revision, created: event.created ?? [], conflicts: [], change: event };
+    pending.find((each) => event.senderId === `${clientId}:${each.n}`)?.finish(result, true);
+    if (event.senderId?.startsWith(`${clientId}:`)) unconfirmed.get(Number(event.senderId.slice(clientId.length + 1)))?.(result);
   }
 
   function takeSnapshot(snapshot: Snapshot): void {
     server = { meta: snapshot.meta, cards: new Map(snapshot.cards.map((card) => [card.id, card])) };
     for (const key of held.keys()) if (key <= server.meta.revision) held.delete(key);
-    // This page's edits the snapshot holds are confirmed, whether or not their change event
-    // (perhaps dropped above, or lost) or their answer ever comes.
-    for (const done of snapshot.applied ?? []) {
-      pending.find((each) => done.senderId === `${clientId}:${each.n}`)?.finish({ revision: done.revision, created: done.created, conflicts: [], change: null }, true);
+    // This page's edits the board has answered are settled as it answered them, whether or not
+    // their change event (perhaps dropped above, or lost) or their answer ever comes.
+    for (const done of snapshot.answered ?? []) {
+      const outcome = done.refused !== undefined ? done.refused : { revision: done.revision, created: done.created, conflicts: done.conflicts ?? [], change: null };
+      pending.find((each) => done.senderId === `${clientId}:${each.n}`)?.finish(outcome, true);
+      if (done.senderId.startsWith(`${clientId}:`)) unconfirmed.get(Number(done.senderId.slice(clientId.length + 1)))?.(outcome);
     }
     recompute();
     refresh();
@@ -647,7 +769,7 @@ async function start(gadget: GadgetStub, _host: GadgetHost): Promise<Editor> {
     const typing = target.closest("input, textarea, select, [contenteditable]");
     if (!typing && event.key === "/" && state.view === "board" && !cardPanel && !sidePanel) {
       event.preventDefault();
-      search.focus();
+      focusIn(search);
     }
   };
   document.addEventListener("keydown", onKey);
