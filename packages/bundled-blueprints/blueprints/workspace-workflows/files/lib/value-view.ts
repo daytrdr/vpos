@@ -18,6 +18,11 @@ import { isAssetRef, isImage, isImageDataUrl, isSvgMarkup, svgDataUrl } from "./
 export interface ImageStore {
   /** The image an asset reference stands for, as a `data:` URL. Rejects when it cannot be had. */
   get(ref: string): Promise<string>;
+  /**
+   * Gives up on `image`, what `get(ref)` answered, while it is on its way: the next `get` fetches
+   * the image afresh, and the answer given up on, if it ever comes, is kept for nothing.
+   */
+  drop(ref: string, image: Promise<string>): void;
 }
 
 /** What drawing a value needs of the editor: its images, and a way to show one large. */
@@ -79,25 +84,51 @@ type Limits = (typeof LIMITS)["compact"];
  */
 export function createImageStore(gadget: Pick<GadgetStub, "getAsset">): ImageStore {
   const kept = new Map<string, Promise<string>>();
+  // How to give up on each fetch not yet answered: it then frees its place among those at once.
+  const giveUp = new Map<Promise<string>, () => void>();
   const queue: (() => void)[] = [];
   let running = 0;
   const next = () => {
     while (running < FETCHES_AT_ONCE && queue.length) queue.shift()!();
   };
-  const fetch = (ref: string) => new Promise<string>((resolve, reject) => {
+  const fetch = (ref: string) => {
+    let resolve!: (url: string) => void;
+    let reject!: (error: unknown) => void;
+    const fetched = new Promise<string>((yes, no) => {
+      resolve = yes;
+      reject = no;
+    });
+    let over = false;
+    let started = false;
+    const end = () => {
+      if (over) return;
+      over = true;
+      giveUp.delete(fetched);
+      if (started) running--;
+      next();
+    };
+    giveUp.set(fetched, () => {
+      end();
+      reject(new Error("The image took too long to arrive."));
+    });
     queue.push(() => {
+      // Given up on before its turn came: not asked for at all.
+      if (over) return;
+      started = true;
       running++;
       // The answer goes into an `<img>`: anything but an image's `data:` URL is refused here.
       gadget.getAsset(ref)
         .then((url) => (isImageDataUrl(url) ? resolve(url) : reject(new Error("The gadget answered with something that is not an image."))), reject)
-        .finally(() => {
-          running--;
-          next();
-        });
+        .finally(end);
     });
     next();
-  });
+    return fetched;
+  };
   return {
+    drop(ref, image) {
+      if (kept.get(ref) === image) kept.delete(ref);
+      giveUp.get(image)?.();
+    },
     get(ref) {
       let image = kept.get(ref);
       if (image) {
@@ -335,8 +366,13 @@ function formatted(value: JsonValue, host: ValueHost, limits: Limits, tally: Tal
       }
       tally.changed();
     };
-    const patience = setTimeout(() => settle(false), IMAGE_PATIENCE_MS);
-    sourceOf(source, host).then(
+    const image = sourceOf(source, host);
+    // Given up on, it is not waited on again: asked for again, it is fetched afresh.
+    const patience = setTimeout(() => {
+      if (isAssetRef(source)) host.images.drop(source, image);
+      settle(false);
+    }, IMAGE_PATIENCE_MS);
+    image.then(
       (url) => {
         if (settled) return;
         const picture = el("img", { src: url, alt, decoding: "async" });

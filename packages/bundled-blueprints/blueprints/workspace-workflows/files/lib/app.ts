@@ -97,6 +97,8 @@ export interface App {
   offerSteps(at: Point, from?: ConnectFrom): void;
   addStep(kind: NodeKind, from?: ConnectFrom): Promise<void>;
   removeSelection(): void;
+  /** Forgets every finished run, the one viewed among them without saying so: this editor asked. */
+  clearRuns(): Promise<void>;
   startRun(trigger?: string): void;
   /**
    * Opens the review of step `node` of run `run` (the viewed run when not given), which waits

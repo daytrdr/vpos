@@ -186,10 +186,17 @@ describe("how a drawing's images are coming along", () => {
   it("counts an image that never arrives as failed after a while", async () => {
     vi.useFakeTimers();
     try {
-      const { now } = drawTold({ a: REF(1) }, () => new Promise(() => {}));
+      const getAsset = vi.fn<(ref: string) => Promise<string>>().mockReturnValueOnce(new Promise(() => {})).mockResolvedValue(PNG);
+      const { now, retry } = drawTold({ a: REF(1) }, getAsset);
       vi.advanceTimersByTime(IMAGE_PATIENCE_MS);
       expect(now()).toEqual({ loading: 0, failed: 1, unshown: 0 });
       expect(document.querySelector(".note.bad")!.textContent).toBe("a: the image could not be loaded.");
+      // Asked for again, it is fetched afresh, not waited on where it was given up on.
+      retry();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getAsset).toHaveBeenCalledTimes(2);
+      images()[0].dispatchEvent(new Event("load"));
+      expect(now()).toEqual({ loading: 0, failed: 0, unshown: 0 });
     } finally {
       vi.useRealTimers();
     }
@@ -235,6 +242,28 @@ describe("the image store", () => {
     }
     await all;
     expect(getAsset).toHaveBeenCalledTimes(10);
+  });
+});
+
+describe("giving up on an image", () => {
+  it("fetches it afresh next time, frees its place among the fetches, and keeps nothing of a late answer", async () => {
+    const late: ((url: string) => void)[] = [];
+    const getAsset = vi.fn(async (ref: string) => (ref === REF(9) ? PNG : new Promise<string>((resolve) => { late.push(resolve); })));
+    const store = createImageStore({ getAsset });
+    // As many stuck as are fetched at once, and given up on.
+    const stuck = [1, 2, 3].map((n) => store.get(REF(n)));
+    stuck.forEach((image, n) => store.drop(REF(n + 1), image));
+    await expect(stuck[0]).rejects.toThrow("The image took too long to arrive.");
+    // Another gets its turn at once.
+    expect(await store.get(REF(9))).toBe(PNG);
+    // And one given up on is asked for afresh; the answer it had been waiting for is let go.
+    const again = store.get(REF(1));
+    expect(getAsset).toHaveBeenCalledTimes(5);
+    late[0]("data:image/png;base64,AAAA");
+    late[3](PNG);
+    expect(await again).toBe(PNG);
+    expect(await store.get(REF(1))).toBe(PNG);
+    expect(getAsset).toHaveBeenCalledTimes(5);
   });
 });
 

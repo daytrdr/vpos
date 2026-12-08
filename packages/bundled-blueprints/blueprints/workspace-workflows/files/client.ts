@@ -142,6 +142,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     offerSteps,
     addStep,
     removeSelection,
+    clearRuns,
     startRun,
     openReview,
     showImage: (src, alt) => viewer.show(src, alt),
@@ -544,10 +545,20 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     if (id !== null) void loadRunDetail(id);
   }
 
+  // The viewed run when this editor asked for the finished runs to be forgotten, which it then
+  // need not be told is gone, whether that is told before the answer or after it.
+  let clearing: string | null = null;
+  async function clearRuns(): Promise<void> {
+    const run = viewedRun(state);
+    if (run && run.status !== "running" && run.status !== "waiting") clearing = run.id;
+    if ((await attempt(() => gadget.clearRuns())) === null) clearing = null;
+  }
+
   // The viewed run is gone, and with it what told its steps from the workflow's, and any question
   // about retrying it. That is said, and the focus, on the banner that goes with it, goes to Runs.
   function leaveLostRun(): void {
-    toast(retryAsked ? "The run was cleared, so the question about retrying it was withdrawn." : "The run being shown was cleared.");
+    // Not when this editor cleared it, which it knows.
+    if (state.viewingRun !== clearing) toast(retryAsked ? "The run was cleared, so the question about retrying it was withdrawn." : "The run being shown was cleared.");
     retryAsked = null;
     if (banner.contains(document.activeElement)) runsButton.focus();
     state.viewingRun = null;

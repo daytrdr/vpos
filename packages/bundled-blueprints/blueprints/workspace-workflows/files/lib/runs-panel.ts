@@ -32,7 +32,7 @@ export function createRunsPanel(app: App): RunsPanel {
   const list = el("div", { class: "run-list" });
   const clear = el("button", { class: "tb labeled", type: "button", text: "Clear", title: "Forget every finished run" });
   clear.addEventListener("click", async () => {
-    await app.attempt(() => app.gadget.clearRuns());
+    await app.clearRuns();
   });
   const close = el("button", { class: "tb", type: "button", title: "Close", "aria-label": "Close", html: icon(UI_ICONS.close), onclick: () => app.openPanel("none") });
   const element = el("aside", { class: "panel", "aria-label": "Runs", hidden: true }, [

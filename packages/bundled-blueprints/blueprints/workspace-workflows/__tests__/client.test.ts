@@ -1790,6 +1790,20 @@ describe("the step an action is for", () => {
     expect(document.activeElement).toBe($('button[title="Runs"]'));
   });
 
+  it("says nothing of the viewed run going when this editor cleared it", async () => {
+    const { gadget, addRun, workflow, emit } = await open();
+    addRun(earlierRun(workflow(), { steps: { start: { status: "succeeded" } } }));
+    await viewTheRun();
+    const cleared = vi.spyOn(gadget, "clearRuns").mockImplementation(async () => {
+      emit({ type: "runsRemoved", ids: ["r1"] });
+    });
+    buttonSaying("Clear").click();
+    await tick();
+    expect(cleared).toHaveBeenCalled();
+    expect($(".banner")!.hidden).toBe(true);
+    expect(toastText()).toBeNull();
+  });
+
   // A hook made for the schedule as it was is not one to turn on: the gadget refuses that
   // registration, and the editor says what it said, not that the hook is ready.
   it("does not say to turn on a hook when the registration was refused", async () => {
