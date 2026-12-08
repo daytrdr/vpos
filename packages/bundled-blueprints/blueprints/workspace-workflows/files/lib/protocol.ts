@@ -186,8 +186,20 @@ export interface Run {
   retries?: number;
   /** Why the run failed. */
   error?: string;
+  /**
+   * The steps that had begun to act outside the workflow (on a connection, through an agent, in
+   * custom code) when a retry forgot them, and that no attempt has begun again since: what they
+   * did is done, though `steps` no longer says they ran. The most recent few; absent for none.
+   */
+  acted?: ActedStep[];
   /** By node id. A node the run cannot reach has no entry. */
   steps: Record<string, StepState>;
+}
+
+/** A step a run remembers having begun, by the name and title it had then (see `Run.acted`). */
+export interface ActedStep {
+  id: string;
+  title: string;
 }
 
 /** A run with the graph it executes, as `getRun` returns it. */
@@ -218,11 +230,17 @@ export interface RetryOptions {
 
 /**
  * What `checkStep` answers: a step's settings as a run's outputs resolve them, by the setting's
- * key, and the problems met resolving them. Nothing is executed.
+ * key, and the problems met resolving them. Only the steps the workflow as it is now runs before
+ * this one are read, as a run of it would; any other reads as null. Nothing is executed.
  */
 export interface StepCheck {
   settings: Record<string, JsonValue>;
   problems: Problem[];
+  /**
+   * The steps these settings read whose outputs here are the run's own, but which a retry of the
+   * run would run again: what the settings resolve to then may differ.
+   */
+  stale: string[];
 }
 
 /* ── What the editor is told ────────────────────────────────────────────── */
