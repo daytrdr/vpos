@@ -48,7 +48,11 @@ return columns.map((column) => ({
    `updateState("Review", { wipLimit: 3 })`,
    `addCard({ title, labels: ["Bug"], assignees: ["Ann Lee"] })`. Cards are
    always named by id. A name that matches nothing is refused; nothing is
-   created by mentioning it, so add a missing label or person first.
+   created by mentioning it, so add a missing label or person first. One
+   exception keeps old references honest: text that is, or ever was, a
+   state's id only ever means that state, so `"doing"` after In progress was
+   deleted is refused (`state "doing" was deleted.`) even if a new state is
+   called "Doing". To name a state by id only, write `{ id: "s3" }`.
 3. **Batch related edits.** `applyOps([...])` applies several operations
    together, all or none, and the person watching sees them land at once.
    One that is refused (a misspelt state, a card someone deleted) refuses
@@ -69,7 +73,10 @@ return columns.map((column) => ({
 - **States** (`{ id, name, category, wipLimit }`), left to right. `category`
   is `"todo"` (not started), `"doing"` (in progress) or `"done"`. A new board
   has Backlog and To do (not started), In progress and Review (in progress),
-  and Done. `wipLimit` is a number of cards or `null`; a column holding more
+  and Done, with the ids `backlog`, `todo`, `doing`, `review` and `done`. The
+  board gives every state added later its id, `s1`, `s2` and so on (read it
+  from `created`), and never gives an id twice, so a card's history always
+  means the state it recorded. `wipLimit` is a number of cards or `null`; a column holding more
   is shown over its limit (nothing stops a card entering it). Names are
   unique on the board. There is always at least one state.
 - **Labels** (`{ id, name, color }`). `color` is one of `gray`, `red`,
@@ -81,11 +88,13 @@ return columns.map((column) => ({
   viewer picks their name from this list, or adds it, to show it to others
   and filter to their cards. That choice lasts while their page is open.
 - **Cards**: `{ id, title, description, labels, assignees, due, state,
-  archived, createdAt, updatedAt, startedAt, shippedAt, history }`. `labels`
+  archived, createdAt, updatedAt, startedAt, shippedAt, history,
+  trimmedUntil?, spent? }`. `labels`
   and `assignees` are ids; `due` is a date, `YYYY-MM-DD`, or `null`, and is
   shown as overdue after that day unless the card is done. `history` is the
   card's moves, oldest first: `{ at, state, cat, archived? }`, with the
-  state's category recorded at the time.
+  state's category recorded at the time; at most 100 (see **History** under
+  Reports).
 - **Order**: each column's cards top first. Archived cards are in no column.
 
 ## API
@@ -123,7 +132,8 @@ await board.updateCard(id, { addLabels: ["Feature"], description: "Redirect loop
 
 States, labels and people:
 
-- `addState({ name, category, wipLimit? }, index?)`, `updateState(id, { name?, category?, wipLimit? })`,
+- `addState({ name, category, wipLimit? }, index?)` (`created[0]` is its id),
+  `updateState(id, { name?, category?, wipLimit? })`,
   `moveState(id, index)`, `deleteState(id, moveTo?)` — a state holding cards
   needs `moveTo`, the state they go to. A card archived from a deleted state
   is restored to the first not-started state.
@@ -150,15 +160,19 @@ patch fields), `moveCard` (`id`, `state?`, position fields), `archiveCard`,
 `index`), `deleteState` (`id`, `moveTo?`), `addLabel` (`label`),
 `updateLabel` (`id` plus fields), `deleteLabel`, `addPerson` (`person: { name, id? }`),
 `updatePerson` (`id`, `name`), `removePerson`. An op with a field it does not
-take is refused. Ids you give (`card.id`, `state.id`, …) must be 1–40
-letters, digits, `_` or `-`, and new; an id once used by a deleted state is
-never reused.
+take is refused. Ids you may give (`card.id`, `label.id`, `person.id`) must
+be 1–40 letters, digits, `_` or `-`, new, and not a name every JavaScript
+object already has (`__proto__`, `constructor`, `toString` and the like are
+refused as reserved). A state's id is never given: `state.id` is refused.
 
 **Compare-and-set.** `updateCard`'s `was: { title?, description?, due? }`
 says what you read: if the stored value has changed since, the batch is
 refused with `conflicts: [{ id, field, current }]` instead of overwriting
-someone's edit. The page saves typed text this way. Read `current`, decide,
-and send again with `was` set to it.
+someone's edit, and `revision` is the board's revision that `current` is
+from. Read `current`, decide, and send again with `was` set to it. The page
+saves typed text this way, one save of a field at a time; text refused or in
+conflict stays in the page (with the question) until the person answers,
+even after they close the card.
 
 Reading:
 
@@ -242,24 +256,38 @@ How each figure is decided:
   state's past cards still appear in the flow diagram as "Name (deleted)".
 - **Days** are the time zone's calendar days, so a day of a daylight-saving
   change is 23 or 25 hours long.
-- **History** keeps the last 100 moves per card. A card's creation, start and
-  ship times are kept on the card and stay exact; only the flow diagram loses
-  where it was in the trimmed span, and leaves it out there.
+- **History** keeps the last 100 moves per card (and its creation). Before
+  older moves are dropped, the time the card spent in each state is added to
+  totals kept on the card (`spent`, with the category each was recorded
+  under), and its creation, start and ship times are kept on the card, so
+  lead time, cycle time and time in each state stay exact. What is lost is
+  where the card was at each moment before its oldest kept move
+  (`trimmedUntil`): the cumulative flow leaves the card out before then, and
+  the card's history list shows only the moves kept.
 
 ## Export
 
 `env.<NAME>.exports` offers **Cards (CSV)** — every card, archived ones
 included, in board order: `id, title, state, category, labels, assignees,
 due, archived, created, started, shipped, lead_time_days, cycle_time_days,
-description`, times in ISO 8601 (UTC). Text that a spreadsheet would run as a
-formula (starting `=`, `+`, `-`, `@`) is prefixed with `'`. And **PDF**, the
-board as printed.
+description`, times in ISO 8601 (UTC). `category` is what the card's state
+means now, or for an archived card what it meant when the card was put away.
+Text that a spreadsheet would run as a formula is prefixed with `'`: text
+starting with a tab, CR or line feed, or whose first character after any
+white space is `=`, `+`, `-`, `@` or a full-width `＝ ＋ － ＠`. And **PDF**,
+the board as printed.
 
 ## Live editing
 
-Editors subscribe with `subscribe(callback, { clientId, name, color })` and
-receive numbered `change` events (`seq`) and `presence` events; a gap in
-`seq` makes an editor read the board again. `setPresence(clientId,
+Editors subscribe with `subscribe(callback, { clientId, name, color })`,
+which answers the board as of its `meta.revision`, and receive `change` and
+`presence` events. Each `change` carries the board's revision after it, one
+more than the last; the revision is stored with the board, so it keeps
+counting when the object restarts, and an editor takes changes in that
+order, reads the board again on a gap, and on a heartbeat whose revision is
+not its own. A `change`'s `cards` and `removed` are the batch's end state: a
+card deleted and added again in one batch is only in `cards`.
+`setPresence(clientId,
 { name?, color?, cardId? })` says which card a viewer has open, and
 `heartbeat(clientId)` whether the server still has the subscription. Agents
 need none of this: their edits reach every open editor by themselves.
@@ -294,7 +322,12 @@ or shorten descriptions to make room.
   and a time zone, tested in `__tests__/metrics.test.ts`; the Reports view
   and `getMetrics` both call `computeMetrics`.
 - Storage: `meta` (states, labels, people, column order, deleted states,
-  revision) and `card:<id>` per card. An edit's writes are issued together,
-  in batches of at most 100 keys, so the runtime commits them as one.
-  Loading repairs a column that names a missing card and a card no column
-  holds (`repair`).
+  the next state number, revision) and `card:<id>` per card. An edit's
+  writes are issued together, in batches of at most 100 keys, so the runtime
+  commits them as one. Loading repairs a column that names a missing card
+  and a card no column holds, drops anything whose id is reserved, and gives
+  a board stored without a state number one past the ids it used (`repair`).
+- Ids key objects (the column order) and maps: anything that takes an id
+  from outside checks it with `isId`, which refuses `Object.prototype`'s
+  names. States are found with `findState`, which never takes an id that was
+  ever a state's for a name.
