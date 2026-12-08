@@ -38,7 +38,7 @@ import {
 import { traceChat } from "./agent-tracing.js";
 import { openRouterSource, openRouterTokenLimits } from "./openrouter-limits.js";
 import {
-  AUTO_ROUTER_PROVIDER_NAMES, AiGatewayConfig, getAiGatewayConfig, getGatewayModels,
+  AUTO_ROUTER_PROVIDER_NAMES, AiGatewayConfig, GatewayModels, getAiGatewayConfig, getGatewayModels,
   type AiGatewayLogRoute,
 } from "./ai-gateway.js";
 import { completeText } from "./ai-invoke.js";
@@ -1378,6 +1378,28 @@ async function bindingConfig(
   return pool ? { ...config, autoRouterPool: pool } : config;
 }
 
+/**
+ * The config an image model binding runs with, or a refusal to run it. It is read before every
+ * image rather than once a session, because every image is billed. On an AI Gateway deployment
+ * the deployment pays (see getImageModel()), so there the model must be one its gateway offers
+ * now: a model the table lacks, as when its provider was turned off, is refused, where
+ * bindingConfig() would take it for a user's own. The table is built from the config the
+ * AdminSettings object holds, not its KV mirror, which may trail a change by a minute.
+ */
+async function imageBindingConfig(
+    env: Cloudflare.Env, ctx: DurableObjectState<AiModelGatekeeperProps>): Promise<AiModelConfig> {
+  let { config, displayName } = ctx.props;
+  let gateway = getAiGatewayConfig(env);
+  if (!gateway) return config;
+  let models = new GatewayModels(
+      gateway, await ctx.exports.AdminSettings.getByName("").committedAdminConfig());
+  if (models.get(config.model)?.provider !== config.provider) {
+    throw new Error(`The "${displayName}" model is not offered on this deployment.`);
+  }
+  models.refuseDisabled(config.model);
+  return config;
+}
+
 export class LanguageModelGatekeeper
     extends DurableObject<Cloudflare.Env, AiModelGatekeeperProps>
     implements Gatekeeper<LanguageModelBinding> {
@@ -1546,7 +1568,7 @@ export class ImageModelGatekeeper
 
   async startSession(approvalQueue: RpcStub<ApprovalQueue>)
       : Promise<ImageModelBinding> {
-    return new ImageModelBindingImpl(this.env, this.ctx.props);
+    return new ImageModelBindingImpl(this.env, this.ctx);
   }
 
   applyAction(action: number): Promise<void> {
@@ -1577,15 +1599,14 @@ export class ImageModelGatekeeper
 
 @validateRpc()
 class ImageModelBindingImpl extends RpcTarget implements ImageModelBinding {
-  constructor(private env: Cloudflare.Env, private props: AiModelGatekeeperProps) {
+  constructor(private env: Cloudflare.Env,
+              private ctx: DurableObjectState<AiModelGatekeeperProps>) {
     super();
   }
 
   async generate(request: ImageRequest): Promise<GeneratedImage> {
-    // The model's standing is read on every call, not once for the session: every call spends,
-    // and a session that is kept open would otherwise outlast an admin disabling the model.
-    let config = await bindingConfig(this.env, this.props);
-    let { initiator, metadata } = this.props;
+    let config = await imageBindingConfig(this.env, this.ctx);
+    let { initiator, metadata } = this.ctx.props;
     return await getImageModel(this.env, config, initiator, metadata)(request);
   }
 }

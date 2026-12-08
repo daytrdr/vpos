@@ -1,3 +1,4 @@
+import type { RpcStub } from "capnweb";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import {
   SUGGESTED_MODELS, modelKind, type AdminModel, type GatewayModel, type GatewayModelMode,
@@ -21,8 +22,16 @@ const model = scriptedChatCompletions([
   { text: "OK" }, { error: { status: 401, message: "Invalid gateway credentials." } },
 ]);
 let logReads = 0;
+const IMAGE_URL = "https://gateway.ai.cloudflare.com/v1/gateway-account-id/platform-gateway/" +
+    "openai/images/generations";
+// How many images the gateway was asked for.
+let imageRequests = 0;
 const network = new NetworkInterceptor({
   handlers: [async (url, method, headers, request) => {
+    if (method === "POST" && url.href === IMAGE_URL) {
+      imageRequests++;
+      return Response.json({ created: 1, data: [{ b64_json: "/9j/4AAQ" }] });
+    }
     if (method === "GET" && url.href === LOG_URL) {
       // Logs land after the response, so the first read misses and the Workshop must retry.
       return logReads++ === 0
@@ -459,4 +468,52 @@ it("an admin turns on a provider beside the environment's, and tests what one an
     await admin.setGatewayProviderEnabled("anthropic", false);
   }
   expect(model.remainingSteps()).toBe(0);
+});
+
+it("an image model makes images only while the admin has it, and its provider, on", async () => {
+  using adminPublic = connect(harness.url);
+  using adminUser = await adminSession(adminPublic);
+  using admin = await adminUser.getAdminApi();
+  if (admin === null) throw new Error("The deployment admin API was unavailable");
+  using publicApi = connect(harness.url);
+  using api = await signUp(publicApi, nextUsernames("gatewayimage")[0]!);
+  using ws = await api.newWorkspace();
+  const IMAGE_MODEL = "gpt-image-2.6-sunburst";
+  const NAME = SUGGESTED_MODELS.openai[IMAGE_MODEL].name;
+  const IMAGE = { type: "image", mimeType: "image/jpeg", data: "/9j/4AAQ" };
+
+  try {
+    // Its provider on, the model is still off: the deployment pays for each image, so offering
+    // it is the admin's to decide.
+    await admin.setGatewayProviderEnabled("openai", true);
+    expect(await api.listModels("image")).toEqual([]);
+    await expect(ws.newAiModelGatekeeper(IMAGE_MODEL)).rejects.toThrow(disabledMessage(NAME));
+
+    await admin.setGatewayModelMode(IMAGE_MODEL, "enabled");
+    expect(ids(await api.listModels("image"))).toEqual([IMAGE_MODEL]);
+    expect(ids(await api.listModels())).not.toContain(IMAGE_MODEL);
+    using binding = await ws.newAiModelGatekeeper(IMAGE_MODEL);
+    using session = await binding.openSession() as
+        unknown as RpcStub<{ generate(request: { prompt: string }): unknown }>;
+    expect(await session.generate({ prompt: "A red apple" })).toEqual(IMAGE);
+    expect(imageRequests).toBe(1);
+
+    // A session held open asks for nothing more once the model is disabled, at once: no window
+    // is left in which the admin's change has not reached it.
+    await admin.setGatewayModelMode(IMAGE_MODEL, "disabled");
+    await expect(session.generate({ prompt: "A red apple" })).rejects.toThrow(disabledMessage(NAME));
+    await admin.setGatewayModelMode(IMAGE_MODEL, "enabled");
+    expect(await session.generate({ prompt: "A red apple" })).toEqual(IMAGE);
+
+    // Nor once its provider is turned off, though users may add models of their own: the binding
+    // is not then taken for one of those and run at the deployment's expense.
+    await admin.setGatewayProviderEnabled("openai", false);
+    await expect(session.generate({ prompt: "A red apple" }))
+        .rejects.toThrow(`The "${NAME}" model is not offered on this deployment.`);
+    expect(imageRequests).toBe(2);
+  } finally {
+    await admin.setGatewayProviderEnabled("openai", true);
+    await admin.setGatewayModelMode(IMAGE_MODEL, "disabled");
+    await admin.setGatewayProviderEnabled("openai", false);
+  }
 });

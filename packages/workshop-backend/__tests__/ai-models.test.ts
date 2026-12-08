@@ -1860,57 +1860,94 @@ describe("DecisionModelGatekeeper.startSession", () => {
   });
 });
 
-// An image model's standing is read on every call (every call spends), so an admin disabling
-// the model stops a session a gadget already holds. It starts disabled: nothing is made until an
-// admin turns it on, and Hidden only keeps it out of pickers.
+// An image model's standing is read before every image (each one is billed), and from the
+// AdminSettings object rather than its KV mirror, so an admin's change stops a session a gadget
+// already holds, at once. It starts disabled: nothing is made until an admin turns it on.
 describe("ImageModelGatekeeper.startSession", () => {
   const IMAGE_MODEL = "gpt-image-2.6-sunburst";
   const DISABLED = new Error(
       'The "GPT Image 2.6 Sunburst" model is disabled on this deployment by an administrator.');
-  let modelModes: AdminConfig["modelModes"];
+  let committed: Partial<AdminConfig>;
+  let overrides: Partial<Cloudflare.Env>;
+  const fetched = vi.fn(async () => Response.json({ data: [{ b64_json: "/9j/4AAQ" }] }));
   function startSession() {
     const gatekeeper = Object.create(ImageModelGatekeeper.prototype) as ImageModelGatekeeper;
     Object.assign(gatekeeper, {
       env: env({
+        // The mirror trails the config: it still has the model enabled.
         BLUEPRINTS: {
-          get: async () => serializeAdminConfig({ ...DEFAULT_ADMIN_CONFIG, modelModes }),
+          get: async () => serializeAdminConfig(
+              { ...DEFAULT_ADMIN_CONFIG, modelModes: { [IMAGE_MODEL]: "enabled" } }),
         } as unknown as KVNamespace,
+        ...overrides,
       }),
-      ctx: { props: {
-        displayName: "Images",
-        config: { provider: "openai", model: IMAGE_MODEL, apiToken: "" },
-        initiator: GADGET_INITIATOR,
-      } },
+      ctx: {
+        props: {
+          displayName: "Images",
+          config: { provider: "openai", model: IMAGE_MODEL, apiToken: "" },
+          initiator: GADGET_INITIATOR,
+        },
+        exports: { AdminSettings: { getByName: () => ({
+          committedAdminConfig: async () => ({ ...DEFAULT_ADMIN_CONFIG, ...committed }),
+        }) } },
+      },
     });
     return gatekeeper.startSession(undefined as never);
   }
   beforeEach(() => {
-    vi.stubGlobal("fetch", async () => Response.json({ data: [{ b64_json: "/9j/4AAQ" }] }));
+    committed = {};
+    overrides = {};
+    fetched.mockClear();
+    vi.stubGlobal("fetch", fetched);
   });
   afterEach(() => vi.unstubAllGlobals());
 
   it.each(["enabled", "hidden"] as const)("makes an image once the admin sets the model %s",
       async mode => {
-    modelModes = { [IMAGE_MODEL]: mode };
+    committed = { modelModes: { [IMAGE_MODEL]: mode } };
     expect((await (await startSession()).generate({ prompt: "A red apple" })).data)
         .toBe("/9j/4AAQ");
   });
 
   it.each([
     ["left alone", {}], ["disabled", { [IMAGE_MODEL]: "disabled" }],
-  ] as const)("makes nothing with a model the admin %s", async (_, modes) => {
-    modelModes = modes;
+  ] as const)("makes nothing with a model the admin %s, whatever the mirror says",
+      async (_, modelModes) => {
+    committed = { modelModes };
     await expect((await startSession()).generate({ prompt: "A red apple" }))
         .rejects.toThrow(DISABLED);
+    expect(fetched).not.toHaveBeenCalled();
   });
 
   it("stops a session that was open when the admin disabled the model", async () => {
-    modelModes = { [IMAGE_MODEL]: "enabled" };
+    committed = { modelModes: { [IMAGE_MODEL]: "enabled" } };
     const session = await startSession();
     await session.generate({ prompt: "A red apple" });
 
-    modelModes = { [IMAGE_MODEL]: "disabled" };
+    committed = { modelModes: { [IMAGE_MODEL]: "disabled" } };
     await expect(session.generate({ prompt: "A red apple" })).rejects.toThrow(DISABLED);
+    expect(fetched).toHaveBeenCalledTimes(1);
+  });
+
+  // bindingConfig() takes a model the gateway's table lacks for a user's own, which runs while
+  // users may add models. An image would then be made at the deployment's expense.
+  it("stops a session when the admin turns the model's provider off", async () => {
+    committed = { modelModes: { [IMAGE_MODEL]: "enabled" }, addedProviders: ["openai"] };
+    overrides = { CF_AI_GATEWAY_PROVIDERS: "cloudflare" };
+    const session = await startSession();
+    await session.generate({ prompt: "A red apple" });
+
+    committed = { modelModes: { [IMAGE_MODEL]: "enabled" }, userModelsEnabled: true };
+    await expect(session.generate({ prompt: "A red apple" })).rejects.toThrow(
+        new Error('The "Images" model is not offered on this deployment.'));
+    expect(fetched).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs a user's own image model where there is no gateway, asking the admin nothing", async () => {
+    overrides = { CF_AI_GATEWAY: undefined };
+    committed = { modelModes: { [IMAGE_MODEL]: "disabled" } };
+    expect((await (await startSession()).generate({ prompt: "A red apple" })).data)
+        .toBe("/9j/4AAQ");
   });
 
   it("reports no historical subresources", async () => {
