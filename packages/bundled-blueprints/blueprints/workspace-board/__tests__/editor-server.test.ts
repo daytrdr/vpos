@@ -330,3 +330,98 @@ describe("a field whose save the board did not answer (regression)", () => {
     expect((await board.board()).meta.states.find((state) => state.id === S.review)!.name).toBe("QA");
   });
 });
+
+describe("the due date, on the field saver (regression)", () => {
+  async function withDue(due: string | null) {
+    const board = wire(Gadget);
+    await board.other([{ op: "addCard", card: { title: "Plan", ...(due && { due }) } }]);
+    await open(board);
+    cardEl("Plan").click();
+    await tick();
+    return { board, due: $<HTMLInputElement>('input[aria-label="Due date"]')!, saved: async () => (await board.board()).cards[0].due };
+  }
+  const change = (field: HTMLInputElement) => field.dispatchEvent(new Event("change", { bubbles: true }));
+  const blur = (field: HTMLInputElement) => field.dispatchEvent(new FocusEvent("blur"));
+
+  it("focused and not typed in: takes someone else's date, and leaving it sends nothing", async () => {
+    const { board, due, saved } = await withDue("2027-02-09");
+    due.focus();
+    const id = (await board.board()).cards[0].id;
+    await board.other([{ op: "updateCard", id, due: "2027-04-18" }]);
+    await tick();
+    expect(due.value).toBe("2027-04-18");
+    // A redraw of the rest of the panel (someone adds a label) leaves the box where it is.
+    await board.other([{ op: "updateCard", id, addLabels: ["Bug"] }]);
+    await tick();
+    expect(document.activeElement).toBe(due);
+    blur(due);
+    change(due);
+    await tick(1_000);
+    expect(board.control.sent).toEqual([]);
+    expect(await saved()).toBe("2027-04-18");
+  });
+
+  it("not answered: held under its id, sent again only by Try again, never by leaving the box", async () => {
+    const { board, due, saved } = await withDue("2027-02-09");
+    board.control.failEdits = 3;
+    due.focus();
+    type(due, "2027-05-01");
+    change(due);
+    await tick(10_000);
+    expect($(".notice")?.textContent).toContain("Your due date is not confirmed.");
+    expect(due.value).toBe("2027-05-01");
+    const tries = board.control.sent.length;
+    const ids = new Set(board.control.sent.map((each) => each.senderId));
+    expect(ids.size).toBe(1);
+    // Leaving the box, and coming back and leaving again, sends nothing.
+    blur(due);
+    due.focus();
+    blur(due);
+    change(due);
+    await tick(10_000);
+    expect(board.control.sent).toHaveLength(tries);
+    button("Try again").click();
+    await tick(1_000);
+    expect(board.control.sent).toHaveLength(tries + 1);
+    expect(new Set(board.control.sent.map((each) => each.senderId))).toEqual(ids);
+    expect(await saved()).toBe("2027-05-01");
+    expect($(".notice")?.hidden).toBe(true);
+  });
+
+  it("typed in: keeps the person's date through someone else's change, and asks which to keep", async () => {
+    const { board, due, saved } = await withDue("2027-02-09");
+    due.focus();
+    type(due, "2027-06-30");
+    const id = (await board.board()).cards[0].id;
+    await board.other([{ op: "updateCard", id, due: "2027-04-18" }]);
+    await tick();
+    expect(due.value).toBe("2027-06-30");
+    blur(due);
+    await tick(1_000);
+    expect(await saved()).toBe("2027-04-18");
+    expect($(".notice")?.textContent).toContain("Someone else changed the due date while you were editing.");
+    expect($(".notice")?.textContent).toContain('Theirs: "2027-04-18"');
+    button("Keep mine").click();
+    await tick(1_000);
+    expect(await saved()).toBe("2027-06-30");
+    expect(due.value).toBe("2027-06-30");
+  });
+
+  it("cleared and left: saves no due date; Clear does the same whatever the box holds", async () => {
+    const { board, due, saved } = await withDue("2027-02-09");
+    due.focus();
+    type(due, "");
+    blur(due);
+    await tick(1_000);
+    expect(await saved()).toBeNull();
+    const id = (await board.board()).cards[0].id;
+    await board.other([{ op: "updateCard", id, due: "2027-03-01" }]);
+    await tick();
+    expect(due.value).toBe("2027-03-01");
+    $<HTMLButtonElement>('button[aria-label="Clear the due date"]')!.click();
+    await tick(1_000);
+    expect(await saved()).toBeNull();
+    expect(due.value).toBe("");
+    expect(due.hasAttribute("aria-invalid")).toBe(false);
+  });
+});

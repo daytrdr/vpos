@@ -7,7 +7,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { type Collaborator, MutationQueue, SubscriberRegistry, normalizeCollaborator } from "@gadgets/bundled-blueprints/libraries/sync/server";
 import { boardCsv } from "./lib/csv.ts";
 import { RANGES, calendarFor, computeMetrics } from "./lib/metrics.ts";
-import { BoardError, LIMITS, applyOps, columnOf, isId, matches, parseOps, record, starterMeta, summarize } from "./lib/model.ts";
+import { BoardError, LIMITS, applyOps, columnOf, fieldsOf, isId, matches, parseOps, record, starterMeta, summarize } from "./lib/model.ts";
 import type {
   AnsweredEdit,
   BoardData,
@@ -82,17 +82,35 @@ function senderIdOf(senderId: unknown): string | undefined {
   return senderId;
 }
 
+// The fields each helper takes from an object it is given; anything else is refused, by name.
+const CARD_FIELDS = ["title", "description", "labels", "assignees", "due", "state"] as const;
+const CARD_PATCH = ["title", "description", "due", "labels", "addLabels", "removeLabels", "assignees", "addAssignees", "removeAssignees", "was"] as const;
+const POSITION = ["before", "after", "at"] as const;
+const STATE_FIELDS = ["name", "category", "wipLimit"] as const;
+const LABEL_FIELDS = ["name", "color"] as const;
+
+// A colour the presence list can draw: `#` and 3, 4, 6 or 8 hex digits, or `hsl()`.
+function isColor(value: unknown): value is string {
+  return typeof value === "string" && (!value.startsWith("#") || /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(value)) && normalizeCollaborator({ color: value }).color === value;
+}
+
+// A client id as an editor gave it: text of at most `LIMITS.clientId` characters, taken whole.
+function clientIdOf(value: unknown, where: string): string {
+  if (typeof value !== "string" || value.length > LIMITS.clientId) throw new BoardError(`${where}: clientId must be text of at most ${LIMITS.clientId} characters.`);
+  return value;
+}
+
 // Who an editor says it is, taken as given: refused, never shortened or replaced, when it is not
-// what the board takes (a client id of at most `LIMITS.clientId` characters, a name of at most
-// `LIMITS.personName` once its surrounding white space is trimmed, a colour the presence list can
-// draw). No name is the guest name, and no colour the default one.
-function editorOf(input: { clientId?: unknown; name?: unknown; color?: unknown } | null | undefined, where: string): Collaborator {
-  const { clientId = "", name = "", color } = input ?? {};
-  if (typeof clientId !== "string" || clientId.length > LIMITS.clientId) throw new BoardError(`${where}: clientId must be text of at most ${LIMITS.clientId} characters.`);
+// what the board takes (an object of a client id of at most `LIMITS.clientId` characters, a name of
+// at most `LIMITS.personName` once its surrounding white space is trimmed, and a colour the presence
+// list can draw). No name is the guest name, and no colour the default one.
+function editorOf(input: unknown, where: string): Collaborator {
+  const { clientId = "", name = "", color } = fieldsOf(input, where, ["clientId", "name", "color"]);
+  const id = clientIdOf(clientId, where);
   if (typeof name !== "string" || name.trim().length > LIMITS.personName) throw new BoardError(`${where}: name must be text of at most ${LIMITS.personName} characters.`);
-  const fallback = normalizeCollaborator({ clientId });
-  if (color !== undefined && (typeof color !== "string" || normalizeCollaborator({ color }).color !== color)) throw new BoardError(`${where}: color must be a #hex or hsl() colour.`);
-  return { clientId, name: name.trim() || fallback.name, color: color ?? fallback.color };
+  if (color !== undefined && !isColor(color)) throw new BoardError(`${where}: color must be a #hex colour of 3, 4, 6 or 8 digits, or hsl().`);
+  const fallback = normalizeCollaborator({ clientId: id });
+  return { clientId: id, name: name.trim() || fallback.name, color: color ?? fallback.color };
 }
 
 // Who sent an edit named `senderId`: the part before its last colon (a page's client id), or all of it.
@@ -395,29 +413,29 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   }
 
   /** Add a card; `result.created[0]` is its id. */
-  addCard(card: CardInput, position?: Position): Promise<EditResult> {
-    return this.#edit([{ op: "addCard", card, ...(position ?? {}) }]);
+  async addCard(card: CardInput, position?: Position): Promise<EditResult> {
+    return this.#edit([{ ...fieldsOf(position, "addCard: position", POSITION), op: "addCard", card: fieldsOf(card, "addCard: card", CARD_FIELDS) }]);
   }
 
   /** Change a card's fields; label and assignee lists may be replaced, added to or taken from. */
-  updateCard(id: string, patch: CardPatch): Promise<EditResult> {
-    return this.#edit([{ op: "updateCard", ...(patch ?? {}), id }]);
+  async updateCard(id: string, patch: CardPatch): Promise<EditResult> {
+    return this.#edit([{ ...fieldsOf(patch, "updateCard: patch", CARD_PATCH), op: "updateCard", id }]);
   }
 
   /**
    * Move a card to `state` (default: its own column), where `position` says (default: the bottom).
    * A position by a neighbour that is no longer in that column is refused as stale (see `Position`).
    */
-  moveCard(id: string, state?: string, position?: Position): Promise<EditResult> {
-    return this.#edit([{ op: "moveCard", id, ...(state !== undefined && { state }), ...(position ?? {}) }]);
+  async moveCard(id: string, state?: string, position?: Position): Promise<EditResult> {
+    return this.#edit([{ ...fieldsOf(position, "moveCard: position", POSITION), op: "moveCard", id, ...(state !== undefined && { state }) }]);
   }
 
   archiveCard(id: string): Promise<EditResult> {
     return this.#edit([{ op: "archiveCard", id }]);
   }
 
-  restoreCard(id: string, state?: string, position?: Position): Promise<EditResult> {
-    return this.#edit([{ op: "restoreCard", id, ...(state !== undefined && { state }), ...(position ?? {}) }]);
+  async restoreCard(id: string, state?: string, position?: Position): Promise<EditResult> {
+    return this.#edit([{ ...fieldsOf(position, "restoreCard: position", POSITION), op: "restoreCard", id, ...(state !== undefined && { state }) }]);
   }
 
   deleteCard(id: string): Promise<EditResult> {
@@ -425,29 +443,29 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
   }
 
   /** Add a state where `position` says (default: last); `result.created[0]` is its id. */
-  addState(state: { name: string; category: Category; wipLimit?: number | null }, position?: StatePosition): Promise<EditResult> {
-    return this.#edit([{ op: "addState", state, ...(position ?? {}) }]);
+  async addState(state: { name: string; category: Category; wipLimit?: number | null }, position?: StatePosition): Promise<EditResult> {
+    return this.#edit([{ ...fieldsOf(position, "addState: position", POSITION), op: "addState", state: fieldsOf(state, "addState: state", STATE_FIELDS) }]);
   }
 
-  updateState(id: string, patch: { name?: string; category?: Category; wipLimit?: number | null }): Promise<EditResult> {
-    return this.#edit([{ op: "updateState", ...(patch ?? {}), id }]);
+  async updateState(id: string, patch: { name?: string; category?: Category; wipLimit?: number | null }): Promise<EditResult> {
+    return this.#edit([{ ...fieldsOf(patch, "updateState: patch", STATE_FIELDS), op: "updateState", id }]);
   }
 
   /** Move a state before or after another, or first or last (see `StatePosition`). */
-  moveState(id: string, position: StatePosition): Promise<EditResult> {
-    return this.#edit([{ op: "moveState", id, ...(position ?? {}) }]);
+  async moveState(id: string, position: StatePosition): Promise<EditResult> {
+    return this.#edit([{ ...fieldsOf(position, "moveState: position", POSITION), op: "moveState", id }]);
   }
 
   deleteState(id: string, moveTo?: string): Promise<EditResult> {
     return this.#edit([{ op: "deleteState", id, ...(moveTo !== undefined && { moveTo }) }]);
   }
 
-  addLabel(label: { name: string; color: LabelColor }): Promise<EditResult> {
-    return this.#edit([{ op: "addLabel", label }]);
+  async addLabel(label: { name: string; color: LabelColor }): Promise<EditResult> {
+    return this.#edit([{ op: "addLabel", label: fieldsOf(label, "addLabel: label", LABEL_FIELDS) }]);
   }
 
-  updateLabel(id: string, patch: { name?: string; color?: LabelColor }): Promise<EditResult> {
-    return this.#edit([{ op: "updateLabel", ...(patch ?? {}), id }]);
+  async updateLabel(id: string, patch: { name?: string; color?: LabelColor }): Promise<EditResult> {
+    return this.#edit([{ ...fieldsOf(patch, "updateLabel: patch", LABEL_FIELDS), op: "updateLabel", id }]);
   }
 
   deleteLabel(id: string): Promise<EditResult> {
@@ -603,11 +621,17 @@ export class Gadget extends DurableObject<Env, unknown> implements GadgetStub {
    * also what keeps it in their list of who is here.
    */
   async setPresence(clientId: string, presence: { name?: string; color?: string; cardId?: string | null }): Promise<void> {
-    const present = this.subscribers.members().find((member) => member.clientId === clientId);
-    if (!present) return;
-    const who = editorOf({ clientId, name: presence?.name ?? present.name, color: presence?.color ?? present.color }, "setPresence");
-    const cardId = presence?.cardId ?? null;
+    // Everything is checked before anything is looked up: what is not what the board takes is refused.
+    const id = clientIdOf(clientId, "setPresence");
+    if (typeof presence !== "object" || presence === null) throw new BoardError("setPresence: expected an object of name, color and cardId.");
+    const given = fieldsOf(presence, "setPresence", ["name", "color", "cardId"]);
+    const cardId = given.cardId === undefined ? null : given.cardId;
     if (cardId !== null && !isId(cardId, "card")) throw new BoardError("setPresence: cardId must be a card id, or null.");
+    if (given.name !== undefined) editorOf({ name: given.name }, "setPresence");
+    if (given.color !== undefined) editorOf({ color: given.color }, "setPresence");
+    const present = this.subscribers.members().find((member) => member.clientId === id);
+    if (!present) return;
+    const who = editorOf({ clientId: id, name: given.name ?? present.name, color: given.color ?? present.color }, "setPresence");
     present.name = who.name;
     present.color = who.color;
     present.cardId = cardId;

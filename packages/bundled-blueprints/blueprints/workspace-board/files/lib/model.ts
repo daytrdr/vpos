@@ -158,6 +158,19 @@ function shape(value: unknown, where: string, allowed: readonly string[]): Obj {
   return value;
 }
 
+/**
+ * The fields `allowed` of `value`, an object a caller gave a helper (absent: none), each read on
+ * its own into a new object; a field it does not take is refused, naming it. Nothing else in
+ * `value` reaches what is built from it.
+ */
+export function fieldsOf(value: unknown, where: string, allowed: readonly string[]): Obj {
+  if (value === undefined || value === null) return {};
+  const given = shape(value, where, allowed);
+  const fields: Obj = {};
+  for (const key of allowed) if (given[key] !== undefined) fields[key] = given[key];
+  return fields;
+}
+
 /** Text that must say something: trimmed, non-empty, at most `max` characters. */
 function name(value: unknown, where: string, max: number): string {
   if (typeof value !== "string") fail(where, "expected text.");

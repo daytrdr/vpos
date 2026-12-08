@@ -124,6 +124,12 @@ Cards:
   was archived from, or the first not-started state if that was deleted),
   `deleteCard(id)`.
 
+Every helper builds its operation from its own arguments: an object it is
+given (a card, a patch, a position) may hold only the fields listed for it,
+and one holding anything else (`op`, `id`, `state` in a position, …) is
+refused, naming the field. `applyOps` refuses an operation with a field its
+kind does not take the same way.
+
 A **position** is one of `{ before: cardId }`, `{ after: cardId }` and
 `{ at: "top" | "bottom" }`; none means the bottom. A neighbour (`before` or
 `after`) is the card you saw beside the place: the card goes right next to
@@ -356,8 +362,9 @@ the board as printed.
 ## Live editing
 
 Editors subscribe with `subscribe(callback, { clientId, name, color })`
-(a client id of at most 64 characters, a name of at most 60, a `#hex` or
-`hsl()` colour; anything else is refused, never shortened or replaced), which answers the board as of its `meta.revision`, and receive `change` and
+(a client id of at most 64 characters, a name of at most 60, a `#hex` colour
+of 3, 4, 6 or 8 digits or an `hsl()` one, and no other field; anything else is
+refused, never shortened or replaced), which answers the board as of its `meta.revision`, and receive `change` and
 `presence` events. Each `change` carries the board's revision after it, one
 more than the last; the revision is stored with the board, so it keeps
 counting when the object restarts, and an editor takes changes in that
@@ -368,7 +375,8 @@ and `created`, the ids it added. The answer to `subscribe` also lists, as
 (those whose `senderId` is `<clientId>:<n>`; see **Sending again**), each as
 `{ senderId, revision, created, conflicts?, refused? }`: an editor whose
 answer or change event was lost takes an edit listed there as answered so. `setPresence(clientId,
-{ name?, color?, cardId? })` says which card a viewer has open, and
+{ name?, color?, cardId? })` (the same rules, and a card id or `null`; checked
+before the client is looked up) says which card a viewer has open, and
 `heartbeat(clientId)` whether the server still has the subscription. Agents
 need none of this: their edits reach every open editor by themselves.
 
@@ -455,8 +463,10 @@ or shorten descriptions to make room.
   them allowed and leading zeros too (`007` is 7), and nothing else; they are
   text boxes with no maxlength, since a number box the browser cannot read
   gives an empty value and a length cap turns a pasted `1000` into `100`. The
-  due date box saves what it shows when it is left: a whole date, or nothing
-  once every part is cleared; a date only partly there is marked.
+  due date sends only what the person entered, when they commit it (a whole
+  date entered, or the box left): a whole date is saved, an emptied box saves
+  no due date, and a date only partly there is marked and sends nothing.
+  Clear saves no due date whatever the box holds.
 - Every move says everything the person saw: a card's names its column and
   the card beside the place it was dropped, a column's the column beside
   it, both by id (`state` is sent even within a column). A move whose
@@ -488,11 +498,16 @@ or shorten descriptions to make room.
   that keeps the text and opens the dialog again (the notice goes only once
   the dialog did open: not when its column is gone), or an unanswered edit
   in a notice of its own.
-- Every field edited in place (a card's title and description, Settings'
-  names and WIP limits, the name in "Who are you?") saves through one
-  `FieldSaver` (`lib/saver.ts`): saves go one after another, each compared
-  with what the one before saved, so typing a name back to what the board
-  had is saved too. The card panel's ways out (close, archive, another card
+- Every field edited in place (a card's title, description and due date,
+  Settings' names and WIP limits, the name in "Who are you?") saves through
+  one `FieldSaver` (`lib/saver.ts`): saves go one after another, each
+  compared with what the one before saved, so typing a name back to what the
+  board had is saved too. A field the person has not typed in sends nothing,
+  whatever focus does, and shows the board's value even while it has focus;
+  one they typed in keeps their entry through a redraw, and someone else's
+  change under it is a conflict to choose from. A save the board did not
+  answer is held, and sent again under its id only by Try again (or another
+  save of the same entry). The card panel's ways out (close, archive, another card
   or panel) wait for its saves; while they wait its fields are read-only,
   and after a moment it says so and offers "Discard changes and close",
   the only thing besides deleting the card that gives typed text up.

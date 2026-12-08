@@ -1,12 +1,14 @@
 // The card panel: everything about one card, editable, beside the board.
 //
-// Fields that are picked (state, labels, assignees, due date) are sent as they change. Text
-// (title, description) is sent a moment after typing stops, or when the field loses focus, as a
-// compare-and-set against the text it was based on: if someone else changed it meanwhile, nothing
-// is overwritten and the panel asks whether to keep this text or take theirs. Each text field is a
-// `FieldSaver` (saver.ts), kept per card for as long as the page is open, not in the panel: text
-// that comes back refused or in conflict after the panel closed is still there, with the question,
-// when the card is opened again, and a toast says so.
+// Fields that are picked (state, labels, assignees) are sent as they change. The title, the
+// description and the due date are each a `FieldSaver` (saver.ts): what the person typed is sent as
+// a compare-and-set against what it was based on, so that if someone else changed it meanwhile,
+// nothing is overwritten and the panel asks whether to keep this or take theirs. Text is sent a
+// moment after typing stops, or when the field loses focus; the due date when a whole date is
+// entered, or when the field is left. A field nobody typed in sends nothing, whatever focus does,
+// and shows the board's value even while it has focus. The savers are kept per card for as long as
+// the page is open, not in the panel: what comes back refused or in conflict after the panel
+// closed is still there, with the question, when the card is opened again, and a toast says so.
 //
 // Nothing typed is given up but by "Discard changes and close" or by deleting the card. Every
 // other way out (closing, archiving, opening another card or a side panel) first saves what is
@@ -26,7 +28,7 @@ import { type App, type Outcome, ask, avatar, formatMoment, iconButton, isUnconf
 import { ICONS } from "./icons.ts";
 import { cycleTime, formatDuration, leadTime } from "./metrics.ts";
 import { focusIn, openModal } from "./modal.ts";
-import { LIMITS, categoryOf, stateName } from "./model.ts";
+import { LIMITS, categoryOf, isDate, stateName } from "./model.ts";
 import { CATEGORY_NAMES } from "./palette.ts";
 import type { Card, Transition } from "./protocol.ts";
 import { FieldSaver, type SaveAnswer } from "./saver.ts";
@@ -37,14 +39,30 @@ export const TEXT_SAVE_MS = 700;
 export const SLOW_EXIT_MS = 400;
 
 type TextField = "title" | "description";
+type Field = TextField | "due";
 
-const FIELDS = ["title", "description"] as const;
+const TEXT_FIELDS = ["title", "description"] as const;
+const FIELDS = ["title", "description", "due"] as const;
+const FIELD_NAMES: Record<Field, string> = { title: "title", description: "description", due: "due date" };
 
-/** A card's typed text, kept while the page is open. */
+/**
+ * The due date's text while its box holds a date only partly there (which the browser reports as
+ * an empty value with bad input): not a date, so it is marked and never sent. Otherwise the text is
+ * the date, `YYYY-MM-DD`, or "" for no due date.
+ */
+const PARTIAL = "partial";
+const DUE_INVALID = "A due date is a whole date from 1970 on: finish it, or clear every part for no due date.";
+
+/** What the board has in `field`, as its saver holds it ("" for no due date). */
+function boardText(card: Card, field: Field): string {
+  return card[field] ?? "";
+}
+
+/** A card's typed text and due date, kept while the page is open. */
 interface Draft {
-  fields: Record<TextField, FieldSaver>;
+  fields: Record<Field, FieldSaver>;
   /** Their text, taken from a conflict, shown until the page has the revision it came from. */
-  taken: Partial<Record<TextField, { value: string; revision: number }>>;
+  taken: Partial<Record<Field, { value: string; revision: number }>>;
   /** The open panel showing the draft, if any. */
   panel: { render(): void } | null;
 }
@@ -62,18 +80,21 @@ function draftFor(app: App, cardId: string): Draft {
   const kept = draftsOf(app).get(cardId);
   if (kept) return kept;
   const opening = app.state.cards.get(cardId);
-  const saver = (field: TextField) => new FieldSaver(opening?.[field] ?? "", {
+  const saver = (field: Field) => new FieldSaver(opening?.[field] ?? "", {
     prepare: (typed) => {
+      if (field === "due") return typed === "" || isDate(typed) ? { value: typed } : { invalid: DUE_INVALID };
       if (field === "description") return { value: typed };
       const value = typed.trim();
       if (value) return { value };
       app.toast("A card needs a title.");
       return { revert: true };
     },
-    send: async (value, was) => answerOf(field)(await app.attempt([{ op: "updateCard", id: cardId, [field]: value, was: { [field]: was } }])),
+    send: async (value, was) => answerOf(field)(await app.attempt([field === "due"
+      ? { op: "updateCard", id: cardId, due: value || null, was: { due: was || null } }
+      : { op: "updateCard", id: cardId, [field]: value, was: { [field]: was } }])),
     changed: () => {
       if (draft.panel) return draft.panel.render();
-      const named = `Your ${field} of "${app.state.cards.get(cardId)?.title ?? draft.fields.title.text}"`;
+      const named = `Your ${FIELD_NAMES[field]} of "${app.state.cards.get(cardId)?.title ?? draft.fields.title.text}"`;
       const each = draft.fields[field];
       if (each.held) app.toast(`${named} is not confirmed: ${each.error} It is kept: open the card to try again.`);
       else if (each.error !== null) app.toast(`${named} did not save: ${each.error} It is kept: open the card to try again.`);
@@ -83,13 +104,13 @@ function draftFor(app: App, cardId: string): Draft {
     },
   });
   // A save's outcome as the field takes it; one the board did not answer keeps the way to send it again.
-  const answerOf = (field: TextField) => function answer(outcome: Outcome): SaveAnswer {
+  const answerOf = (field: Field) => function answer(outcome: Outcome): SaveAnswer {
     if (typeof outcome === "string") return { refused: outcome };
     if (isUnconfirmed(outcome)) return { unconfirmed: outcome.unconfirmed, retry: async () => answer(await outcome.retry()), onSettled: (listener) => outcome.onSettled((settled) => listener(answer(settled))) };
     const conflict = outcome.conflicts.find((each) => each.field === field);
-    return conflict ? { conflict: conflict.current, revision: outcome.revision } : { ok: true };
+    return conflict ? { conflict: conflict.current === null ? null : String(conflict.current), revision: outcome.revision } : { ok: true };
   };
-  const draft: Draft = { fields: { title: saver("title"), description: saver("description") }, taken: {}, panel: null };
+  const draft: Draft = { fields: { title: saver("title"), description: saver("description"), due: saver("due") }, taken: {}, panel: null };
   draftsOf(app).set(cardId, draft);
   return draft;
 }
@@ -152,7 +173,7 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
   const draft = draftFor(app, cardId);
   draft.panel = { render: () => render() };
   const savers = draft.fields;
-  for (const field of FIELDS) boxes[field].value = savers[field].text;
+  for (const field of TEXT_FIELDS) boxes[field].value = savers[field].text;
 
   let confirmingDelete = false;
   let closed = false;
@@ -164,33 +185,91 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
   let restoring = false;
   // Someone else deleted the card while text typed here was unsaved: the panel shows only that text.
   let gone = false;
-  // The due date box, kept across redraws so that a date being typed is not lost.
+  // The due date: its box and Clear stay in the panel across redraws (never taken out and put back,
+  // which would blur the box). The person's own input makes the field edited: an input event, or a
+  // key that edits a part of the date, read once the browser has taken it (a box filled part by part
+  // fires no input until the date is whole, and clearing the last parts fires none). Only an edited
+  // field sends anything, and only when the person commits: a change to a whole date, or leaving the
+  // box. Then the box is read: a whole date is saved, an empty box saves no due date, and a date
+  // only partly there is marked and sends nothing. Clear empties the box and saves no due date,
+  // whatever its parts held. A field nobody typed in shows the board's date, even while it has focus.
   const dueInput = el("input", { class: "field", type: "date", "aria-label": "Due date" });
-  // What the box shows is what is saved, or marked: a whole date is saved, and so is an empty box
-  // (every part cleared: no due date); a date only partly there, which the browser reads as empty,
-  // is marked and sends nothing. Read on every input (the browser fires no change when the last
-  // part is cleared), change and blur; an input saves only an emptied box, since a date being
-  // typed passes through whole dates on its way.
-  const takeDue = (send: boolean) => {
-    if (dueInput.validity.badInput) {
-      dueInput.setAttribute("aria-invalid", "true");
-      dueInput.title = "Not a whole date: finish it, or clear every part for no due date.";
-      return;
-    }
-    dueInput.removeAttribute("aria-invalid");
-    dueInput.removeAttribute("title");
-    const value = dueInput.value || null;
-    if (send && value !== card()?.due) void app.edit([{ op: "updateCard", id: cardId, due: value }]);
+  const clearDue = iconButton("icon-btn", "Clear the due date", ICONS.close, () => {
+    if (!editable()) return;
+    dueTyped = false;
+    savers.due.input("");
+    showDue("", true);
+    drawDue();
+    void save("due");
+    focusIn(dueInput);
+  });
+  const dueKey = el("div", { class: "k" }, ["Due"]);
+  const dueRow = el("div", { class: "v" }, [dueInput, clearDue]);
+  props.append(dueKey, dueRow);
+  // Typed in since the field last sent what it holds: leaving the box sends only then.
+  let dueTyped = false;
+  const readDue = () => (dueInput.validity.badInput ? PARTIAL : dueInput.value);
+  const noteDue = () => {
+    if (!editable()) return;
+    const hadError = savers.due.error !== null;
+    savers.due.input(readDue());
+    dueTyped = true;
+    drawDue();
+    if (hadError) drawNotice();
   };
-  dueInput.addEventListener("input", () => takeDue(dueInput.value === ""));
-  dueInput.addEventListener("change", () => takeDue(true));
-  dueInput.addEventListener("blur", () => takeDue(true));
+  dueInput.addEventListener("input", noteDue);
+  dueInput.addEventListener("keydown", (event) => {
+    // Read after the browser took the key, and only when it fired no input for it (the box differs).
+    if (/^(?:\d|Backspace|Delete|ArrowUp|ArrowDown)$/.test(event.key) && !event.altKey && !event.metaKey && !event.ctrlKey) {
+      setTimeout(() => !closed && readDue() !== savers.due.text && noteDue(), 0);
+    }
+  });
+  dueInput.addEventListener("change", () => {
+    if (dueTyped && isDate(readDue())) void commitDue();
+  });
+  dueInput.addEventListener("blur", () => void commitDue());
+
+  // Send what the person entered in the due date box, read as it is now; nothing if they did not.
+  function commitDue(): Promise<void> {
+    if (!dueTyped || !editable()) return Promise.resolve();
+    dueTyped = false;
+    const now = readDue();
+    if (now !== savers.due.text) savers.due.input(now);
+    return save("due");
+  }
+
+  // Put `text` in the due date box. Setting "" alone leaves a date only partly there in WebKit, so
+  // the box is given a whole date first.
+  function showDue(text: string, force = false): void {
+    if (text === PARTIAL || (!force && readDue() === text)) return;
+    if (text === "") dueInput.value = "1970-01-01";
+    dueInput.value = text;
+  }
+
+  // The due date box from its saver: the board's date unless the person typed in it; marked with why
+  // when it holds a date only partly there or its save was refused; Clear while there is a date.
+  function drawDue(): void {
+    const saver = savers.due;
+    if (!saver.dirty) showDue(saver.text);
+    const why = saver.text === PARTIAL ? DUE_INVALID : saver.error;
+    if (why === null) {
+      dueInput.removeAttribute("aria-invalid");
+      dueInput.removeAttribute("title");
+    } else {
+      dueInput.setAttribute("aria-invalid", "true");
+      dueInput.title = why;
+    }
+    const locked = !editable();
+    dueInput.disabled = locked;
+    clearDue.hidden = !(card()?.due || saver.text !== "");
+    clearDue.disabled = locked;
+  }
 
   const card = (): Card | undefined => app.state.cards.get(cardId);
   // Whether the person may change anything now: not while a way out is under way.
   const editable = () => !exit && !gone && !closed;
 
-  for (const field of FIELDS) {
+  for (const field of TEXT_FIELDS) {
     boxes[field].addEventListener("input", () => {
       if (!editable()) return;
       const hadError = savers[field].error !== null;
@@ -214,8 +293,8 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     title.style.height = `${title.scrollHeight}px`;
   }
 
-  function save(field: TextField, against?: string): Promise<void> {
-    clearTimeout(timers[field]);
+  function save(field: Field, against?: string): Promise<void> {
+    if (field !== "due") clearTimeout(timers[field]);
     if (gone) return Promise.resolve();
     return savers[field].save(against);
   }
@@ -243,7 +322,7 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     }
     if (refused && !conflict) {
       notice.replaceChildren(
-        el("strong", {}, [savers[refused].held ? `Your ${refused} is not confirmed.` : `Your ${refused} did not save.`]),
+        el("strong", {}, [savers[refused].held ? `Your ${FIELD_NAMES[refused]} is not confirmed.` : `Your ${FIELD_NAMES[refused]} did not save.`]),
         el("div", {}, [savers[refused].error!.charAt(0).toUpperCase() + savers[refused].error!.slice(1)]),
         el("div", {}, ["It is still in the box: change it, or try again."]),
         el("div", { class: "row" }, [
@@ -263,8 +342,8 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     const theirs = savers[conflict].conflict!;
     const text = theirs.current ?? "";
     notice.replaceChildren(
-      el("strong", {}, [`Someone else changed the ${conflict} while you were editing.`]),
-      el("div", {}, [`Yours is still in the box. Theirs: "${text.slice(0, 160)}${text.length > 160 ? "…" : ""}"`]),
+      el("strong", {}, [`Someone else changed the ${FIELD_NAMES[conflict]} while you were editing.`]),
+      el("div", {}, [`Yours is still in the box. Theirs: ${conflict === "due" && !text ? "no due date" : `"${text.slice(0, 160)}${text.length > 160 ? "…" : ""}"`}`]),
       el("div", { class: "row" }, [
         el("button", { class: "btn small primary", type: "button", disabled: !editable(), onclick: () => void save(conflict, text) }, ["Keep mine"]),
         el("button", {
@@ -287,8 +366,8 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     if (closed) return;
     const current = card();
     if (!current) {
-      // Deleted by someone else: with nothing typed, there is nothing to keep.
-      if (!unsaved()) {
+      // Deleted by someone else: with no text typed, there is nothing to keep (a date is not kept).
+      if (!TEXT_FIELDS.some((field) => savers[field].unsaved)) {
         app.toast("That card was deleted.");
         close();
         return;
@@ -296,7 +375,7 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
       if (!gone) {
         gone = true;
         exit = null;
-        for (const field of FIELDS) {
+        for (const field of TEXT_FIELDS) {
           clearTimeout(timers[field]);
           boxes[field].readOnly = true;
         }
@@ -318,10 +397,13 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     for (const field of FIELDS) {
       const taken = draft.taken[field];
       if (taken && app.synced() >= taken.revision) delete draft.taken[field];
-      savers[field].follow(draft.taken[field]?.value ?? current[field]);
+      savers[field].follow(draft.taken[field]?.value ?? boardText(current, field));
+    }
+    for (const field of TEXT_FIELDS) {
       if (boxes[field].value !== savers[field].text) boxes[field].value = savers[field].text;
       boxes[field].readOnly = !editable();
     }
+    drawDue();
     fitTitle();
     keeping(panel, () => {
       drawNotice();
@@ -329,7 +411,7 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     }, undefined, focus);
   }
 
-  // Whether anything typed is not on the board yet: unsaved, refused, or in conflict.
+  // Whether anything typed or entered is not on the board yet: unsaved, refused, or in conflict.
   function unsaved(): boolean {
     return FIELDS.some((field) => savers[field].unsaved);
   }
@@ -347,7 +429,7 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     presence.replaceChildren(...viewers.map((viewer) => avatar(viewer.name, viewer.color, "sm")));
     presence.title = viewers.length ? `Also here: ${viewers.map((viewer) => viewer.name).join(", ")}` : "";
 
-    const propsSig = JSON.stringify([locked, meta.states, meta.labels, meta.people, current.state, current.archived, current.labels, current.assignees, current.due]);
+    const propsSig = JSON.stringify([locked, meta.states, meta.labels, meta.people, current.state, current.archived, current.labels, current.assignees]);
     if (propsSig !== drawn.props) {
       drawn.props = propsSig;
       drawProps(current, locked);
@@ -387,24 +469,13 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     const addPerson = el("button", { class: "toggle-chip add", type: "button", disabled: locked, html: icon(ICONS.plus), "data-keep": "add-person" }, ["Person"]);
     addPerson.addEventListener("click", () => void assignSomeone(""));
 
-    // Due date: the box is kept, and follows the board unless it is being typed in or holds a
-    // date only partly there (marked: what the person left is shown until they finish or clear it).
-    if (document.activeElement !== dueInput && !dueInput.hasAttribute("aria-invalid")) dueInput.value = current.due ?? "";
-    dueInput.disabled = locked;
-    const clearDue = current.due ? iconButton("icon-btn", "Clear the due date", ICONS.close, () => {
-      dueInput.value = "";
-      takeDue(true);
-      focusIn(dueInput);
-    }) : null;
-    if (clearDue) clearDue.disabled = locked;
-
-    props.replaceChildren(
+    // Everything but the due date's row, which stays (see `drawDue`).
+    for (const child of [...props.children]) if (child !== dueKey && child !== dueRow) child.remove();
+    dueKey.before(
       el("div", { class: "k" }, ["State"]), el("div", { class: "v" }, [stateSelect]),
       el("div", { class: "k" }, ["Labels"]), el("div", { class: "v" }, labelRow.length ? labelRow : [el("span", { class: "empty-note" }, ["No labels yet: add them in Board settings."])]),
       el("div", { class: "k" }, ["Assignees"]), el("div", { class: "v" }, [...peopleRow, addPerson]),
-      el("div", { class: "k" }, ["Due"]), el("div", { class: "v" }, [dueInput, clearDue]),
     );
-
   }
 
   function drawFacts(current: Card): void {
@@ -552,7 +623,7 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
   }
 
   async function flush(): Promise<void> {
-    await Promise.all([save("title"), save("description")]);
+    await Promise.all([save("title"), save("description"), dueTyped ? commitDue() : save("due")]);
   }
 
   // Saves until nothing typed is unsaved: waits for saves on their way, and sends again what was
@@ -562,9 +633,9 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     const stuck = () => gone || closed || !card() || FIELDS.some((field) => savers[field].conflict || savers[field].error !== null);
     for (;;) {
       if (stuck()) return false;
-      await Promise.race([Promise.all([savers.title.saving, savers.description.saving]), whenClosed]);
+      await Promise.race([Promise.all(FIELDS.map((field) => savers[field].saving)), whenClosed]);
       if (stuck()) return false;
-      if (!savers.title.dirty && !savers.description.dirty) return true;
+      if (!FIELDS.some((field) => savers[field].dirty)) return true;
       await Promise.race([flush(), whenClosed]);
     }
   }
@@ -573,7 +644,7 @@ export function openCardPanel(app: App, cardId: string, onClose: (lostFocus: boo
     render();
     if (gone) return;
     const field = FIELDS.find((each) => savers[each].conflict) ?? FIELDS.find((each) => savers[each].error !== null);
-    focusIn(notice.querySelector<HTMLElement>("button") ?? (field ? boxes[field] : panel));
+    focusIn(notice.querySelector<HTMLElement>("button") ?? (field === "due" ? dueInput : field ? boxes[field] : panel));
   }
 
   // The one way out that gives up what is typed and not saved (a save already on its way may

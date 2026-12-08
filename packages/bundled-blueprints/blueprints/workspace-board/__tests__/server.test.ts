@@ -794,10 +794,107 @@ describe("what a caller sends is taken whole or refused, never shortened (regres
     expect(b.events).toContainEqual({ type: "presence", presence: { type: "cursor", clientId: "ca", name: long, color: "#123456", cardId: null } });
     await expect(gadget.subscribe(subscriber().fn, { clientId: "c".repeat(LIMITS.clientId + 1) })).rejects.toThrow(`subscribe: clientId must be text of at most ${LIMITS.clientId} characters.`);
     await expect(gadget.subscribe(subscriber().fn, { clientId: "cc", name: `${long}N` })).rejects.toThrow(`subscribe: name must be text of at most ${LIMITS.personName} characters.`);
-    await expect(gadget.subscribe(subscriber().fn, { clientId: "cc", color: "red; background: url(x)" })).rejects.toThrow("subscribe: color must be a #hex or hsl() colour.");
+    await expect(gadget.subscribe(subscriber().fn, { clientId: "cc", color: "red; background: url(x)" })).rejects.toThrow("subscribe: color must be a #hex colour of 3, 4, 6 or 8 digits, or hsl().");
     await expect(gadget.setPresence("ca", { name: `${long}N` })).rejects.toThrow(/setPresence: name must be/);
     await expect(gadget.setPresence("ca", { cardId: "not a card" })).rejects.toThrow("setPresence: cardId must be a card id, or null.");
     await flush();
     expect(b.events.filter((event) => event.type === "presence" && event.presence.type === "cursor" && event.presence.clientId === "ca")).toHaveLength(1);
+  });
+});
+
+describe("a helper builds its op from its own arguments (regression)", () => {
+  // Each helper call, given an object with one field more than it takes; none may change the board.
+  const calls = (ids: { a: string; b: string; s: string }): [string, (g: Gadget, extra: Record<string, unknown>) => Promise<unknown>][] => [
+    ["addCard: card", (g, extra) => g.addCard({ title: "Extra", ...extra } as never)],
+    ["addCard: position", (g, extra) => g.addCard({ title: "Extra" }, { at: "top", ...extra } as never)],
+    ["updateCard: patch", (g, extra) => g.updateCard(ids.a, { title: "Changed", ...extra } as never)],
+    ["moveCard: position", (g, extra) => g.moveCard(ids.a, ids.s, { at: "top", ...extra } as never)],
+    ["restoreCard: position", (g, extra) => g.restoreCard(ids.b, ids.s, { at: "top", ...extra } as never)],
+    ["addState: state", (g, extra) => g.addState({ name: "Extra", category: "doing", ...extra } as never)],
+    ["addState: position", (g, extra) => g.addState({ name: "Extra", category: "doing" }, { at: "first", ...extra } as never)],
+    ["updateState: patch", (g, extra) => g.updateState(ids.s, { name: "Changed", ...extra } as never)],
+    ["moveState: position", (g, extra) => g.moveState(ids.s, { at: "first", ...extra } as never)],
+    ["addLabel: label", (g, extra) => g.addLabel({ name: "Extra", color: "red", ...extra } as never)],
+    ["updateLabel: patch", (g, extra) => g.updateLabel(L.bug, { name: "Changed", ...extra } as never)],
+  ];
+
+  async function board() {
+    const h = await open();
+    const { created: [a] } = await h.gadget.addCard({ title: "A" });
+    const { created: [b] } = await h.gadget.addCard({ title: "B" });
+    await h.gadget.archiveCard(b);
+    return { ...h, ids: { a, b, s: S.review } };
+  }
+
+  it.each(["op", "id", "card", "state", "colour"])("refuses a %s the helper does not take, naming it, and changes nothing", async (field) => {
+    const { gadget, ids } = await board();
+    const before = JSON.stringify(await gadget.snapshot());
+    const extra = { [field]: field === "op" ? "deleteCard" : field === "id" ? ids.b : field === "card" ? { title: "Smuggled" } : field === "state" ? S.done : "red" };
+    for (const [where, call] of calls(ids)) {
+      // A field the op itself takes is not "extra" for that helper (addCard's card takes a state).
+      if (where === "addCard: card" && field === "state") continue;
+      await expect(call(gadget, extra), `${where} with ${field}`).rejects.toThrow(`${where}: unknown field "${field}".`);
+    }
+    expect(JSON.stringify(await gadget.snapshot())).toBe(before);
+  });
+
+  it("takes the fields it does take: the reviewer's three calls now do what they say or are refused", async () => {
+    const { gadget, ids } = await board();
+    await expect(gadget.moveCard(ids.a, S.todo, { at: "top", id: ids.b } as never)).rejects.toThrow('moveCard: position: unknown field "id".');
+    await expect(gadget.moveCard(ids.a, S.todo, { at: "top", state: S.done } as never)).rejects.toThrow('moveCard: position: unknown field "state".');
+    await expect(gadget.updateCard(ids.a, { op: "archiveCard" } as never)).rejects.toThrow('updateCard: patch: unknown field "op".');
+    const card = (await gadget.snapshot()).cards.find((each) => each.id === ids.a)!;
+    expect(card).toMatchObject({ state: S.backlog, archived: false });
+    await gadget.moveCard(ids.a, S.todo, { at: "top" });
+    await gadget.updateCard(ids.a, { title: "A2", addLabels: ["Bug"] });
+    expect((await gadget.snapshot()).cards.find((each) => each.id === ids.a)).toMatchObject({ state: S.todo, title: "A2", labels: [L.bug] });
+  });
+
+  it("refuses, in applyOps, an operation with a field its kind does not take", async () => {
+    const { gadget, ids } = await board();
+    await expect(gadget.applyOps([{ op: "moveCard", id: ids.a, state: S.todo, card: "x" } as never])).rejects.toThrow('ops[0] (moveCard): unknown field "card".');
+    await expect(gadget.applyOps([{ op: "archiveCard", id: ids.a, state: S.done } as never])).rejects.toThrow('ops[0] (archiveCard): unknown field "state".');
+  });
+});
+
+describe("what an editor says about itself is checked before anything else (regression)", () => {
+  it("refuses a presence that is not an object of name, color and cardId, instead of keeping the old one", async () => {
+    const { gadget } = await open();
+    const a = subscriber();
+    await gadget.subscribe(a.fn, { clientId: "ca", name: "Ann" });
+    const b = subscriber();
+    await gadget.subscribe(b.fn, { clientId: "cb" });
+    await flush();
+    const told = b.events.length;
+    for (const bad of [null, undefined, "Ann", 42, ["Ann"]]) {
+      await expect(gadget.setPresence("ca", bad as never), JSON.stringify(bad)).rejects.toThrow(/setPresence: expected an object/);
+    }
+    await expect(gadget.setPresence("ca", { nickname: "A" } as never)).rejects.toThrow('setPresence: unknown field "nickname".');
+    await expect(gadget.setPresence("ca", { name: null } as never)).rejects.toThrow(/setPresence: name must be text/);
+    await expect(gadget.setPresence("ca", { color: null } as never)).rejects.toThrow(/setPresence: color must be/);
+    await expect(gadget.subscribe(subscriber().fn, "ca" as never)).rejects.toThrow(/subscribe: expected an object/);
+    await expect(gadget.subscribe(subscriber().fn, { clientId: "cc", role: "admin" } as never)).rejects.toThrow('subscribe: unknown field "role".');
+    await flush();
+    expect(b.events).toHaveLength(told);
+  });
+
+  it("refuses a client id that is not one before looking it up, whether or not anyone has it", async () => {
+    const { gadget } = await open();
+    await expect(gadget.setPresence("x".repeat(LIMITS.clientId + 1), { name: "A" })).rejects.toThrow(`setPresence: clientId must be text of at most ${LIMITS.clientId} characters.`);
+    await expect(gadget.setPresence(42 as never, { name: "A" })).rejects.toThrow(/setPresence: clientId must be text/);
+    await expect(gadget.setPresence("nobody", { name: "x".repeat(LIMITS.personName + 1) })).rejects.toThrow(/setPresence: name must be text/);
+    await expect(gadget.setPresence("nobody", { color: "#12345" })).rejects.toThrow(/setPresence: color must be/);
+    // A well-formed presence for a client nobody has is nothing to do.
+    await expect(gadget.setPresence("nobody", { name: "A" })).resolves.toBeUndefined();
+  });
+
+  it("takes a #hex colour of 3, 4, 6 or 8 digits only", async () => {
+    const { gadget } = await open();
+    for (const color of ["#abc", "#abcd", "#aabbcc", "#aabbccdd", "hsl(210 62% 48%)"]) {
+      await expect(gadget.subscribe(subscriber().fn, { clientId: `c${color.length}`, color }), color).resolves.toBeDefined();
+    }
+    for (const color of ["#ab", "#12345", "#1234567", "#123456789", "#ggg"]) {
+      await expect(gadget.subscribe(subscriber().fn, { clientId: "cx", color }), color).rejects.toThrow(/subscribe: color must be a #hex colour of 3, 4, 6 or 8 digits/);
+    }
   });
 });

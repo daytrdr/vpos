@@ -447,6 +447,7 @@ describe("the card panel", () => {
     await tick();
     const due = $<HTMLInputElement>('input[aria-label="Due date"]')!;
     due.value = "2026-07-01";
+    due.dispatchEvent(new Event("input", { bubbles: true }));
     due.dispatchEvent(new Event("change", { bubbles: true }));
     await tick();
     expect(fake.card("Plan")).toMatchObject({ labels: [L.feature], due: "2026-07-01" });
@@ -988,6 +989,7 @@ describe("input that is unsaved or on its way", () => {
     due.focus();
     // Typed, not yet committed (no change event).
     due.value = "2026-07-01";
+    due.dispatchEvent(new Event("input", { bubbles: true }));
     fake.commit([{ op: "updateCard", id: fake.card("Plan").id, title: "Plan B" }], "other");
     expect($<HTMLInputElement>('input[aria-label="Due date"]')).toBe(due);
     expect(due.value).toBe("2026-07-01");
