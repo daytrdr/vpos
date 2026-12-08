@@ -1614,6 +1614,8 @@ describe("the step an action is for", () => {
     fake.commit([
       { op: "addNode", node: { id: "post", kind: "call", title: "Post it" } },
       { op: "addNode", node: { id: "note", kind: "set", title: "Note it" } },
+      { op: "addEdge", from: "start", to: "post" },
+      { op: "addEdge", from: "start", to: "note" },
     ]);
     const { gadget, addRun, workflow } = await open(fake);
     const failedAt = (id: string, step: string, more: Partial<Run> = {}) => earlierRun(workflow(), { id, status: "failed", steps: { start: { status: "succeeded" }, [step]: { status: "failed", error: "It failed." } }, ...more });
@@ -1922,9 +1924,13 @@ describe("running again from a step", () => {
     expect(retried).toHaveBeenCalledWith("r1", 1, { from: "make" });
     expect(toastText()).toBe("The run is running.");
 
-    // Once the workflow has changed, the run takes it up, and Retry says so.
+    // Once the workflow has changed, the run takes it up. A change that leaves every step doing
+    // what it did (a new title) leaves a run that went well nothing to run again, so no retry is
+    // offered; a changed setting does, and Retry says so.
     emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "make", patch: { title: "Make better ads" } }]).workflow });
     expect($('.panel[aria-label="Step"]')!.textContent).toContain("The run takes up the workflow as it is now, with the changes made since.");
+    expect(() => buttonSaying("Retry with changes")).toThrow();
+    emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "make", patch: { config: { value: '{"better":true}' } } }]).workflow });
     expect(buttonSaying("Retry with changes").getAttribute("aria-label")).toBe("Carry on with the workflow as it is now: steps that changed, and those after them, run again");
   });
 

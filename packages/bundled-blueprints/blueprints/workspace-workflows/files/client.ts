@@ -11,7 +11,7 @@ import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { EditResult, GadgetHost, GadgetStub, GraphOp, NodeKind, Run, Snapshot, Workflow, WorkflowEvent } from "./lib/protocol.ts";
 import { type App, type AppState, type ConnectFrom, type Selection, askingStep, bornOf, inRun, selectedNode, selectedNow, shownGraph, viewedRun } from "./lib/app.ts";
 import { createCanvas } from "./lib/canvas.ts";
-import { KINDS, isTrigger, kindSpec, pickTrigger, rerunOnRetry } from "./lib/graph.ts";
+import { KINDS, isTrigger, kindSpec, pickTrigger, rerunOnRetry, retryPlan } from "./lib/graph.ts";
 import { type Point, autoLayout, nodeBox, placeNear, toScreen } from "./lib/geometry.ts";
 import { KIND_ICONS, UI_ICONS } from "./lib/icons.ts";
 import { createReview } from "./lib/review.ts";
@@ -154,7 +154,8 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
       const stale = run.revision !== state.workflow.revision;
       // A retry carries the run on with the workflow as it is now, so a run that went well is
       // retried too once the workflow has changed: the steps changed since run again.
-      const retriable = run.status === "failed" || run.status === "cancelled" || (run.status === "succeeded" && stale);
+      // Nothing to run again, when that can be told here, and the gadget would refuse it.
+      const retriable = run.status === "failed" || run.status === "cancelled" || (run.status === "succeeded" && stale && retrySteps(run)?.length !== 0);
       // What is asked is asked of one failure: the run failing again, there or elsewhere, is another.
       if (retryAsked && (!retriable || retryAsked.key !== retryKey(run))) retryAsked = null;
       if (retryAsked) askRetry(run, retryAsked);
@@ -201,9 +202,20 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
       : "Add a trigger to start: press Add step.";
   }
 
-  // What a retry of `run` would carry on from: the run as it stopped this time.
-  // TODO(merge): rerunOnRetry is to be the planner that takes the workflow as it is now.
-  const retryKey = (run: Run): string => JSON.stringify([run.id, run.retries ?? 0, run.finishedAt, rerunOnRetry(run)]);
+  // The steps a retry of `run` would run again in the workflow as it is now, as the gadget plans
+  // it (`retryPlan`); null while the graph the run last executed is not here to plan from, or for
+  // a retry the gadget would refuse, which it then says itself.
+  function retrySteps(run: Run): string[] | null {
+    const detail = state.runDetail;
+    if (detail?.id !== run.id || detail.revision !== run.revision || (detail.retries ?? 0) !== (run.retries ?? 0)) return null;
+    const plan = retryPlan(run, detail.graph, state.workflow);
+    return "refused" in plan ? null : plan.rerun;
+  }
+
+  // What a retry of `run` would carry on from: the run as it stopped this time, and the workflow
+  // it would take up.
+  const retryKey = (run: Run): string =>
+    JSON.stringify([run.id, run.retries ?? 0, run.finishedAt, state.workflow.revision, retrySteps(run) ?? rerunOnRetry(run)]);
 
   // Puts the question in the banner, in place of the run's controls: the warning stays in view
   // until it is answered, and the answers are named for what they do. Drawn once for a question,
@@ -236,12 +248,14 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
 
   // The title of a step that a retry of the viewed `run` would run again, and that may already
   // have acted outside the workflow (on a connection, through an agent, in custom code): "" when
-  // the run's graph is not here to tell what its steps are, null when there is no such step.
+  // the run's graph is not here to tell what its steps are, null when there is no such step. A
+  // step the run never began has done nothing yet, whatever the retry runs.
   function repeatedByRetry(run: Run): string | null {
-    const { nodes } = shownGraph(state);
+    const again = retrySteps(run);
+    const { nodes } = again ? state.workflow : shownGraph(state);
+    const begun = (id: string) => Object.hasOwn(run.steps, id) && (run.steps[id].status !== "skipped" || run.steps[id].finishedAt !== undefined);
     let unknown = false;
-    // TODO(merge): rerunOnRetry is to be the planner that takes the workflow as it is now.
-    for (const id of rerunOnRetry(run)) {
+    for (const id of (again ?? rerunOnRetry(run)).filter(begun)) {
       const node = nodes.find((each) => each.id === id);
       if (!node) unknown = true;
       else if (node.kind === "call" || node.kind === "agent" || node.kind === "code") return node.title;

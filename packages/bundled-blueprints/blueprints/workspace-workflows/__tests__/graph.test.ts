@@ -840,7 +840,7 @@ describe("problemsMessage", () => {
     const graph = graphOf([{ kind: "condition", id: "check", title: "Check it" }]);
     const one = { node: "check", field: "expression", problem: "The condition is empty." };
     expect(problemsMessage(graph, [one])).toBe('"Check it" (check), Is true when: The condition is empty.');
-    expect(problemsMessage(graph, Array(7).fill(one))).toMatch(/empty\. And 2 more: see describe\(\)\.problems\.$/);
+    expect(problemsMessage(graph, Array.from({ length: 7 }, () => one))).toMatch(/empty\. And 2 more: see describe\(\)\.problems\.$/);
   });
 });
 

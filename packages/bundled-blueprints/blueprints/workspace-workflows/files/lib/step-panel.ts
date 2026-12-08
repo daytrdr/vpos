@@ -6,7 +6,7 @@
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { GraphOp, JsonValue, Run, ScheduleState, StepState, WorkflowNode } from "./protocol.ts";
 import { type App, askingKey, bornOf as bornIn, detailOf, duration, inRun, selectedNode, viewedRun, visibleFields } from "./app.ts";
-import { type FieldSpec, MAX_SETTING_CHARS, checkNodeId, isTrigger, kindSpec, upstreamOf } from "./graph.ts";
+import { type FieldSpec, MAX_SETTING_CHARS, checkNodeId, isTrigger, kindSpec, settingProblem, upstreamOf } from "./graph.ts";
 import { checkExpression, checkJson, checkTemplate, referencedNames } from "./expr.ts";
 import { nodeSize } from "./geometry.ts";
 import { KIND_ICONS, UI_ICONS } from "./icons.ts";
@@ -81,18 +81,6 @@ function tooLong(text: string): string | null {
   return text.length > MAX_SETTING_CHARS
     ? `This is ${(text.length - MAX_SETTING_CHARS).toLocaleString("en-US")} characters too long to save: a setting may hold ${MAX_SETTING_CHARS.toLocaleString("en-US")}.`
     : null;
-}
-
-/** A problem with what a templated setting says, or null. */
-function problemIn(field: FieldSpec, text: string, known: Set<string>): string | null {
-  const long = tooLong(text);
-  if (long) return long;
-  if (field.type === "data") return checkJson(text, false);
-  if (field.type === "expression" && !text.trim()) return null;
-  const syntax = syntaxProblem(field, text);
-  if (syntax) return syntax;
-  const unknown = referencedNames(text, field.type === "expression", field.type === "json").filter((name) => !known.has(name));
-  return unknown.length ? `There is no step named ${unknown.map((name) => `"${name}"`).join(" or ")}.` : null;
 }
 
 /**
@@ -379,7 +367,7 @@ export function createStepPanel(app: App): StepPanel {
     const area = el("textarea", { class: `in${field.type === "template" ? "" : " code"}`, id, placeholder: field.placeholder, spellcheck: field.type === "template" ? "true" : "false", autocapitalize: "off" });
     const problem = el("div", { class: "problem", role: "status", hidden: true });
     const check = () => {
-      const found = problemIn(field, area.value, known);
+      const found = settingProblem(field, area.value, known);
       problem.textContent = found ?? "";
       problem.hidden = !found;
       area.classList.toggle("bad", !!found);
