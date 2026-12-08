@@ -2200,8 +2200,9 @@ export type AdminAuditStats = {
  *   - "workspaceCreated":   created a workspace: blank, from a blueprint (a format in the New menu
  *                           among them) or by sending one an external message.
  *   - "workspaceOpened":    opened a workspace, their own or one shared with them. Creating a
- *                           workspace opens it, so each one created counts here as well, even
- *                           when the workspace's setup then fails.
+ *                           blank workspace, or one from a blueprint, opens it, so each of
+ *                           those counts here as well, even when its setup then fails; one an
+ *                           external message creates is not opened until a person opens it.
  *   - "workspaceDeleted":   deleted a workspace.
  *   - "chatStarted":        started a chat.
  *   - "messageSent":        sent a chat message, the one a chat starts with included.
@@ -2246,14 +2247,13 @@ export type AdminActivityPerson = {
   /** The person's account, by the id product analytics names it with (its Durable Object id, 64
    * hex characters): the same for every report, whether or not `user` is known. */
   account: string;
-  /** Who the account is, as AdminApi.listUsers() lists them (the canonical id kept whole, the
-   * display name at most MAX_DIRECTORY_TEXT_LENGTH characters). Absent for either of two reasons:
+  /** Who the account is, as AdminApi.listUsers() lists them (the display name at most
+   * MAX_DIRECTORY_TEXT_LENGTH characters). Absent for either of two reasons:
    * - the directory has not yet learned which account this is: an account tells it when it
    *   reports a session start (at most hourly, as AdminUserRecord.lastLogin says) or a change of
    *   its profile, so one active only since its last report is named at its next;
-   * - the report's names are full: the ids and names of the people listed before this one, and
-   *   this one's own, would pass a million characters (a canonical id is kept whole, and may be
-   *   long), so this person is listed by account alone rather than leaving out everyone after. */
+   * - the person's canonical id is longer than MAX_DIRECTORY_TEXT_LENGTH characters: an id has no
+   *   length limit of its own, and the report names no one by an id it would have to cut. */
   user?: UserDirectoryRecord;
   /** All their activity in the window. */
   total: number;
@@ -2290,8 +2290,8 @@ export type AdminActivityReport = {
   gadgetsByOutput: { output: string | null; count: number }[];
   /** The most active people in the window, most active first (ties by `account`): the query's
    * `limit` of them, or all when fewer were active. `activeUsers` says how many there are in all.
-   * Their ids and names together stay within a million characters, as AdminApi.listUsers()'s
-   * pages do: one who would pass that is listed with no `user`. */
+   * Each id and name is at most MAX_DIRECTORY_TEXT_LENGTH characters: a person with a longer id
+   * is listed with no `user`. */
   people: AdminActivityPerson[];
 };
 

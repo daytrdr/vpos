@@ -172,6 +172,8 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
    * directory of an earlier release took the revision and ignored `blocked`.
    * `activity.account` records which account's Durable Object the id belongs to, whatever `rev`
    * is, for the activity report; anything but a Durable Object id is refused before any write.
+   * It is not recorded for an id longer than MAX_DIRECTORY_TEXT_LENGTH characters, so that
+   * usersOfAccounts() never has a long id to read: the report lists such an account unnamed.
    * @returns true, which that earlier directory did not: a user DO takes any other answer to
    * mean the directory has yet to be told.
    */
@@ -204,7 +206,7 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
                             coalesce(excluded.last_login, user_activity.last_login))`,
         record.id, epochMs(activity.created), epochMs(activity.lastLogin));
     }
-    if (activity?.account !== undefined) {
+    if (activity?.account !== undefined && record.id.length <= MAX_DIRECTORY_TEXT_LENGTH) {
       this.ctx.storage.sql.exec(
         `INSERT INTO user_accounts (account, id) VALUES (?, ?)
          ON CONFLICT (account) DO UPDATE SET id = excluded.id`,
@@ -215,29 +217,23 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
 
   /**
    * Who each of `accounts` (Durable Object ids, as the activity report ranks them, most active
-   * first) is, as listUsers() lists them, or null for one the directory cannot name here: one whose
-   * account has not reported itself yet (UserDirectoryActivity.account), or one whose id and name
-   * would take the names given before it past a million characters, as listUsers()'s pages stop.
-   * A canonical id is kept whole, so one can be long; it is passed over rather than ending the
-   * list, so that one long id cannot leave everyone after it unnamed. Each is one primary-key
-   * lookup. Throws for more than ADMIN_LIST_MAX_LIMIT accounts.
+   * first) is, as listUsers() lists them, or null for one the directory cannot name: one whose
+   * account has not reported itself yet (UserDirectoryActivity.account), or whose canonical id is
+   * longer than MAX_DIRECTORY_TEXT_LENGTH characters, which syncUser() records for no account. So
+   * every id and name read and returned is at most that long, and the work is bounded by the
+   * number of accounts: one primary-key lookup each. Throws for more than ADMIN_LIST_MAX_LIMIT
+   * accounts.
    */
   usersOfAccounts(accounts: string[]): (UserDirectoryRecord | null)[] {
     if (accounts.length > ADMIN_LIST_MAX_LIMIT) {
       throw new RangeError(`At most ${ADMIN_LIST_MAX_LIMIT} accounts can be named at once.`);
     }
-    let text = 0;
     return accounts.map(account => {
       const row = this.ctx.storage.sql.exec<{ id: string; name: string | null }>(
         `SELECT user_accounts.id AS id, users.name AS name FROM user_accounts
            LEFT JOIN users ON users.id = user_accounts.id
          WHERE user_accounts.account = ?`, account).toArray()[0];
-      if (row === undefined) return null;
-      const user = { id: row.id, name: clamp(row.name ?? row.id) };
-      const length = user.id.length + user.name.length;
-      if (text + length > MAX_PAGE_TEXT_LENGTH) return null;
-      text += length;
-      return user;
+      return row === undefined ? null : { id: row.id, name: clamp(row.name ?? row.id) };
     });
   }
 

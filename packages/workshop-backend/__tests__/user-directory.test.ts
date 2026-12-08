@@ -499,38 +499,21 @@ describe("UserDirectoryDurableObject.usersOfAccounts", () => {
     await expectRejection(stub.usersOfAccounts(accounts), `At most ${ADMIN_LIST_MAX_LIMIT}`);
   });
 
-  it("clamps names, and leaves unnamed whoever's id and name would pass a million characters, " +
-      "and goes on", async () => {
+  it("clamps names, and records no account for an id longer than a name may be", async () => {
     const stub = directory("account-bounds");
-    const longId = "u".repeat(600_000);
     const [first, second, third] = [account("a"), account("b"), account("c")];
-    await stub.syncUser(user(longId, "n".repeat(MAX_DIRECTORY_TEXT_LENGTH + 50)), 0,
+    const longest = "u".repeat(MAX_DIRECTORY_TEXT_LENGTH);
+    await stub.syncUser(user(longest, "n".repeat(MAX_DIRECTORY_TEXT_LENGTH + 50)), 0,
         { account: first });
-    await stub.syncUser(user(`${longId}2`, "Second"), 0, { account: second });
+    await stub.syncUser(user(`${longest}u`, "Second"), 0, { account: second });
     await stub.syncUser(user("third", "Third"), 0, { account: third });
 
-    const users = await stub.usersOfAccounts([first, second, third]);
-    expect(users.map(named => named?.id.length ?? null)).toEqual([600_000, null, 5]);
-    expect(users[0]?.name).toBe("n".repeat(MAX_DIRECTORY_TEXT_LENGTH));
+    // The id one character over is listed as a user, and named for no account.
+    expect((await stub.listUsers({ limit: 10 })).users).toHaveLength(3);
+    expect(await stub.usersOfAccounts([first, second, third])).toEqual([
+      user(longest, "n".repeat(MAX_DIRECTORY_TEXT_LENGTH)), null, user("third", "Third"),
+    ]);
+    expect(await stored(stub, "SELECT account FROM user_accounts ORDER BY account"))
+        .toEqual([{ account: first }, { account: third }]);
   });
-
-  // The first account alone at the bound: its id and name exactly fill it, or pass it by one,
-  // which leaves it unnamed and names the rest.
-  for (const over of [0, 1]) {
-    it(`names the first account whose id and name come to the bound${over ? ", plus one," : ""} ` +
-        `${over ? "not at all" : "in full"}, and the rest ${over ? "in full" : "not at all"}`,
-        async () => {
-      const stub = directory(`account-first-${over}`);
-      const [first, second, third] = [account("a"), account("b"), account("c")];
-      await stub.syncUser(user("i".repeat(1_000_000 - 4 + over), "Name"), 0, { account: first });
-      await stub.syncUser(user("second", "Second"), 0, { account: second });
-      await stub.syncUser(user("third", "Third"), 0, { account: third });
-
-      const users = await stub.usersOfAccounts([first, second, third]);
-      expect(users[0] === null).toBe(over === 1);
-      // Nothing is left of the bound for the others once the first is named in full.
-      expect(users.slice(1).map(named => named?.id ?? null))
-          .toEqual(over ? ["second", "third"] : [null, null]);
-    });
-  }
 });
