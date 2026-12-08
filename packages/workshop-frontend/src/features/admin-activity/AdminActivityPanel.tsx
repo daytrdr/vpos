@@ -359,7 +359,7 @@ export const AdminActivityPanel = ({ admin, formats }: AdminActivityPanelProps) 
                   {report.people.some((person) => person.user === undefined) && (
                     <p className="mt-4 text-sm text-kumo-subtle">
                       An unnamed account is listed by its internal id: the directory hasn’t yet
-                      learned whose it is, or the report has no room left for its name.
+                      learned whose it is, or its user id is too long to list here.
                     </p>
                   )}
                 </section>
