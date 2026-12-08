@@ -569,16 +569,24 @@ export function noSuchCustomStep(name: string, names: readonly string[]): string
  * empty expression is left to whoever needs one. The editor shows these messages as they are.
  */
 export function settingProblem(field: FieldSpec, text: string, known: ReadonlySet<string>): string | null {
+  return settingCheck(field, text, known)?.problem ?? null;
+}
+
+// `settingProblem`, with whether the step is sure to fail on it when it runs. It is, but for a name
+// no step has: an expression reads only the arm of `? :`, `??`, `||` or `&&` it takes, and a run
+// may never take the one that reads it.
+function settingCheck(field: FieldSpec, text: string, known: ReadonlySet<string>): { problem: string; certain: boolean } | null {
   if (text.length > MAX_SETTING_CHARS) {
-    return `This is ${(text.length - MAX_SETTING_CHARS).toLocaleString("en-US")} characters too long to save: a setting may hold ${MAX_SETTING_CHARS.toLocaleString("en-US")}.`;
+    return { problem: `This is ${(text.length - MAX_SETTING_CHARS).toLocaleString("en-US")} characters too long to save: a setting may hold ${MAX_SETTING_CHARS.toLocaleString("en-US")}.`, certain: true };
   }
-  if (field.type === "data") return checkJson(text, false);
+  const certain = (problem: string | null) => (problem === null ? null : { problem, certain: true });
+  if (field.type === "data") return certain(checkJson(text, false));
   if (field.type !== "template" && field.type !== "json" && field.type !== "expression") return null;
   if (field.type === "expression" && !text.trim()) return null;
   const syntax = field.type === "template" ? checkTemplate(text) : field.type === "json" ? checkJson(text) : checkExpression(text);
-  if (syntax) return syntax;
+  if (syntax) return certain(syntax);
   const unknown = referencedNames(text, field.type === "expression", field.type === "json").filter((name) => !known.has(name));
-  return unknown.length ? `There is no step named ${unknown.map((name) => `"${name}"`).join(" or ")}.` : null;
+  return unknown.length ? { problem: `There is no step named ${unknown.map((name) => `"${name}"`).join(" or ")}.`, certain: false } : null;
 }
 
 /** What surrounds a workflow that its settings name: the gadget's connections and its custom steps, by name. */
@@ -633,20 +641,57 @@ function requirement(node: WorkflowNode, field: FieldSpec, value: string | numbe
  * problems of those nodes alone.
  */
 export function problemsIn(graph: Graph, around?: Around, only?: Iterable<string>): Problem[] {
+  return checked(graph, around, only).map(({ node, field, problem }) => ({ node, field, problem }));
+}
+
+// `problemsIn`, each with whether its step is sure to fail on it (see `settingCheck`): what
+// `requirement` finds always is, as the step checks it before it does anything.
+function checked(graph: Graph, around?: Around, only?: Iterable<string>): (Problem & { certain: boolean })[] {
   const known = new Set(["trigger", "run", ...graph.nodes.map((node) => node.id)]);
   const wanted = only === undefined ? null : new Set(only);
-  const problems: Problem[] = [];
+  const problems: (Problem & { certain: boolean })[] = [];
   for (const node of graph.nodes) {
     if (wanted && !wanted.has(node.id)) continue;
     for (const field of kindSpec(node.kind).fields) {
       if (!fieldApplies(field, node.config)) continue;
       // A workflow kept before a setting was added has none: it reads as the setting's default.
       const value = node.config[field.key] ?? field.default;
-      const problem = (typeof value === "string" ? settingProblem(field, value, known) : null) ?? requirement(node, field, value, around);
-      if (problem) problems.push({ node: node.id, field: field.key, problem });
+      const required = () => {
+        const problem = requirement(node, field, value, around);
+        return problem === null ? null : { problem, certain: true };
+      };
+      const found = (typeof value === "string" ? settingCheck(field, value, known) : null) ?? required();
+      if (found) problems.push({ node: node.id, field: field.key, ...found });
     }
   }
   return problems;
+}
+
+/**
+ * The problems sure to stop a run of `graph` from `trigger`, for the run to be refused before it
+ * spends anything: of those `problemsIn` finds, the ones its step is sure to fail on (not a name no
+ * step has, which an arm of an expression the run does not take never reads), on a step that is
+ * not `continueOnError`, that the run is sure to reach -- connected from the trigger through steps
+ * with one way out, since after a condition or an approval the way the run goes is not known --
+ * and, given `among`, one of those. The trigger's own settings are not read by its run.
+ */
+export function stoppingProblems(graph: Graph, around: Around, trigger: string, among?: Iterable<string>): Problem[] {
+  const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+  const sure = new Set<string>();
+  const next = [trigger];
+  while (next.length) {
+    const from = byId.get(next.pop()!);
+    if (!from || kindSpec(from.kind).ports.length !== 1) continue;
+    for (const edge of graph.edges) {
+      if (edge.from !== from.id || sure.has(edge.to) || edge.to === trigger) continue;
+      sure.add(edge.to);
+      next.push(edge.to);
+    }
+  }
+  const wanted = among === undefined ? sure : new Set([...among].filter((id) => sure.has(id)));
+  return checked(graph, around, wanted)
+    .filter(({ node, certain }) => certain && !byId.get(node)!.continueOnError)
+    .map(({ node, field, problem }) => ({ node, field, problem }));
 }
 
 /** How many problems `problemsMessage` names before it only counts the rest. */
@@ -737,13 +782,16 @@ function sameSettings(a: WorkflowNode, b: WorkflowNode): boolean {
 
 /**
  * How a retry carries `run` on in `now`, the workflow as it stands, from `was`, the graph the run
- * last executed (see `RetryPlan`). A step keeps its result when it passed, is still the step it
- * was (by `now.born`) with the same kind, settings, `continueOnError` and connections into it, and
- * every step leading to it is decided: kept, or sure to be skipped again. All else runs again in
- * `now`, and `from`, when given, runs again although it would be kept, and so does all after it.
- * The trigger's output, the run's input, is always kept; the trigger has to be the same step.
- * Refused for a run still in progress or waiting. Unchanged and without `from`, a failed or
- * cancelled run is carried on from where it stopped (`rerunOnRetry`).
+ * last executed (see `RetryPlan`): a retry keeps the steps up to the first one that changed, in the
+ * order the run takes them, and runs the rest again. Walking both orders from the trigger, a step
+ * is kept while it is the step the run took at that place, still the same (by `now.born`, with the
+ * same kind, settings, `continueOnError` and connections into it) and passed; one a branch skipped
+ * again, and had skipped, stays so. The first that is not, or is `from`, ends what is kept, and
+ * every step after it is decided anew. So a kept step's result is what a run of `now` would have
+ * made: every step before it handed on what it did then, whatever its settings or code read. The
+ * trigger's output, the run's input, is always kept; the trigger has to be the same step. Refused
+ * for a run still in progress or waiting. Unchanged and without `from`, a failed or cancelled run
+ * runs again from the step it stopped at, those `rerunOnRetry` names: nothing after it had begun.
  */
 export function retryPlan(run: Run, was: Graph, now: Workflow, from?: string): RetryPlan {
   if (run.status === "running" || run.status === "waiting") {
@@ -767,6 +815,7 @@ export function retryPlan(run: Run, was: Graph, now: Workflow, from?: string): R
         : `There is no step named ${JSON.stringify(from)} that this run reaches in the workflow as it is.`,
     };
   }
+  const ran = runOrder(was, run.trigger);
   const unchanged = (id: string): boolean => {
     const old = before.get(id)!, node = after.get(id)!;
     return same(id) && sameSettings(old, node) && !!old.continueOnError === !!node.continueOnError && inputsOf(was, id) === inputsOf(now, id);
@@ -777,22 +826,25 @@ export function retryPlan(run: Run, was: Graph, now: Workflow, from?: string): R
   // The steps a branch is sure to skip again: no connection into one can be live.
   const skipped = new Set<string>();
   const rerun: string[] = [];
-  for (const id of order) {
-    if (id === run.trigger) continue;
+  // Whether every step so far is kept, or skipped again having been skipped.
+  let keeping = true;
+  for (let at = 1; at < order.length; at++) {
+    const id = order[at];
+    keeping &&= ran[at] === id;
     const into = now.edges.filter((edge) => edge.to === id);
     // A connection from a step the run does not reach is never live (see the engine's `isLive`).
     if (into.every((edge) => !reached.has(edge.from) || kept.has(edge.from) || skipped.has(edge.from))) {
       const live = into.some((edge) => kept.has(edge.from) && (stepOf(edge.from)!.port ?? kindSpec(after.get(edge.from)!.kind).ports[0].id) === edge.port);
       if (!live) {
+        // Kept on from only if it handed nothing on before either.
+        keeping &&= !passed(stepOf(id));
         skipped.add(id);
         continue;
       }
-      if (id !== from && passed(stepOf(id)) && unchanged(id)) {
-        kept.add(id);
-        continue;
-      }
     }
-    rerun.push(id);
+    keeping &&= id !== from && passed(stepOf(id)) && unchanged(id);
+    if (keeping) kept.add(id);
+    else rerun.push(id);
   }
   if (from !== undefined && !rerun.includes(from)) {
     return { refused: `"${from}" would not run again: the branch it is on was not taken in this run.` };

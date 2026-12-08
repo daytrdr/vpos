@@ -22,7 +22,7 @@ import {
   type StepOutcome,
 } from "../files/lib/engine.ts";
 import type { Scope } from "../files/lib/expr.ts";
-import { applyOps, bornAfter, retryPlan } from "../files/lib/graph.ts";
+import { applyOps, bornAfter, rerunOnRetry, retryPlan } from "../files/lib/graph.ts";
 import { MAX_IMAGE_CHARS } from "../files/lib/assets.ts";
 import type { Graph, JsonValue, NodeInput, Run, Workflow, WorkflowNode } from "../files/lib/protocol.ts";
 
@@ -838,6 +838,63 @@ describe("prepareRetry", () => {
     host.executed = [];
     await advance(state, host);
     expect(host.executed).toEqual(["b", "c"]);
+  });
+});
+
+// start → a and start → b, each a step of its own: b runs after a, as a is listed first.
+const sideBySide = () =>
+  graphOf([{ kind: "manual" }, { kind: "set", id: "a", y: 100 }, { kind: "set", id: "b", x: 300, y: 100 }], [["start", "a"], ["start", "b"]]);
+
+// What a kept step handed on is what a run of the workflow as it now is would have: the steps up
+// to the first that changed are kept, in the order the run takes them, and every one after runs.
+describe("what a retried run's steps read", () => {
+  it("runs again a step that reads a changed one, though nothing connects them", async () => {
+    const state = begin(sideBySide());
+    let made = 0;
+    const host = new FakeHost({ a: () => ({ output: `a${++made}` }), b: (_node, scope) => ({ output: `b read ${String(scope.a)}` }) });
+    await advance(state, host);
+    expect(state.outputs.b).toBe("b read a1");
+
+    const changed = structuredClone(state.graph);
+    changed.nodes.find((node) => node.id === "a")!.config.value = '"changed"';
+    expect(retry(state, changed).plan).toEqual({ keep: ["start"], rerun: ["a", "b"] });
+    await advance(state, host);
+    expect(state.outputs.b).toBe("b read a2");
+  });
+
+  it("never shows a step the output a later step handed on before", async () => {
+    const state = begin(sideBySide());
+    const host = new FakeHost();
+    await advance(state, host);
+
+    // a now reads b, which runs after it: a run of the workflow as it is reads null there.
+    const changed = structuredClone(state.graph);
+    changed.nodes.find((node) => node.id === "a")!.config.value = '"{{ b }}"';
+    expect(retry(state, changed).plan).toEqual({ keep: ["start"], rerun: ["a", "b"] });
+    await advance(state, host);
+    expect(host.scopes.a.b).toBeNull();
+  });
+
+  it("runs again everything after a step whose place in the order changed", async () => {
+    const state = begin(sideBySide());
+    await advance(state, new FakeHost());
+    // b now goes first: a read b's output nowhere before, and must not now.
+    const changed = structuredClone(state.graph);
+    changed.nodes.reverse();
+    expect(retry(state, changed).plan).toEqual({ keep: ["start"], rerun: ["b", "a"] });
+  });
+
+  // The engine runs one step at a time, so nothing after the step a run stopped at had begun.
+  it("runs again, in an unchanged run, the steps rerunOnRetry names and what comes after them", async () => {
+    for (const stop of ["a", "b", "c"]) {
+      const state = begin(linear());
+      await advance(state, new FakeHost({ [stop]: fails("down") }));
+      const now: Workflow = { ...state.graph, revision: 8, born: bornAfter({}, state.graph, [], 1), lastModified: 0 };
+      const plan = retryPlan(state.run, state.graph, now);
+      if ("refused" in plan) throw new Error(plan.refused);
+      expect(plan.rerun[0]).toBe(stop);
+      expect(plan.rerun.filter((id) => Object.hasOwn(state.run.steps, id))).toEqual(rerunOnRetry(state.run));
+    }
   });
 });
 
