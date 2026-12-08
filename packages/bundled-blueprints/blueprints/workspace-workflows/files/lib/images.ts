@@ -7,6 +7,12 @@
  * - a `data:image/…` URL, which the server turns into an asset reference when a step hands it on;
  * - SVG markup, which is short enough to stay as the text it is.
  *
+ * An MCP image block (`{ type: "image", mimeType, data }`, `data` the image as base64) is kept
+ * as `{ type: "image", mimeType, image, data }`: `image` the asset reference, to show it by, and
+ * `data` that reference followed by `:base64`, which stands for the base64 text the block had, so
+ * that a setting written to read the block's `data` still hands on what it did. It is not an
+ * image to show: it says again what `image` says.
+ *
  * The gadget's frame can show an image only from a `data:` URL, and the gadget has no access to
  * the network, so an `https:` address is never an image here: it is text. So is a base64 data URL
  * whose payload is percent-encoded (`%3D` for its padding): a browser would decode it, but no
@@ -17,6 +23,7 @@
 export const ASSET_REF = "asset:";
 
 const ASSET = /^asset:[0-9a-f]{32}$/;
+const BASE64_REF = /^asset:[0-9a-f]{32}:base64$/;
 const IMAGE_TYPE = /^image\/(?:png|jpeg|gif|webp|avif|svg\+xml)$/i;
 // A data URL's head: an image type a browser shows, parameters (`;charset=utf-8`), then
 // `;base64` or not, and the comma the payload follows.
@@ -35,6 +42,14 @@ export const MAX_SVG_CHARS = 200_000;
 /** Whether `value` is a reference to an image the server keeps. */
 export function isAssetRef(value: unknown): value is string {
   return typeof value === "string" && ASSET.test(value);
+}
+
+/** What follows an asset reference that stands for the image's base64 text alone, not its `data:` URL. */
+export const BASE64_SUFFIX = ":base64";
+
+/** Whether `value` stands for the base64 text of an image the server keeps (an MCP image block's `data`). */
+export function isBase64Ref(value: unknown): value is string {
+  return typeof value === "string" && BASE64_REF.test(value);
 }
 
 /** Whether `mimeType` is an image type a browser shows, as an MCP image block names one. */
