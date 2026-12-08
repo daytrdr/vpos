@@ -78,6 +78,15 @@ export function classifyRpcError(err: unknown): RpcErrorClass {
   return 'other'
 }
 
+/**
+ * Whether `err` is how capnweb refuses a call to `method` on a capability that has no such method:
+ * what a server older than this page answers mid-rollout for a method added since. A canary test
+ * pins the message to the installed capnweb build.
+ */
+export function isUnknownMethodError(err: unknown, method: string): boolean {
+  return err instanceof TypeError && err.message === `'${method}' is not a function.`
+}
+
 /** True for failures that a healthy retry or reconnect is expected to cure. */
 export function isTransientRpcError(err: unknown): boolean {
   const cls = classifyRpcError(err)

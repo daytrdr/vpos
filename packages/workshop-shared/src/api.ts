@@ -1934,7 +1934,8 @@ export type AdminUserMethod =
  * inspectUser(), signOutUser() and setUserBlocked() as AdminUserAccessRecords. The rest change no
  * setting and are not recorded: the
  * reads (getSettings, isBlueprintFeatured, getUpdateStatus, listUsers, listWorkspaces,
- * listAdminAudit, getAdminAuditStats), the gateway tests, and checkForUpdates.
+ * listAdminAudit, getAdminAuditStats, getActivityReport), the gateway tests, and
+ * checkForUpdates.
  */
 export const ADMIN_SETTING_METHODS = [
   "setSignupsEnabled", "setUserSearchEnabled", "setSiteName", "setSiteLogo",
@@ -2189,16 +2190,122 @@ export type AdminAuditStats = {
 };
 
 /**
+ * The kinds of activity AdminApi.getActivityReport() counts, each one thing a person did:
+ *   - "accountCreated":     created an account.
+ *   - "signIn":             signed in with a password or a sign-in provider.
+ *   - "session":            authenticated without signing in: with a stored session, or through
+ *                           Cloudflare Access, which signs a person in on every connection. Counted
+ *                           per authentication, which a client normally makes once per connection,
+ *                           so it measures visits, not people.
+ *   - "workspaceCreated":   created a workspace: blank, from a blueprint (a format in the New menu
+ *                           among them) or by sending one an external message.
+ *   - "workspaceOpened":    opened a workspace, their own or one shared with them. Creating a
+ *                           blank workspace, or one from a blueprint, opens it, so each of
+ *                           those counts here as well, even when its setup then fails; one an
+ *                           external message creates is not opened until a person opens it.
+ *   - "workspaceDeleted":   deleted a workspace.
+ *   - "chatStarted":        started a chat.
+ *   - "messageSent":        sent a chat message, the one a chat starts with included.
+ *   - "changesMerged":      accepted a chat's changes.
+ *   - "gadgetUiOpened":     opened a gadget's UI.
+ *   - "gadgetCreated":      added a gadget to a workspace: created one, instantiated a blueprint, or
+ *                           accepted a chat that created one. AdminActivityReport.gadgetsByOutput
+ *                           breaks it down by what the gadget produces.
+ *   - "connectionCreated":  added a connection (a gatekeeper, a model or an agent) to a workspace.
+ *   - "connectionRemoved":  removed one.
+ *   - "blueprintPublished": published a gadget as a blueprint.
+ *   - "blueprintImported":  imported a blueprint archive.
+ */
+export const ADMIN_ACTIVITY_KINDS = [
+  "accountCreated", "signIn", "session", "workspaceCreated", "workspaceOpened",
+  "workspaceDeleted", "chatStarted", "messageSent", "changesMerged", "gadgetUiOpened",
+  "gadgetCreated", "connectionCreated", "connectionRemoved", "blueprintPublished",
+  "blueprintImported",
+] as const;
+
+/** One of ADMIN_ACTIVITY_KINDS. */
+export type AdminActivityKind = typeof ADMIN_ACTIVITY_KINDS[number];
+
+/** A count of each kind of activity, every kind present (0 when none). */
+export type AdminActivityCounts = Record<AdminActivityKind, number>;
+
+/** The most output formats AdminActivityReport.gadgetsByOutput lists. */
+export const MAX_ADMIN_ACTIVITY_OUTPUTS = 50;
+
+/** Options for AdminApi.getActivityReport(). */
+export type AdminActivityQuery = {
+  /** The window: the last `days` UTC days, today included. A whole number from 1 to
+   * MAX_ADMIN_AUDIT_STATS_DAYS, 7 when absent, as AdminAuditStatsQuery takes it. */
+  days?: number;
+  /** How many people the report lists at most: a whole number from 1 to ADMIN_LIST_MAX_LIMIT,
+   * ADMIN_LIST_DEFAULT_LIMIT when absent. */
+  limit?: number;
+};
+
+/** One person's activity in an AdminActivityReport's window. */
+export type AdminActivityPerson = {
+  /** The person's account, by the id product analytics names it with (its Durable Object id, 64
+   * hex characters): the same for every report, whether or not `user` is known. */
+  account: string;
+  /** Who the account is, as AdminApi.listUsers() lists them (the display name at most
+   * MAX_DIRECTORY_TEXT_LENGTH characters). Absent for either of two reasons:
+   * - the directory has not yet learned which account this is: an account tells it when it
+   *   reports a session start (at most hourly, as AdminUserRecord.lastLogin says) or a change of
+   *   its profile, so one active only since its last report is named at its next;
+   * - the person's canonical id is longer than MAX_DIRECTORY_TEXT_LENGTH characters: an id has no
+   *   length limit of its own, and the report names no one by an id it would have to cut. */
+  user?: UserDirectoryRecord;
+  /** All their activity in the window. */
+  total: number;
+  /** Their activity in the window, by kind. */
+  counts: AdminActivityCounts;
+  /** The last UTC day of the window on which they did anything counted, as YYYY-MM-DD: the day
+   * only, as the counts are kept by day. */
+  lastActiveDay: string;
+};
+
+/**
+ * What people did on the deployment over a window of UTC days, from AdminApi.getActivityReport():
+ * counts and the people they belong to, and never a title, a message or any other content.
+ * Counting began when the deployment started keeping the report, and no earlier activity is
+ * counted; a day is kept for MAX_ADMIN_AUDIT_STATS_DAYS days.
+ */
+export type AdminActivityReport = {
+  /** The window's length in UTC days, today included. */
+  days: number;
+  /** How many people did anything counted in the window: each person once, however many days. */
+  activeUsers: number;
+  /** The window's activity by kind. */
+  totals: AdminActivityCounts;
+  /** One entry per UTC day of the window, oldest first, days with no activity included. `day` is
+   * the date as YYYY-MM-DD, `activeUsers` the people who did anything counted that day. */
+  byDay: { day: string; activeUsers: number; counts: AdminActivityCounts }[];
+  /** The window's gadgetCreated activity by the output format the gadget produces
+   * (BlueprintOutput.id, at most 40 characters), most first (ties by format), at most
+   * MAX_ADMIN_ACTIVITY_OUTPUTS formats: the rest of totals.gadgetCreated is spread over formats
+   * not listed. `output` is null for a gadget that declares no format (a plain app), and for one
+   * whose format's id has the shape of a blueprint's id, as a format its blueprint does not
+   * declare has (its id is made from the blueprint's): a blueprint's id is a link to its code, so
+   * such an id is never counted. */
+  gadgetsByOutput: { output: string | null; count: number }[];
+  /** The most active people in the window, most active first (ties by `account`): the query's
+   * `limit` of them, or all when fewer were active. `activeUsers` says how many there are in all.
+   * Each id and name is at most MAX_DIRECTORY_TEXT_LENGTH characters: a person with a longer id
+   * is listed with no `user`. */
+  people: AdminActivityPerson[];
+};
+
+/**
  * Capability for managing and investigating the deployment, obtained via
  * AuthenticatedApi.getAdminApi() (which is null for non-admins). The access check happens when the
  * capability is minted, so these methods don't re-check, with one exception: inspectWorkspace()
  * and inspectUser() re-check, and so does every call on the view either mints (AdminWorkspaceView,
  * AdminUserView), since a view is the one thing an admin holds that reads users' data. Covers
  * branding, agent instructions, which gatekeeper connectors/resources are offered, the models an
- * AI Gateway deployment provides, the user and workspace directory, and admin access to
- * workspaces and to users' accounts — NOT authentication config (that's env-var driven). Each
- * setter throws on invalid input, and records the change it makes in the deployment's audit log
- * before making it (see AdminSettingRecord).
+ * AI Gateway deployment provides, the user and workspace directory, the activity report, and
+ * admin access to workspaces and to users' accounts — NOT authentication config (that's env-var
+ * driven). Each setter throws on invalid input, and records the change it makes in the
+ * deployment's audit log before making it (see AdminSettingRecord).
  */
 export interface AdminApi {
   /** Read all admin-managed settings for the admin UI in one call. */
@@ -2636,6 +2743,21 @@ export interface AdminApi {
   /** Counts from the admin audit log over the last `days` UTC days, today included (7 by
    * default). Throws unless `days` is a whole number from 1 to MAX_ADMIN_AUDIT_STATS_DAYS. */
   getAdminAuditStats(options?: AdminAuditStatsQuery): Promise<AdminAuditStats>;
+
+  /**
+   * What people did on the deployment over the last `days` UTC days, today included (7 by
+   * default): how many were active, each kind of activity in total and per day, the gadgets
+   * created by output format, and the most active people, at most `limit` of them (see
+   * AdminActivityReport). Counting began when the deployment started keeping the report; nothing
+   * earlier is counted.
+   *
+   * An unrecorded read, like listUsers() and listWorkspaces(), and answered whatever the access
+   * level (AdminSettingsView.adminWorkspaceAccess): it returns counts by UTC day, and the ids and
+   * names the directory already lists, and no time of day, title, message or other content of
+   * anyone's. Throws unless `days` is a whole number from 1 to MAX_ADMIN_AUDIT_STATS_DAYS and
+   * `limit` one from 1 to ADMIN_LIST_MAX_LIMIT.
+   */
+  getActivityReport(options?: AdminActivityQuery): Promise<AdminActivityReport>;
 
   /**
    * Set whether inspectWorkspace() and inspectUser() may show a workspace's and a user account's

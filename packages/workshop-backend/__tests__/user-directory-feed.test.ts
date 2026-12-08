@@ -1,6 +1,7 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import type { AdminActivityDurableObject } from "../src/admin-activity.js";
 import { makeUserStorage } from "../src/storage-schema/user-storage.js";
 import { DIRECTORY_ACTIVITY_INTERVAL_MS, type UserDirectoryDurableObject } from "../src/user-directory.js";
 import type { UserDurableObject } from "../src/user.js";
@@ -11,6 +12,7 @@ declare module "cloudflare:workers" {
   interface ProvidedEnv {
     TEST_USER: DurableObjectNamespace<UserDurableObject>;
     TEST_USER_DIRECTORY: DurableObjectNamespace<UserDirectoryDurableObject>;
+    TEST_ADMIN_ACTIVITY: DurableObjectNamespace<AdminActivityDurableObject>;
   }
 }
 
@@ -72,6 +74,24 @@ describe("the user DO's directory feed", () => {
     await expect.poll(() => listed(email)).toMatchObject({
       name: email.split("@")[0], created: expect.any(Date), lastLogin: expect.any(Date),
     });
+  });
+
+  it("tells the directory its object id, which names the account in the activity report",
+      async () => {
+    const email = `feed-${crypto.randomUUID()}@example.com`;
+    const user = env.TEST_USER.getByName(email);
+    // A sign-in through a provider counts the account's creation and the sign-in itself, under
+    // the object's id. It makes no sync: the session it hands out starts with one, which reports
+    // which account that id is.
+    const token = await user.loginOrCreateViaGatekeeper(email, true);
+    await user.authenticate(token!);
+    // Others in this file count into the same store, but fewer than the most it lists.
+    const account = user.id.toString();
+    const counted = async () => (await env.TEST_ADMIN_ACTIVITY.getByName("")
+        .report({ days: 1, limit: 200 })).people.find(entry => entry.account === account);
+    await expect.poll(counted).toMatchObject({ counts: { accountCreated: 1, signIn: 1 } });
+    await expect.poll(() => deploymentDirectory().usersOfAccounts([account]))
+        .toEqual([{ id: email, name: email.split("@")[0] }]);
   });
 
   it("returns a workspace's stored record, its creation time included", async () => {

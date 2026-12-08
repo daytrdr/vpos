@@ -300,6 +300,7 @@ it("refuses every admin method to a non-admin", async () => {
     ["inspectWorkspace", [id, REASON]],
     ["listAdminAudit", [{}]],
     ["getAdminAuditStats", [{}]],
+    ["getActivityReport", [{}]],
     ["setAdminWorkspaceAccess", ["metadata"]],
     ["setAdminAuditRetentionDays", [120]],
   ];

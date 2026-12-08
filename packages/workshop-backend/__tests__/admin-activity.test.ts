@@ -1,0 +1,267 @@
+import { runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import {
+  ADMIN_ACTIVITY_KINDS, MAX_ADMIN_ACTIVITY_OUTPUTS, MAX_ADMIN_AUDIT_STATS_DAYS,
+  type AdminActivityKind,
+} from "@gadgets/workshop-shared/api";
+import { describe, expect, it } from "vitest";
+import type { ActivityCount, AdminActivityDurableObject } from "../src/admin-activity.js";
+// Load the whole backend (the pool's `main`) up front, as user-directory.test.ts does.
+import "./test-worker.js";
+
+declare module "cloudflare:workers" {
+  interface ProvidedEnv {
+    TEST_ADMIN_ACTIVITY: DurableObjectNamespace<AdminActivityDurableObject>;
+  }
+}
+
+const DAY_MS = 24 * 60 * 60_000;
+
+function store(name: string) {
+  return env.TEST_ADMIN_ACTIVITY.getByName(`${name}-${crypto.randomUUID()}`);
+}
+
+// A Durable Object id, as analytics names an account.
+function account(seed: string): string {
+  return seed.repeat(64).slice(0, 64);
+}
+
+// The start of the UTC day `daysAgo` days before today, in epoch ms.
+function dayStart(daysAgo: number): number {
+  return (Math.floor(Date.now() / DAY_MS) - daysAgo) * DAY_MS;
+}
+
+function dayKey(daysAgo: number): string {
+  return new Date(dayStart(daysAgo)).toISOString().slice(0, 10);
+}
+
+function count(who: string, kind: AdminActivityKind, at = Date.now(), output?: string)
+    : ActivityCount {
+  return { account: who, kind, at: new Date(at), ...output !== undefined && { output } };
+}
+
+function counts(partial: Partial<Record<AdminActivityKind, number>>) {
+  return { ...Object.fromEntries(ADMIN_ACTIVITY_KINDS.map(kind => [kind, 0])), ...partial };
+}
+
+async function expectRejection(call: Promise<unknown>, message: string): Promise<void> {
+  let caught: unknown;
+  let rejected = false;
+  try { await call; } catch (err) { rejected = true; caught = err; }
+  expect(rejected).toBe(true);
+  expect(String(caught)).toContain(message);
+}
+
+function activityRows(stub: DurableObjectStub<AdminActivityDurableObject>) {
+  return runInDurableObject(stub, (_instance, state) => state.storage.sql.exec<{
+    day: number; account: string; kind: string; output: string; count: number;
+  }>("SELECT day, account, kind, output, count FROM activity ORDER BY day, account, kind, output")
+      .toArray());
+}
+
+describe("AdminActivityDurableObject counts", () => {
+  it("counts each kind per UTC day, with every day of the window listed", async () => {
+    const stub = store("counts");
+    const ada = account("a");
+    await stub.countActivity(count(ada, "chatStarted"));
+    await stub.countActivity(count(ada, "messageSent"));
+    await stub.countActivity(count(ada, "messageSent"));
+    await stub.countActivity(count(ada, "messageSent", dayStart(2) + 5)); // two days ago
+
+    const report = await stub.report({ days: 7, limit: 50 });
+    expect(report.days).toBe(7);
+    expect(report.totals).toEqual(counts({ chatStarted: 1, messageSent: 3 }));
+    expect(report.byDay.map(day => day.day)).toEqual(
+        [6, 5, 4, 3, 2, 1, 0].map(dayKey));
+    expect(report.byDay[6]).toEqual(
+        { day: dayKey(0), activeUsers: 1, counts: counts({ chatStarted: 1, messageSent: 2 }) });
+    expect(report.byDay[4]).toEqual(
+        { day: dayKey(2), activeUsers: 1, counts: counts({ messageSent: 1 }) });
+    expect(report.byDay[5]).toEqual({ day: dayKey(1), activeUsers: 0, counts: counts({}) });
+
+    // One day's window holds today alone.
+    const today = await stub.report({ days: 1, limit: 50 });
+    expect(today.byDay).toHaveLength(1);
+    expect(today.totals).toEqual(counts({ chatStarted: 1, messageSent: 2 }));
+  });
+
+  it("splits days at UTC midnight", async () => {
+    const stub = store("midnight");
+    const ada = account("a");
+    await stub.countActivity(count(ada, "signIn", dayStart(0) - 1));
+    await stub.countActivity(count(ada, "signIn", dayStart(0)));
+    await stub.countActivity(count(ada, "signIn", dayStart(1)));
+
+    const { byDay } = await stub.report({ days: 3, limit: 50 });
+    expect(byDay.map(day => [day.day, day.counts.signIn])).toEqual(
+        [[dayKey(2), 0], [dayKey(1), 2], [dayKey(0), 1]]);
+  });
+
+  it("counts each person once over the window, however many days they were active", async () => {
+    const stub = store("distinct");
+    const [ada, grace] = [account("a"), account("b")];
+    for (const daysAgo of [0, 1, 2]) {
+      await stub.countActivity(count(ada, "session", dayStart(daysAgo) + 1000));
+    }
+    await stub.countActivity(count(grace, "session", dayStart(1) + 1000));
+    await stub.countActivity(count(grace, "messageSent", dayStart(1) + 2000));
+
+    const report = await stub.report({ days: 7, limit: 50 });
+    expect(report.activeUsers).toBe(2);
+    expect(report.byDay.slice(-3).map(day => day.activeUsers)).toEqual([1, 2, 1]);
+    // A shorter window leaves out what came before it.
+    expect((await stub.report({ days: 1, limit: 50 })).activeUsers).toBe(1);
+  });
+
+  it("counts toward today an event dated after it", async () => {
+    const stub = store("future");
+    await stub.countActivity(count(account("a"), "signIn", Date.now() + 3 * DAY_MS));
+    const { byDay } = await stub.report({ days: 1, limit: 50 });
+    expect(byDay[0].counts.signIn).toBe(1);
+  });
+
+  it("keeps MAX_ADMIN_AUDIT_STATS_DAYS days, dropping what is older and pruning stored rows",
+      async () => {
+    const stub = store("retention");
+    const ada = account("a");
+    // Rows stored before they passed the retention (as the clock moved on): more than one call
+    // deletes, so the first call leaves some, and the next deletes the rest. None is ever counted.
+    const stale = Math.floor(dayStart(MAX_ADMIN_AUDIT_STATS_DAYS) / DAY_MS);
+    await runInDurableObject(stub, (_instance, state) => {
+      for (let i = 0; i < 1005; i++) {
+        state.storage.sql.exec(
+          `INSERT INTO activity (day, account, kind, output, count)
+           VALUES (?, ?, 'signIn', ?, 1)`, stale - (i % 3), ada, `o${i}`);
+      }
+    });
+    const first = await stub.report({ days: MAX_ADMIN_AUDIT_STATS_DAYS, limit: 50 });
+    expect(first.totals.signIn).toBe(0);
+    expect(first.activeUsers).toBe(0);
+    expect(await activityRows(stub)).toHaveLength(5);
+    await stub.report({ days: 1, limit: 50 });
+    expect(await activityRows(stub)).toEqual([]);
+
+    // The window's first day is kept; the day before it is dropped on arrival.
+    await stub.countActivity(count(ada, "signIn", dayStart(MAX_ADMIN_AUDIT_STATS_DAYS - 1)));
+    await stub.countActivity(count(ada, "signIn", dayStart(MAX_ADMIN_AUDIT_STATS_DAYS)));
+    expect((await activityRows(stub)).map(row => row.day)).toEqual([stale + 1]);
+    const report = await stub.report({ days: MAX_ADMIN_AUDIT_STATS_DAYS, limit: 50 });
+    expect(report.totals.signIn).toBe(1);
+    expect(report.byDay[0]).toMatchObject({ day: dayKey(MAX_ADMIN_AUDIT_STATS_DAYS - 1),
+      activeUsers: 1 });
+  });
+
+  it("keeps an output format only for a gadget created, trimmed and bounded", async () => {
+    const stub = store("outputs");
+    const ada = account("a");
+    await stub.countActivity(count(ada, "gadgetCreated", undefined, "document"));
+    await stub.countActivity(count(ada, "gadgetCreated", undefined, " document "));
+    await stub.countActivity(count(ada, "gadgetCreated", undefined, "workflow"));
+    await stub.countActivity(count(ada, "gadgetCreated"));
+    await stub.countActivity(count(ada, "gadgetCreated", undefined, "   "));
+    await stub.countActivity(count(ada, "gadgetCreated", undefined, "x".repeat(10_000)));
+    // A surrogate pair straddling the bound is dropped whole.
+    await stub.countActivity(count(ada, "gadgetCreated", undefined, `${"y".repeat(39)}😀`));
+    await stub.countActivity(count(ada, "workspaceCreated", undefined, "document"));
+
+    const report = await stub.report({ days: 1, limit: 50 });
+    expect(report.gadgetsByOutput).toEqual([
+      { output: null, count: 2 },
+      { output: "document", count: 2 },
+      { output: "workflow", count: 1 },
+      { output: "x".repeat(40), count: 1 },
+      { output: "y".repeat(39), count: 1 },
+    ]);
+    expect(report.totals.gadgetCreated).toBe(7);
+    expect((await activityRows(stub)).find(row => row.kind === "workspaceCreated")?.output)
+        .toBe("");
+  });
+
+  it("lists at most MAX_ADMIN_ACTIVITY_OUTPUTS formats, most first", async () => {
+    const stub = store("output-cap");
+    const ada = account("a");
+    for (let i = 0; i < MAX_ADMIN_ACTIVITY_OUTPUTS + 5; i++) {
+      await stub.countActivity(count(ada, "gadgetCreated", undefined, `format${i}`));
+    }
+    const last = `format${MAX_ADMIN_ACTIVITY_OUTPUTS + 4}`;
+    await stub.countActivity(count(ada, "gadgetCreated", undefined, last));
+    const { gadgetsByOutput } = await stub.report({ days: 1, limit: 50 });
+    expect(gadgetsByOutput).toHaveLength(MAX_ADMIN_ACTIVITY_OUTPUTS);
+    expect(gadgetsByOutput[0]).toEqual({ output: last, count: 2 });
+  });
+
+  it("refuses a kind it does not know and an account that is not an object id", async () => {
+    const stub = store("refusals");
+    await expectRejection(
+        stub.countActivity(count(account("a"), "chatDeleted" as AdminActivityKind)),
+        "Unknown kind of activity");
+    await expectRejection(stub.countActivity(count("ada@example.com", "signIn")),
+        "Durable Object id");
+    await expectRejection(stub.countActivity(count(account("A"), "signIn")), "Durable Object id");
+    await expectRejection(stub.countActivity(count(account("a"), "signIn", Number.NaN)),
+        "valid date");
+    expect(await activityRows(stub)).toEqual([]);
+  });
+});
+
+describe("AdminActivityDurableObject report: people", () => {
+  it("lists each person by account alone, with their counts and last active day", async () => {
+    const stub = store("people");
+    const [ada, grace] = [account("a"), account("b")];
+    await stub.countActivity(count(ada, "messageSent", dayStart(0) + 1));
+    await stub.countActivity(count(ada, "messageSent", dayStart(0) + 2));
+    await stub.countActivity(count(ada, "chatStarted", dayStart(0) + 3));
+    await stub.countActivity(count(grace, "signIn", dayStart(1) + 4));
+
+    // Naming them is the directory's part (usersOfAccounts), merged by the admin API.
+    const { people } = await stub.report({ days: 7, limit: 50 });
+    expect(people).toEqual([
+      { account: ada, total: 3, counts: counts({ messageSent: 2, chatStarted: 1 }),
+        lastActiveDay: dayKey(0) },
+      { account: grace, total: 1, counts: counts({ signIn: 1 }), lastActiveDay: dayKey(1) },
+    ]);
+  });
+
+  it("keeps the day of each count and no finer time", async () => {
+    const stub = store("days-only");
+    const ada = account("a");
+    await stub.countActivity(count(ada, "messageSent", dayStart(2) + 12_345));
+    await stub.countActivity(count(ada, "messageSent", dayStart(0) + 67_890));
+    const columns = await runInDurableObject(stub, (_instance, state) => state.storage.sql
+        .exec<{ name: string }>("SELECT name FROM pragma_table_info('activity')").toArray()
+        .map(row => row.name));
+    expect(columns).toEqual(["day", "account", "kind", "output", "count"]);
+    const [person] = (await stub.report({ days: 7, limit: 50 })).people;
+    expect(person.lastActiveDay).toBe(dayKey(0));
+    expect(Object.keys(person).toSorted()).toEqual(["account", "counts", "lastActiveDay", "total"]);
+    // Someone last active two days ago is named by that day.
+    await stub.countActivity(count(account("b"), "signIn", dayStart(2) + 1));
+    const earlier = (await stub.report({ days: 7, limit: 50 })).people
+        .find(p => p.account === account("b"));
+    expect(earlier?.lastActiveDay).toBe(dayKey(2));
+  });
+
+  it("lists the most active people up to the limit, ties by account, and no next page",
+      async () => {
+    const stub = store("ranking");
+    const people = ["a", "b", "c", "d", "e"].map(account);
+    const totals = [1, 3, 3, 2, 1];
+    for (const [i, who] of people.entries()) {
+      for (let n = 0; n < totals[i]; n++) await stub.countActivity(count(who, "session"));
+    }
+    const top = await stub.report({ days: 1, limit: 2 });
+    expect(top.people.map(person => [person.account, person.total]))
+        .toEqual([[people[1], 3], [people[2], 3]]);
+    expect("nextCursor" in top).toBe(false);
+    // The window's figures count everyone, listed or not.
+    expect(top.activeUsers).toBe(5);
+    expect(top.totals.session).toBe(10);
+    const all = await stub.report({ days: 1, limit: 50 });
+    expect(all.people.map(person => person.account))
+        .toEqual([people[1], people[2], people[3], people[0], people[4]]);
+    // A cursor from an earlier version of the report is not a way to page.
+    const withCursor = await stub.report(
+        { days: 1, limit: 2, cursor: `3:${people[2]}` } as { days: number; limit: number });
+    expect(withCursor.people).toEqual(top.people);
+  });
+});

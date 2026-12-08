@@ -420,8 +420,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   // Mirrors the profile into the deployment-wide user directory, with when the
-  // account was created and, when `session` says a session is starting, its
-  // start, at most once per DIRECTORY_ACTIVITY_INTERVAL_MS. Best-effort and
+  // account was created, this object's id (which the directory's activity
+  // report names the account by) and, when `session` says a session is
+  // starting, its start, at most once per DIRECTORY_ACTIVITY_INTERVAL_MS. Best-effort and
   // does not block the caller. The `syncUser` call opens this DO's input gate,
   // so a rename can start a second sync while one is in flight, and the two can
   // reach the directory in either order. Each sync carries its `profileRev` and
@@ -443,6 +444,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     const activity: UserDirectoryActivity = {
       ...createdAt && { created: createdAt },
       ...reportLogin && { lastLogin: new Date(now) },
+      account: this.ctx.id.toString(),
     };
     return this.ctx.exports.UserDirectoryDurableObject.getByName("")
         .syncUser({ id: profile.id, name: profile.name }, rev, activity, this.storage.blocked.get())

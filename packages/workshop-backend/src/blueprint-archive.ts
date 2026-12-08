@@ -123,10 +123,25 @@ export async function deleteBlueprintContent(
   } while (cursor !== undefined);
 }
 
+/**
+ * A new blueprint's id: 128 random bits as 32 lowercase hex characters. Knowing it is enough to
+ * read the blueprint and its code (see PublicApi.getBlueprint()), so it is a bearer link and
+ * stays out of anything that reports on a blueprint without granting it (see isRandomBlueprintId()).
+ */
 export function randomBlueprintId(): string {
   let idBytes = new Uint8Array(16);
   crypto.getRandomValues(idBytes);
   return idBytes.toHex();
+}
+
+/**
+ * Whether `id` has the shape of an id randomBlueprintId() mints, and so may be a link to a
+ * blueprint's code. Every blueprint but a bundled one (whose id is a public name such as
+ * "format.document") has such an id, and a format its blueprint does not declare is grouped under
+ * that id (defaultOutputFormatId()).
+ */
+export function isRandomBlueprintId(id: string): boolean {
+  return /^[0-9a-f]{32}$/.test(id);
 }
 
 function encodeBlueprintArchivePrefix(metadata: BlueprintMetadata, contentLength: number): Uint8Array {

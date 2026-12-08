@@ -1,6 +1,6 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { MAX_DIRECTORY_TEXT_LENGTH } from "@gadgets/workshop-shared/api";
+import { ADMIN_LIST_MAX_LIMIT, MAX_DIRECTORY_TEXT_LENGTH } from "@gadgets/workshop-shared/api";
 import { describe, expect, it } from "vitest";
 import type { UserDirectoryDurableObject } from "../src/user-directory.js";
 // Load the whole backend (the pool's `main`) up front. Otherwise the pool loads it on the first
@@ -461,5 +461,94 @@ describe("UserDirectoryDurableObject text bounds", () => {
     const second = await stub.listWorkspaces({ cursor: first.nextCursor, limit: 50 });
     expect(second.workspaces.map(listed => listed.id)).toEqual(["w3", "w4"]);
     expect(second.nextCursor).toBeUndefined();
+  });
+});
+
+// A Durable Object id, as analytics names an account in the activity report.
+function account(seed: string): string {
+  return seed.repeat(64).slice(0, 64);
+}
+
+describe("UserDirectoryDurableObject.usersOfAccounts", () => {
+  it("names each account by the user whose object reported it, in order, and null for others",
+      async () => {
+    const stub = directory("accounts");
+    const [ada, grace, unknown] = [account("a"), account("b"), account("c")];
+    await stub.syncUser(user("ada@example.com", "Ada Lovelace"), 0, { account: ada });
+    // The account is recorded whatever the revision: a stale sync still carries it.
+    await stub.syncUser(user("grace", "Grace Hopper"), 5);
+    await stub.syncUser(user("grace", "Stale"), 1, { account: grace });
+    expect(await stub.usersOfAccounts([unknown, grace, ada])).toEqual([
+      null, user("grace", "Grace Hopper"), user("ada@example.com", "Ada Lovelace"),
+    ]);
+    expect(await stub.usersOfAccounts([])).toEqual([]);
+  });
+
+  it("refuses an account that is not an object id before writing anything", async () => {
+    const stub = directory("account-refusal");
+    await expectRejection(
+        stub.syncUser(user("ada", "Ada"), 0, { account: "ada" }), "Durable Object id");
+    expect(await stub.listUsers({ limit: 10 })).toEqual({ users: [] });
+  });
+
+  it("refuses more accounts than an admin page lists", async () => {
+    const stub = directory("account-limit");
+    const accounts = Array.from({ length: ADMIN_LIST_MAX_LIMIT + 1 },
+        (_, i) => i.toString(16).padStart(64, "0"));
+    expect(await stub.usersOfAccounts(accounts.slice(1))).toHaveLength(ADMIN_LIST_MAX_LIMIT);
+    await expectRejection(stub.usersOfAccounts(accounts), `At most ${ADMIN_LIST_MAX_LIMIT}`);
+  });
+
+  it("clamps names, and records no account for an id longer than a name may be", async () => {
+    const stub = directory("account-bounds");
+    const [first, second, third] = [account("a"), account("b"), account("c")];
+    const longest = "u".repeat(MAX_DIRECTORY_TEXT_LENGTH);
+    await stub.syncUser(user(longest, "n".repeat(MAX_DIRECTORY_TEXT_LENGTH + 50)), 0,
+        { account: first });
+    await stub.syncUser(user(`${longest}u`, "Second"), 0, { account: second });
+    await stub.syncUser(user("third", "Third"), 0, { account: third });
+
+    // The id one character over is listed as a user, and named for no account.
+    expect((await stub.listUsers({ limit: 10 })).users).toHaveLength(3);
+    expect(await stub.usersOfAccounts([first, second, third])).toEqual([
+      user(longest, "n".repeat(MAX_DIRECTORY_TEXT_LENGTH)), null, user("third", "Third"),
+    ]);
+    expect(await stored(stub, "SELECT account FROM account_users ORDER BY account"))
+        .toEqual([{ account: first }, { account: third }]);
+  });
+
+  it("clamps a name an earlier release stored whole, whichever revision the sync has", async () => {
+    const stub = directory("account-legacy-name");
+    const whole = "n".repeat(MAX_DIRECTORY_TEXT_LENGTH + 500);
+    const [same, stale] = [account("a"), account("b")];
+    for (const [id, rev, reported] of [["same", 3, same], ["stale", 2, stale]] as const) {
+      await stub.syncUser(user(id, "Short"), 3);
+      await runInDurableObject(stub, (_instance, state) => {
+        state.storage.sql.exec("UPDATE users SET name = ? WHERE id = ?", whole, id);
+      });
+      // Neither sync replaces the row, so the name kept for the account is the stored one's.
+      await stub.syncUser(user(id, "Short"), rev, { account: reported });
+    }
+    expect(await stub.usersOfAccounts([same, stale])).toEqual([
+      user("same", whole.slice(0, MAX_DIRECTORY_TEXT_LENGTH)),
+      user("stale", whole.slice(0, MAX_DIRECTORY_TEXT_LENGTH)),
+    ]);
+  });
+
+  it("names an account from its own row, reading nothing of the users' table", async () => {
+    const stub = directory("account-own-row");
+    const [ada, grace] = [account("a"), account("b")];
+    await stub.syncUser(user("ada", "Ada"), 0, { account: ada });
+    await stub.syncUser(user("grace", "Grace"), 0, { account: grace });
+    // A renamed profile reaches the account's row with the sync that carries it.
+    await stub.syncUser(user("grace", "Grace Hopper"), 1, { account: grace });
+    // A user whose id is kept whole in the users' table, where a lookup of someone else could
+    // read it. With that table emptied, the accounts are named all the same.
+    await stub.syncUser(user("z".repeat(50_000), "Long"), 0, { account: account("c") });
+    await stored(stub, "DELETE FROM users");
+
+    expect(await stub.usersOfAccounts([ada, grace, account("c")])).toEqual([
+      user("ada", "Ada"), user("grace", "Grace Hopper"), null,
+    ]);
   });
 });

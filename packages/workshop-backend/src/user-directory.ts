@@ -1,5 +1,5 @@
 import {
-  MAX_DIRECTORY_TEXT_LENGTH, type AdminUserRecord, type AdminWorkspacePage,
+  ADMIN_LIST_MAX_LIMIT, MAX_DIRECTORY_TEXT_LENGTH, type AdminUserRecord, type AdminWorkspacePage,
   type AdminWorkspaceRecord, type UserDirectoryRecord,
 } from "@gadgets/workshop-shared/api";
 import { DurableObject } from "cloudflare:workers";
@@ -12,6 +12,10 @@ const MAX_EXCLUDE_IDS = 1000;
 // RPC message limit whatever the directory holds, since ids are stored whole.
 const MAX_PAGE_TEXT_LENGTH = 1_000_000;
 
+/** A Durable Object id (64 lowercase hex characters), as product analytics names an account by
+ * its user DO's. */
+export const OBJECT_ID = /^[0-9a-f]{64}$/;
+
 /** How often a user DO or an Overseer reports activity to the directory at most: an hour, the
  * precision of AdminUserRecord.lastLogin and AdminWorkspaceRecord.lastActive. */
 export const DIRECTORY_ACTIVITY_INTERVAL_MS = 60 * 60_000;
@@ -22,6 +26,9 @@ export type UserDirectoryActivity = {
   created?: Date;
   /** When the session being reported started; the stored value only moves forward. */
   lastLogin?: Date;
+  /** The account's Durable Object id, by which product analytics, and so the activity report
+   * (usersOfAccounts()), name it: 64 hex characters. */
+  account?: string;
 };
 
 /** A workspace as its Overseer reports it to the directory (see syncWorkspace()). */
@@ -43,15 +50,15 @@ export type WorkspaceDirectoryEntry = {
  * AdminApiImpl adds from ADMINS. */
 export type UserDirectoryPage = { users: Omit<AdminUserRecord, "isAdmin">[]; nextCursor?: string };
 
-// A display name or title as the directory keeps and lists it: its first MAX_DIRECTORY_TEXT_LENGTH
-// characters, one fewer rather than half of a surrogate pair.
-function clamp(text: string): string {
-  if (text.length <= MAX_DIRECTORY_TEXT_LENGTH) return text;
-  const last = text.charCodeAt(MAX_DIRECTORY_TEXT_LENGTH - 1);
-  const end = last >= 0xd800 && last <= 0xdbff
-      ? MAX_DIRECTORY_TEXT_LENGTH - 1 : MAX_DIRECTORY_TEXT_LENGTH;
+/** A display name or title as the directory keeps and lists it: its first `max` characters, one
+ * fewer rather than half of a surrogate pair. */
+export function clamp(text: string, max = MAX_DIRECTORY_TEXT_LENGTH): string {
+  if (text.length <= max) return text;
+  const last = text.charCodeAt(max - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? max - 1 : max;
   return text.slice(0, end);
 }
+
 
 // Name and id are joined by a newline in search_text, so a needle containing one could match
 // across the two fields.
@@ -91,13 +98,20 @@ function collectPage<Row, Item extends { id: string }>(
 /**
  * Deployment-wide directory of users and workspaces: users find collaborators in it
  * (AuthenticatedApi.searchUsers()), and admins list the deployment's users and workspaces
- * (AdminApi.listUsers() and listWorkspaces()). Each user DO mirrors its profile and activity here
+ * (AdminApi.listUsers() and listWorkspaces()) and name the people the activity report ranks
+ * (AdminApi.getActivityReport(), through usersOfAccounts()).
+ * Each user DO mirrors its profile and activity here, with its own object id
  * (`UserDurableObject.#syncDirectory`), each Overseer mirrors its workspace
  * (`OverseerImpl.syncDirectory`) and takes it out on deletion (`removeFromDirectory`), and
  * AdminApiImpl removes a workspace it finds gone. Durable Objects cannot be enumerated, so the
  * directory fills as it is used: an account is listed once it has started a session since the
  * directory began recording accounts for user search (one recorded before the admin listings is
  * listed without `lastLogin` until its next session), a workspace when it is next opened.
+ *
+ * The activity report's counts are kept apart, in AdminActivityDurableObject, so that a report
+ * reading its window never queues search and syncs here. Analytics name an account by its Durable
+ * Object id, so the report names a person through the id each account reports of itself
+ * (UserDirectoryActivity.account), and lists one not yet reported by that id.
  *
  * The admin listings live here rather than in a store of their own because this is already the
  * deployment-wide singleton (always `getByName("")`), every user DO already feeds it through a
@@ -138,6 +152,15 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
     ) STRICT`);
     ctx.storage.sql.exec(
       "CREATE INDEX IF NOT EXISTS workspaces_by_owner ON workspaces (owner_id, id)");
+    // Who each account's Durable Object id belongs to, as the account reported
+    // (UserDirectoryActivity.account): the user's id and name, copied here so that naming an
+    // account (usersOfAccounts()) reads this table alone, whose keys and values are all bounded.
+    // `users` is keyed by ids kept whole, and a lookup in it can read a long one of someone else's.
+    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS account_users (
+      account TEXT PRIMARY KEY,
+      id TEXT NOT NULL,
+      name TEXT NOT NULL
+    ) STRICT`);
   }
 
   /**
@@ -150,11 +173,20 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
    * is what refuses the sign-ins), counts a change of it as a revision, and so it is kept as the
    * profile is, from the newest revision only. A replay of that revision sets it again: the
    * directory of an earlier release took the revision and ignored `blocked`.
+   * `activity.account` records which account's Durable Object the id belongs to, whatever `rev`
+   * is, for the activity report, with the name the directory has for the id once this sync is
+   * applied; anything but a Durable Object id is refused before any write. Every sync of a user
+   * DO carries it, so the name kept for the account follows the profile. It is not recorded for
+   * an id longer than MAX_DIRECTORY_TEXT_LENGTH characters, so that usersOfAccounts() never has
+   * a long id to read: the report lists such an account unnamed.
    * @returns true, which that earlier directory did not: a user DO takes any other answer to
    * mean the directory has yet to be told.
    */
   syncUser(record: UserDirectoryRecord, rev: number, activity?: UserDirectoryActivity,
       blocked = false): true {
+    if (activity?.account !== undefined && !OBJECT_ID.test(activity.account)) {
+      throw new TypeError("An account must be named by its Durable Object id.");
+    }
     const name = clamp(record.name);
     this.ctx.storage.sql.exec(
       `INSERT INTO users (id, name, search_text, rev) VALUES (?, ?, ?, ?)
@@ -162,8 +194,9 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
          rev = excluded.rev
        WHERE excluded.rev > users.rev`,
       record.id, name, `${clamp(record.id)}\n${name}`.toLowerCase(), rev);
-    const newest = this.ctx.storage.sql.exec<{ rev: number }>(
-      "SELECT rev FROM users WHERE id = ?", record.id).one().rev === rev;
+    const listed = this.ctx.storage.sql.exec<{ rev: number; name: string }>(
+      "SELECT rev, name FROM users WHERE id = ?", record.id).one();
+    const newest = listed.rev === rev;
     if (newest) {
       this.ctx.storage.sql.exec(
         blocked ? "INSERT OR IGNORE INTO blocked_users (id) VALUES (?)"
@@ -179,7 +212,34 @@ export class UserDirectoryDurableObject extends DurableObject<Cloudflare.Env> {
                             coalesce(excluded.last_login, user_activity.last_login))`,
         record.id, epochMs(activity.created), epochMs(activity.lastLogin));
     }
+    if (activity?.account !== undefined && record.id.length <= MAX_DIRECTORY_TEXT_LENGTH) {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO account_users (account, id, name) VALUES (?, ?, ?)
+         ON CONFLICT (account) DO UPDATE SET id = excluded.id, name = excluded.name`,
+        // Clamped again: a row an earlier release wrote holds its name whole.
+        activity.account, record.id, clamp(listed.name));
+    }
     return true;
+  }
+
+  /**
+   * Who each of `accounts` (Durable Object ids, as the activity report ranks them, most active
+   * first) is, as listUsers() lists them, or null for one the directory cannot name: one whose
+   * account has not reported itself yet (UserDirectoryActivity.account), or whose canonical id is
+   * longer than MAX_DIRECTORY_TEXT_LENGTH characters, which syncUser() records for no account.
+   * Each is one primary-key lookup in the accounts' own table, where every key, id and name is at
+   * most that long, so the work is bounded by the number of accounts whatever ids the directory
+   * holds. Throws for more than ADMIN_LIST_MAX_LIMIT accounts.
+   */
+  usersOfAccounts(accounts: string[]): (UserDirectoryRecord | null)[] {
+    if (accounts.length > ADMIN_LIST_MAX_LIMIT) {
+      throw new RangeError(`At most ${ADMIN_LIST_MAX_LIMIT} accounts can be named at once.`);
+    }
+    return accounts.map(account => {
+      const [user] = this.ctx.storage.sql.exec<UserDirectoryRecord>(
+        "SELECT id, name FROM account_users WHERE account = ?", account).toArray();
+      return user ?? null;
+    });
   }
 
   /**

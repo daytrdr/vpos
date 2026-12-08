@@ -80,7 +80,8 @@ import type { CachedRequest } from "./ai-models";
 import { ChatCacheWarmer } from "./chat-cache-warming";
 import { ambientGatekeeperMode } from "./provisioning-policy";
 import {
-  blueprintContentKey, deleteBlueprintContent, readBlueprintRelease, sanitizeBlueprintOutput,
+  blueprintContentKey, deleteBlueprintContent, randomBlueprintId, readBlueprintRelease,
+  sanitizeBlueprintOutput,
 } from "./blueprint-archive";
 import {
   buildReleasePack, buildSnapshotRelease, encodeReleaseCommit, releaseMergeHeader,
@@ -4849,6 +4850,7 @@ class OverseerImpl implements AgentHooks {
           user_id: clientUserId,
           workpiece_id: gadget.id,
           source: "chat",
+          output_id: gadget.type === "gadget" ? gadget.output?.id : undefined,
         });
       }
     }
@@ -7865,12 +7867,16 @@ class OverseerImpl implements AgentHooks {
       this.generateThreadTitle(chatId, titleMessage, userMeta.quickModel, userMeta.profile);
     }
 
-    this.recordGadgetAnalytics({
-      event_name: "gadget_interaction",
-      user_id: clientUser.id.toString(),
-      chat_id: chatId,
-      interaction_type: "chat_started",
-    });
+    // A chat started here always starts with the person's message (text, a slash command or
+    // attachments: an empty one is refused above), which is sent as much as any later one is.
+    for (let interaction_type of ["chat_started", "chat_message_sent"] as const) {
+      this.recordGadgetAnalytics({
+        event_name: "gadget_interaction",
+        user_id: clientUser.id.toString(),
+        chat_id: chatId,
+        interaction_type,
+      });
+    }
 
     return chatId;
   }
@@ -12308,12 +12314,6 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
     // Blueprint instantiation still creates a fresh workspace containing one auto-created gadget,
     // recorded as the default gadget (see ensureDefaultGadget).
     let gadgetId = this.impl.ensureDefaultGadget(commitId);
-    this.impl.recordGadgetAnalytics({
-      event_name: "workpiece_created",
-      user_id: ownerId,
-      workpiece_id: gadgetId,
-      source: "blueprint",
-    });
 
     // The gadget follows the blueprint, from the release it was built from. It also inherits the
     // blueprint's declared format, so it is named and drawn as a Document (or whatever it
@@ -12329,6 +12329,16 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
     // (A write, so deliberately not retried -- a reset can't distinguish "never applied" from
     // "applied, response lost".)
     await owner().setWorkspaceLastActive(this.ctx.id.toString(), new Date(), undefined);
+
+    // Recorded last, once the owner's account lists the workspace: a failure above leaves a
+    // workspace its owner cannot see, whose gadget is then not counted either.
+    this.impl.recordGadgetAnalytics({
+      event_name: "workpiece_created",
+      user_id: ownerId,
+      workpiece_id: gadgetId,
+      source: "blueprint",
+      output_id: output?.id,
+    });
   }
 
   async startGatekeeperSession(
@@ -15137,10 +15147,7 @@ class GadgetClientImpl extends RpcTarget implements GadgetClient {
           "changes before creating a blueprint from it.");
     }
 
-    // Generate 128-bit random ID as hex.
-    let idBytes = new Uint8Array(16);
-    crypto.getRandomValues(idBytes);
-    let id = idBytes.toHex();
+    let id = randomBlueprintId();
 
     // Collect binding metadata (validates all annotations are configured).
     let bindings = this.impl.collectBindingMetadata(this.id);

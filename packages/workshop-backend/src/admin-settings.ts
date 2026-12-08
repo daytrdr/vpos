@@ -1,4 +1,4 @@
-import { ADMIN_ACCESS_ERROR_CODES, AGENT_HARNESSES, AdminApi, AdminAuditPage, AdminAuditQuery, AdminAuditStats, AdminAuditStatsQuery, AdminFormat, AdminFormatPatch, AdminInspectOptions, AdminModel, AdminResourceVendor, AdminSettingChange, AdminSettingMethod, AdminSettingsView, AdminUserPage, AdminUserQuery, AdminUserView, AdminVia, AdminWorkspaceAccess, AdminWorkspacePage, AdminWorkspaceQuery, AdminWorkspaceView, AgentHarness, AiModelConfig, AiModelProvider, AmbientGatekeeperMode, BannerColor, BlueprintPublicInfo, DeploymentUpdateStatus, GatewayModel, GatewayModelLevelTest, GatewayModelMode, GatewayModelSettings, GatewayModelTest, MAX_ADMIN_AUDIT_RETENTION_DAYS, MAX_ANNOUNCEMENT_LENGTH, MAX_INSTANCE_INSTRUCTIONS_LENGTH, MAX_SITE_NAME_LENGTH, MAX_UPDATE_CHECK_INTERVAL_MINUTES, MAX_UPDATE_HOURS, ReasoningLevel, SUGGESTED_MODELS, createAdminAccessError, getAdminAccessErrorCode, isAdminWorkspaceAccess, isAmbientGatekeeperMode, isBannerColor, isHexColor } from '@gadgets/workshop-shared/api';
+import { ADMIN_ACCESS_ERROR_CODES, AGENT_HARNESSES, AdminActivityQuery, AdminActivityReport, AdminApi, AdminAuditPage, AdminAuditQuery, AdminAuditStats, AdminAuditStatsQuery, AdminFormat, AdminFormatPatch, AdminInspectOptions, AdminModel, AdminResourceVendor, AdminSettingChange, AdminSettingMethod, AdminSettingsView, AdminUserPage, AdminUserQuery, AdminUserView, AdminVia, AdminWorkspaceAccess, AdminWorkspacePage, AdminWorkspaceQuery, AdminWorkspaceView, AgentHarness, AiModelConfig, AiModelProvider, AmbientGatekeeperMode, BannerColor, BlueprintPublicInfo, DeploymentUpdateStatus, GatewayModel, GatewayModelLevelTest, GatewayModelMode, GatewayModelSettings, GatewayModelTest, MAX_ADMIN_AUDIT_RETENTION_DAYS, MAX_ANNOUNCEMENT_LENGTH, MAX_INSTANCE_INSTRUCTIONS_LENGTH, MAX_SITE_NAME_LENGTH, MAX_UPDATE_CHECK_INTERVAL_MINUTES, MAX_UPDATE_HOURS, ReasoningLevel, SUGGESTED_MODELS, createAdminAccessError, getAdminAccessErrorCode, isAdminWorkspaceAccess, isAmbientGatekeeperMode, isBannerColor, isHexColor } from '@gadgets/workshop-shared/api';
 import { GatekeeperVendor, getResourceTypeId, findResourceType } from '@gadgets/workshop-shared/gatekeeper';
 import { DurableObject } from 'cloudflare:workers';
 import { RpcTarget, type RpcStub } from 'capnweb';
@@ -17,6 +17,7 @@ import { ambientGatekeeperMode, DEFAULT_AMBIENT_GATEKEEPER_MODE } from './provis
 import { buildGatekeeperVendorMap } from './auth/auth-vendors.js';
 import { UserDurableObject } from './user.js';
 import type { UserDirectoryDurableObject } from './user-directory.js';
+import type { AdminActivityDurableObject } from './admin-activity.js';
 import type { AdminAuditDurableObject } from './admin-audit.js';
 import type { OverseerDurableObject } from './overseer.js';
 import { type AdminSettingActor, type AdminViewTerms, adminAccessPolicy, adminAuditStatsDays, adminListLimit, adminSettingChange, adminViewLifetimeMs, lowerAdminWorkspaceAccess, maxAdminWorkspaceAccess, minAdminAuditRetentionDays, validateAdminAccessReason } from './admin-access.js';
@@ -1311,6 +1312,7 @@ export class AdminSettings extends DurableObject<Cloudflare.Env> {
 export class AdminApiImpl extends RpcTarget implements AdminApi {
   private admin: DurableObjectStub<AdminSettings>;
   private directories: DurableObjectNamespace<UserDirectoryDurableObject>;
+  private activity: DurableObjectNamespace<AdminActivityDurableObject>;
   private audits: DurableObjectNamespace<AdminAuditDurableObject>;
   private overseers: DurableObjectNamespace<OverseerDurableObject>;
   private users: DurableObjectNamespace<UserDurableObject>;
@@ -1320,7 +1322,7 @@ export class AdminApiImpl extends RpcTarget implements AdminApi {
    * `adminUserId` is the requesting admin's canonical id and `via` the label derived from their
    * client's User-Agent (AdminVia). The capability's audit `sessionId` is minted here, so there is
    * one per AuthenticatedApi.getAdminApi() call. Reaches the AdminSettings, UserDirectory,
-   * AdminAudit, Overseer and User namespaces through `ctx.exports`, and reads ADMINS and the admin
+   * AdminActivity, AdminAudit, Overseer and User namespaces through `ctx.exports`, and reads ADMINS and the admin
    * access bounds from `env`.
    */
   constructor(ctx: ExecutionContext, private env: Cloudflare.Env, private adminUserId: string,
@@ -1328,6 +1330,7 @@ export class AdminApiImpl extends RpcTarget implements AdminApi {
     super();
     this.admin = ctx.exports.AdminSettings.getByName("");
     this.directories = ctx.exports.UserDirectoryDurableObject;
+    this.activity = ctx.exports.AdminActivityDurableObject;
     this.audits = ctx.exports.AdminAuditDurableObject;
     this.overseers = ctx.exports.OverseerDurableObject;
     this.users = ctx.exports.UserDurableObject;
@@ -1699,6 +1702,22 @@ export class AdminApiImpl extends RpcTarget implements AdminApi {
     let days = adminAuditStatsDays(options.days);
     return await this.audits.getByName("").stats(
         { days, kind: options.kind }, await this.#retentionDays());
+  }
+
+  /** Unrecorded, like the directory listings it sits beside: it holds counts and the names they
+   * list, and no one's content. The counts come from their own store, which ranks the people by
+   * account, and the directory names them. */
+  async getActivityReport(options: AdminActivityQuery = {}): Promise<AdminActivityReport> {
+    let days = adminAuditStatsDays(options.days);
+    let limit = adminListLimit(options.limit);
+    let report = await this.activity.getByName("").report({ days, limit });
+    let users = await this.directories.getByName("")
+        .usersOfAccounts(report.people.map(person => person.account));
+    report.people = report.people.map((person, i) => {
+      let user = users[i];
+      return user ? { ...person, user } : person;
+    });
+    return report;
   }
 
   // The retention the committed config and the environment give now: the log prunes with it, so a

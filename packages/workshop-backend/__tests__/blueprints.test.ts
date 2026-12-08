@@ -581,6 +581,40 @@ describe("instantiating a blueprint", () => {
     });
   });
 
+  it("records the gadget as created only once its owner's account lists the workspace",
+      async () => {
+    let blueprintId!: string;
+    await withWorkspace(async ({ impl, client }) => {
+      await commitToGadget(impl, V1);
+      blueprintId = (await createBlueprint(client)).id;
+    });
+
+    // What the instantiation records, in place of the analytics it would send.
+    let recorded = (impl: any) => {
+      let events: unknown[] = [];
+      impl.recordGadgetAnalytics = (event: unknown) => { events.push(event); };
+      return events;
+    };
+
+    // The listing is the last step: when it fails, the owner has no workspace to find the gadget
+    // in, and nothing says that one was created.
+    await withWorkspace(async ({ instance, impl, owner }) => {
+      let events = recorded(impl);
+      Object.assign(owner, { setWorkspaceLastActive: async () => { throw new Error("unreachable"); } });
+      await expect(instantiate(instance, blueprintId)).rejects.toThrow("unreachable");
+      expect(events).toEqual([]);
+    });
+
+    await withWorkspace(async ({ instance, impl }) => {
+      let events = recorded(impl);
+      await instantiate(instance, blueprintId);
+      expect(events).toEqual([{
+        event_name: "workpiece_created", user_id: OWNER_USER_ID, workpiece_id: impl.defaultGadgetId,
+        source: "blueprint", output_id: undefined,
+      }]);
+    });
+  });
+
   it("merges the release into a history of the gadget's own, and has it follow the blueprint",
       async () => {
     let blueprintId!: string;

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 // @ts-expect-error node builtin without @types/node
 import { createRequire } from 'node:module'
 import { describe, expect, it, vi } from 'vitest'
-import { deserialize, serialize } from 'capnweb'
+import { deserialize, newMessagePortRpcSession, RpcTarget, serialize } from 'capnweb'
 import { AUTH_ERROR_CODES, createAuthError } from '@gadgets/workshop-shared/api'
 
 vi.mock('./errorReporting', () => ({ reportIssue: vi.fn<(site: string, err: unknown, options?: object) => void>() }))
@@ -12,8 +12,8 @@ vi.mock('./errorReporting', () => ({ reportIssue: vi.fn<(site: string, err: unkn
 import { reportIssue } from './errorReporting'
 import {
   classifyRpcError, getDurableObjectId, isDurableObjectResetError, isOverloadedError,
-  CONNECTION_MESSAGES, isTransientRpcError, logRpcFailure, reportDoResetError,
-  rpcFailureDescription,
+  CONNECTION_MESSAGES, isTransientRpcError, isUnknownMethodError, logRpcFailure,
+  reportDoResetError, rpcFailureDescription,
 } from './rpcErrors'
 
 const rpcError = (message: string, props?: object) => Object.assign(new Error(message), props)
@@ -177,5 +177,33 @@ describe('capnweb error serialization', () => {
     expect(received.durableObjectId).toBe('eed0859e')
     expect(received.code).toBe(AUTH_ERROR_CODES.invalidSessionToken)
     expect(classifyRpcError(received)).toBe('do-reset')
+  })
+})
+
+// Canary: an older server answers a method added since with capnweb's refusal, which carries no
+// code, so isUnknownMethodError() matches its message. Pin it through a real session.
+describe('isUnknownMethodError', () => {
+  class OlderServer extends RpcTarget {
+    known() { return 'ok' }
+    failing(): string { throw new TypeError('Days must be a whole number.') }
+  }
+
+  it("recognises a server's refusal of a method it does not have, and nothing else", async () => {
+    const channel = new MessageChannel()
+    newMessagePortRpcSession(channel.port1, new OlderServer())
+    const server = newMessagePortRpcSession<OlderServer & { added(): Promise<string> }>(channel.port2)
+    try {
+      expect(await server.known()).toBe('ok')
+      const missing = await server.added().then(() => null, (err: unknown) => err)
+      expect(isUnknownMethodError(missing, 'added')).toBe(true)
+      expect(isUnknownMethodError(missing, 'known')).toBe(false)
+      const refused = await server.failing().then(() => null, (err: unknown) => err)
+      expect(isUnknownMethodError(refused, 'failing')).toBe(false)
+      expect(isUnknownMethodError(new Error("'added' is not a function."), 'added')).toBe(false)
+    } finally {
+      server[Symbol.dispose]()
+      channel.port1.close()
+      channel.port2.close()
+    }
   })
 })

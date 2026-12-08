@@ -58,6 +58,7 @@ function deployment(options: {
     AdminSettings: namespace("admin"),
     UserDirectoryDurableObject: namespace("directory"),
     AdminAuditDurableObject: namespace("audit"),
+    AdminActivityDurableObject: namespace("activity"),
     UserDurableObject: namespace("user"),
     OverseerDurableObject: {
       idFromString: (id: string) => {
@@ -485,6 +486,62 @@ describe("AdminApiImpl directory listings", () => {
       expect(await rejection(api.listUsers({ limit }))).toBeInstanceOf(TypeError);
       expect(await rejection(api.listWorkspaces({ limit }))).toBeInstanceOf(TypeError);
       expect(await rejection(api.listAdminAudit({ limit }))).toBeInstanceOf(TypeError);
+    }
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("AdminApiImpl.getActivityReport", () => {
+  it("forwards only the query's fields, 7 days and the default limit when absent", async () => {
+    const { mint, calls, callsTo } = deployment({ handlers: {
+      activity: { report: () => ({ days: 7, people: [] }) },
+      directory: { usersOfAccounts: () => [] },
+    } });
+    const api = mint();
+    expect(await api.getActivityReport()).toEqual({ days: 7, people: [] });
+    await api.getActivityReport(
+        { days: 90, cursor: "next", limit: 200, smuggled: true } as
+            Parameters<AdminApiImpl["getActivityReport"]>[0]);
+    // A cursor is not part of the query (the report has no next page), so it is not forwarded.
+    expect(callsTo("activity", "report").map(call => call.args)).toStrictEqual([
+      [{ days: 7, limit: 50 }],
+      [{ days: 90, limit: 200 }],
+    ]);
+    // An unrecorded read: nothing but the counts and the directory is reached, and no audit
+    // record is made.
+    expect(names(calls)).toEqual([
+      "activitys.getByName", "activity.report", "directorys.getByName", "directory.usersOfAccounts",
+      "activitys.getByName", "activity.report", "directorys.getByName", "directory.usersOfAccounts",
+    ]);
+  });
+
+  it("names the people the counts rank through the directory, in their order", async () => {
+    const person = (account: string, total: number) =>
+        ({ account, total, counts: {}, lastActiveDay: "2026-12-07" });
+    const ranked = [person("a", 3), person("b", 2), person("c", 1)];
+    const { mint, callsTo } = deployment({ handlers: {
+      activity: { report: () => ({ days: 7, activeUsers: 3, people: ranked }) },
+      // The second account is not known (or does not fit), so it stays unnamed.
+      directory: { usersOfAccounts: () => [{ id: "ada", name: "Ada" }, null,
+        { id: "grace", name: "Grace" }] },
+    } });
+    expect(await mint().getActivityReport()).toEqual({ days: 7, activeUsers: 3, people: [
+      { ...ranked[0], user: { id: "ada", name: "Ada" } },
+      ranked[1],
+      { ...ranked[2], user: { id: "grace", name: "Grace" } },
+    ] });
+    expect(callsTo("directory", "usersOfAccounts").map(call => call.args))
+        .toStrictEqual([[["a", "b", "c"]]]);
+  });
+
+  it("rejects a window or a page size out of range before asking the directory", async () => {
+    const { mint, calls } = deployment();
+    const api = mint();
+    for (let days of [0, 367, 2.5]) {
+      expect(await rejection(api.getActivityReport({ days }))).toBeInstanceOf(TypeError);
+    }
+    for (let limit of [0, 201, 1.5]) {
+      expect(await rejection(api.getActivityReport({ limit }))).toBeInstanceOf(TypeError);
     }
     expect(calls).toEqual([]);
   });

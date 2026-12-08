@@ -1,19 +1,24 @@
 import { recordActivity, type ActivityMetricInput } from "@gadgets/observability/metrics";
+import type { AdminActivityKind } from "@gadgets/workshop-shared/api";
+import { isRandomBlueprintId } from "./blueprint-archive.js";
 import { createWorkshopLogger } from "./observability";
+import type { ActivityCount } from "./admin-activity.js";
 
 const logger = createWorkshopLogger("workshop.analytics");
 
 export type ProductAnalyticsConnectionType = "gatekeeper" | "ai_model" | "agent_spawner";
 
 // The record written to Pipelines stream. Each event is also recorded as an `activity/v1` metric
-// (see toActivityMetric).
+// (see toActivityMetric), and counted toward the admin activity report in
+// AdminActivityDurableObject (see toActivityCount).
 //
 // Events:
 // - account_created: an account was created.
 // - user_authenticated: a user authenticated.
 // - gadget_created/opened/deleted: workspace lifecycle and open events ("gadget" here means the
 //   workspace; `gadget_id` is its id).
-// - gadget_interaction: chat, UI connection, and code merge interactions.
+// - gadget_interaction: chat, UI connection, and code merge interactions. A chat started with a
+//   message records chat_started and then chat_message_sent for that message.
 // - workpiece_created: a gadget workpiece became a permanent member of a workspace, whether
 //   created directly, instantiated from a blueprint, or promoted by merging a chat's changes.
 // - workpiece_proposed: a chat created a gadget workpiece that stays provisional to it until its
@@ -101,6 +106,9 @@ export type ProductAnalyticsGadgetInput =
       workpiece_id: number;
       /** Whether it was created directly, from a blueprint, or by merging a chat's changes. */
       source: "direct" | "blueprint" | "chat";
+      /** The output format the gadget produces (BlueprintOutput.id), if it declares one. Counted
+       * by the activity report alone (see toActivityCount), and not sent to Pipelines. */
+      output_id?: string;
     }
   | {
       event_name: "workpiece_proposed";
@@ -134,6 +142,79 @@ export function recordAnalytics(
     event: ProductAnalyticsInput): void {
   sendProductAnalytics(ctx, env, event);
   recordActivity(toActivityMetric(event));
+  countActivity(ctx, event);
+}
+
+// Counts the event toward the admin activity report, in its deployment-wide store. Like
+// the sends above, it is best-effort: the call is not awaited (the runtime is asked to wait for
+// it), and a failure is logged with the event's name alone and dropped, so that counting never
+// fails, delays or reorders what it counts.
+function countActivity(ctx: ExecutionContext | DurableObjectState, event: ProductAnalyticsInput)
+    : void {
+  try {
+    let count = toActivityCount(event, new Date());
+    if (!count) return;
+    ctx.waitUntil(ctx.exports.AdminActivityDurableObject.getByName("").countActivity(count)
+        .catch((error: unknown) => {
+          logger.warn("activity count failed", {
+            event: "analytics.activity.count.failed", eventName: event.event_name, error,
+          });
+        }));
+  } catch (error) {
+    logger.warn("activity count failed", {
+      event: "analytics.activity.count.failed", eventName: event.event_name, error,
+    });
+  }
+}
+
+/**
+ * What a product analytics event counts toward the admin activity report (see
+ * AdminApi.getActivityReport()), dated `at`, or null when it counts nothing: a proposal, which is
+ * counted when it is accepted, and an event that names no user.
+ */
+export function toActivityCount(event: ProductAnalyticsInput, at: Date): ActivityCount | null {
+  let kind = activityKind(event);
+  if (kind === null || event.user_id === undefined) return null;
+  let count: ActivityCount = { account: event.user_id, kind, at };
+  // A format its blueprint does not declare is grouped under the blueprint's id
+  // (defaultOutputFormatId()), which is a link to the blueprint's code: such a gadget is counted
+  // with no format.
+  if (event.event_name === "workpiece_created" && event.output_id !== undefined &&
+      !isRandomBlueprintId(event.output_id)) {
+    count.output = event.output_id;
+  }
+  return count;
+}
+
+const INTERACTION_KINDS: Record<
+    Extract<ProductAnalyticsInput, { event_name: "gadget_interaction" }>["interaction_type"],
+    AdminActivityKind> = {
+  chat_started: "chatStarted",
+  chat_message_sent: "messageSent",
+  code_merged: "changesMerged",
+  gadget_ui_connected: "gadgetUiOpened",
+};
+
+function activityKind(event: ProductAnalyticsInput): AdminActivityKind | null {
+  switch (event.event_name) {
+    case "account_created": return "accountCreated";
+    case "user_authenticated":
+      // Authenticating with a stored session, or through Cloudflare Access (which signs a person in
+      // on every connection), is a visit rather than a sign-in: one per authentication, which a
+      // client normally makes once per connection.
+      return event.source === "session_token" || event.source === "cf_access"
+          ? "session" : "signIn";
+    case "blueprint_imported": return "blueprintImported";
+    case "gadget_created": return "workspaceCreated";
+    case "gadget_opened": return "workspaceOpened";
+    case "gadget_deleted": return "workspaceDeleted";
+    case "gadget_interaction": return INTERACTION_KINDS[event.interaction_type];
+    case "connection_created": return "connectionCreated";
+    case "connection_removed": return "connectionRemoved";
+    case "blueprint_created": return "blueprintPublished";
+    case "workpiece_created": return "gadgetCreated";
+    case "workpiece_proposed": return null;
+  }
 }
 
 function sendProductAnalytics(
@@ -145,9 +226,10 @@ function sendProductAnalytics(
       return;
     }
 
-    // Pull the common fields up to columns; everything else becomes properties.
-    let { event_name, user_id, gadget_id, ...properties } =
-        event as ProductAnalyticsInput & { user_id?: string; gadget_id?: string };
+    // Pull the common fields up to columns; everything else becomes properties, except a created
+    // gadget's output format, which is the activity report's alone.
+    let { event_name, user_id, gadget_id, output_id: _, ...properties } = event as
+        ProductAnalyticsInput & { user_id?: string; gadget_id?: string; output_id?: string };
 
     let record: ProductAnalyticsRecord = {
       event_id: crypto.randomUUID(),

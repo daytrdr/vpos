@@ -25,6 +25,7 @@ import { GatekeeperConnectCallbackImpl, GatekeeperUserSelectionExchangeImpl, nor
 import { OverseerDurableObject, GatekeeperLoopback, CodeModeTailLoopback, AgentSpawnerGatekeeper, GatekeeperHookLoopback, GadgetTailLoopback, AgentSelfLoopback } from "./overseer";
 import { UserDirectoryDurableObject } from "./user-directory.js";
 import { AdminAuditDurableObject } from "./admin-audit.js";
+import { AdminActivityDurableObject } from "./admin-activity.js";
 import { ExternalMessageGateway } from "./external-message-gateway";
 import { DurableObject, RpcStub as NativeRpcStub } from "cloudflare:workers";
 import { recordAnalytics } from "./analytics";
@@ -72,6 +73,9 @@ export { UserDirectoryDurableObject };
 
 // Re-export the deployment-wide admin audit log Durable Object.
 export { AdminAuditDurableObject };
+
+// Re-export the deployment-wide admin activity report's Durable Object.
+export { AdminActivityDurableObject };
 
 // Re-export entrypoint types from user.ts.
 export { UserDurableObject, GatekeeperConnectCallbackImpl, GatekeeperUserSelectionExchangeImpl };
@@ -584,6 +588,16 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     await overseerDo.initializeFromBlueprint(blueprintId, kvRecord.metadata,
         deploymentOutputForBlueprint(await readAdminConfig(this.env), blueprintId,
             sanitizeBlueprintOutput(kvRecord.metadata.output)));
+    // Recorded once the workspace holds the blueprint's code, from which point it is the owner's
+    // to open: a binding below that fails leaves it, and its gadget, in place, while a failed
+    // initialization above leaves no workspace the owner can see, and records nothing.
+    recordAnalytics(this.ctx, this.env, {
+      event_name: "gadget_created",
+      user_id: this.#userId.toString(),
+      gadget_id: id,
+      blueprint_id: blueprintId,
+      source: "blueprint",
+    });
 
     // 4. Create gatekeepers from assignments and bind them into the workspace's (only) gadget.
     let metadata = await overseerResult.getMetadata();
@@ -667,14 +681,6 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
       using gk = await overseerResult.newAgentSpawnerGatekeeper(config);
       await gadget.bind(bindingName, await gk.getId());
     }
-
-    recordAnalytics(this.ctx, this.env, {
-      event_name: "gadget_created",
-      user_id: this.#userId.toString(),
-      gadget_id: id,
-      blueprint_id: blueprintId,
-      source: "blueprint",
-    });
 
     // @ts-expect-error Cap'n Web RPC stubs and native RPC stubs are compatible but the type
     //     system doesn't know this.
