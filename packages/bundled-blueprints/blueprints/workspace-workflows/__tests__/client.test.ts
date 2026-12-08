@@ -1642,7 +1642,7 @@ describe("the step an action is for", () => {
     await tick(1_000);
     buttonSaying("Run it again").click();
     await tick();
-    expect(retried).toHaveBeenCalledWith("r1", 0);
+    expect(retried).toHaveBeenCalledWith("r1", 0, { revision: 2 });
 
     // A question asked of one failure is not an answer about the next: the run, retried
     // elsewhere, failed again at another time.
@@ -1658,7 +1658,7 @@ describe("the step an action is for", () => {
     await viewTheRun();
     buttonSaying("Retry").click();
     await tick();
-    expect(retried).toHaveBeenLastCalledWith("r2", 2);
+    expect(retried).toHaveBeenLastCalledWith("r2", 2, { revision: 2 });
 
     // A run stopped while such a step was under way is asked about as well.
     addRun(earlierRun(workflow(), { id: "r3", status: "cancelled", steps: { start: { status: "succeeded" }, post: { status: "skipped", finishedAt: 5 } } }));
@@ -1667,6 +1667,52 @@ describe("the step an action is for", () => {
     await tick();
     expect(retried).toHaveBeenCalledTimes(2);
     expect(buttonSaying("Run it again")).toBeTruthy();
+  });
+
+  it("retries only once it knows which steps would run again, and asks when one of them already acted", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "post", kind: "call", title: "Post it" } },
+      { op: "addNode", node: { id: "sum", kind: "set", title: "Sum up" } },
+      { op: "addEdge", from: "start", to: "post" },
+      { op: "addEdge", from: "post", to: "sum" },
+    ]);
+    const { gadget, addRun, workflow, commit, emit } = await open(fake);
+    const done = { status: "succeeded" } as const;
+    const run = earlierRun(workflow(), { steps: { start: done, post: done, sum: done } });
+    addRun(run);
+    // (The gadget's answer is the run as it was: what follows is about what was asked of it.)
+    const retried = vi.spyOn(gadget, "retryRun").mockImplementation(async () => run);
+    // The run's detail, which tells what the run last executed, does not arrive at first.
+    const loaded = vi.spyOn(gadget, "getRun").mockRejectedValueOnce(new Error("The connection dropped."));
+    await viewTheRun();
+    emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "sum", patch: { config: { value: '"more"' } } }]).workflow });
+    const waiting = buttonSaying("Retry with changes");
+    expect(waiting.getAttribute("aria-disabled")).toBe("true");
+    expect(waiting.getAttribute("aria-label")).toBe("Working out which steps a retry would run again…");
+    waiting.click();
+    expect(retried).not.toHaveBeenCalled();
+    expect(toastText()).toBe("Working out which steps a retry would run again. Try again in a moment.");
+    await tick();
+    expect(loaded).toHaveBeenCalledTimes(2);
+
+    // Only "Sum up" changed, and only it runs again: at once, on the workflow as it was shown.
+    const ready = buttonSaying("Retry with changes");
+    expect(ready.hasAttribute("aria-disabled")).toBe(false);
+    ready.click();
+    await tick();
+    expect(retried).toHaveBeenLastCalledWith("r1", 0, { revision: 3 });
+
+    // "Post it" changed too, which posted in this run: a retry posts again, which is asked first,
+    // and the retry is of the workflow as it was when asked.
+    emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "post", patch: { config: { method: "send" } } }]).workflow });
+    buttonSaying("Retry with changes").click();
+    expect($(".banner [role=alert]")!.textContent).toBe("“Post it” may already have done what it does. A retry runs it again.");
+    await tick(1_000);
+    buttonSaying("Run it again").click();
+    await tick();
+    expect(retried).toHaveBeenCalledTimes(2);
+    expect(retried).toHaveBeenLastCalledWith("r1", 0, { revision: 4 });
   });
 
   // A hook made for the schedule as it was is not one to turn on: the gadget refuses that
@@ -1921,7 +1967,7 @@ describe("running again from a step", () => {
     expect($('.panel[aria-label="Step"]')!.textContent).toContain("This step and the steps after it run again, on what the steps before it already produced.");
     buttonSaying("Run again from this step").click();
     await tick();
-    expect(retried).toHaveBeenCalledWith("r1", 1, { from: "make" });
+    expect(retried).toHaveBeenCalledWith("r1", 1, { from: "make", revision: 2 });
     expect(toastText()).toBe("The run is running.");
 
     // Once the workflow has changed, the run takes it up. A change that leaves every step doing
@@ -1932,6 +1978,74 @@ describe("running again from a step", () => {
     expect(() => buttonSaying("Retry with changes")).toThrow();
     emit({ type: "workflow", workflow: commit([{ op: "updateNode", id: "make", patch: { config: { value: '{"better":true}' } } }]).workflow });
     expect(buttonSaying("Retry with changes").getAttribute("aria-label")).toBe("Carry on with the workflow as it is now: steps that changed, and those after them, run again");
+  });
+
+  it("says which steps that already acted will act again, and retries the run as it was when pressed", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "post", kind: "call", title: "Post it" } },
+      { op: "addNode", node: { id: "sum", kind: "set", title: "Sum up" } },
+      { op: "addEdge", from: "start", to: "post" },
+      { op: "addEdge", from: "post", to: "sum" },
+    ]);
+    const { gadget, addRun, workflow } = await open(fake);
+    const done = { status: "succeeded" } as const;
+    const run = earlierRun(workflow(), { retries: 1, steps: { start: done, post: done, sum: done } });
+    // Something typed for "Sum up" before the run was viewed, still being saved when the retry is
+    // asked for.
+    const release = holdNext(gadget, "applyOps");
+    tap("sum");
+    typeInto("#f-value", '"more"');
+    addRun(run);
+    await viewTheRun();
+    const retried = vi.spyOn(gadget, "retryRun").mockImplementation(async () => run);
+    tap("sum");
+    expect(visible(".panel .note.warn")).toHaveLength(0);
+    tap("post");
+    const warning = visible(".panel .note.warn")[0];
+    expect(warning.textContent).toBe("“Post it” already did what it does in this run, and will do it again.");
+    const again = buttonSaying("Run again from this step anyway");
+    expect(again.getAttribute("aria-describedby")).toBe(warning.id);
+
+    // The run is retried elsewhere while what was typed is being saved: the retry is still of the
+    // run as it was when pressed, which the gadget refuses, on the workflow that save left.
+    again.click();
+    await tick();
+    addRun({ ...run, retries: 2 });
+    release();
+    await tick();
+    expect(retried).toHaveBeenCalledWith("r1", 1, { from: "post", revision: 3 });
+  });
+
+  it("does not run again when what it saved first would repeat a step it did not warn of", async () => {
+    const fake = fakeGadget();
+    fake.commit([
+      { op: "addNode", node: { id: "calc", kind: "set", title: "Work it out" } },
+      { op: "addNode", node: { id: "post", kind: "call", title: "Post it" } },
+      { op: "addNode", node: { id: "sum", kind: "set", title: "Sum up" } },
+      { op: "addEdge", from: "start", to: "calc" },
+      { op: "addEdge", from: "calc", to: "post" },
+      { op: "addEdge", from: "post", to: "sum" },
+    ]);
+    const { gadget, addRun, workflow } = await open(fake);
+    const done = { status: "succeeded" } as const;
+    // A change to "Work it out", typed before the run was viewed and still being saved: saved, it
+    // runs again, and "Post it" after it.
+    const release = holdNext(gadget, "applyOps");
+    tap("calc");
+    typeInto("#f-value", '"other"');
+    addRun(earlierRun(workflow(), { steps: { start: done, calc: done, post: done, sum: done } }));
+    await viewTheRun();
+    const retried = vi.spyOn(gadget, "retryRun");
+    tap("sum");
+    expect(visible(".panel .note.warn")).toHaveLength(0);
+    buttonSaying("Run again from this step").click();
+    await tick();
+    release();
+    await tick();
+    expect(retried).not.toHaveBeenCalled();
+    expect(toastText()).toBe("What was saved changes which steps run again. Look at what the step says now, and press again.");
+    expect(visible(".panel .note.warn")[0].textContent).toBe("“Post it” already did what it does in this run, and will do it again.");
   });
 
   it("is not offered for a step the workflow no longer has, or while the run goes on", async () => {

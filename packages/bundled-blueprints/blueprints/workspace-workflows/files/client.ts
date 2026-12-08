@@ -9,9 +9,9 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { EditResult, GadgetHost, GadgetStub, GraphOp, NodeKind, Run, Snapshot, Workflow, WorkflowEvent } from "./lib/protocol.ts";
-import { type App, type AppState, type ConnectFrom, type Selection, askingStep, bornOf, inRun, selectedNode, selectedNow, shownGraph, viewedRun } from "./lib/app.ts";
+import { type App, type AppState, type ConnectFrom, type RetryAgain, type Selection, actedBefore, askingStep, bornOf, inRun, planRetry, selectedNode, selectedNow, shownGraph, viewedRun } from "./lib/app.ts";
 import { createCanvas } from "./lib/canvas.ts";
-import { KINDS, isTrigger, kindSpec, pickTrigger, rerunOnRetry, retryPlan } from "./lib/graph.ts";
+import { KINDS, isTrigger, kindSpec, pickTrigger } from "./lib/graph.ts";
 import { type Point, autoLayout, nodeBox, placeNear, toScreen } from "./lib/geometry.ts";
 import { KIND_ICONS, UI_ICONS } from "./lib/icons.ts";
 import { createReview } from "./lib/review.ts";
@@ -39,6 +39,19 @@ function button(className: string, title: string, paths: string, label?: string)
   return node;
 }
 
+/** A retry the banner asks about before it is made (see `askRetry`). */
+interface RetryAsked {
+  /** The failure it would carry on from, and how (see `retryKey`). */
+  key: string;
+  /** The title of a step it would run again that may have acted already. */
+  step: string;
+  /** When it was asked. */
+  at: number;
+  /** The run's `retries` and the workflow's revision when it was asked: the retry asked about. */
+  retries: number;
+  revision: number;
+}
+
 /** The running editor: `stop` ends its timers and listeners. */
 export interface Editor {
   stop(): void;
@@ -63,8 +76,9 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
   let awaited: string | null = null;
   let asked = 0;
   // The retry that is being asked about in the banner, when retrying may repeat what a step did:
-  // the failure it would carry on from (see `retryKey`), the step it warns of, and when it was asked.
-  let retryAsked: { key: string; step: string; at: number } | null = null;
+  // the failure it would carry on from (see `retryKey`), the step it warns of, when it was asked,
+  // and the run's retries and the workflow's revision then, which name the retry it asks about.
+  let retryAsked: RetryAsked | null = null;
   let menu: HTMLElement | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -115,6 +129,7 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     openPanel,
     setView,
     viewRun,
+    reloadRun,
     offerSteps,
     addStep,
     removeSelection,
@@ -152,28 +167,17 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     banner.hidden = !run;
     if (run) {
       const stale = run.revision !== state.workflow.revision;
+      const finished = run.status === "failed" || run.status === "cancelled" || run.status === "succeeded";
+      const plan = finished ? planRetry(state, run) : null;
       // A retry carries the run on with the workflow as it is now, so a run that went well is
-      // retried too once the workflow has changed: the steps changed since run again.
-      // Nothing to run again, when that can be told here, and the gadget would refuse it.
-      const retriable = run.status === "failed" || run.status === "cancelled" || (run.status === "succeeded" && stale && retrySteps(run)?.length !== 0);
+      // retried too once the workflow has changed: the steps changed since run again. Not when
+      // the plan says nothing would, which the gadget would refuse.
+      const retriable = run.status === "failed" || run.status === "cancelled" || (run.status === "succeeded" && stale && !(plan && "rerun" in plan && !plan.rerun.length));
       // What is asked is asked of one failure: the run failing again, there or elsewhere, is another.
-      if (retryAsked && (!retriable || retryAsked.key !== retryKey(run))) retryAsked = null;
+      if (retryAsked && (!retriable || retryAsked.key !== retryKey(run, plan))) retryAsked = null;
       if (retryAsked) askRetry(run, retryAsked);
       else {
-        const retry = retriable && (stale
-          ? button("tb labeled", "Carry on with the workflow as it is now: steps that changed, and those after them, run again", UI_ICONS.retry, "Retry with changes")
-          : button("tb labeled", "Carry on from the step it stopped at", UI_ICONS.retry, "Retry"));
-        if (retry) {
-          retry.addEventListener("click", () => {
-            // A retry runs again the step the run stopped at. A step that acts on a connection
-            // may have acted before that (its answer too large, or too late, or the run
-            // interrupted or stopped under it), and would then act twice: the banner asks first.
-            const again = repeatedByRetry(run);
-            if (again === null) void attempt(() => gadget.retryRun(run.id, run.retries ?? 0));
-            else retryAsked = { key: retryKey(run), step: again, at: Date.now() };
-            refresh();
-          });
-        }
+        const retry = retriable && retryButton(run, stale, plan);
         const cancel = (run.status === "running" || run.status === "waiting") && button("tb labeled", "Stop this run", UI_ICONS.stop, "Stop");
         if (cancel) cancel.addEventListener("click", () => void attempt(() => gadget.cancelRun(run.id)));
         // The run waits for someone to look at what a step made and decide: the way to that, in view.
@@ -202,25 +206,46 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
       : "Add a trigger to start: press Add step.";
   }
 
-  // The steps a retry of `run` would run again in the workflow as it is now, as the gadget plans
-  // it (`retryPlan`); null while the graph the run last executed is not here to plan from, or for
-  // a retry the gadget would refuse, which it then says itself.
-  function retrySteps(run: Run): string[] | null {
-    const detail = state.runDetail;
-    if (detail?.id !== run.id || detail.revision !== run.revision || (detail.retries ?? 0) !== (run.retries ?? 0)) return null;
-    const plan = retryPlan(run, detail.graph, state.workflow);
-    return "refused" in plan ? null : plan.rerun;
+  // The banner's Retry. A retry runs again what the plan says (see `planRetry`), and a step among
+  // that which acts on a connection may have acted already (its answer too large, or too late, or
+  // the run interrupted or stopped under it, or the run went well and the step is run again for a
+  // change), and would then act twice: the banner asks first. So the button acts on a plan the
+  // person could be asked about, and on no other: until the run's detail has told the plan, it is
+  // not yet for pressing, and pressed, asks for that detail again (an earlier fetch may have failed).
+  function retryButton(run: Run, stale: boolean, plan: RetryAgain | null): HTMLButtonElement {
+    const retry = stale
+      ? button("tb labeled", "Carry on with the workflow as it is now: steps that changed, and those after them, run again", UI_ICONS.retry, "Retry with changes")
+      : button("tb labeled", "Carry on from the step it stopped at", UI_ICONS.retry, "Retry");
+    if (!plan) {
+      retry.setAttribute("aria-disabled", "true");
+      retry.title = "Working out which steps a retry would run again…";
+      retry.setAttribute("aria-label", retry.title);
+    }
+    // The retry the button is for: the run as shown, and the workflow as it is now.
+    const asked = { retries: run.retries ?? 0, revision: state.workflow.revision };
+    retry.addEventListener("click", () => {
+      if (!plan) {
+        reloadRun();
+        return toast("Working out which steps a retry would run again. Try again in a moment.");
+      }
+      if ("refused" in plan) return toast(plan.refused);
+      const again = actedBefore(state, run, plan.rerun)[0];
+      if (again === undefined) void attempt(() => gadget.retryRun(run.id, asked.retries, { revision: asked.revision }));
+      else retryAsked = { key: retryKey(run, plan), step: again, at: Date.now(), ...asked };
+      refresh();
+    });
+    return retry;
   }
 
-  // What a retry of `run` would carry on from: the run as it stopped this time, and the workflow
-  // it would take up.
-  const retryKey = (run: Run): string =>
-    JSON.stringify([run.id, run.retries ?? 0, run.finishedAt, state.workflow.revision, retrySteps(run) ?? rerunOnRetry(run)]);
+  // What a retry of `run` would carry on from: the run as it stopped this time, the workflow it
+  // would take up, and what it would run again there.
+  const retryKey = (run: Run, plan: RetryAgain | null): string =>
+    JSON.stringify([run.id, run.retries ?? 0, run.finishedAt, state.workflow.revision, plan]);
 
   // Puts the question in the banner, in place of the run's controls: the warning stays in view
   // until it is answered, and the answers are named for what they do. Drawn once for a question,
   // so that it is read out once and its buttons stay put under the pointer.
-  function askRetry(run: Run, asked: { key: string; step: string; at: number }): void {
+  function askRetry(run: Run, asked: RetryAsked): void {
     if (banner.dataset.asking === asked.key) return;
     banner.dataset.asking = asked.key;
     const keep = button("tb labeled", "Leave the run as it is", UI_ICONS.close, "Don't retry");
@@ -235,32 +260,15 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
       // Not by the second click of a double click on Retry, which lands before this can be read.
       if (Date.now() - asked.at < RETRY_CONFIRM_MS || retryAsked !== asked) return;
       retryAsked = null;
-      // The retry is of the run as it stood when the question was put: the gadget refuses it
-      // if the run has been retried elsewhere since, and may have stopped at another step.
-      void attempt(() => gadget.retryRun(run.id, run.retries ?? 0));
+      // The retry is of the run as it stood when the question was put, on the workflow as it was
+      // then: the gadget refuses it if the run has been retried elsewhere since, and may have
+      // stopped at another step, or if the workflow has changed, and would run other steps.
+      void attempt(() => gadget.retryRun(run.id, asked.retries, { revision: asked.revision }));
       refresh();
     });
-    const step = asked.step ? `“${asked.step}”` : "The step this run stopped at";
-    banner.replaceChildren(el("span", { class: "what", role: "alert", text: `${step} may already have done what it does. A retry runs it again.` }), keep, go);
+    banner.replaceChildren(el("span", { class: "what", role: "alert", text: `“${asked.step}” may already have done what it does. A retry runs it again.` }), keep, go);
     // The button pressed is gone: the focus goes to the answer that changes nothing.
     keep.focus();
-  }
-
-  // The title of a step that a retry of the viewed `run` would run again, and that may already
-  // have acted outside the workflow (on a connection, through an agent, in custom code): "" when
-  // the run's graph is not here to tell what its steps are, null when there is no such step. A
-  // step the run never began has done nothing yet, whatever the retry runs.
-  function repeatedByRetry(run: Run): string | null {
-    const again = retrySteps(run);
-    const { nodes } = again ? state.workflow : shownGraph(state);
-    const begun = (id: string) => Object.hasOwn(run.steps, id) && (run.steps[id].status !== "skipped" || run.steps[id].finishedAt !== undefined);
-    let unknown = false;
-    for (const id of (again ?? rerunOnRetry(run)).filter(begun)) {
-      const node = nodes.find((each) => each.id === id);
-      if (!node) unknown = true;
-      else if (node.kind === "call" || node.kind === "agent" || node.kind === "code") return node.title;
-    }
-    return unknown ? "" : null;
   }
 
   function setView(view: AppState["view"]): void {
@@ -341,6 +349,10 @@ function start(gadget: GadgetStub, host: GadgetHost): Editor {
     } else if (state.viewingRun === run.id) {
       void loadRunDetail(run.id);
     }
+  }
+
+  function reloadRun(): void {
+    if (state.viewingRun !== null && !detailLoading) void loadRunDetail(state.viewingRun);
   }
 
   // A viewed run's whole outputs: fetched when it is picked, and again as it moves on.
