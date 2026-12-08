@@ -19,11 +19,12 @@ const IMAGE_TYPE = /^image\/(?:png|jpeg|gif|webp|avif|svg\+xml)$/i;
 // A data URL's head: an image type a browser shows, parameters (`;charset=utf-8`), then
 // `;base64` or not, and the comma the payload follows.
 const IMAGE_DATA_URL = /^data:image\/(?:png|jpeg|gif|webp|avif|svg\+xml)(?:;[\w.+-]+=[^;,]*)*(;base64)?,/i;
-// Base64 text, as a browser decodes it: its alphabet, with spaces and line breaks let through.
-const BASE64_TEXT = /^[A-Za-z0-9+/\s]*$/;
-// The `=` padding that ends base64 text, and any space after it.
-const BASE64_PADDING = /[=\s]*$/;
-/** How much of a base64 payload's head and tail is checked (see `isImageDataUrl`). */
+// Base64 text, as a browser decodes it: its alphabet, with ASCII whitespace let through.
+const BASE64_TEXT = /^[A-Za-z0-9+/\t\n\f\r ]*$/;
+// What ends base64 text: its `=` padding, and any whitespace among it.
+const BASE64_END = /[=\t\n\f\r ]*$/;
+const ASCII_SPACES = /[\t\n\f\r ]+/g;
+/** How much of a long base64 payload's head and tail is checked for its alphabet (see `isBase64`). */
 const BASE64_CHECKED = 256;
 const SVG_OPEN = /^<svg[\s>]/i;
 const SVG_CLOSE = /<\/svg>$/i;
@@ -43,23 +44,50 @@ export function isImageType(mimeType: unknown): mimeType is string {
 
 /**
  * Whether `value` is an image as a `data:` URL, of a type a browser shows, with something to show:
- * a payload after the comma, and when it is base64, base64 text. Only the payload's first and last
- * few hundred characters are read for that: this is asked of every string a step hands on, and an
- * image can be megabytes, while what is cut short or is not base64 at all shows at its ends. One
- * that is wrong only in its middle is an image the browser cannot decode, which the editor shows
- * as such.
+ * a payload after the comma, and when it says `;base64`, a payload that decodes (see `isBase64`).
  */
 export function isImageDataUrl(value: unknown): value is string {
   if (typeof value !== "string") return false;
   const head = IMAGE_DATA_URL.exec(value);
   if (!head) return false;
   const payload = value.slice(head[0].length);
-  if (!head[1]) return payload.length > 0;
-  // Without the padding that ends it, which may be all a short one's head holds of its end.
-  const padding = BASE64_PADDING.exec(payload.slice(-BASE64_CHECKED))![0].length;
-  const body = payload.slice(0, payload.length - padding);
-  const start = body.slice(0, BASE64_CHECKED);
-  return start.trim().length > 0 && BASE64_TEXT.test(start) && BASE64_TEXT.test(body.slice(-BASE64_CHECKED));
+  return head[1] ? isBase64(payload) : payload.length > 0;
+}
+
+/** How many characters of `text` are not ASCII whitespace. */
+function significant(text: string): number {
+  let spaces = 0;
+  for (const run of text.matchAll(ASCII_SPACES)) spaces += run[0].length;
+  return text.length - spaces;
+}
+
+/**
+ * Whether `text` is base64 that decodes to something, as a browser decodes a data URL's payload
+ * (the HTML standard's "forgiving base64"): ASCII whitespace anywhere is ignored; the rest is the
+ * base64 alphabet, then at most two `=`. Padded, its length comes to a multiple of four; unpadded,
+ * which browsers accept, any length but one more than a multiple of four, which holds no whole byte.
+ *
+ * Its length is counted in full, in one pass of a native regular expression over the whitespace
+ * runs: no copy of the text, and a match only per line of a line-wrapped one. That is linear, like
+ * the hash every image is kept under, which reads all of it anyway, and is asked only of strings
+ * that start as an image's data URL. The alphabet is checked in full for a short payload, and for a
+ * long one only at its head and tail: what is cut short, or is not base64 at all, shows there. One
+ * that is wrong only in its middle is an image the browser cannot decode, which the editor shows
+ * as such.
+ */
+function isBase64(text: string): boolean {
+  // (Not `trimEnd`, which takes away whitespace the decoder does not.)
+  let stop = text.length;
+  while (stop > 0 && " \t\n\f\r".includes(text[stop - 1])) stop--;
+  const trimmed = text.slice(0, stop);
+  const end = BASE64_END.exec(trimmed.slice(-BASE64_CHECKED))![0];
+  const padding = significant(end);
+  const body = trimmed.slice(0, trimmed.length - end.length);
+  const length = significant(body);
+  if (length === 0 || padding > 2 || (padding > 0 ? (length + padding) % 4 !== 0 : length % 4 === 1)) return false;
+  return body.length <= 2 * BASE64_CHECKED
+    ? BASE64_TEXT.test(body)
+    : BASE64_TEXT.test(body.slice(0, BASE64_CHECKED)) && BASE64_TEXT.test(body.slice(-BASE64_CHECKED));
 }
 
 /** Whether `value` is one whole SVG document as markup, and nothing else. */

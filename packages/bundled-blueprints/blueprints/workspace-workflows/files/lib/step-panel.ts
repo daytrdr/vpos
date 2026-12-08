@@ -5,11 +5,12 @@
 
 import { el, icon } from "@gadgets/bundled-blueprints/libraries/ui/client";
 import type { GraphOp, JsonValue, Run, ScheduleState, StepState, WorkflowNode } from "./protocol.ts";
-import { type App, type RetryAgain, actedBefore, askingKey, bornOf as bornIn, detailOf, duration, inRun, planRetry, selectedNode, viewedRun, visibleFields } from "./app.ts";
+import { type App, askingKey, bornOf as bornIn, detailOf, duration, inRun, planRetry, reviewShown, selectedNode, titled, viewedRun, visibleFields } from "./app.ts";
 import { type FieldSpec, MAX_SETTING_CHARS, checkNodeId, isTrigger, kindSpec, settingProblem, upstreamOf } from "./graph.ts";
 import { checkExpression, checkJson, checkTemplate, referencedNames } from "./expr.ts";
 import { nodeSize } from "./geometry.ts";
 import { KIND_ICONS, UI_ICONS } from "./icons.ts";
+import { reviewGate } from "./review.ts";
 import { sameValue, valueView } from "./value-view.ts";
 
 /** The step panel, as the editor's shell holds it. */
@@ -707,15 +708,19 @@ export function createStepPanel(app: App): StepPanel {
         comment.addEventListener("input", () => app.comments.set(key, comment.value));
         commentBox = { box: comment, key };
         const decide = (approved: boolean) => async () => {
+          // Not before what is decided on has been seen, or the reviewer chose not to see it.
+          if (approve.getAttribute("aria-disabled") === "true") return;
           approve.disabled = reject.disabled = true;
           // The answer is to what is asked here: not to the same step asked again in a retry.
           if (await app.attempt(() => app.gadget.decide(run.id, node.id, { approved, comment: comment.value, attempt }))) app.comments.delete(key);
           // Refused, the toast says why, and the step may be decided yet.
           else approve.disabled = reject.disabled = false;
         };
-        const approve = el("button", { class: "btn primary grow", type: "button", text: "Approve", onclick: decide(true) });
-        const reject = el("button", { class: "btn grow", type: "button", text: "Reject", onclick: decide(false) });
-        const open = el("button", { class: "btn", type: "button", "data-review-open": "", html: icon(UI_ICONS.expand) });
+        const approve = el("button", { class: "btn primary grow", type: "button", "data-focus": "approve", text: "Approve", onclick: decide(true) });
+        const reject = el("button", { class: "btn grow", type: "button", "data-focus": "reject", text: "Reject", onclick: decide(false) });
+        // Drawn again as how far the review has come changes (see `render`), and the panel with it.
+        const gate = reviewGate(app, run, node.id, "panel-review-gate", [approve, reject]);
+        const open = el("button", { class: "btn", type: "button", "data-review-open": "", "data-focus": "review-open", html: icon(UI_ICONS.expand) });
         open.append("Open review");
         open.addEventListener("click", () => app.openReview(node.id, run.id));
         parts.push(
@@ -723,6 +728,7 @@ export function createStepPanel(app: App): StepPanel {
           review !== undefined && shown("Shown for review", review),
           el("div", { class: "row" }, [open]),
           comment,
+          gate,
           el("div", { class: "row" }, [approve, reject]),
         );
       }
@@ -754,32 +760,31 @@ export function createStepPanel(app: App): StepPanel {
     foot.hidden = false;
   }
 
-  // What running the finished `run` again from `node` would do: the gadget's plan, and the titles
-  // of the steps it would run again that may have acted already (see `actedBefore`); null when it
-  // is not on offer, for a trigger or a step the workflow no longer has (see `inRun`), since the
-  // run carries on with the workflow as it is now. The plan is null until the run's detail is here.
-  function againFrom(node: WorkflowNode, run: Run): { plan: RetryAgain | null; acted: string[] } | null {
-    const finished = run.status === "succeeded" || run.status === "failed" || run.status === "cancelled";
-    if (!finished || isTrigger(node.kind) || !inRun(app.state, run, node.id)) return null;
-    const plan = planRetry(app.state, run, node.id);
-    return { plan, acted: plan && "rerun" in plan ? actedBefore(app.state, run, plan.rerun) : [] };
-  }
+  // How far the review of step `id` of `run`, when it waits for approval, has come (see `reviewShown`).
+  const reviewState = (run: Run, id: string) =>
+    run.steps[id]?.status === "waiting" && run.steps[id].wait?.kind === "approval" ? reviewShown(app, run, id) : null;
+
+  // Whether running the finished `run` again from `node` is on offer: not for a trigger, or a step
+  // the workflow no longer has (see `inRun`), since the run carries on with the workflow as it is now.
+  const offered = (node: WorkflowNode, run: Run): boolean =>
+    (run.status === "succeeded" || run.status === "failed" || run.status === "cancelled") && !isTrigger(node.kind) && inRun(app.state, run, node.id);
 
   // "Run again from this step": the run takes up the workflow as it is now, keeps what the steps
   // before this one produced, and runs this one and those after it again -- to try a step that was
-  // fixed without running the whole workflow again. A step among those that acted on a connection
-  // in this run acts again, and the button, saying so, is the go-ahead for that.
+  // fixed without running the whole workflow again. Steps that acted in this run and would act
+  // again (see `planRetry`) are named, and the button, saying so, is the go-ahead for that.
   function runAgainFrom(node: WorkflowNode, run: Run): HTMLElement | null {
-    const offer = againFrom(node, run);
-    if (!offer) return null;
-    const { plan, acted } = offer;
+    if (!offered(node, run)) return null;
+    // Null until the run's detail is here.
+    const plan = planRetry(app.state, run, node.id);
     if (plan && "refused" in plan) return el("div", { class: "field" }, [el("div", { class: "help", text: plan.refused })]);
-    const again = el("button", { class: "btn", type: "button", html: icon(UI_ICONS.retry) });
+    const acted = plan?.acted ?? [];
+    const again = el("button", { class: "btn", type: "button", "data-focus": "run-again", html: icon(UI_ICONS.retry) });
     again.append(acted.length ? "Run again from this step anyway" : "Run again from this step");
     const warning = acted.length > 0 && el("div", {
       class: "note warn msg",
       id: "run-again-warning",
-      text: `${new Intl.ListFormat("en").format(acted.map((title) => `“${title}”`))} already did what ${acted.length > 1 ? "they do" : "it does"} in this run, and will do it again.`,
+      text: `${titled(acted)} already did what ${acted.length > 1 ? "they do" : "it does"} in this run, and will do it again.`,
     });
     if (warning) again.setAttribute("aria-describedby", warning.id);
     if (!plan) {
@@ -789,8 +794,8 @@ export function createStepPanel(app: App): StepPanel {
     }
     again.addEventListener("click", async () => {
       if (!plan) {
-        app.reloadRun();
-        return app.toast("Working out which steps would run again. Try again in a moment.");
+        app.toast("Working out which steps would run again. Try again in a moment.");
+        return app.reloadRun();
       }
       // The retry is of the run as shown, which the gadget refuses once it has been retried
       // since; and of the workflow as shown, or as what was typed and is saved first left it.
@@ -801,11 +806,13 @@ export function createStepPanel(app: App): StepPanel {
       again.disabled = true;
       const saved = await flush();
       const revision = savedAt !== before ? savedAt : shown;
-      // What was saved may run again a step that acted, which the button did not say. (Unless the
-      // run has been retried meanwhile: the gadget refuses this retry then, and says so.)
+      // What was saved may run again a step that acted, which the button did not say: every step
+      // the plan now names is one it named, by its name in the run. (Unless the run has been
+      // retried meanwhile: the gadget refuses this retry then, and says so.)
       const latest = app.state.runs.find((each) => each.id === run.id) ?? run;
-      const now = revision === shown || (latest.retries ?? 0) !== retries ? offer : againFrom(node, run);
-      if (saved && !(now?.plan && "rerun" in now.plan && now.acted.every((title) => acted.includes(title)))) {
+      const now = revision === shown || (latest.retries ?? 0) !== retries ? plan : planRetry(app.state, run, node.id);
+      const warned = new Set(acted.map((step) => step.id));
+      if (saved && !(now && "acted" in now && now.acted.every((step) => warned.has(step.id)))) {
         again.disabled = false;
         return app.toast("What was saved changes which steps run again. Look at what the step says now, and press again.");
       }
@@ -816,7 +823,7 @@ export function createStepPanel(app: App): StepPanel {
     return el("div", { class: "field" }, [
       ...(warning ? [warning] : []),
       el("div", { class: "row" }, [again]),
-      el("div", { class: "help", text: `This step and the steps after it run again, on what the steps before it already produced.${changed}` }),
+      el("div", { class: "help", text: `This step and the steps after it run again, on what the steps before it already produced.${changed}${plan ? "" : " Working out which steps those are…"}` }),
     ]);
   }
 
@@ -847,7 +854,7 @@ export function createStepPanel(app: App): StepPanel {
     // Everything a rebuild would draw differently. A value typed in is not among them: that is
     // put into the control it belongs to.
     const next = run
-      ? JSON.stringify(["run", run.id, run.status, run.revision === state.workflow.revision, run.retries ?? 0, againFrom(node, run), node.id, node.kind, node.title, step ?? null, seenCount])
+      ? JSON.stringify(["run", run.id, run.status, run.revision === state.workflow.revision, run.retries ?? 0, offered(node, run) && planRetry(state, run, node.id), reviewState(run, node.id), node.id, node.kind, node.title, step ?? null, seenCount])
       : JSON.stringify([
         "edit",
         node.id,
@@ -870,6 +877,7 @@ export function createStepPanel(app: App): StepPanel {
     // to the one it names instead.
     const focused = wires.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset : undefined;
     const commenting = commentBox && document.activeElement === commentBox.box ? commentBox : null;
+    const runFocus = run && body.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset : undefined;
     const rewired = next !== shape || wiring !== wired;
     wired = wiring;
     if (next !== shape) {
@@ -887,6 +895,10 @@ export function createStepPanel(app: App): StepPanel {
       if (commenting && commentBox?.key === commenting.key) {
         commentBox.box.focus();
         commentBox.box.setSelectionRange(commentBox.box.value.length, commentBox.box.value.length);
+      } else if (runFocus && !body.contains(document.activeElement)) {
+        // A control of the run's step goes to its replacement, or the one it names instead.
+        const find = (key: string | undefined) => key === undefined ? null : body.querySelector<HTMLElement>(`[data-focus="${key}"]:not(:disabled)`);
+        (find(runFocus.focus) ?? find(runFocus.fallback))?.focus();
       }
     } else if (run && commentBox && document.activeElement !== commentBox.box) {
       // What was typed in the review meanwhile.
