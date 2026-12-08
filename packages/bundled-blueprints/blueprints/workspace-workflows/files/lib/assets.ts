@@ -8,7 +8,7 @@
 // with the reference as its `image`. SVG markup stays the text it is, and bytes stay "[N bytes]".
 
 import type { JsonValue } from "./protocol.ts";
-import { ASSET_REF, isAssetRef, isImageDataUrl } from "./images.ts";
+import { ASSET_REF, isAssetRef, isImageDataUrl, isImageType } from "./images.ts";
 
 /** The longest one image may be, as a `data:` URL. */
 export const MAX_IMAGE_CHARS = 8_000_000;
@@ -22,11 +22,13 @@ export interface ImageBlock {
   mimeType: string;
 }
 
-/** Whether `value` is an MCP image block of a type a browser shows. */
+/** Whether `value` is an MCP image block of a type a browser shows, whose data reads as base64. */
 export function isImageBlock(value: unknown): value is ImageBlock {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const { type, data, mimeType } = value as Partial<Record<string, unknown>>;
-  return type === "image" && typeof data === "string" && typeof mimeType === "string" && isImageDataUrl(`data:${mimeType};base64,`);
+  if (type !== "image" || typeof data !== "string" || typeof mimeType !== "string") return false;
+  // Judged as the `data:` URL it is kept as, so that what is kept is what `getAsset` may hand out.
+  return isImageType(mimeType) && isImageDataUrl(`data:${mimeType};base64,${data}`);
 }
 
 /**
