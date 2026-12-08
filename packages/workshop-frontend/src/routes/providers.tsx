@@ -28,8 +28,8 @@ const PRIMARY_BTN =
 
 // Rows mirror the Blueprints list: a clickable row (here, clicking sets/clears the quick model)
 // plus a kebab for the rest. The whole row is the primary affordance, so it shows a pointer. A
-// decision model can't be the quick model, and neither can any model on a deployment that applies
-// Cloudflare limits, so such a row has no primary affordance.
+// model that can't chat can't be the quick model, and neither can any model on a deployment that
+// applies Cloudflare limits, so such a row has no primary affordance.
 function ModelRow({
   model,
   isQuick,
@@ -158,7 +158,8 @@ function ProvidersPage() {
   // refuses a quick model of the user's there.
   const quickModelChoosable = !useCloudflareLimitsEnabled()
   const [chatModels, setChatModels] = useState<AiChatAuthorInfo[]>([])
-  const [decisionModels, setDecisionModels] = useState<AiChatAuthorInfo[]>([])
+  // Decision and image models, which gadgets bind but which can't chat.
+  const [bindingOnlyModels, setBindingOnlyModels] = useState<AiChatAuthorInfo[]>([])
   const [quickModel, setQuickModel] = useState<string | null>(null)
   const [aiConfig, setAiConfig] = useState<AiGatewayInfo | null>(null)
   const [search, setSearch] = useState('')
@@ -172,14 +173,15 @@ function ProvidersPage() {
   const fetchAll = async () => {
     setLoadError(false)
     try {
-      const [chatList, decisionList, qm, cfg] = await Promise.all([
+      const [chatList, decisionList, imageList, qm, cfg] = await Promise.all([
         authenticatedApi.listModels(),
         authenticatedApi.listModels('decision'),
+        authenticatedApi.listModels('image'),
         authenticatedApi.getQuickModel(),
         authenticatedApi.getAiConfig(),
       ])
       setChatModels(chatList)
-      setDecisionModels(decisionList)
+      setBindingOnlyModels([...decisionList, ...imageList])
       setQuickModel(qm)
       setAiConfig(cfg)
       // Each dialog saves a model of the user's own, so none stays open, or opens late, once the
@@ -202,7 +204,7 @@ function ProvidersPage() {
   const gatewayMode = aiConfig?.enabled === true
   // False only on an AI Gateway deployment whose administrator turned adding models off.
   const canAddModels = aiConfig?.enabled !== true || aiConfig.userModelsEnabled
-  const models = [...chatModels, ...decisionModels]
+  const models = [...chatModels, ...bindingOnlyModels]
   // Only a chat model can be the quick model, so the quick-model notice needs one.
   const hasChatModel = chatModels.length > 0
 
@@ -393,7 +395,7 @@ function ProvidersPage() {
                 onEdit={() => openWithSource('edit', model)}
                 onClone={() => openWithSource('clone', model)}
                 onDelete={() => handleDelete(model)}
-                onSetQuick={!quickModelChoosable || decisionModels.includes(model)
+                onSetQuick={!quickModelChoosable || bindingOnlyModels.includes(model)
                   ? undefined
                   : () => handleSetQuick(model.id)}
               />

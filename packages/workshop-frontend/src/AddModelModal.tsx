@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { Dialog, Button, Input, Select, Collapsible, useKumoToastManager } from '@cloudflare/kumo'
-import { AiChatAuthorInfo, AiModelProvider, AiGatewayInfo, RedactedAiModelConfig, SUGGESTED_MODELS, modelKind } from '@gadgets/workshop-shared/api'
+import { AiChatAuthorInfo, AiModelProvider, AiGatewayInfo, ModelKind, RedactedAiModelConfig, SUGGESTED_MODELS, modelKind } from '@gadgets/workshop-shared/api'
 import { RpcStub } from 'capnweb'
 import { AuthenticatedApi } from '@gadgets/workshop-shared/api'
 import { ExtraHeadersEditor } from './features/ai-models/ExtraHeadersEditor'
@@ -25,7 +25,7 @@ interface AddModelModalProps {
   authenticatedApi: RpcStub<AuthenticatedApi>
   aiConfig: AiGatewayInfo | null
   mode?: ModelModalMode
-  /** Leave decision models out, for callers choosing the user's chat model. */
+  /** Leave out models that can't chat, for callers choosing the user's chat model. */
   chatModelsOnly?: boolean
 }
 
@@ -57,6 +57,11 @@ const isTokenRequired = (provider: AiModelProvider, headerRows: readonly HeaderR
 // Example used in the custom-model placeholders for providers that have no suggested models
 // (currently Ollama, which serves whatever the user has pulled locally).
 const FALLBACK_EXAMPLE_MODEL = { modelId: 'gemma4:31b', name: 'Gemma 4 31B' }
+
+const CANT_CHAT: Record<Exclude<ModelKind, 'language'>, string> = {
+  decision: "This is a decision model, which can't chat. Add it from AI Providers instead.",
+  image: "This is an image model, which makes images and can't chat.",
+}
 
 // Pick an example model to show in the custom-model placeholders for the given provider.
 function exampleModel(provider: AiModelProvider): { modelId: string, name: string } {
@@ -94,7 +99,7 @@ function buildOptions(gatewayMode: boolean, enabledProviders: Set<string> | null
     // In gateway mode, suggested models are already built-in, so don't list them.
     if (!gatewayMode) {
       for (const [modelId, model] of Object.entries(SUGGESTED_MODELS[provider])) {
-        if (model.hidden || (chatModelsOnly && model.kind === 'decision')) continue
+        if (model.hidden || (chatModelsOnly && (model.kind ?? 'language') !== 'language')) continue
         options.push({
           value: encodeSelection(provider, modelId),
           label: model.name,
@@ -203,11 +208,10 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
     }
 
     if (selection?.type === 'custom') {
+      // The caller lists only language models, so another kind saved here would never show up there.
+      const kind = chatModelsOnly ? modelKind(selection.provider, modelId.trim()) : 'language'
       if (!modelId.trim()) newErrors.modelId = 'Please enter the model ID'
-      // The caller lists only language models, so a decision model saved here would never show up there.
-      else if (chatModelsOnly && modelKind(selection.provider, modelId.trim()) === 'decision') {
-        newErrors.modelId = "This is a decision model, which can't chat. Add it from AI Providers instead."
-      }
+      else if (kind !== 'language') newErrors.modelId = CANT_CHAT[kind]
       if (!displayName.trim()) newErrors.displayName = 'Please enter a display name'
     }
 

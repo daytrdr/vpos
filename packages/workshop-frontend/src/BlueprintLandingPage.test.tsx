@@ -125,6 +125,12 @@ const DECISION_MODEL: AiChatAuthorInfo = {
   name: 'Decision one',
 }
 
+const IMAGE_MODEL: AiChatAuthorInfo = {
+  type: 'agent',
+  id: 'image-one',
+  name: 'Image one',
+}
+
 const BLUEPRINT: BlueprintPublicInfo = {
   id: 'blueprint-one',
   metadata: {
@@ -185,7 +191,8 @@ function subscription() {
 
 function authenticatedApi(): RpcStub<AuthenticatedApi> {
   return {
-    listModels: async (kind?: ModelKind) => kind === 'decision' ? [DECISION_MODEL] : [MODEL],
+    listModels: async (kind?: ModelKind) =>
+      kind === 'decision' ? [DECISION_MODEL] : kind === 'image' ? [IMAGE_MODEL] : [MODEL],
     listGatekeeperVendors: async () => [],
     subscribeConnectedAccounts: subscription,
     getAdminApi: async () => null,
@@ -257,6 +264,7 @@ describe('BlueprintLandingPage model configuration', () => {
   it.each([
     { kind: 'language', modelKind: undefined, options: ['Model one'] },
     { kind: 'decision', modelKind: 'decision' as const, options: ['Decision one'] },
+    { kind: 'image', modelKind: 'image' as const, options: ['Image one'] },
   ])('offers a $kind model binding only models of its kind', async ({ modelKind, options }) => {
     await openModelPicker({
       ...BLUEPRINT,

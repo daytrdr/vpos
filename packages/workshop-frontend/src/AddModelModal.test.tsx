@@ -125,6 +125,19 @@ describe('AddModelModal', () => {
     expect(addModel).toHaveBeenCalledTimes(chatModelsOnly ? 0 : 1)
   })
 
+  it.each([false, true])('adds an image model typed as a custom model only without chatModelsOnly (chatModelsOnly: %s)', async (chatModelsOnly) => {
+    const { addModel } = await render({ type: 'add' }, chatModelsOnly)
+    await choose('Other OpenAI...')
+    await type(labeledInput('Model ID'), 'gpt-image-2.6-sunburst')
+    await type(labeledInput('Display Name'), 'GPT Image')
+    await type(labeledInput('API Token'), 'token')
+    await click(button('Add Model'))
+
+    expect(addModel).toHaveBeenCalledTimes(chatModelsOnly ? 0 : 1)
+    expect(document.body.textContent!.includes("This is an image model, which makes images and can't chat."))
+      .toBe(chatModelsOnly)
+  })
+
   it('sends withheld secrets back as null when they are left untouched', async () => {
     const { updateModel } = await render({ type: 'edit', source: { profile: PROFILE, config: CONFIG } })
     expect(labeledInput('API Token').value).toBe('')
