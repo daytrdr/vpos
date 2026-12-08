@@ -94,8 +94,25 @@ export function createImageStore(gadget: Pick<GadgetStub, "getAsset">): ImageSto
 export function sameValue(a: JsonValue | undefined, b: JsonValue | undefined): boolean {
   if (a === b) return true;
   if (a === undefined || b === undefined) return false;
-  return JSON.stringify(a) === JSON.stringify(b);
+  // Two values too deep to compare are told apart: then they are drawn again rather than kept.
+  const json = jsonOf(a);
+  return json !== null && json === jsonOf(b);
 }
+
+/**
+ * `value` as indented JSON; or, nested too deep for that (`JSON.stringify` runs out of stack),
+ * null. A step's output is whatever its code made of it.
+ */
+function jsonOf(value: JsonValue): string | null {
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return null;
+  }
+}
+
+/** What stands in for a value, or a part of one, that cannot be drawn. */
+const unshown = (): HTMLElement => el("div", { class: "vv-text vv-none", text: "This part could not be shown." });
 
 /**
  * The image `value` is, when it is one: an image string, or an image block as an MCP tool answers
@@ -128,10 +145,13 @@ function altFor(path: (string | number)[], label: string | undefined): string {
   return index === undefined ? base : `${base}, image ${index + 1}`;
 }
 
-/** The `data:` URL to show an image string with, as `ImageStore` answers or straight away. */
+/**
+ * The `data:` URL to show an image string with, as `ImageStore` answers or straight away. It
+ * rejects rather than throws, so that an image that cannot be had is one note, not a broken drawing.
+ */
 function sourceOf(image: string, host: ValueHost): Promise<string> {
   if (isAssetRef(image)) return host.images.get(image);
-  return Promise.resolve(isSvgMarkup(image) ? svgDataUrl(image) : image);
+  return new Promise((resolve) => resolve(isSvgMarkup(image) ? svgDataUrl(image) : image));
 }
 
 /**
@@ -159,7 +179,8 @@ export function valueView(value: JsonValue, host: ValueHost, options: ValueOptio
   const toggle = el("button", { class: "vv-more vv-toggle", type: "button", "aria-pressed": "false", text: "Show JSON" });
   let raw = false;
   const draw = () => {
-    shown.replaceChildren(raw ? textView(JSON.stringify(value, null, 2), limits, true) : formatted(value, host, limits, options.label));
+    const json = raw ? jsonOf(value) : null;
+    shown.replaceChildren(!raw ? formatted(value, host, limits, options.label) : json === null ? unshown() : textView(json, limits, true));
     toggle.textContent = raw ? "Show formatted" : "Show JSON";
     toggle.setAttribute("aria-pressed", String(raw));
   };
@@ -225,19 +246,33 @@ function formatted(value: JsonValue, host: ValueHost, limits: Limits, label?: st
     const frame = el("button", { class: "vv-img", type: "button", title: "Show larger", "aria-label": `${alt}, loading`, disabled: true }, [
       el("span", { class: "vv-wait", text: "Loading image…" }),
     ]);
+    // An image that cannot be had, or that the browser cannot make out, is a note, not a button
+    // that shows nothing larger.
+    const failed = () => frame.replaceWith(el("div", { class: "note bad", text: `${alt}: the image could not be loaded.` }));
     sourceOf(source, host).then(
       (url) => {
-        frame.replaceChildren(el("img", { src: url, alt, decoding: "async" }));
+        const picture = el("img", { src: url, alt, decoding: "async" });
+        picture.addEventListener("error", failed);
+        frame.replaceChildren(picture);
         frame.setAttribute("aria-label", `${alt}: show larger`);
         frame.disabled = false;
         frame.addEventListener("click", () => host.showImage(url, alt));
       },
-      () => frame.replaceWith(el("div", { class: "note bad", text: `${alt}: the image could not be loaded.` })),
+      failed,
     );
     return frame;
   }
 
+  // One part that cannot be drawn is a note in its place, and the rest is drawn around it.
   function draw(each: JsonValue, path: (string | number)[], depth: number): HTMLElement {
+    try {
+      return drawn(each, path, depth);
+    } catch {
+      return unshown();
+    }
+  }
+
+  function drawn(each: JsonValue, path: (string | number)[], depth: number): HTMLElement {
     const found = imageOf(each);
     if (found !== null) return image(found, path);
     if (typeof each !== "object" || each === null) {
@@ -245,7 +280,10 @@ function formatted(value: JsonValue, host: ValueHost, limits: Limits, label?: st
       return scalar(each, limits);
     }
     // Deep, or past what one drawing builds: the rest as JSON, which is one element whatever its size.
-    if (depth > MAX_DEPTH || elements <= 0) return textView(JSON.stringify(each, null, 2), limits, true);
+    if (depth > MAX_DEPTH || elements <= 0) {
+      const json = jsonOf(each);
+      return json === null ? unshown() : textView(json, limits, true);
+    }
     elements--;
     if (Array.isArray(each)) return list(each, path, depth);
     const keys = Object.keys(each);
