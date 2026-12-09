@@ -14,6 +14,7 @@ const previewAdminSettings = {
   accentColor: '',
   restrictedWebFetchHosts: ['docs.example.com', 'status.example.com'],
   restrictedWebFetchApprovals: false,
+  agentHarnesses: ['pi' as const],
   resourceVendors: [],
   formats: [],
 }

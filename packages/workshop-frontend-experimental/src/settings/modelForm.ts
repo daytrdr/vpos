@@ -58,6 +58,7 @@ export const PROVIDER_NAMES: Record<AiModelProvider, string> = {
   cloudflare: 'Cloudflare Workers AI',
   ollama: 'Ollama',
   'cloudflare-auto-router': 'AI Gateway Auto Router',
+  openrouter: 'OpenRouter',
 }
 
 /** Where Ollama runs on the user’s own machine, unless they moved it. */

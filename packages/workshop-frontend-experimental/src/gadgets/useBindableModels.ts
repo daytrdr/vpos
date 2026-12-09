@@ -3,8 +3,8 @@ import type { ModelKind } from '@gadgets/workshop-shared/api'
 import { defaultModelOf } from '@/chat/defaultModel'
 import { useApi } from '@/rpc/ApiContext'
 
-/** One of the user's models that a gadget's code can be given. */
-export type BindableModel = { id: string; name: string; kind: ModelKind }
+/** One of the user's models that a gadget's code can be given here: an image model is not listed. */
+export type BindableModel = { id: string; name: string; kind: Exclude<ModelKind, 'image'> }
 
 /**
  * The models a gadget's code can be given (`listModels()`): the language models, then the decision
