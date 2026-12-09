@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { AiChatAuthorInfo, BlueprintBindingAssignment } from '@gadgets/workshop-shared/api'
+import type { AiChatAuthorInfo, BlueprintBindingAssignment, ModelKind } from '@gadgets/workshop-shared/api'
 import { UseTemplateDialog, type UseTemplateNeed } from '@/blocks/UseTemplateDialog'
 import { useDefaultModel } from '@/chat/useDefaultModel'
 import { ConnectResource } from '@/connections/SetUpConnection'
@@ -23,7 +23,7 @@ export type UseTemplateProps = {
 type Connected = { assignment: Extract<BlueprintBindingAssignment, { type: 'gatekeeper' }>; shown: string }
 
 /** The user's models of each kind there is a need for, read while `open`; undefined until they are. */
-const useSetupModels = (open: boolean, decision: boolean) => {
+const useSetupModels = (open: boolean, decision: boolean, image: boolean) => {
   const { api, reconnecting } = useApi()
   const [models, setModels] = useState<ModelsByKind>()
   useEffect(() => {
@@ -31,13 +31,17 @@ const useSetupModels = (open: boolean, decision: boolean) => {
     let current = true
     const none = (): AiChatAuthorInfo[] => []
     // Without them, a need says there is no model of its kind.
-    Promise.all([api.listModels().catch(none), decision ? api.listModels('decision').catch(none) : []]).then(([language, decided]) => {
-      if (current) setModels({ language, decision: decided })
+    Promise.all([
+      api.listModels().catch(none),
+      decision ? api.listModels('decision').catch(none) : [],
+      image ? api.listModels('image').catch(none) : [],
+    ]).then(([language, decided, images]) => {
+      if (current) setModels({ language, decision: decided, image: images })
     })
     return () => {
       current = false
     }
-  }, [api, reconnecting, open, decision])
+  }, [api, reconnecting, open, decision, image])
   return models
 }
 
@@ -55,7 +59,8 @@ export const UseTemplate = ({ template, open, onOpenChange, onMade }: UseTemplat
   const preferred = useDefaultModel()
   const { metadata } = template
   const needs = setupNeedsOf(metadata)
-  const models = useSetupModels(open, needs.some((need) => need.type === 'model' && need.kind === 'decision'))
+  const needsKind = (kind: ModelKind) => needs.some((need) => need.type === 'model' && need.kind === kind)
+  const models = useSetupModels(open, needsKind('decision'), needsKind('image'))
 
   // What the user chose, over what each need starts with.
   const [chosenModels, setChosenModels] = useState<SetupAnswers>({})
@@ -95,7 +100,7 @@ export const UseTemplate = ({ template, open, onOpenChange, onMade }: UseTemplat
     return {
       key: need.key,
       title: need.title,
-      description: need.description || (need.type === 'agent' ? 'The model an agent it starts runs on' : need.kind === 'decision' ? 'A decision model' : 'An AI model it uses'),
+      description: need.description || (need.type === 'agent' ? 'The model an agent it starts runs on' : need.kind === 'decision' ? 'A decision model' : need.kind === 'image' ? 'An image model' : 'An AI model it uses'),
       kind: need.type,
       models: models && modelsFor(need, models),
       chosen: answer && answer.type !== 'gatekeeper' ? answer.modelId : undefined,

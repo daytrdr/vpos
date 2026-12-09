@@ -24,14 +24,15 @@ export type GatewayModelRowProps = {
 }
 
 /**
- * One gateway model, as a row of its provider's: its name, marked where it is a decision model,
+ * One gateway model, as a row of its provider's: its name, marked where it is a decision or image model,
  * one the deployment added, or changed from what the catalog has, over its ID and its limits, and
  * what it borrows or states; how it is offered at the end, then more, which tests it, opens its
- * settings, moves it along the list and removes one that was added. A decision model runs no chat,
+ * settings, moves it along the list and removes one that was added. A decision or image model runs no chat,
  * so it has no test or settings. What a test found is under the rest.
  */
 export const GatewayModelRow = ({ model, behavesLikeName, test, onModeChange, onMoveUp, onMoveDown, onTest, onOpenSettings, onRemove }: GatewayModelRowProps) => {
-  const decision = modelKind(model.provider, model.id) === 'decision'
+  const kind = modelKind(model.provider, model.id)
+  const chats = kind === 'language'
   const stated = statedFacts(model.capabilities)
   const facts = [`Context window ${tokenCount(model.contextWindow)}`, ...(model.outputLimit === undefined ? [] : [`output limit ${tokenCount(model.outputLimit)}`])]
   return (
@@ -40,7 +41,7 @@ export const GatewayModelRow = ({ model, behavesLikeName, test, onModeChange, on
         <div className="flex min-w-[min(100%,14rem)] flex-1 flex-col gap-1 leading-snug">
           <p className="flex flex-wrap items-center gap-x-2 gap-y-1 font-medium text-kumo-default">
             <span className="wrap-anywhere">{model.name}</span>
-            {decision && <Tag>Decision</Tag>}
+            {!chats && <Tag>{kind === 'image' ? 'Image' : 'Decision'}</Tag>}
             {model.added && <Tag>Added</Tag>}
             {(model.mode !== model.defaultMode || model.settings !== undefined) && <Tag>Changed</Tag>}
           </p>
@@ -69,8 +70,8 @@ export const GatewayModelRow = ({ model, behavesLikeName, test, onModeChange, on
             }}
           />
           <DropdownMenu icon={MoreHorizontalIcon} aria-label={`More for ${model.name}`} triggerVariant="ghost" triggerClassName={LIST_ACTION} align="end">
-            {!decision && <DropdownMenu.Item icon={FlaskConicalIcon} disabled={test?.state === 'testing'} onSelect={onTest}>Test</DropdownMenu.Item>}
-            {!decision && <DropdownMenu.Item icon={FilterHorizontalIcon} onSelect={onOpenSettings}>Settings…</DropdownMenu.Item>}
+            {chats && <DropdownMenu.Item icon={FlaskConicalIcon} disabled={test?.state === 'testing'} onSelect={onTest}>Test</DropdownMenu.Item>}
+            {chats && <DropdownMenu.Item icon={FilterHorizontalIcon} onSelect={onOpenSettings}>Settings…</DropdownMenu.Item>}
             <DropdownMenu.Item icon={ArrowUp02Icon} disabled={!onMoveUp} onSelect={onMoveUp}>Move up</DropdownMenu.Item>
             <DropdownMenu.Item icon={ArrowDown02Icon} disabled={!onMoveDown} onSelect={onMoveDown}>Move down</DropdownMenu.Item>
             {onRemove && (

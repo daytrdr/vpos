@@ -15,7 +15,9 @@ How customer instances get deployed.
   bundle's SHA-256 is the module's in the manifest.
 - The build fails if a bundle holds a character above U+00FF: V8 would store all of that Worker's
   source two bytes per character. Minifying leaves one only in a regular expression literal or a
-  legal comment (`/*!`, `@license`).
+  legal comment (`/*!`, `@license`). The one exception is `opencode-harness`
+  (`TWO_BYTE_BUNDLES` in `build-release.ts`): OpenCode's own packages hold such characters in
+  regular expressions, and removing them would mean patching those packages.
 - Public CI runs the build on every pull request, forks included, so it must not need a secret or
   a `CI_*` variable.
 - Each worker's manifest entry has a `kind`: `backend`, `router`, `gatekeeper` or `internal`. An

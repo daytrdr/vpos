@@ -1,6 +1,7 @@
 import {
   ADMIN_GRANT_METHODS,
   ADMIN_SETTING_METHODS,
+  ADMIN_USER_CONTROL_METHODS,
   ADMIN_USER_METHODS,
   ADMIN_WORKSPACE_METHODS,
   ADMIN_WRITE_ACTIONS,
@@ -63,6 +64,7 @@ export const targetUserOf = (record: AdminAuditRecord): string | undefined => {
  */
 export const AUDIT_METHOD_GROUPS: { label: string; methods: readonly AuditMethod[] }[] = [
   { label: 'Inspection calls', methods: [...new Set([...ADMIN_WORKSPACE_METHODS, ...ADMIN_USER_METHODS])].toSorted() },
+  { label: 'Account actions', methods: ADMIN_USER_CONTROL_METHODS.toSorted() },
   { label: 'Workspace writes', methods: ADMIN_WRITE_ACTIONS.toSorted() },
   { label: 'Content grants', methods: ADMIN_GRANT_METHODS.toSorted() },
   { label: 'Settings changes', methods: ADMIN_SETTING_METHODS.toSorted() },

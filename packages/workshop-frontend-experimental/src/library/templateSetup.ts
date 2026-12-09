@@ -29,8 +29,8 @@ export type SetupNeed = { key: string; title: string; description: string } & (
 /** How each need is met so far, by its key; one not met is absent. */
 export type SetupAnswers = Record<string, BlueprintBindingAssignment>
 
-/** The user's models of each kind (`listModels()` and `listModels('decision')`). */
-export type ModelsByKind = { language: readonly AiChatAuthorInfo[]; decision: readonly AiChatAuthorInfo[] }
+/** The user's models of each kind (`listModels(kind)`). */
+export type ModelsByKind = Record<ModelKind, readonly AiChatAuthorInfo[]>
 
 const ORDER: Record<SetupNeed['type'], number> = { connection: 0, model: 1, agent: 2 }
 
@@ -50,9 +50,9 @@ export const setupNeedsOf = (metadata: Pick<BlueprintMetadata, 'bindings'>): Set
     })
     .toSorted((a, b) => ORDER[a.type] - ORDER[b.type])
 
-/** The models a need can be met with: those of its kind. */
+/** The models a need can be met with: those of its kind, and for an agent the language models. */
 export const modelsFor = (need: SetupNeed, models: ModelsByKind) =>
-  need.type === 'model' && need.kind === 'decision' ? models.decision : models.language
+  models[need.type === 'model' ? need.kind : 'language']
 
 /**
  * The one of `models` the creator's suggestion names, as the user's own configuration calls it:

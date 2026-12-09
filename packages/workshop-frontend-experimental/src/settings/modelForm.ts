@@ -229,8 +229,8 @@ export const problemsOf = (form: ModelForm, { gateway, mode }: ModelFormContext)
   const usable = savedSecretsUsable(form, mode)
 
   if (!model) problems.model = 'Choose a model, or enter its name as the provider gives it.'
-  // The models listed are those that can chat, so one that can only decide would not be shown.
-  else if (mode.kind !== 'edit' && modelKind(provider, model) === 'decision') problems.model = 'This model can’t chat, so it can’t be added here.'
+  // The models listed are those that can chat, so one that only decides or makes images would not be shown.
+  else if (mode.kind !== 'edit' && modelKind(provider, model) !== 'language') problems.model = 'This model can’t chat, so it can’t be added here.'
 
   if (fields.key === 'required') {
     if (form.apiToken === null && !usable) problems.apiToken = 'Enter the API key again, as the address changed.'

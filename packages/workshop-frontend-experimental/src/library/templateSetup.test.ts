@@ -38,7 +38,7 @@ describe('suggestedModelId', () => {
 })
 
 describe('initialAnswers', () => {
-  const models = { language: [model('gpt'), model('claude-sonnet-4-6'), model('mine')], decision: [model('clef')] }
+  const models = { language: [model('gpt'), model('claude-sonnet-4-6'), model('mine')], decision: [model('clef')], image: [model('sunburst')] }
 
   it('meets each model need with the suggested model, then the preferred, then the first of its kind', () => {
     const needs = setupNeedsOf({ bindings: BINDINGS })
@@ -58,7 +58,13 @@ describe('initialAnswers', () => {
   })
 
   it('leaves a model need unmet when the user has no model of its kind', () => {
-    expect(initialAnswers(setupNeedsOf({ bindings: { JUDGE: BINDINGS.JUDGE } }), { language: models.language, decision: [] })).toEqual({})
+    expect(initialAnswers(setupNeedsOf({ bindings: { JUDGE: BINDINGS.JUDGE } }), { ...models, decision: [] })).toEqual({})
+  })
+
+  it('meets an image model need with an image model alone, never the preferred language model', () => {
+    const needs = setupNeedsOf({ bindings: { ART: { type: 'aiModel', title: 'Artist', description: '', modelKind: 'image' } } })
+    expect(initialAnswers(needs, models, 'mine')).toEqual({ ART: { type: 'aiModel', modelId: 'sunburst' } })
+    expect(initialAnswers(needs, { ...models, image: [] }, 'mine')).toEqual({})
   })
 })
 
