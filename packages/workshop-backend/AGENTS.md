@@ -40,6 +40,16 @@ belongs to the invocation that opened it, and once a Durable Object invocation h
 event the object receives ends its trace. So a turn keeps all its spans only while the request that
 started it (usually the browser session) stays open.
 
+## Agents and their runs
+
+A run is a chat an agent spawner started (`isAgentRun`). It records its spawner (`spawnerId`),
+which is its agent, and the gadget whose code started it (`spawnedByGadgetId`); a gadget's hook
+firing cannot be told from its UI, so no run names a hook. A legacy run may carry only its
+spawner's name (`spawnerName`), and a run not started by a gadget has no gadget id.
+`listChats()` pages by kind and by spawner off the chatMeta `byListing` index, and
+`listAgentSpawners()` lists each spawner with every gadget bound to it, leaving out bindings
+still provisional to any chat but the one asked about.
+
 ## Agent harnesses
 
 A turn runs in one of `AGENT_HARNESSES`, picked per message (`ChatMessageOptions.harness`) among
@@ -86,7 +96,10 @@ orthogonal — an account can declare either, both, or neither.
   wire it into a gadget's binding list with `setGadgetBinding` when the gadget's persistent code
   needs it.
 - The UI is hosted at `/gatekeepers/$appId` (the gatekeeper's vendor id, e.g.
-  `/gatekeepers/context`) via `startAppUi({ isAdmin })`.
+  `/gatekeepers/context`) via `startAppUi({ isAdmin })`. Anything after that prefix is the app's
+  own path, so apps can be deep-linked: the Workshop owns the URL and syncs it with the iframe over
+  `GatekeeperAppNavigation` (`@gadgets/workshop-shared/gatekeeper-app`); the Context Library uses
+  `/collections/<id>` and `/collections/<id>/files/<path>`.
 
 ## Admin settings
 
@@ -114,6 +127,9 @@ them:
   before anything it read leaves the server (`src/admin-view.ts`). `signOutUser()` and
   `setUserBlocked()` re-check too, and the account's own object records each before acting on it
   (`UserDurableObject.controlForAdmin()`).
+- The admin connection (`src/admin-gatekeeper.ts`) wraps each read of `AdminBinding` and the two
+  views by hand, so a method added to them needs its wrapper and observation there. It is turned
+  off under `ADMIN_CONNECTION_ID` in `disabledGatekeepers` (`adminConnectionEnabled()`).
 - Every `AdminApi` setter is recorded in the deployment-wide audit log before it takes effect: each
   `AdminSettings` mutator takes a trailing `AdminSettingActor` and writes through
   `#mutateAdminConfig()`, which records the diff before storing it (the site logo and featured
@@ -156,5 +172,7 @@ For private read horizons, source-to-user fanout and notification recovery, read
 [the unread-state design](../../docs/user-unread-state.md). All unread-related data flows from
 Workspace DO to User DO: individual read commands use an authorized open workspace session;
 bulk read actions and unread queries use only local User DO state. Never add a User DO callback
-to the workspace for unread state or metadata. The workspace checks existing observer admission
-locally before fanout, without re-enrolling observers or calling gatekeeper verifiers per message.
+to the workspace for unread state or metadata. The workspace checks observer admission locally
+before fanout, without re-enrolling observers or calling verifiers per message; a collaborator
+behind on what fanout publishes is caught up first (see "Background reads" in
+`docs/observers.md` §10).

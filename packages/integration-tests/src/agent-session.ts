@@ -2,7 +2,8 @@ import type { RpcPromise, RpcStub } from "capnweb";
 import type {
   ActionHistoryFilter, ActionHistoryPage, AiChatAuthorInfo, AiChatHistoryPage, AiChatMessage,
   AiChatMetadata, AiChatStreamEvent, AiChatSubscriber, AiModelConfig, AuthenticatedApi,
-  ChatMessageOptions, GadgetClient, Overseer, PublicApi, WorkpieceId, WorkpieceSummary, WorkpiecesSubscriber,
+  CapsuleSpecifier, ChatMessageOptions, ChatMode, GadgetClient, Overseer, PublicApi, WorkpieceId,
+  WorkpieceSummary, WorkpiecesSubscriber,
 } from "@gadgets/workshop-shared/api";
 import type { CodeChange } from "@gadgets/workshop-shared/code-change";
 import type { GatekeeperUiFrame } from "@gadgets/workshop-shared/gatekeeper";
@@ -24,11 +25,21 @@ type UserModel = {
 export type AgentTurnOptions = {
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** What the prompt carries besides its text: links pasted into it, or what the user was viewing. */
+  message?: ChatMessageOptions;
 };
+
+/** A connection as a message names it: all of a capsule but where in the text it stands. */
+export type Connection = Omit<CapsuleSpecifier, "position" | "length">;
 
 /** Configuration for one fresh local Workshop account and workspace. */
 export type AgentSessionOptions = {
   modelId: string;
+  /**
+   * The mode the session's chat is started in (see AiChatMetadata.mode). Auto when absent: a
+   * scripted session has nobody to accept its changes, and most tests want them applied.
+   */
+  mode?: ChatMode;
   /** The harness every turn runs in; the Workshop's default (Pi) when absent. */
   harness?: ChatMessageOptions["harness"];
   userModel?: UserModel;
@@ -111,6 +122,8 @@ export interface WorkshopAgentSession extends AsyncDisposable {
   denyWebFetchRequest(requestId: string): Promise<void>;
   listActions(options?: ActionListOptions): Promise<ActionHistoryPage>;
   connectedAccount(vendorId: string): ConnectedAccount;
+  /** Connect `resourceUrl` in the workspace through the `vendorId` account, as pasting its link does. */
+  connect(vendorId: string, resourceUrl: string): Promise<Connection>;
   /**
    * Turn on an optional ambient gatekeeper, as the Gatekeepers page does, then come back to the
    * workspace, which provisions it there when it opens again, and wait until it has.
@@ -119,6 +132,8 @@ export interface WorkshopAgentSession extends AsyncDisposable {
   /** Open the management app of the user's account with `vendorId`, as its Workshop page does. */
   openGatekeeperApp(vendorId: string): Promise<GatekeeperUiFrame>;
   openGadget(id: WorkpieceId): Promise<ProvisionalGadget>;
+  /** Read the Git blob `oid` as UTF-8 text, as a chat view reads a pinned file (Overseer.readBlob). */
+  readBlobText(oid: string): Promise<string>;
   acceptChanges(): Promise<void>;
   /** Rewind the chat's proposed changes from the given "changes" message on (see Overseer). */
   revertChanges(revertFrom: number): Promise<void>;
@@ -446,7 +461,8 @@ class WorkshopAgentSessionImpl implements WorkshopAgentSession {
   readonly #workspaceId: string;
   readonly #openedAt = new Date(Date.now() - 1_000);
   readonly #modelId: string;
-  readonly #messageOptions: ChatMessageOptions | undefined;
+  readonly #mode: ChatMode;
+  readonly #harness: ChatMessageOptions["harness"];
   #publicApi: RpcStub<PublicApi>;
   #authenticatedApi: RpcStub<AuthenticatedApi>;
   #workspace: RpcStub<Overseer>;
@@ -477,6 +493,7 @@ class WorkshopAgentSessionImpl implements WorkshopAgentSession {
     baseUrl: URL;
     workspaceId: string;
     modelId: string;
+    mode?: ChatMode;
     harness: ChatMessageOptions["harness"];
     publicApi: RpcStub<PublicApi>;
     authenticatedApi: RpcStub<AuthenticatedApi>;
@@ -489,7 +506,8 @@ class WorkshopAgentSessionImpl implements WorkshopAgentSession {
     this.#baseUrl = options.baseUrl;
     this.#workspaceId = options.workspaceId;
     this.#modelId = options.modelId;
-    this.#messageOptions = options.harness && { harness: options.harness };
+    this.#mode = options.mode ?? "auto";
+    this.#harness = options.harness;
     this.#publicApi = options.publicApi;
     this.#authenticatedApi = options.authenticatedApi;
     this.#workspace = options.workspace;
@@ -606,10 +624,11 @@ class WorkshopAgentSessionImpl implements WorkshopAgentSession {
         chatId, options.timeoutMs ?? this.#turnTimeoutMs, options.signal, prompt, false,
         dispatchedAfter);
     const operation = chatId === undefined
-      ? () => this.#startChat(prompt, observer)
+      ? () => this.#startChat(prompt, observer, options.message)
       : () => this.#awaitRpc(
-          this.#workspace.sendChatMessage(chatId, prompt, this.#modelId, undefined, undefined,
-                                          undefined, this.#messageOptions), chatId, observer);
+          this.#workspace.sendChatMessage(
+              chatId, prompt, this.#modelId, this.#withHarness(options.message)),
+          chatId, observer);
     return this.#observeOperation(observer, operation);
   }
 
@@ -713,6 +732,16 @@ class WorkshopAgentSessionImpl implements WorkshopAgentSession {
     return account;
   }
 
+  async connect(vendorId: string, resourceUrl: string): Promise<Connection> {
+    await this.#ready();
+    using connection =
+        await this.#workspace.newGatekeeper(this.connectedAccount(vendorId).id, resourceUrl);
+    if (connection === null) throw new Error(`The ${vendorId} account cannot open ${resourceUrl}`);
+    const [gatekeeperId, description] =
+        await Promise.all([connection.getId(), connection.describe()]);
+    return { gatekeeperId, description, vendorId };
+  }
+
   async enableAmbientGatekeeper(vendorId: string): Promise<void> {
     await this.#ready();
     await this.#authenticatedApi.provisionAmbientAccount(vendorId);
@@ -734,6 +763,11 @@ class WorkshopAgentSessionImpl implements WorkshopAgentSession {
     const chatId = this.#chatId;
     if (chatId === undefined) throw new Error("The session has no chat branch");
     return { client: await this.#workspace.getGadget(id), chatId };
+  }
+
+  async readBlobText(oid: string): Promise<string> {
+    await this.#ready();
+    return await new Response(await this.#workspace.readBlob(oid)).text();
   }
 
   async acceptChanges(): Promise<void> {
@@ -760,9 +794,15 @@ class WorkshopAgentSessionImpl implements WorkshopAgentSession {
     return this.close();
   }
 
-  async #startChat(prompt: string, observer: TurnObserver): Promise<void> {
-    const creating = this.#workspace.newChat(prompt, this.#modelId, undefined, undefined, undefined,
-                                             this.#messageOptions);
+  /** A message's options with the session's harness added, when it names one. */
+  #withHarness(message: ChatMessageOptions | undefined): ChatMessageOptions | undefined {
+    return this.#harness === undefined ? message : { ...message, harness: this.#harness };
+  }
+
+  async #startChat(
+      prompt: string, observer: TurnObserver, message?: ChatMessageOptions): Promise<void> {
+    const creating = this.#workspace.newChat(
+        prompt, this.#modelId, this.#mode, this.#withHarness(message));
     this.#pendingRpcs.add(creating);
     creating.then(chatId => {
       const status = observer.outcome?.status;
@@ -1110,6 +1150,7 @@ export async function openAgentSession(
       baseUrl,
       workspaceId,
       modelId: options.modelId,
+      mode: options.mode,
       harness: options.harness,
       publicApi,
       authenticatedApi,

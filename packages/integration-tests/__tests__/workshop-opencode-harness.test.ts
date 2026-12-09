@@ -80,7 +80,7 @@ const sent = (model: RoutedScriptedModel, n: number) =>
 it("offers Pi alone until an admin turns OpenCode on", async () => {
   await withUser([], async (ws, _model, api) => {
     expect(await api.listAgentHarnesses()).toEqual(["pi"]);
-    await expect(ws.newChat(PROMPT, SCRIPTED_MODEL_ID, undefined, undefined, undefined,
+    await expect(ws.newChat(PROMPT, SCRIPTED_MODEL_ID, "auto",
                             { harness: "opencode" })).rejects.toThrow("does not offer");
   });
   await admin.setAgentHarnessEnabled("opencode", true);
@@ -97,8 +97,7 @@ it("runs a turn in OpenCode with the kernel's tools, transcript and log", async 
     ] },
     { text: "You can start from any of them." },
   ], async (ws, model) => {
-    const chatId = await ws.newChat(PROMPT, SCRIPTED_MODEL_ID, undefined, undefined, undefined,
-                                    { harness: "opencode" });
+    const chatId = await ws.newChat(PROMPT, SCRIPTED_MODEL_ID, "auto", { harness: "opencode" });
     await waitForIdleChat(ws, chatId);
 
     expect(model.remainingSteps()).toBe(0);
@@ -124,10 +123,9 @@ it("runs a Pi turn and an OpenCode turn in one chat, per message", async () => {
     { toolCall: { id: "list", name: "listBlueprints", arguments: {} } },
     { text: "OpenCode here." },
   ], async (ws, model) => {
-    const chatId = await ws.newChat(PROMPT, SCRIPTED_MODEL_ID);
+    const chatId = await ws.newChat(PROMPT, SCRIPTED_MODEL_ID, "auto");
     await waitForIdleChat(ws, chatId);
-    await ws.sendChatMessage(chatId, "Again, please.", SCRIPTED_MODEL_ID, undefined, undefined,
-                             undefined, { harness: "opencode" });
+    await ws.sendChatMessage(chatId, "Again, please.", SCRIPTED_MODEL_ID, { harness: "opencode" });
     await waitFor("the OpenCode turn's reply", async () =>
       steps(await history(ws, chatId)).includes("agent: OpenCode here.") || null);
     await waitForIdleChat(ws, chatId);
@@ -149,7 +147,7 @@ const OPENCODE = { harness: "opencode" } as const;
 
 /** Starts an OpenCode turn on `prompt` in a new chat. */
 const startOpenCodeChat = (ws: RpcStub<Overseer>, prompt = PROMPT) =>
-  ws.newChat(prompt, SCRIPTED_MODEL_ID, undefined, undefined, undefined, OPENCODE);
+  ws.newChat(prompt, SCRIPTED_MODEL_ID, "auto", OPENCODE);
 
 it("reads a message sent while OpenCode works at the turn's next step", async () => {
   const steer = "Only the ones about habits.";
@@ -203,8 +201,7 @@ it("stops an OpenCode turn, and runs the chat's next one", async () => {
     await ws.stopAgent(chatId);
     await waitForIdleChat(ws, chatId);
 
-    await ws.sendChatMessage(chatId, "Try again.", SCRIPTED_MODEL_ID, undefined, undefined,
-                             undefined, OPENCODE);
+    await ws.sendChatMessage(chatId, "Try again.", SCRIPTED_MODEL_ID, OPENCODE);
     await waitFor("the next turn's reply", async () =>
       steps(await history(ws, chatId)).includes("agent: Back again.") || null);
     await waitForIdleChat(ws, chatId);

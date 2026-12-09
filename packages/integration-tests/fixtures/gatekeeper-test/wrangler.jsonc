@@ -8,31 +8,26 @@
     "experimental",
     "allow_irrevocable_stub_storage"
   ],
-  "services": [
-    {
-      "binding": "WORKSHOP_EXTERNAL_MESSAGES",
-      "service": "workshop-backend",
-      "entrypoint": "ExternalMessageGateway",
-      "props": {
-        "source": "test"
-      }
-    }
-  ],
-  "durable_objects": {
-    "bindings": [
-      {
-        "name": "WORKSHOP_OVERSEER",
-        "class_name": "OverseerDurableObject",
-        "script_name": "workshop-backend"
-      }
-    ]
-  },
+  "minify": true,
+  "upload_source_maps": true,
   "migrations": [
     {
       "tag": "v0",
       "new_sqlite_classes": [
         "TestGatekeeper",
         "TestControl"
+      ]
+    },
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "BranchTestGatekeeper"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "KitTestGatekeeper"
       ]
     }
   ]

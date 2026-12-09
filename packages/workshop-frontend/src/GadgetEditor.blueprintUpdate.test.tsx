@@ -4,21 +4,24 @@
 import { act, useEffect, type ComponentProps, type ReactElement, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type {
-  AiChatMetadata,
-  WorkspaceMetadata,
-  GadgetSummary,
-  WorkpieceId,
-  WorkpieceSummary,
-  WorkpiecesSubscriber,
+import {
+  SNAPSHOT_SHARING_ERROR_CODES,
+  createSnapshotSharingError,
+  type AiChatMetadata,
+  type WorkspaceMetadata,
+  type GadgetSummary,
+  type WorkpieceId,
+  type WorkpieceSummary,
+  type WorkpiecesSubscriber,
 } from '@gadgets/workshop-shared/api'
 
 // Covers which gadgets the editor offers "Update from blueprint" for, how the editor brings a
 // chat into view (the one a blueprint update was proposed in, the one a notification opens, or
 // the one a gadget's UI names), how a spawned agent's chat is shown over the chat the gadget pane
 // follows,
-// which gadget stub a use-only collaborator's view is given while gadgets are admitted, and which
-// workspace a gadget's deletion is confirmed in.
+// which gadget stub a use-only collaborator's view is given while gadgets are admitted or viewed
+// as snapshots, which workspace a gadget's deletion is confirmed in, and which preview the pane
+// shows when the chips of sent messages are opened one after another.
 // Everything the editor composes is stubbed down to the callbacks that drive its layout.
 
 const testGlobal = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -63,16 +66,23 @@ const mocks = vi.hoisted(() => {
       returnChatId?: number | null
       pendingConsoleLogCount: number
       onNavigateToChat: (chatId: number | null) => void
+      onOpenFocus: (focus: { gadgetId: number; gadgetTitle: string }) => void
     },
+    // What each connection says of itself when asked, by its ID, and the preview last drawn.
+    describes: {} as Record<number, Promise<{ hasGadgetUi: boolean }>>,
+    preview: null as null | { gatekeeperId: number },
     codeView: null as null | { selectedChatId?: number | null },
     connections: null as null | { chatId?: number },
     gadgetUi: null as null | { onConsoleLog?: (log: unknown) => void },
     // The props the use-only view was last rendered with.
     useView: null as null | {
       gadget: unknown
+      snapshot: { refreshedAt: Date; onRefresh: () => Promise<void> } | null
       gadgetOpenFailure: string | null
       onRetryGadget: () => void
     },
+    // The props the account prompt was last rendered with.
+    observerModal: null as null | { subject: 'workspace' | 'gadget' },
     workspace: {
       overseer: {
         stub: {
@@ -83,6 +93,11 @@ const mocks = vi.hoisted(() => {
             return disposable
           },
           getGadget: () => disposable,
+          getGatekeeperById: (id: number) => ({
+            ...disposable, describe: () => mocks.describes[id], getCreationSpec: async () => undefined,
+          }),
+          isViewOnly: async () => false,
+          getGadgetSnapshot: () => disposable,
           listHooks: async () => [],
           subscribeToConsoleLogs: async () => disposable,
         },
@@ -90,8 +105,14 @@ const mocks = vi.hoisted(() => {
       metadata: { id: 'workspace', title: 'Trips', role: 'build' } as unknown as WorkspaceMetadata,
       error: null,
       connectionLost: false,
-      observerConfig: null,
-      createObserverConfigCallback: () => disposable,
+      observerConfig: null as null | {
+        needs: unknown[]
+        subject: 'workspace' | 'gadget'
+        resolve: () => void
+        reject: () => void
+      },
+      createObserverConfigCallback:
+        vi.fn<(signal: AbortSignal, subject: 'workspace' | 'gadget') => typeof disposable>(() => disposable),
       retry: () => {},
       cancelObserverConfig: () => {},
       updateTitle: () => {},
@@ -197,6 +218,12 @@ vi.mock('./Connections', () => ({
   },
 }))
 vi.mock('./GadgetExportMenu', () => ({ default: () => null }))
+vi.mock('./features/connection-preview/ConnectionPreviewPane', () => ({
+  ConnectionPreviewPane: ({ preview }: { preview: NonNullable<typeof mocks.preview> }) => {
+    mocks.preview = preview
+    return null
+  },
+}))
 vi.mock('./GadgetUI', () => ({
   default: ({ onOpenAgentChat, onConsoleLog }: {
     onOpenAgentChat?: typeof mocks.onOpenAgentChat
@@ -213,7 +240,12 @@ vi.mock('./GadgetUseView', () => ({
     return null
   },
 }))
-vi.mock('./ObserverConfigModal', () => ({ default: () => null }))
+vi.mock('./ObserverConfigModal', () => ({
+  default: (props: NonNullable<typeof mocks.observerModal>) => {
+    mocks.observerModal = props
+    return null
+  },
+}))
 vi.mock('./ShareModal', () => ({ default: () => null }))
 vi.mock('./TopBarNotice', () => ({ default: () => null }))
 vi.mock('./components/DeleteConfirmationDialog', () => ({ default: () => null }))
@@ -249,7 +281,11 @@ const previousMatchMedia = Object.getOwnPropertyDescriptor(window, 'matchMedia')
 async function openEditor(screen: 'phone' | 'desktop') {
   Object.defineProperty(window, 'matchMedia', {
     configurable: true,
-    value: (query: string) => ({ matches: screen === 'phone' && query === '(width < 48rem)' }),
+    value: (query: string) => ({
+      matches: screen === 'phone' && query === '(width < 48rem)',
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }),
   })
   await act(async () => { root.render(<GadgetEditor />) })
 }
@@ -285,6 +321,8 @@ beforeEach(() => {
   mocks.codeView = null
   mocks.connections = null
   mocks.gadgetUi = null
+  mocks.describes = {}
+  mocks.preview = null
   mocks.navigate.mockReset()
   mocks.search = {}
   mocks.workspaceId = 'workspace'
@@ -439,7 +477,7 @@ describe('GadgetEditor, opening a chat from a notification', () => {
 
 /** A chat's metadata, as the chat pane lists it. */
 function chatMeta(id: number, extra: Partial<AiChatMetadata> = {}): AiChatMetadata {
-  return { id, title: `Chat ${id}`, started: new Date(0), lastActive: new Date(0), ...extra }
+  return { id, title: `Chat ${id}`, mode: 'auto', started: new Date(0), lastActive: new Date(0), ...extra }
 }
 
 /** A spawned agent's chat, which a gadget names by its token. */
@@ -678,6 +716,12 @@ describe('GadgetEditor, admitting a use-only collaborator to gadgets', () => {
   const workspace = mocks.workspace
   const original = { overseer: workspace.overseer, metadata: workspace.metadata }
   let admissions: { resolve: () => void; reject: (error: Error) => void }[]
+  let snapshots: { gadgetId: WorkpieceId; resolve: () => void; client: SnapshotClient }[]
+  // The gadgets the collaborator may only view (Overseer.isViewOnly).
+  let viewOnly: ReadonlySet<WorkpieceId>
+  // What getGadgetSnapshot() rejects with, as the server refuses while it forbids snapshots.
+  let snapshotRefusal: Error | null
+  type SnapshotClient = Client & Disposable & { refresh: () => Promise<Date> }
   const shownClient = () => mocks.useView?.gadget as Client | null | undefined
 
   // A fresh overseer stub, as a reconnect hands the editor.
@@ -702,13 +746,34 @@ describe('GadgetEditor, admitting a use-only collaborator to gadgets', () => {
           admissions.push({ resolve: () => resolve({ dup: () => client, [Symbol.dispose]() {} }), reject })
           return Object.assign(promise, disposable)
         },
+        isViewOnly: async (gadgetId?: WorkpieceId) => viewOnly.has(gadgetId!),
+        getGadgetSnapshot: (gadgetId?: WorkpieceId) => {
+          if (snapshotRefusal) {
+            return Object.assign(Promise.reject(snapshotRefusal), disposable, {
+              getRefreshedAt: async () => new Date(1000),
+            })
+          }
+          const { promise, resolve } = Promise.withResolvers<unknown>()
+          const client: SnapshotClient = {
+            gadgetId: gadgetId!,
+            disposed: false,
+            refresh: async () => new Date(2000),
+            [Symbol.dispose]() { client.disposed = true },
+          }
+          snapshots.push({ gadgetId: gadgetId!, client, resolve: () => resolve({ dup: () => client, [Symbol.dispose]() {} }) })
+          return Object.assign(promise, disposable, { getRefreshedAt: async () => new Date(1000) })
+        },
       },
     }
   }
 
   beforeEach(() => {
     admissions = []
+    snapshots = []
+    viewOnly = new Set()
+    snapshotRefusal = null
     mocks.useView = null
+    mocks.observerModal = null
     workspace.metadata = { ...original.metadata, role: 'use' } as WorkspaceMetadata
     workspace.overseer = useOnlyOverseer()
   })
@@ -716,6 +781,7 @@ describe('GadgetEditor, admitting a use-only collaborator to gadgets', () => {
   afterEach(() => {
     workspace.overseer = original.overseer
     workspace.metadata = original.metadata
+    workspace.observerConfig = null
   })
 
   it('shows nothing while a gadget it left is admitted again', async () => {
@@ -753,6 +819,85 @@ describe('GadgetEditor, admitting a use-only collaborator to gadgets', () => {
     await act(async () => mocks.useView!.onRetryGadget())
     expect(mocks.useView?.gadgetOpenFailure).toBeNull()
     expect(shownClient()).toBeNull()
+  })
+
+  it('opens a view-only gadget as a snapshot, verifying nothing', async () => {
+    viewOnly = new Set([GADGET.id])
+    mocks.search = { w: GADGET.id }
+    await openEditor('desktop')
+    expect(admissions).toHaveLength(0)
+    expect(workspace.createObserverConfigCallback).not.toHaveBeenCalled()
+    expect(snapshots.map(s => s.gadgetId)).toEqual([GADGET.id])
+    expect(shownClient()).toBeNull()
+
+    await act(async () => snapshots[0].resolve())
+    expect(shownClient()).toBe(snapshots[0].client)
+    expect(mocks.useView?.snapshot?.refreshedAt).toEqual(new Date(1000))
+    await act(() => mocks.useView!.snapshot!.onRefresh())
+    expect(mocks.useView?.snapshot?.refreshedAt).toEqual(new Date(2000))
+    expect(shownClient()).toBe(snapshots[0].client)
+
+    // Another gadget, given live, is admitted live.
+    mocks.search = { w: BUDGET.id }
+    await openEditor('desktop')
+    expect(snapshots[0].client.disposed).toBe(true)
+    expect(snapshots).toHaveLength(1)
+    expect(admissions).toHaveLength(1)
+    expect(workspace.createObserverConfigCallback).toHaveBeenLastCalledWith(expect.any(AbortSignal), 'gadget')
+    await act(async () => admissions.at(-1)!.resolve())
+    expect(shownClient()).toMatchObject({ gadgetId: BUDGET.id, disposed: false })
+    expect(mocks.useView?.snapshot).toBeNull()
+  })
+
+  it('prompts for a live gadget’s accounts as the gadget’s, and never falls back to its snapshot', async () => {
+    workspace.observerConfig = { needs: [], subject: 'gadget', resolve: () => {}, reject: () => {} }
+    mocks.search = { w: GADGET.id }
+    await openEditor('desktop')
+    expect(mocks.observerModal?.subject).toBe('gadget')
+    workspace.observerConfig = null
+
+    await act(async () => admissions.at(-1)!.reject(new Error('refused')))
+    expect(mocks.useView?.gadgetOpenFailure).toBe('This gadget couldn’t be opened.')
+    expect(mocks.useView?.snapshot).toBeNull()
+    expect(shownClient()).toBeNull()
+
+    // Retrying verifies again rather than opening the snapshot.
+    await act(async () => mocks.useView!.onRetryGadget())
+    expect(admissions).toHaveLength(2)
+    expect(snapshots).toHaveLength(0)
+  })
+
+  it('shows a snapshot that fails to open as a failure', async () => {
+    viewOnly = new Set([BUDGET.id])
+    workspace.overseer = {
+      stub: {
+        ...useOnlyOverseer().stub,
+        getGadgetSnapshot: () => Object.assign(Promise.reject(new Error('gone')), {
+          [Symbol.dispose]() {},
+          getRefreshedAt: async () => new Date(1000),
+        }),
+      },
+    }
+    mocks.search = { w: BUDGET.id }
+    await openEditor('desktop')
+    expect(mocks.useView?.gadgetOpenFailure).not.toBeNull()
+    expect(admissions).toHaveLength(0)
+  })
+
+  it('says why a view-only gadget the deployment forbids snapshots of failed, opening it on Try again once allowed', async () => {
+    viewOnly = new Set([GADGET.id])
+    snapshotRefusal = createSnapshotSharingError(SNAPSHOT_SHARING_ERROR_CODES.disabled)
+    mocks.search = { w: GADGET.id }
+    await openEditor('desktop')
+    expect(mocks.useView?.gadgetOpenFailure).toBe('Viewing gadget snapshots is turned off on this deployment.')
+    expect(admissions).toHaveLength(0)
+
+    snapshotRefusal = null
+    await act(async () => mocks.useView!.onRetryGadget())
+    expect(mocks.useView?.gadgetOpenFailure).toBeNull()
+    await act(async () => snapshots[0].resolve())
+    expect(shownClient()).toBe(snapshots[0].client)
+    expect(admissions).toHaveLength(0)
   })
 })
 
@@ -837,5 +982,22 @@ describe('GadgetEditor, deleting a gadget', () => {
     await openWorkspace('trips', ['Itinerary', 'Packing'])
     expect(hasButton('confirm deleting Packing')).toBe(false)
     expect(removed).toEqual([])
+  })
+})
+
+describe('GadgetEditor, opening the preview a sent message was focused on', () => {
+  const open = (gadgetId: number) => act(async () => mocks.chatPane!.onOpenFocus({ gadgetId, gadgetTitle: 'Plan' }))
+
+  it('stays on the chip opened last when the connection of an earlier one answers late', async () => {
+    const slow = Promise.withResolvers<{ hasGadgetUi: boolean }>()
+    mocks.describes = { 5: slow.promise, 6: Promise.resolve({ hasGadgetUi: true }) }
+    await openEditor('desktop')
+
+    await open(5)
+    await open(6)
+    expect(mocks.preview?.gatekeeperId).toBe(6)
+
+    await act(async () => slow.resolve({ hasGadgetUi: true }))
+    expect(mocks.preview?.gatekeeperId).toBe(6)
   })
 })

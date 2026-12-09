@@ -61,8 +61,8 @@ const WORKER_CONFIG = z.looseObject({
     service: z.string(),
     entrypoint: z.string().optional(),
   })).optional(),
-  vars: z.record(z.string(), z.unknown()).optional(),
-  worker_loaders: z.unknown().optional(),
+  vars: z.record(z.string(), z.json()).optional(),
+  worker_loaders: z.array(z.looseObject({ binding: z.string() })).optional(),
   durable_objects: z.unknown().optional(),
 });
 

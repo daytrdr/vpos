@@ -289,13 +289,15 @@ export interface WorkerBuild {
 // on a deployable worker needs an explicit decision about how customer instances get it.
 const HANDLED_CONFIG_KEYS = new Set([
   "$schema", "name", "main", "build", "compatibility_date", "compatibility_flags", "rules",
-  // Build-time substitutions and minification, applied by the dry-run bundle like `build` and
-  // `rules`, so the released modules already carry them.
-  "define", "minify",
-  // Whether `wrangler deploy` uploads the bundle's source map, which is also a deploy-time choice.
-  "upload_source_maps",
+  // Build-time substitutions (the opencode-harness's), applied by the dry-run bundle like `build`
+  // and `rules`, so the released modules already carry them.
+  "define",
   "migrations", "observability", "kv_namespaces", "r2_buckets", "worker_loaders", "services",
   "assets", "vars",
+  // How wrangler bundles. The release build has bundled by the time it reads this, so a release's
+  // modules are minified. It carries no source map: `upload_source_maps` reaches only what
+  // wrangler itself deploys.
+  "minify", "upload_source_maps",
   // Durable Object namespaces of another worker of the release (the backend's OPENCODE_HARNESS),
   // named by templated worker name like a service binding's target.
   "durable_objects",

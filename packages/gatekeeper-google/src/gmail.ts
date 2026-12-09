@@ -7,7 +7,7 @@ import type {
 import {
   base64UrlDecodedByteLength, decodeBase64UrlToBytes, enumerateGmailAttachments,
   emailRecipientToAddress, getGoogleAccountDescription, getGoogleAccountSubject, GmailApi,
-  GmailApiError,
+  GmailApiError, GmailAttachmentSnapshot,
   GmailDraftFull, GmailDraftRaw, GmailDraftRef, GmailLabelRaw, GmailMessageFull, GmailMessageInfoRaw,
   GmailMessageRaw,
   GmailMessageRef,
@@ -17,17 +17,19 @@ import {
   gmailMessageIdQueryValue, newGmailMessageId,
   gmailAttachmentInputToOutbound, normalizeGmailAttachmentInput,
   normalizeContentId, normalizeEmailRecipients, normalizeMessageIdHeader, normalizeReferencesHeader,
-  normalizeTextBody, parseGmailDraft, parseLegacyGmailDraft, parseGmailMessageMetadata, GmailThreadMetadataRaw,
+  normalizeTextBody, parseGmailDraft, parseGmailDraftAttachments, parseLegacyGmailDraft,
+  parseGmailMessageMetadata, parseMimeMessage, GmailThreadMetadataRaw,
   shouldIncludeSpamTrash, summarizeGmailThread,
 } from "./google-api";
 import type {
   EmailAddress, EmailContent, GmailAttachment, GmailAttachmentEntry, GmailAttachmentInfo, GmailAttachmentInput,
   GmailComposeOptions, GmailCustomLabel,
   GmailDraft, GmailDraftAttachment, GmailDraftAttachmentEntry, GmailDraftEntry, GmailDraftInfo, GmailDraftInput, GmailDraftPatch, GmailHeader,
-  GmailLabel, GmailMessage, GmailMessageEntry, GmailMessageInfo, GmailMutableLabel, GmailPdfText,
-  GmailReplyOptions, GmailScopedSession, GmailSession, GmailSystemLabel, GmailThread, GmailThreadEntry,
-  GmailThreadInfo,
+  GmailGroupSession, GmailLabel, GmailMessage, GmailMessageEntry, GmailMessageInfo, GmailMutableLabel, GmailPdfText,
+  GmailReplyOptions, GmailScopedSession, GmailSendAsAddress, GmailSession, GmailSystemLabel, GmailThread,
+  GmailThreadEntry, GmailThreadInfo,
 } from "./types";
+import {chooseSender, type GmailSendAs, type GmailSender} from "./gmail-send-as";
 import {
   combineGmailQueries, MAX_GMAIL_VISIBLE_THREAD_MESSAGES, validateGmailAddress, validateGmailBody,
   validateGmailBodyAlternatives, validateGmailLabelName, validateGmailQueryForGrouping,
@@ -71,6 +73,14 @@ import {
   type PdfRangeReader, type PdfRead,
 } from "./drive-pdf";
 import {forwardRangeReader, type PdfOpener} from "./pdf-forward-reader";
+import {
+  GmailGroupGone, GmailGroupHookDelivery, GmailGroupSessionImpl, GmailGroupState, type GmailGroupContext,
+  type GmailGroupReadContext,
+} from "./gmail-group";
+import {
+  CloudIdentityApi, CloudIdentityApiError, GROUP_NAME_PREFIX, validateGroupName, type CloudIdentityGroup,
+} from "./cloud-identity-api";
+import {groupResourceUrl} from "./resources";
 import TYPES_CODE from "./types.txt";
 
 type Env = Cloudflare.Env & PushHooksEnv;
@@ -80,6 +90,10 @@ const GMAIL_RESTRICTED_THREAD_RESULT_PAGE_SIZE = 20;
 const MAX_GMAIL_RESTRICTED_THREAD_MESSAGES = 1000;
 const MAX_GMAIL_RESTRICTED_THREAD_PROVIDER_PAGES = 20;
 const GMAIL_FORWARD_SNAPSHOT_ORPHAN_GRACE_MS = 60 * 60 * 1000;
+/** Set once a binding's applied drafts have given up the upload files they no longer need. */
+const APPLIED_UPLOADS_RELEASED_KEY = "gmail:appliedUploadsReleased";
+/** Starts the key of every attachment this binding uploaded, and of no other part. */
+const UPLOADED_ATTACHMENT_KEY_PREFIX = "upload-";
 /** Sends denied while their outcome was unknown that are remembered; the oldest go first. */
 const GMAIL_WITHDRAWN_SEND_MAX = 100;
 // Keep draft inspection aligned with the maximum inline-forward message size.
@@ -97,7 +111,14 @@ export type GmailGatekeeperImplProps = {
   userObjectId: string;
   searchQuery?: string;
   labelName?: string;
+  /** Shares the mail addressed to this Google Group with the group's members; see gmail-group.ts. */
+  groupAddress?: string;
+  /** With `groupAddress`: the group takes mail from outside its domain (see gmail-group-admission.ts). */
+  groupOutsideSenders?: true;
 };
+
+/** How long a group binding's session reads on before asking again whether the group's addresses still stand. */
+const GROUP_REVALIDATE_MS = 5_000;
 
 /** The namespace of the subresource IDs Gmail reads report. */
 export const GMAIL_SUBRESOURCE_NAMESPACE = "gmail";
@@ -114,14 +135,36 @@ function gmailUserSubresourceId(subject: string): string {
   });
 }
 
-/** The Google account subject a {@link gmailUserSubresourceId} ID names; throws for any other ID. */
-export function parseGmailUserSubresource(id: string): string {
+/**
+ * The subresource ID every read through a Google Group binding reports instead:
+ * `gmail/group/<groupId>`, naming the group by its Cloud Identity resource name (`groups/<groupId>`),
+ * which no other group ever takes. The group's mail is its members', so an observer whose own
+ * account is a direct member can read it.
+ */
+function gmailGroupSubresourceId(group: CloudIdentityGroup): string {
+  return formatSubresourceId({
+    namespace: GMAIL_SUBRESOURCE_NAMESPACE,
+    fragments: [{name: "group", id: group.name.slice(GROUP_NAME_PREFIX.length)}],
+  });
+}
+
+/**
+ * What a Gmail read can depend on: the mailbox's owner (see gmailUserSubresourceId), or on a Google
+ * Group binding the group (see gmailGroupSubresourceId).
+ */
+export type GmailSubresource =
+  | {kind: "gmailUser"; subject: string}
+  | {kind: "gmailGroup"; groupName: string};
+
+/** What a Gmail subresource ID names; throws for any other ID. */
+export function parseGmailSubresource(id: string): GmailSubresource {
   const {namespace, fragments} = parseSubresourceId(id);
-  if (namespace !== GMAIL_SUBRESOURCE_NAMESPACE || fragments.length !== 1 ||
-      fragments[0].name !== "user") {
-    throw new Error("Not a Gmail user subresource ID.");
+  if (namespace === GMAIL_SUBRESOURCE_NAMESPACE && fragments.length === 1) {
+    const [{name, id: value}] = fragments;
+    if (name === "user") return {kind: "gmailUser", subject: value};
+    if (name === "group") return {kind: "gmailGroup", groupName: validateGroupName(GROUP_NAME_PREFIX + value)};
   }
-  return fragments[0].id;
+  throw new Error("Not a Gmail subresource ID.");
 }
 
 type GmailSourceAttachment = GmailForwardSnapshotReference & {
@@ -371,6 +414,7 @@ class GmailStore {
     this.#storage = storage;
     this.#kv = storage.kv;
     this.#files = new GmailForwardSnapshotStore(storage);
+    this.#releaseAppliedUploads();
     const referencedHandles = new Set<string>();
     for (const {action} of this.listActions()) {
       for (const file of actionFileReferences(action)) referencedHandles.add(file.handle);
@@ -380,6 +424,35 @@ class GmailStore {
     }
     this.#files.pruneUnreferenced(
       referencedHandles, Date.now() - GMAIL_FORWARD_SNAPSHOT_ORPHAN_GRACE_MS);
+  }
+
+  /**
+   * Once per binding, frees the upload files that drafts written before uploads were released on
+   * apply still hold. The version advances so an edit prepared from the old record is retried.
+   */
+  #releaseAppliedUploads(): void {
+    if (this.#kv.get<boolean>(APPLIED_UPLOADS_RELEASED_KEY)) return;
+    this.#storage.transactionSync(() => {
+      // One pass: what is still named is collected once, not looked up again for every file.
+      const named = new Set(this.listActions().flatMap(({action}) =>
+        actionFileReferences(action).map(file => file.handle)));
+      const dropped: GmailForwardSnapshotReference[] = [];
+      for (const resource of this.listDrafts()) {
+        const files = draftFileReferences(resource);
+        if (resource.forwardSnapshot || files.length === 0) {
+          for (const file of files) named.add(file.handle);
+          continue;
+        }
+        dropped.push(...files);
+        resource.appliedAttachments = withoutFiles(resource.appliedAttachments ?? []);
+        resource.version++;
+        this.#kv.put(this.#draftKey(resource.logicalId), resource);
+      }
+      for (const file of dropped) {
+        if (!named.has(file.handle)) this.#files.delete(file);
+      }
+      this.#kv.put(APPLIED_UPLOADS_RELEASED_KEY, true);
+    });
   }
 
   #actionKey(id: number) { return `pending:action:${id}`; }
@@ -885,7 +958,10 @@ class GmailStore {
       }
     }
 
-    resource.appliedAttachments = baseline.appliedAttachments;
+    // Gmail now holds every part. Only an inline forward keeps its uploads' files, which rebuild
+    // it from its retained source; any other draft's parts are read back from Gmail.
+    resource.appliedAttachments = resource.forwardSnapshot ? baseline.appliedAttachments
+      : withoutFiles(baseline.appliedAttachments);
     resource.attachmentMessageId = baseline.messageId;
     // A queued successor already advanced the resource generation and was rebased above. Without
     // one, completion must advance it so an update currently awaiting authorization detects that
@@ -923,6 +999,10 @@ class GmailStore {
     delete resource.forwardSnapshot;
     delete resource.forwardBody;
     delete resource.forwardHtml;
+    // Without its source the draft is no longer rebuilt, so its uploads are read back from Gmail.
+    if (resource.appliedAttachments) {
+      resource.appliedAttachments = withoutFiles(resource.appliedAttachments);
+    }
     this.putDraft(resource);
   }
 
@@ -1031,6 +1111,13 @@ function actionFileReferences(action: StoredGmailAction): GmailForwardSnapshotRe
     : action.type === "send" && "spec" in action ? action.uploadedAttachments ?? [] : [];
   return [...(source ? [source] : []), ...attachments.flatMap(attachment =>
     attachment.file ? [attachment.file] : [])];
+}
+
+/** Applied part identities with no retained file, for a draft whose parts are read from Gmail. */
+function withoutFiles(
+    attachments: NonNullable<GmailDraftResource["appliedAttachments"]>):
+    NonNullable<GmailDraftResource["appliedAttachments"]> {
+  return attachments.map(({file: _, ...identity}) => identity);
 }
 
 function draftFileReferences(resource: GmailDraftResource): GmailForwardSnapshotReference[] {
@@ -1245,11 +1332,71 @@ function referencesAsSent(references: string): string[] {
   }
 }
 
+// The address in a From value, or undefined when it does not parse (the send then fails).
+function senderAddress(from: string): string | undefined {
+  try {
+    return emailRecipientToAddress(from).address;
+  } catch {
+    return undefined;
+  }
+}
+
+// A draft's From, which Gmail's own editor may have written in a form the MIME builder would not.
+function draftSender(from: string): EmailAddress {
+  try {
+    return emailRecipientToAddress(from);
+  } catch {
+    return {address: from};
+  }
+}
+
+// The sender Gmail's Send mail as settings give outbound mail, read from Gmail afresh.
+async function resolveSender(ctx: GmailContext, requested: string | undefined): Promise<GmailSender> {
+  return chooseSender(await ctx.api.listSendAs(), {requested});
+}
+
+// The Send mail as entry a From names, read from Gmail afresh, or undefined when Gmail does not list
+// it. The primary needs no read.
+async function sendAsEntry(
+    api: GmailApi, from: string, mailbox: string): Promise<Pick<GmailSendAs, "treatAsAlias"> | undefined> {
+  const address = senderAddress(from)?.toLowerCase();
+  if (address === undefined) return undefined;
+  if (address === mailbox.toLowerCase()) return {treatAsAlias: true};
+  return (await api.listSendAs()).find(entry => entry.address.toLowerCase() === address);
+}
+
+// Gmail sends mail whose From it no longer offers from the primary address instead, quietly. That
+// is not what was approved, so a send refuses it first. Answers whether the From is delegated.
+async function assertSenderUsable(
+    api: GmailApi, from: string, mailbox: string, remedy = ""): Promise<{delegated: boolean}> {
+  const entry = await sendAsEntry(api, from, mailbox);
+  if (entry) return {delegated: !entry.treatAsAlias};
+  throw new Error(
+    "Gmail no longer lists this message's From as an address this mailbox can send mail as, so it " +
+    `was not sent. Check Gmail's Settings > Accounts > Send mail as.${remedy}`);
+}
+
+// Who the approval says a message is from: `mailbox` is the connected primary address, and
+// `delegated` marks a From that belongs to someone else (Gmail's "Treat as an alias" is off).
+type DescribedSender = {mailbox: string; delegated: boolean};
+
 // Every header the message is written with, its thread placement, and both bodies, exactly as
 // they will be sent. The identifiers are shown too: a reply's In-Reply-To and References name the
 // message it answers, and every recipient receives them.
-function describeMessage(intro: string, message: DescribedMessage): ActionDescriptionBuilder {
+// Mail from any address but the connected mailbox says whose it is, naming the mailbox as a field,
+// since prose is the gatekeeper's own words.
+function describeMessage(
+    sender: DescribedSender, intro: string, message: DescribedMessage): ActionDescriptionBuilder {
   const builder = buildDescription(intro).inline("From", message.from);
+  const address = senderAddress(message.from);
+  if (sender.delegated) {
+    builder.prose("Sent as another person's address that the connected mailbox may send mail for " +
+      "(Gmail's \"Treat as an alias\" is off).")
+      .inline("Connected mailbox", sender.mailbox);
+  } else if (address !== undefined && address.toLowerCase() !== sender.mailbox.toLowerCase()) {
+    builder.prose("Sent from one of the connected mailbox's Send mail as addresses.")
+      .inline("Connected mailbox", sender.mailbox);
+  }
   if (message.replyTo.length) builder.list("Reply-To", message.replyTo);
   if (message.to.length) builder.list("To", message.to);
   if (message.cc.length) builder.list("Cc", message.cc);
@@ -1317,9 +1464,9 @@ async function describeOutboundAttachments(
 // Every field the message carries, exactly as it will be sent. `threadId` is the Gmail thread the
 // send is placed in, when it has one.
 async function describeOutboundMessage(
-    intro: string, message: GmailOutboundMessage,
+    sender: DescribedSender, intro: string, message: GmailOutboundMessage,
     threadId?: string): Promise<ActionDescriptionBuilder> {
-  const builder = describeMessage(intro, {
+  const builder = describeMessage(sender, intro, {
     from: message.from,
     replyTo: message.replyTo,
     to: message.to,
@@ -1370,16 +1517,23 @@ function validateForwardFields(
   validateOutboundFields(message, message.subject, body ?? "", options.html);
 }
 
-async function digestBytes(bytes: Uint8Array): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-  return [...digest].map(value => value.toString(16).padStart(2, "0")).join("");
+function hexDigest(digest: ArrayBuffer): string {
+  return [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, "0")).join("");
 }
 
-async function parseSafeGmailDraft(message: GmailMessageRaw): Promise<GmailParsedDraft> {
+async function digestBytes(bytes: Uint8Array): Promise<string> {
+  return hexDigest(await crypto.subtle.digest("SHA-256", bytes));
+}
+
+function assertSafeDraftSize(message: GmailMessageRaw): void {
   if (base64UrlDecodedByteLength(message.raw) > MAX_GMAIL_DRAFT_MIME_BYTES) {
     throw new Error(
       `This Gmail draft exceeds the ${MAX_GMAIL_DRAFT_MIME_BYTES}-byte safe modification limit.`);
   }
+}
+
+async function parseSafeGmailDraft(message: GmailMessageRaw): Promise<GmailParsedDraft> {
+  assertSafeDraftSize(message);
   return parseGmailDraft(message);
 }
 
@@ -1456,7 +1610,7 @@ async function captureUploadedAttachments(
       const {filename, mimeType, content} = normalizeGmailAttachmentInput(input);
       const file = await store.captureFile(new Uint8Array(content));
       captured.push({
-        key: `upload-${file.handle}`,
+        key: `${UPLOADED_ATTACHMENT_KEY_PREFIX}${file.handle}`,
         info: {filename, mimeType, size: file.size, disposition: "attachment", readable: true},
         contentDigest: file.digest,
         file,
@@ -1467,6 +1621,11 @@ async function captureUploadedAttachments(
     for (const attachment of captured) store.releaseFile(attachment.file);
     throw error;
   }
+}
+
+/** Whether this binding uploaded the part, whether it or Gmail now holds the bytes. */
+function isUploadedAttachment(attachment: Pick<GmailDraftAttachmentState, "key">): boolean {
+  return attachment.key.startsWith(UPLOADED_ATTACHMENT_KEY_PREFIX);
 }
 
 /** Read an uploaded file back as the input it was captured from. */
@@ -1556,7 +1715,8 @@ async function materializeDraftAttachments(
   const matches = await correlateDraftAttachments(state.attachments, provider, legacy);
   return Promise.all(state.attachments.map(async (attachment, index) => attachment.file
     ? gmailAttachmentInputToOutbound(await uploadedInput(store, attachment.info, attachment.file))
-    : matches[index]!.part));
+    // A file the agent uploaded is still one when Gmail holds it: an approval shows none of it.
+    : {...matches[index]!.part, ...(isUploadedAttachment(attachment) ? {origin: "agent" as const} : {})}));
 }
 
 /** A draft write's approved state, its inline-forward snapshot, and their output fingerprint. */
@@ -1738,8 +1898,10 @@ async function captureDraftAttachmentIdentities(
       matchesDraftAttachment(attachment, part, digests[index]));
     if (match < 0) return {key: `provider-${messageId}-${index}`};
     used.add(match);
-    const {key, contentDigest, file} = attachments[match];
-    return {key, ...(file ? {contentDigest, file} : {})};
+    const attachment = attachments[match];
+    const {key, contentDigest, file} = attachment;
+    return {key, ...(file ? {contentDigest, file}
+      : isUploadedAttachment(attachment) ? {contentDigest} : {})};
   });
 }
 
@@ -1831,7 +1993,7 @@ function parsedDraftSnapshotToState(
     ...(resource.source ? {source: resource.source} : {}),
     attachments: parsed.attachments.map((snapshot, index) => {
       const {key, contentDigest, file} = providerAttachmentIdentity(resource, draft.message.id, index);
-      return {key, info: snapshot.info, ...(file ? {contentDigest, file} : {})};
+      return {key, info: snapshot.info, ...(contentDigest ? {contentDigest} : {}), ...(file ? {file} : {})};
     }),
     version: resource.version,
   };
@@ -1842,6 +2004,7 @@ function draftInfo(state: GmailDraftState): GmailDraftInfo {
     id: state.logicalId,
     ...(state.messageId ? {messageId: state.messageId} : {}),
     ...(state.threadId ? {threadId: state.threadId} : {}),
+    from: draftSender(state.from),
     to: state.to.map(emailRecipientToAddress),
     cc: state.cc.map(emailRecipientToAddress),
     bcc: state.bcc.map(emailRecipientToAddress),
@@ -1924,7 +2087,8 @@ function localDraftAttachments(
 async function inlineForwardMessage(
     api: GmailApi, store: GmailStore, state: GmailDraftState,
     snapshot: GmailSourceAttachment, historical = false): Promise<GmailOutboundMessage> {
-  return api.buildForwardFromBytes(await store.readFile(snapshot), state.to, state.text, {
+  return api.buildForwardFromBytes(
+      {from: state.from, replyTo: state.replyTo}, await store.readFile(snapshot), state.to, state.text, {
     cc: state.cc,
     bcc: state.bcc,
     ...(state.html !== undefined ? {html: state.html} : {}),
@@ -2795,6 +2959,16 @@ class GmailSessionImpl extends ApprovalQueueRpcTarget implements GmailSession {
     return {address: this.#ctx.selfEmail};
   }
 
+  async listSendAsAddresses(): Promise<GmailSendAsAddress[]> {
+    const sendAs = await this.#ctx.api.listSendAs();
+    await this.#ctx.approvalQueue.authorizeObservation({
+      title: "List Gmail Send mail as addresses",
+      description: `Read the ${sendAs.length} addresses the connected Gmail mailbox can send mail as.`,
+    });
+    return sendAs.map(({address, displayName, isPrimary, isDefault}) =>
+      ({address, ...(displayName ? {displayName} : {}), isPrimary, isDefault}));
+  }
+
   // Cursor creation discloses nothing; each page authorizes its own observation when fetched.
   async listThreads(): Promise<Cursor<GmailThreadEntry>> {
     const request = listRequest(this.#ctx, true);
@@ -2902,7 +3076,8 @@ class GmailSessionImpl extends ApprovalQueueRpcTarget implements GmailSession {
     if (this.#ctx.restricted) {
       throw wholeMailboxOnlyError("send", REPLY_INSTEAD_OF_SEND);
     }
-    const message = this.#ctx.api.buildSendRaw(to, subject, body, options);
+    const sender = await resolveSender(this.#ctx, options.from);
+    const message = this.#ctx.api.buildSendRaw(sender, to, subject, body, options);
     validateOutboundFields(message, message.subject, message.body, message.html);
     await submitSendAction(this.#ctx, {
       type: "send",
@@ -2911,7 +3086,8 @@ class GmailSessionImpl extends ApprovalQueueRpcTarget implements GmailSession {
       submittedAt: Date.now(),
     }, {
       title: sanitizeTitle(`Send email: ${message.subject}`),
-      ...(await describeOutboundMessage("Send a new email.", message)).finish(),
+      ...(await describeOutboundMessage(
+        {mailbox: this.#ctx.selfEmail, delegated: sender.delegated}, "Send a new email.", message)).finish(),
     }, options.attachments);
     return message.messageId;
   }
@@ -2940,9 +3116,10 @@ class GmailSessionImpl extends ApprovalQueueRpcTarget implements GmailSession {
     if (this.#ctx.restricted) {
       throw wholeMailboxOnlyError("createDraft", REPLY_DRAFT_INSTEAD_OF_DRAFT);
     }
+    const sender = await resolveSender(this.#ctx, input.from);
     const message = this.#ctx.api.buildSendRaw(
-      input.to ?? [], input.subject ?? "", input.text ?? "", input);
-    return createDraftFromMessage(this.#ctx, message, {uploads: input.attachments});
+      sender, input.to ?? [], input.subject ?? "", input.text ?? "", input);
+    return createDraftFromMessage(this.#ctx, sender, message, {uploads: input.attachments});
   }
 
   async listLabels(): Promise<GmailLabel[]> {
@@ -3037,6 +3214,7 @@ class GmailScopedSessionImpl extends ApprovalQueueRpcTarget implements GmailScop
   }
 
   getMailboxAddress(): Promise<EmailAddress> { return this.#mailbox.getMailboxAddress(); }
+  listSendAsAddresses(): Promise<GmailSendAsAddress[]> { return this.#mailbox.listSendAsAddresses(); }
   listThreads(): Promise<Cursor<GmailThreadEntry>> { return this.#mailbox.listThreads(); }
   searchThreads(query: string): Promise<Cursor<GmailThreadEntry>> {
     return this.#mailbox.searchThreads(query);
@@ -3568,7 +3746,8 @@ class GmailMessageStub extends ApprovalQueueRpcTarget implements GmailMessage {
     validateGmailBody(body);
     if (options.html !== undefined) validateGmailBody(options.html);
     const source = await this.#ctx.api.getMessageMetadata(this.#messageId);
-    const message = await this.#ctx.api.buildReplyFromMetadata(source, body, replyAll, options);
+    const sender = await resolveSender(this.#ctx, options.from);
+    const message = await this.#ctx.api.buildReplyFromMetadata(sender, source, body, replyAll, options);
     validateOutboundFields(message, message.subject, message.body, message.html);
     await submitSendAction(this.#ctx, {
       type: "send",
@@ -3579,7 +3758,7 @@ class GmailMessageStub extends ApprovalQueueRpcTarget implements GmailMessage {
       submittedAt: Date.now(),
     }, {
       title: sanitizeTitle(`${replyAll ? "Reply all" : "Reply"}: ${message.subject}`),
-      ...(await describeOutboundMessage(
+      ...(await describeOutboundMessage({mailbox: this.#ctx.selfEmail, delegated: sender.delegated},
         replyAll ? "Send a reply to all calculated recipients." : "Send a reply.", message,
         this.#threadId))
         .inline("Source message", this.#messageId)
@@ -3600,7 +3779,8 @@ class GmailMessageStub extends ApprovalQueueRpcTarget implements GmailMessage {
   async forward(
       to: string[], body?: string, options: GmailComposeOptions = {}): Promise<string> {
     const source = await this.#forwardSource();
-    const message = await this.#ctx.api.buildForwardRaw(source, to, body, options);
+    const sender = await resolveSender(this.#ctx, options.from);
+    const message = await this.#ctx.api.buildForwardRaw(sender, source, to, body, options);
     validateForwardFields(message, body, options);
     const snapshot = await captureSourceAttachment(this.#ctx.store, source, message);
     try {
@@ -3614,7 +3794,7 @@ class GmailMessageStub extends ApprovalQueueRpcTarget implements GmailMessage {
         submittedAt: Date.now(),
       }, {
         title: sanitizeTitle(`Forward: ${message.subject}`),
-        ...(await describeOutboundMessage(
+        ...(await describeOutboundMessage({mailbox: this.#ctx.selfEmail, delegated: sender.delegated},
           "Forward this message inline with its original body and attachments.", message))
           .inline("Source message", this.#messageId)
           .inline("Threading mode", "new forward message")
@@ -3631,9 +3811,10 @@ class GmailMessageStub extends ApprovalQueueRpcTarget implements GmailMessage {
       body: string, replyAll: boolean, options: GmailReplyOptions = {}): Promise<GmailDraft> {
     validateGmailBody(body);
     const source = await this.#ctx.api.getMessageMetadata(this.#messageId);
-    const message = await this.#ctx.api.buildReplyFromMetadata(source, body, replyAll, options);
+    const sender = await resolveSender(this.#ctx, options.from);
+    const message = await this.#ctx.api.buildReplyFromMetadata(sender, source, body, replyAll, options);
     validateOutboundFields(message, message.subject, message.body, message.html);
-    return createDraftFromMessage(this.#ctx, message, {
+    return createDraftFromMessage(this.#ctx, sender, message, {
       source: {kind: "reply", messageId: this.#messageId},
       threadId: this.#threadId,
       uploads: options.attachments,
@@ -3651,10 +3832,11 @@ class GmailMessageStub extends ApprovalQueueRpcTarget implements GmailMessage {
   async createForwardDraft(
       to: string[], body?: string, options: GmailComposeOptions = {}): Promise<GmailDraft> {
     const source = await this.#forwardSource();
-    const message = await this.#ctx.api.buildForwardRaw(source, to, body, options);
+    const sender = await resolveSender(this.#ctx, options.from);
+    const message = await this.#ctx.api.buildForwardRaw(sender, source, to, body, options);
     validateForwardFields(message, body, options);
     const snapshot = await captureSourceAttachment(this.#ctx.store, source, message);
-    return createDraftFromMessage(this.#ctx, message, {
+    return createDraftFromMessage(this.#ctx, sender, message, {
       source: {kind: "forward", messageId: this.#messageId, format: "inline"},
       sourceSnapshot: snapshot,
       forwardInput: {body, options},
@@ -3898,6 +4080,9 @@ class GmailPendingMessageStub extends ApprovalQueueRpcTarget implements GmailMes
   }
 }
 
+/** What an attachment's capability needs of its binding, a Google Group's included. */
+type GmailAttachmentContext = Pick<GmailContext, "approvalQueue" | "convertPdf">;
+
 /** Opens an attachment's bytes from their start, as a stream that is read only as it is read. */
 type AttachmentOpener = () => Promise<ReadableStream<Uint8Array>>;
 
@@ -3913,6 +4098,50 @@ const STORED_ATTACHMENT_STEP_BYTES = 64 * 1024;
 export const PDF_FIRST_READ = {idleMs: 60_000};
 /** What `readPdf()` fails with when the attachment stopped arriving. */
 const ATTACHMENT_STALLED = "The attachment stopped arriving while it was being read; read it again.";
+
+/** A read of an attachment's bytes, given up when none arrive within {@link PDF_FIRST_READ}. */
+function readOrStall(
+    reader: ReadableStreamDefaultReader<Uint8Array>): Promise<ReadableStreamReadResult<Uint8Array>> {
+  let clock!: ReturnType<typeof setTimeout>;
+  const stalled = new Promise<never>((_, reject) => {
+    clock = setTimeout(() => reject(new Error(ATTACHMENT_STALLED)), PDF_FIRST_READ.idleMs);
+  });
+  return Promise.race([reader.read(), stalled]).finally(() => clearTimeout(clock));
+}
+
+/**
+ * What Gmail answers whole to `ask`, given up as bytes that stop arriving are when the answer has
+ * not ended within {@link PDF_FIRST_READ}: such an answer is small, or a draft of bounded size.
+ */
+async function wholeOrStall<T>(ask: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const signal = AbortSignal.timeout(PDF_FIRST_READ.idleMs);
+  try {
+    return await ask(signal);
+  } catch (error) {
+    throw signal.aborted ? new Error(ATTACHMENT_STALLED, {cause: error}) : error;
+  }
+}
+
+/**
+ * An attachment Gmail stores, whole, of the size it is listed with. It is read as it arrives, so
+ * that it is given up, with Gmail's answer let go, once its bytes stop arriving.
+ */
+async function downloadAttachment(api: GmailApi, snapshot: GmailAttachmentSnapshot): Promise<ArrayBuffer> {
+  const reader = (await api.openAttachmentContent(snapshot)).getReader();
+  const bytes = new Uint8Array(snapshot.info.size);
+  let length = 0;
+  try {
+    for (let read = await readOrStall(reader); !read.done; read = await readOrStall(reader)) {
+      // More than the listed size throws here, as the stream itself does for any other count.
+      bytes.set(read.value, length);
+      length += read.value.byteLength;
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  }
+  return bytes.buffer;
+}
 
 /**
  * The opener of an attachment whose bytes this binding stores, which `read` gives whole: a
@@ -3945,14 +4174,14 @@ function storedAttachmentOpener(read: () => Promise<ArrayBuffer>, size: number):
 
 @validateRpc()
 class GmailAttachmentStub extends ApprovalQueueRpcTarget implements GmailAttachment {
-  #ctx: GmailContext;
+  #ctx: GmailAttachmentContext;
   #info: GmailAttachmentInfo;
   #read: () => Promise<ArrayBuffer>;
   #open: AttachmentOpener;
   #validate?: () => void;
 
   constructor(
-      ctx: GmailContext, info: GmailAttachmentInfo, read: () => Promise<ArrayBuffer>,
+      ctx: GmailAttachmentContext, info: GmailAttachmentInfo, read: () => Promise<ArrayBuffer>,
       open: AttachmentOpener, validate?: () => void) {
     super(ctx.approvalQueue);
     this.#ctx = ctx;
@@ -4029,15 +4258,9 @@ class GmailAttachmentStub extends ApprovalQueueRpcTarget implements GmailAttachm
     // The checks after the conversion must cover everything the text is converted from, and
     // Gmail's bytes are known to be the snapshot's only at their end, so a conversion that
     // answers before they have ended is refused.
-    const upload = pdfUpload(download, () => {
-      // Only a read that is outstanding is timed: the conversion takes the bytes at the pace of
-      // its own upload.
-      let clock!: ReturnType<typeof setTimeout>;
-      const stalled = new Promise<never>((_, reject) => {
-        clock = setTimeout(() => reject(new Error(ATTACHMENT_STALLED)), PDF_FIRST_READ.idleMs);
-      });
-      return Promise.race([download.read(), stalled]).finally(() => clearTimeout(clock));
-    });
+    // Only a read that is outstanding is timed: the conversion takes the bytes at the pace of
+    // its own upload.
+    const upload = pdfUpload(download, () => readOrStall(download));
     let converted: PdfRead | undefined;
     try {
       // A refusal to transcribe says what the attachment's content is like, so it discloses
@@ -4173,10 +4396,10 @@ class GmailHookDeliveryImpl extends RpcTarget implements GmailHookDelivery {
 // Every field the draft will hold, exactly as it will be written. `message` is the inline
 // forward rebuilt from its source snapshot, whose headers and bodies replace the state's own.
 async function describeDraftAction(
-    intro: string, state: GmailDraftState,
+    sender: DescribedSender, intro: string, state: GmailDraftState,
     message?: GmailOutboundMessage): Promise<ActionDescriptionBuilder> {
   const threading = message ?? state;
-  const builder = describeMessage(intro, {
+  const builder = describeMessage(sender, intro, {
     from: message?.from ?? state.from,
     replyTo: message?.replyTo ?? state.replyTo,
     to: message?.to ?? state.to,
@@ -4202,7 +4425,7 @@ async function describeDraftAction(
         digest: attachment.contentDigest,
         disposition: attachment.info.disposition,
         contentId: attachment.info.contentId,
-        origin: attachment.file ? "agent" : "provider",
+        origin: isUploadedAttachment(attachment) ? "agent" : "provider",
       });
     }
   }
@@ -4221,7 +4444,7 @@ function describeDraftDeletion(state: GmailDraftState): RenderedDescription {
 }
 
 async function createDraftFromMessage(
-    ctx: GmailContext, message: GmailOutboundMessage, options: {
+    ctx: GmailContext, sender: GmailSender, message: GmailOutboundMessage, options: {
       source?: GmailDraftSource;
       threadId?: string;
       sourceSnapshot?: GmailSourceAttachment;
@@ -4275,7 +4498,7 @@ async function createDraftFromMessage(
       version: 0,
     };
     validateDraftState(state);
-    const described = (await describeDraftAction(
+    const described = (await describeDraftAction({mailbox: ctx.selfEmail, delegated: sender.delegated},
       source?.kind === "reply" ? "Create a threaded reply draft."
         : source?.kind === "forward" ? "Create an inline forward draft." : "Create a draft.",
       state, message)).finish();
@@ -4533,23 +4756,31 @@ class GmailDraftStub extends ApprovalQueueRpcTarget implements GmailDraft {
   }
 
   // A provider or forward-source part is bound to the draft revision it was listed from. An
-  // uploaded file stays bound to itself across edits, until it leaves the draft's local
-  // attachment list; its bytes come from this binding, so checking Gmail would add nothing.
+  // upload stays bound to its key across edits, until it leaves the draft's local attachment
+  // list. Its bytes are this binding's retained file while a pending action or an inline forward
+  // holds one, and the part of Gmail's draft with its digest once the write that carried it applied.
   #attachmentCapability(
       logicalId: string, attachment: GmailDraftAttachmentState,
       readPart: () => Promise<ArrayBuffer> = () =>
         Promise.reject(new Error("This draft attachment is no longer available.")),
       openPart?: AttachmentOpener):
       GmailDraftAttachmentStub {
-    const {file} = attachment;
-    const read = file
-      ? async () => (await this.#ctx.store.readFile(file)).buffer as ArrayBuffer
-      : readPart;
-    const open = !file && openPart ? openPart : storedAttachmentOpener(read, attachment.info.size);
-    const validate = file ? () => {
-      const current = localDraftAttachments(this.#ctx.store, logicalId)
-        ?.find(part => part.key === attachment.key);
-      if (current?.file?.handle !== file.handle) {
+    const uploaded = isUploadedAttachment(attachment);
+    const local = () => localDraftAttachments(this.#ctx.store, logicalId)
+      ?.find(part => part.key === attachment.key);
+    const upload = (timed: boolean) => async () => {
+      const file = local()?.file;
+      return file ? (await this.#ctx.store.readFile(file)).buffer as ArrayBuffer
+        : this.#appliedUpload(logicalId, attachment, timed);
+    };
+    const read = uploaded ? upload(false) : readPart;
+    // An upload is at most this binding's upload limit, so a PDF read takes it whole as well, and
+    // gives up bytes of it that stop arriving from Gmail as it gives up any other attachment's.
+    const open = uploaded
+      ? storedAttachmentOpener(upload(true), attachment.info.size)
+      : openPart ?? storedAttachmentOpener(read, attachment.info.size);
+    const validate = uploaded ? () => {
+      if (!local()) {
         throw new Error("This draft attachment capability became stale after the attachment changed.");
       }
     } : this.#versionValidator(logicalId);
@@ -4558,12 +4789,89 @@ class GmailDraftStub extends ApprovalQueueRpcTarget implements GmailDraft {
       await this.#update({}, state => {
         const target = state.attachments.find(part => part.key === attachment.key);
         if (!target) throw new Error("This draft attachment is no longer available.");
-        if (state.source?.kind === "forward" && !target.file) {
+        if (state.source?.kind === "forward" && !isUploadedAttachment(target)) {
           throw new Error("A forward draft's source attachments cannot be removed.");
         }
         return state.attachments.filter(part => part.key !== attachment.key);
       });
     });
+  }
+
+  /**
+   * The parts of Gmail's listing of the draft's current revision that may be an applied upload:
+   * the one under its key first, then the others of its size, those with its filename and type
+   * ahead, and whether the revision is too large to be read whole. None is proof that it is the
+   * upload: the listing's order can differ from the MIME order that keys follow, and a write
+   * whose outcome is not yet recorded, or another mail client's, leaves the keys naming an
+   * earlier revision. A part's bytes are the upload's only once they have the upload's digest.
+   */
+  async #listedUpload(
+      logicalId: string, attachment: GmailDraftAttachmentState, signal?: AbortSignal):
+      Promise<{providerId: string; candidates: GmailAttachmentSnapshot[]; oversized: boolean}> {
+    const gone = (cause?: unknown) => new Error("This draft attachment is no longer available.", {cause});
+    const providerId = this.#ctx.store.getDraft(logicalId)?.providerId;
+    if (!providerId || !attachment.contentDigest) throw gone();
+    // The MIME tree alone: the draft's bodies, which a load of the draft fetches, are no part of this.
+    const full = await this.#ctx.api.getDraftFull(providerId, signal).catch((error: unknown) => {
+      throw error instanceof GmailApiError && error.status === 404 ? gone(error) : error;
+    });
+    const resource = this.#ctx.store.getDraft(logicalId);
+    if (resource?.status !== "active" || resource.providerId !== providerId) throw gone();
+    const rank = (part: GmailAttachmentSnapshot, index: number) =>
+      providerAttachmentIdentity(resource, full.message.id, index).key === attachment.key ? 0
+        : part.info.filename === attachment.info.filename &&
+          part.info.mimeType === attachment.info.mimeType ? 1 : 2;
+    const candidates = enumerateGmailAttachments(full.message.id, full.message.payload)
+      .map((part, index) => ({part, rank: rank(part, index)}))
+      .filter(({part}) => part.info.size === attachment.info.size)
+      .toSorted((a, b) => a.rank - b.rank).map(({part}) => part);
+    return {providerId, candidates,
+      oversized: (full.message.sizeEstimate ?? 0) > MAX_GMAIL_DRAFT_MIME_BYTES};
+  }
+
+  /**
+   * The bytes Gmail holds for an upload whose write applied, all of them checked against the
+   * upload's digest before any is given. Each listed candidate is fetched alone, in turn; only
+   * when none is the upload is it looked for, by that digest, in the draft's MIME, which is not
+   * fetched once FULL reports it too large. For a PDF read, `timed`, each of Gmail's answers is
+   * given up once it stops arriving.
+   */
+  async #appliedUpload(
+      logicalId: string, attachment: GmailDraftAttachmentState, timed = false): Promise<ArrayBuffer> {
+    const {api} = this.#ctx;
+    const answered = <T>(ask: (signal?: AbortSignal) => Promise<T>) => timed ? wholeOrStall(ask) : ask();
+    const {providerId, candidates, oversized} =
+      await answered(signal => this.#listedUpload(logicalId, attachment, signal));
+    for (const listed of candidates) {
+      // Gmail destroys a draft's message when the draft is written, so a part listed just before
+      // a write is gone: the upload is then looked for in the draft as it now is.
+      const content = await (timed ? downloadAttachment(api, listed) : api.getAttachmentContent(listed))
+        .catch((error: unknown) => {
+          if (error instanceof GmailApiError && error.status === 404) return undefined;
+          throw error;
+        });
+      if (content && await digestBytes(new Uint8Array(content)) === attachment.contentDigest) {
+        return content;
+      }
+    }
+    if (oversized) {
+      throw new Error(
+        `This Gmail draft exceeds the ${MAX_GMAIL_DRAFT_MIME_BYTES}-byte safe modification limit.`);
+    }
+    const {message} = await answered(signal => api.getDraft(providerId, signal));
+    assertSafeDraftSize(message);
+    // Parsed for its parts alone: a header another mail client added keeps the draft from being
+    // rewritten, not from being read. A part is the upload only with the upload's digest, so where
+    // the exact parse cannot take the draft's parts apart, a lenient one's parts are tried.
+    const parts = await parseGmailDraftAttachments(message).then(
+      exact => exact.map(part =>
+        Uint8Array.from(atob(part.data.replace(/\s/g, "")), char => char.charCodeAt(0))),
+      async () => (await parseMimeMessage(message.raw)).attachments.map(({content}) =>
+        typeof content === "string" ? new TextEncoder().encode(content) : new Uint8Array(content)));
+    for (const bytes of parts) {
+      if (await digestBytes(bytes) === attachment.contentDigest) return bytes.buffer as ArrayBuffer;
+    }
+    throw new Error("This draft attachment is no longer available.");
   }
 
   async addAttachment(input: GmailAttachmentInput): Promise<GmailDraftAttachment> {
@@ -4594,7 +4902,15 @@ class GmailDraftStub extends ApprovalQueueRpcTarget implements GmailDraft {
       ...(patch.bcc !== undefined ? {bcc: normalizeEmailRecipients(patch.bcc)} : {}),
     };
     validateDraftRecipientPatch(state, recipientPatch);
-    const patched = applyGmailDraftPatch(state, {...patch, ...recipientPatch});
+    // Only the declared fields: validation leaves undeclared properties on `patch`. A new sender's
+    // Reply-To comes from its Gmail settings, as Gmail's compose window, which has no Reply-To, does.
+    const sender = patch.from !== undefined ? await resolveSender(this.#ctx, patch.from) : undefined;
+    const patched = applyGmailDraftPatch(state, {
+      ...(patch.subject !== undefined ? {subject: patch.subject} : {}),
+      ...(patch.text !== undefined ? {text: patch.text} : {}),
+      ...(patch.html !== undefined ? {html: patch.html} : {}),
+      ...recipientPatch,
+    }, sender && {from: sender.from, replyTo: sender.replyTo});
     if (replaceAttachments) patched.attachments = replaceAttachments(state);
     const revision = Math.max(patched.version, resource.version + 1);
     // Updating raw MIME necessarily writes Date and Message-ID headers. Persist them in the
@@ -4616,7 +4932,9 @@ class GmailDraftStub extends ApprovalQueueRpcTarget implements GmailDraft {
       : replaceAttachments ? this.#ctx.api.buildOutbound(draftSpec(after,
         await materializeDraftAttachments(this.#ctx.store, after, loaded.provider)))
       : undefined;
-    const described = (await describeDraftAction(
+    const delegated = sender?.delegated ??
+      (await sendAsEntry(this.#ctx.api, after.from, this.#ctx.selfEmail))?.treatAsAlias === false;
+    const described = (await describeDraftAction({mailbox: this.#ctx.selfEmail, delegated},
       "Replace this draft with the message below.", after, descriptionMessage))
       .inline("Draft ID", logicalId)
       .finish();
@@ -4702,12 +5020,15 @@ class GmailDraftStub extends ApprovalQueueRpcTarget implements GmailDraft {
     const expectedSnapshot = await freshDraftPrecondition(this.#ctx, loaded, sourceSnapshot);
     // A send action always owns a fresh identity. Imported drafts can reuse a Message-ID from an
     // already-delivered message, which would make ambiguous-send reconciliation unsafe.
+    // A draft's From may name an alias Gmail has stopped offering since it was saved.
+    const {delegated} = await assertSenderUsable(this.#ctx.api, state.from, this.#ctx.selfEmail,
+      " To send the draft from another address, update its from first.");
     const messageId = newGmailMessageId();
     const approved = {...state, rfcMessageId: messageId};
     const approvedMessage = sourceSnapshot
       ? await inlineForwardMessage(this.#ctx.api, this.#ctx.store, approved, sourceSnapshot)
       : undefined;
-    const described = (await describeDraftAction(
+    const described = (await describeDraftAction({mailbox: this.#ctx.selfEmail, delegated},
       "Send this exact draft snapshot.", approved, approvedMessage))
       .inline("Draft ID", logicalId)
       .finish();
@@ -4815,7 +5136,8 @@ async function exactSpecWithSource(
     if (spec.attachments.length > 0) {
       throw new Error("This inline forward has inconsistent attachment metadata.");
     }
-    const message = await api.buildForwardFromBytes(bytes, spec.to, spec.text, {
+    const message = await api.buildForwardFromBytes(
+        {from: spec.from, replyTo: spec.replyTo ?? []}, bytes, spec.to, spec.text, {
       cc: spec.cc,
       bcc: spec.bcc,
       ...(spec.html !== undefined ? {html: spec.html} : {}),
@@ -4974,7 +5296,7 @@ async function existingMessageIds(api: GmailApi, ids: readonly string[]): Promis
 
 @validateRpc()
 export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplProps>
-    implements Gatekeeper<GmailScopedSession | GmailSession> {
+    implements Gatekeeper<GmailScopedSession | GmailSession | GmailGroupSession> {
   #applying = new Set<number>();
   #verifiedToken?: string;
   #subjectToken?: string;
@@ -5051,6 +5373,19 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
   }
 
   async describe(): Promise<ResourceDescription> {
+    if (this.ctx.props.groupAddress !== undefined) {
+      const address = this.ctx.props.groupAddress;
+      const outside = this.ctx.props.groupOutsideSenders === true;
+      return {
+        url: groupResourceUrl(address, outside),
+        title: `Google Group: ${address}`,
+        snippet: `Mail addressed to ${address}${outside ? ", from outside the organization included" : ""}, ` +
+          "readable by the group's members",
+        suggestedBindingName: "GMAIL_GROUP",
+        tsType: "GmailGroupSession",
+        hookTsType: "GmailGroupMessageHook",
+      };
+    }
     if (this.ctx.props.labelName !== undefined) {
       validateGmailLabelName(this.ctx.props.labelName);
       return {
@@ -5084,17 +5419,27 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
 
   async getTypeScriptTypes(): Promise<string> { return TYPES_CODE; }
   async getAutoApprovableActions(): Promise<ActionKind[]> {
+    if (this.ctx.props.groupAddress !== undefined) return [];
     return [...actionKinds(MESSAGE_MUTATION_LABELS), ...actionKinds(RESOURCE_ACTION_LABELS)];
   }
 
   async startSession(
       approvalQueue: RpcStub<ApprovalQueue>,
-  ): Promise<GmailScopedSession | GmailSession> {
+  ): Promise<GmailScopedSession | GmailSession | GmailGroupSession> {
+    if (this.ctx.props.groupAddress !== undefined) {
+      return new GmailGroupSessionImpl(this.#groupContext(await this.#groupReadContext(), approvalQueue));
+    }
     const ctx = this.#context(await this.#readContext(), approvalQueue);
     return ctx.restricted ? new GmailScopedSessionImpl(ctx) : new GmailSessionImpl(ctx);
   }
 
   [restore](params: GmailHookParams): GmailHookDelivery {
+    if (this.ctx.props.groupAddress !== undefined) {
+      if (params.threadId !== undefined) throw new TypeError("A group binding has no thread hooks.");
+      return new GmailGroupHookDelivery(
+        () => this.#groupReadContext(), () => this.#pinnedGroupReadContext(),
+        (read, approvalQueue) => this.#groupContext(read, approvalQueue));
+    }
     // The binding's own props decide admission; `params` can only narrow it to a thread.
     if (params.threadId !== undefined && !GMAIL_PROVIDER_ID_RE.test(params.threadId)) {
       throw new TypeError("Invalid Gmail thread ID.");
@@ -5165,7 +5510,116 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
     });
   }
 
+  /**
+   * The group, as Cloud Identity names it now. Pinned by its resource name on first use, so a group
+   * deleted and recreated at the same address is refused rather than taken for the original.
+   */
+  async #groupReadContext(): Promise<GmailGroupReadContext> {
+    const address = this.ctx.props.groupAddress!;
+    const {email: selfEmail} = await this.#getAccount();
+    const identity = new CloudIdentityApi(opts => this.#getAccessToken(opts));
+    const state = new GmailGroupState(this.ctx.storage);
+    const pinned = state.pinnedGroup;
+    let group: CloudIdentityGroup;
+    try {
+      group = pinned ? await identity.getGroup(pinned.name) : await identity.lookupGroup(address);
+    } catch (error) {
+      // A connection whose account has since withdrawn the Google Group grant.
+      if (error instanceof CloudIdentityApiError && error.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT") {
+        throw new Error("This account no longer lets this app see its groups. Connect the group again.", {cause: error});
+      }
+      // The pinned group's own name answers 404 only once the group is deleted. Remembered, so
+      // hook screening stops taking the owner's mail for its.
+      if (pinned && error instanceof CloudIdentityApiError && error.status === 404) {
+        state.markGone();
+        throw new GmailGroupGone();
+      }
+      throw error;
+    }
+    if (group.address !== address) {
+      throw new Error("The connected Google Group now answers at another address. Connect it again.");
+    }
+    // Kept current for hook screening, which reads the group from here.
+    state.pinGroup(group);
+    let checked = Date.now();
+    const revalidate = async (force = false) => {
+      if (!force && Date.now() - checked < GROUP_REVALIDATE_MS) return;
+      const now = await identity.getGroup(group.name);
+      if (now.address !== group.address || now.aliases.toSorted().join() !== group.aliases.toSorted().join()) {
+        throw new Error("The connected Google Group's addresses have changed. Start again.");
+      }
+      checked = Date.now();
+    };
+    return {
+      api: new GmailApi(selfEmail, opts => this.#getAccessToken(opts)), group: this.#bound(group), revalidate,
+    };
+  }
+
+  /**
+   * The group as {@link #groupReadContext} last resolved it and the mailbox as {@link #getAccount}
+   * last verified it, with no Google request. For screening, which `deliver` re-checks in full.
+   */
+  async #pinnedGroupReadContext(): Promise<GmailGroupReadContext> {
+    const state = new GmailGroupState(this.ctx.storage);
+    if (state.gone) throw new GmailGroupGone();
+    const group = state.pinnedGroup;
+    const selfEmail = this.ctx.storage.kv.get<string>("selfEmail");
+    if (!group || !selfEmail) return await this.#groupReadContext();
+    return {
+      api: new GmailApi(selfEmail, opts => this.#getAccessToken(opts)), group: this.#bound(group),
+      // Screening decides only whether to start a firing; the delivery resolves the group again.
+      revalidate: async () => {},
+    };
+  }
+
+  /** `group` with what this binding's own URL says of it. */
+  #bound(group: CloudIdentityGroup): GmailGroupReadContext["group"] {
+    return {...group, outsideSenders: this.ctx.props.groupOutsideSenders === true};
+  }
+
+  #groupContext(read: GmailGroupReadContext, approvalQueue: RpcStub<ApprovalQueue>): GmailGroupContext {
+    const attachments: GmailAttachmentContext = {
+      approvalQueue: new SharedApprovalQueue(approvalQueue.dup(), [gmailGroupSubresourceId(read.group)]),
+      convertPdf: pdfConverter(this.env, GMAIL_PDF),
+    };
+    const ctx: GmailGroupContext = {
+      ...read,
+      approvalQueue: attachments.approvalQueue,
+      subscribe: hook => this.#groupSubscribe(ctx, hook),
+      attachment: (snapshot, readmit) => new GmailAttachmentStub(
+        attachments, snapshot.info,
+        async () => {
+          await readmit();
+          return await read.api.getAttachmentContent(snapshot);
+        },
+        async () => {
+          await readmit();
+          return await read.api.openAttachmentContent(snapshot);
+        }),
+    };
+    return ctx;
+  }
+
+  async #groupSubscribe(ctx: GmailGroupContext, hook: RpcStub<GmailMessageHookTarget>): Promise<void> {
+    if (!gmailHooksConfigured(this.env)) throw new Error("Gmail hooks are not configured on this deployment.");
+    const {emailAddress} = await ctx.api.getProfile();
+    using delivery: RpcStub<GmailHookDelivery> = await this.ctx.restore({});
+    const controller = this.ctx.exports.GmailHookController({props: {
+      key: crypto.randomUUID(),
+      mailbox: emailAddress.toLowerCase(),
+      userObjectId: this.ctx.props.userObjectId,
+      screened: true,
+      delivery,
+    }});
+    await ctx.approvalQueue.bindHook(controller, hook, {
+      title: `Watch for new ${ctx.group.address} mail`,
+      description: `Call this hook with each new message sent to ${ctx.group.address}, letting it ` +
+        "read that message.",
+    });
+  }
+
   async applyAction(actionId: number, _cache: RpcStub<GitCache>): Promise<void> {
+    if (this.ctx.props.groupAddress !== undefined) throw new Error("A Google Group binding has no actions.");
     const store = new GmailStore(this.ctx.storage);
     const initialAction = store.getAction(actionId);
     if (!initialAction) throw new Error(`Unknown pending Gmail action: ${actionId}`);
@@ -5226,6 +5680,7 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
           return;
         }
         const message = await buildPendingOutbound(api, store, action);
+        await assertSenderUsable(api, message.from, selfEmail);
         store.setSendFingerprint(
           actionId, action.spec.messageId,
           await sentMessageFingerprint(message.raw, action.threadId));
@@ -5493,6 +5948,8 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
           store.completeSentAction(actionId, action.messageId!, sent);
           return;
         }
+        // Before the draft's last read: nothing may come between that revision check and the send.
+        await assertSenderUsable(api, action.approved.from, selfEmail);
         const id = providerDraftId(store, action.draftId);
         const current = await api.getDraft(id);
         if (action.expectedProviderMessageId &&
@@ -5670,10 +6127,13 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
   }
 
   /**
-   * Refuses every observer: reads made before reads reported their owner's account recorded
-   * nothing to check an observer against.
+   * Refuses every observer of a mailbox, label or search binding: reads made before reads reported
+   * their owner's account recorded nothing to check an observer against. A Google Group binding has
+   * no such reads, every one of its having reported the group, so it leaves the check to
+   * verifyObserverAccess.
    */
   async addObserver(_id: string, _user: Fetcher<GatekeeperUserVerifier>): Promise<void> {
+    if (this.ctx.props.groupAddress !== undefined) return;
     throw new Error(
       "Gmail data is private to the connected account owner and cannot be shared with observers.");
   }
@@ -5681,14 +6141,18 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
   async removeObserver(_id: string): Promise<void> {}
 
   /**
-   * Checks the `gmail/user/<sub>` subresource every read reports, failing the whole call for any
-   * other ID. An observer is allowed only when their account is that same Google account, as their
-   * UserAccount answers (see UserAccount.checkSubresourceAccess).
+   * Checks the subresource every read reports, `gmail/group/<groupId>` on a Google Group binding
+   * and `gmail/user/<sub>` on any other, failing the whole call for any other ID. An observer is
+   * allowed only when their own account is a direct member of that group, or is that same Google
+   * account, as their UserAccount answers (see UserAccount.checkSubresourceAccess).
    */
   async verifyObserverAccess(
       observers: {id: string; verifier: Fetcher<GatekeeperUserVerifier>}[],
       subresources: string[]): Promise<{allowedObserverIds: string[]}> {
-    for (const id of subresources) parseGmailUserSubresource(id);
+    const reported = this.ctx.props.groupAddress !== undefined ? "gmailGroup" : "gmailUser";
+    for (const id of subresources) {
+      if (parseGmailSubresource(id).kind !== reported) throw new Error("Not a subresource this Gmail binding reports.");
+    }
     return verifyGoogleSubresourceAccess(observers, subresources);
   }
 }

@@ -10,7 +10,11 @@ import { createMimeMessage } from "mimetext/browser";
 import PostalMime, { addressParser } from "postal-mime";
 import type {Attachment as PostalAttachment} from "postal-mime";
 import { AccessTokenProvider, fetchWithAuthRetry } from "./auth-retry";
+import type { GmailSendAs, GmailSender } from "./gmail-send-as";
 import { reportGoogleRequestFailure, safeProviderCode } from "./google-response";
+
+/** The From and Reply-To an outbound message is written with. */
+type MessageSender = Pick<GmailSender, "from" | "replyTo">;
 
 /**
  * Internal type for parsed message info with raw label IDs (not yet resolved
@@ -260,6 +264,13 @@ export async function getGoogleAccountDescription(accessToken: string)
  * verified (`email_verified`). Returns null otherwise, so the Workshop never keys an account by an
  * unverified address.
  */
+/** Google's userinfo endpoint refused the token. */
+export class GoogleUserInfoError extends Error {
+  constructor(readonly status: number, statusText: string) {
+    super(`Failed to fetch user info: ${status} ${statusText}`);
+  }
+}
+
 export async function getGoogleVerifiedEmail(accessToken: string): Promise<string | null> {
   const response = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
     method: 'GET',
@@ -271,7 +282,7 @@ export async function getGoogleVerifiedEmail(accessToken: string): Promise<strin
 
   if (!response.ok) {
     response.body?.cancel();
-    throw new Error(`Failed to fetch user info: ${response.status} ${response.statusText}`);
+    throw new GoogleUserInfoError(response.status, response.statusText);
   }
 
   let data: any = await response.json();
@@ -745,7 +756,8 @@ function parseEmailRecipient(input: string): EmailAddress {
   return name ? {address, name} : {address};
 }
 
-function formatEmailAddress(value: EmailAddress): string {
+/** `"Name" <address>`, or the bare address when it has no name, as the MIME builder writes it. */
+export function formatEmailAddress(value: EmailAddress): string {
   if (!value.name) return value.address;
   return `"${value.name.replace(/(["\\])/g, "\\$1")}" <${value.address}>`;
 }
@@ -960,7 +972,8 @@ function replaceMailboxHeader(raw: string, name: string, values: string[]): stri
   const header = `${name}: ${encodeMailboxHeader(values)}`;
   const pattern = new RegExp(`^${name}:[^\\r\\n]*(?:\\r\\n[ \\t][^\\r\\n]*)*`, "mi");
   if (!pattern.test(raw)) throw new Error(`Unable to encode the ${name} address header safely.`);
-  return raw.replace(pattern, header);
+  // A callback, so an address holding `$&` or `$$` is written as it is, not as a pattern.
+  return raw.replace(pattern, () => header);
 }
 
 function validateAttachmentHeaderValue(value: string, label: string): string {
@@ -1986,13 +1999,73 @@ async function gmailApiFailure(operation: string, response: Response): Promise<n
   throw new GmailApiError(response.status, operation, providerReasons);
 }
 
-function headerValue(
+export function headerValue(
     headers: Array<{name: string; value: string}> | undefined, name: string): string | undefined {
   return headers?.find(header => header.name.toLowerCase() === name.toLowerCase())?.value;
 }
 
-function parseAddressHeader(value: string | undefined): EmailAddress[] {
+export function parseAddressHeader(value: string | undefined): EmailAddress[] {
   return value ? postalAddressListToEmailAddresses(parseAddressList(value)) : [];
+}
+
+/**
+ * The entries of a users.settings.sendAs.list answer that Gmail's compose menu offers: the primary,
+ * and aliases whose verification Gmail accepted. An entry Gmail returns malformed is left out, and
+ * the primary is always present.
+ */
+export function usableGmailSendAs(value: unknown, primary: string): GmailSendAs[] {
+  const list = value && typeof value === "object" ? (value as {sendAs?: unknown}).sendAs : undefined;
+  if (list !== undefined && !Array.isArray(list)) {
+    throw new Error("Gmail users.settings.sendAs.list returned an invalid response.");
+  }
+  const entries: GmailSendAs[] = [];
+  const seen = new Set<string>();
+  for (const item of (list ?? []) as unknown[]) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as Record<string, unknown>;
+    const isPrimary = entry.isPrimary === true;
+    if (!isPrimary && entry.verificationStatus !== "accepted") continue;
+    let address: string;
+    try {
+      if (typeof entry.sendAsEmail !== "string") continue;
+      address = parseEmailRecipient(entry.sendAsEmail).address;
+    } catch {
+      continue;
+    }
+    if (seen.has(address.toLowerCase())) continue;
+    seen.add(address.toLowerCase());
+    const displayName = typeof entry.displayName === "string" && entry.displayName.trim() &&
+      validSender(formatEmailAddress({address, name: entry.displayName.trim()}))
+      ? entry.displayName.trim() : undefined;
+    const replyToAddress = typeof entry.replyToAddress === "string" &&
+      validSender(entry.replyToAddress) ? entry.replyToAddress : undefined;
+    entries.push({
+      address,
+      ...(displayName ? {displayName} : {}),
+      ...(replyToAddress ? {replyToAddress} : {}),
+      isPrimary,
+      isDefault: entry.isDefault === true,
+      treatAsAlias: isPrimary || entry.treatAsAlias !== false,
+    });
+  }
+  if (!entries.some(entry => entry.isPrimary)) {
+    const index = entries.findIndex(entry => entry.address.toLowerCase() === primary.toLowerCase());
+    if (index >= 0) entries[index] = {...entries[index], isPrimary: true, treatAsAlias: true};
+    else entries.unshift({address: primary, isPrimary: true, isDefault: false, treatAsAlias: true});
+  }
+  // Gmail sends an alias with no name of its own under the primary address's name.
+  const primaryName = entries.find(entry => entry.isPrimary)?.displayName;
+  return primaryName === undefined ? entries : entries.map(entry =>
+    entry.displayName === undefined ? {...entry, displayName: primaryName} : entry);
+}
+
+function validSender(value: string): boolean {
+  try {
+    parseEmailRecipient(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Convert Gmail metadata headers to the public message metadata shape without reading a body. */
@@ -2468,13 +2541,28 @@ export function parseLegacyGmailDraft(message: GmailMessageRaw): Promise<GmailPa
   return parseGmailDraftContent(message, true);
 }
 
+/**
+ * A draft's attachment parts with their exact bytes, for reading them alone. Unlike
+ * `parseGmailDraft()` it takes a draft whose headers a rewrite could not preserve.
+ */
+export async function parseGmailDraftAttachments(message: GmailMessageRaw): Promise<GmailOutboundAttachment[]> {
+  return exactDraftAttachments(await parseMimeMessage(message.raw), false);
+}
+
+function exactDraftAttachments(
+    parsed: import("postal-mime").Email, legacyAttachments: boolean): GmailOutboundAttachment[] {
+  const reconstructionError = parsedMimeReconstructionErrors.get(parsed);
+  if (reconstructionError) throw new Error(reconstructionError);
+  const metadata = requireAttachmentMetadata(parsed);
+  return parsed.attachments.map((attachment, index) =>
+    attachmentFromPostal(attachment, metadata[index], legacyAttachments));
+}
+
 async function parseGmailDraftContent(
     message: GmailMessageRaw, legacyAttachments: boolean): Promise<GmailParsedDraft> {
   const parsed = await parseMimeMessage(message.raw);
   assertDraftHeadersAreModeled(parsed.headers.map(header => header.originalKey));
-  const reconstructionError = parsedMimeReconstructionErrors.get(parsed);
-  if (reconstructionError) throw new Error(reconstructionError);
-  const metadata = requireAttachmentMetadata(parsed);
+  const attachments = exactDraftAttachments(parsed, legacyAttachments);
   const date = parsed.headers.find(header => header.key === "date")?.value;
   return {
     ...(parsed.from ? {from: formatEmailAddress(postalAddressToEmailAddress(parsed.from))} : {}),
@@ -2489,8 +2577,7 @@ async function parseGmailDraftContent(
     ...(parsed.messageId ? {messageId: parsed.messageId} : {}),
     ...(parsed.inReplyTo ? {inReplyTo: parsed.inReplyTo} : {}),
     ...(parsed.references ? {references: parsed.references} : {}),
-    attachments: parsed.attachments.map((attachment, index) =>
-      attachmentFromPostal(attachment, metadata[index], legacyAttachments)),
+    attachments,
   };
 }
 
@@ -2786,6 +2873,30 @@ export class GmailApi {
     return await response.json() as GmailMessageFull;
   }
 
+  /** Fetch only the named headers, every instance in message order, and the labels. */
+  async getMessageHeaders(messageId: string, names: readonly string[]): Promise<GmailMessageFull> {
+    validateGmailId(messageId, "message ID");
+    const url = new URL(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${messageId}`);
+    url.searchParams.set("format", "metadata");
+    for (const name of names) url.searchParams.append("metadataHeaders", name);
+    const response = await this.authedFetch(url.toString());
+    if (!response.ok) await gmailApiFailure("messages.get", response);
+    return await response.json() as GmailMessageFull;
+  }
+
+  /** Every message in a thread with only the named headers, as {@link getMessageHeaders} fetches one. */
+  async getThreadHeaders(threadId: string, names: readonly string[]): Promise<GmailMessageFull[]> {
+    validateGmailId(threadId, "thread ID");
+    const url = new URL(`https://gmail.googleapis.com/gmail/v1/users/me/threads/${threadId}`);
+    url.searchParams.set("format", "metadata");
+    for (const name of names) url.searchParams.append("metadataHeaders", name);
+    const response = await this.authedFetch(url.toString());
+    if (!response.ok) await gmailApiFailure("threads.get", response);
+    const thread = await response.json() as {id?: string; messages?: GmailMessageFull[]};
+    if (thread.id !== threadId) throw new Error("Gmail returned a different thread.");
+    return thread.messages ?? [];
+  }
+
   /** Fetch the MIME tree while leaving detached attachment data lazy. */
   async getMessageFull(messageId: string): Promise<GmailMessageFull> {
     validateGmailId(messageId, "message ID");
@@ -2832,25 +2943,15 @@ export class GmailApi {
       validateGmailId(snapshot.messageId, "message ID");
       validateGmailId(snapshot.attachmentId, "attachment ID");
       const begin = new AbortController();
-      const opening = this.authedFetch(
-        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${snapshot.messageId}/attachments/${snapshot.attachmentId}?fields=data`,
-        {signal: begin.signal});
-      let timer!: ReturnType<typeof setTimeout>;
-      // The signal ends a request that was made. The wait for a token to make it with heeds no
-      // signal, so the open itself is given up when the time is out, and an answer that comes
-      // after all is let go: its body may have failed with the signal already, which nothing
-      // is left to hear of.
-      const late = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => {
-          const reason = new DOMException("Gmail did not answer in time.", "TimeoutError");
-          begin.abort(reason);
-          void opening.then(answer => answer.body?.cancel(reason)).catch(() => undefined);
-          reject(reason);
-        }, GMAIL_ATTACHMENT_OPEN_TIMEOUT_MS);
-      });
+      const timer = setTimeout(
+        () => begin.abort(new DOMException("Gmail did not answer in time.", "TimeoutError")),
+        GMAIL_ATTACHMENT_OPEN_TIMEOUT_MS);
       let response: Response;
       try {
-        response = await Promise.race([opening, late]);
+        // The signal ends the wait for a token to ask with as well as the request itself.
+        response = await this.authedFetch(
+          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${snapshot.messageId}/attachments/${snapshot.attachmentId}?fields=data`,
+          {signal: begin.signal});
       } finally {
         clearTimeout(timer);
       }
@@ -3060,11 +3161,12 @@ export class GmailApi {
    * used to generate it, for approval display.
    */
   buildSendRaw(
-      to: string[], subject: string, body: string, options: GmailComposeOptions = {},
-      messageId = newGmailMessageId()): GmailOutboundMessage {
+      sender: MessageSender, to: string[], subject: string, body: string,
+      options: GmailComposeOptions = {}, messageId = newGmailMessageId()): GmailOutboundMessage {
     const recipients = normalizeAggregateRecipients(to, options.cc, options.bcc);
     const message = this.buildOutbound({
-      from: this.selfEmail,
+      from: sender.from,
+      replyTo: sender.replyTo,
       ...recipients,
       subject,
       text: body,
@@ -3116,12 +3218,12 @@ export class GmailApi {
    * can describe exactly what will be sent in the approval prompt.
    */
   async buildReplyFromMetadata(
-      originalMessage: GmailMessageFull, body: string, replyAll: boolean,
+      sender: MessageSender, originalMessage: GmailMessageFull, body: string, replyAll: boolean,
       options: GmailReplyOptions = {}, messageId = newGmailMessageId()): Promise<GmailOutboundMessage> {
     const headers = originalMessage.payload?.headers ?? [];
     const raw = base64UrlEncodeUtf8(
       headers.map(header => `${header.name}: ${header.value}`).join("\r\n") + "\r\n\r\n");
-    return this.buildReplyRaw({
+    return this.buildReplyRaw(sender, {
       id: originalMessage.id,
       threadId: originalMessage.threadId,
       labelIds: originalMessage.labelIds,
@@ -3131,6 +3233,7 @@ export class GmailApi {
   }
 
   async buildReplyRaw(
+      sender: MessageSender,
       originalMessage: GmailMessageRaw,
       body: string,
       replyAll: boolean,
@@ -3206,7 +3309,8 @@ export class GmailApi {
     const references = foldReferences(original.references, parentId);
 
     const message = this.buildOutbound({
-      from: this.selfEmail,
+      from: sender.from,
+      replyTo: sender.replyTo,
       ...recipients,
       subject,
       text: body,
@@ -3227,6 +3331,7 @@ export class GmailApi {
    * `historical` reproduces the pre-upgrade forward, including its normalized source parts.
    */
   async buildForwardRaw(
+    sender: MessageSender,
     originalMessage: GmailMessageRaw,
     to: string[],
     body?: string,
@@ -3274,7 +3379,8 @@ export class GmailApi {
     attachments.push(...uploadedAttachments);
 
     return this.buildOutbound({
-      from: this.selfEmail,
+      from: sender.from,
+      replyTo: sender.replyTo,
       ...recipients,
       subject: subjectOverride ?? subject,
       text: forwardBody,
@@ -3290,11 +3396,11 @@ export class GmailApi {
    * `historical` is as on `buildForwardRaw`.
    */
   async buildForwardFromBytes(
-      sourceBytes: Uint8Array, to: string[], body?: string,
+      sender: MessageSender, sourceBytes: Uint8Array, to: string[], body?: string,
       options: GmailComposeOptions = {}, messageId = newGmailMessageId(), subjectOverride?: string,
       date?: string, historical = false):
       Promise<GmailOutboundMessage> {
-    return this.buildForwardRaw({
+    return this.buildForwardRaw(sender, {
       id: "forward-snapshot", threadId: "forward-snapshot", internalDate: "0",
       raw: base64UrlEncodeBytes(sourceBytes),
     }, to, body, options, messageId, subjectOverride, date, historical);
@@ -3355,10 +3461,12 @@ export class GmailApi {
     };
   }
 
-  async getDraft(draftId: string): Promise<GmailDraftRaw> {
+  /** Fetch a draft's MIME whole. `signal` ends the request, and the reading of its answer. */
+  async getDraft(draftId: string, signal?: AbortSignal): Promise<GmailDraftRaw> {
     validateGmailId(draftId, "draft ID");
     const response = await this.authedFetch(
-      `https://gmail.googleapis.com/gmail/v1/users/me/drafts/${draftId}?format=raw`);
+      `https://gmail.googleapis.com/gmail/v1/users/me/drafts/${draftId}?format=raw`,
+      signal && {signal});
     if (!response.ok) await gmailApiFailure("drafts.get", response);
     const draft = await response.json() as GmailDraftRaw;
     if (!draft.id || !draft.message?.id || !draft.message.raw) {
@@ -3367,11 +3475,15 @@ export class GmailApi {
     return draft;
   }
 
-  /** Fetch a draft MIME tree while retaining detached attachment bodies as lazy IDs. */
-  async getDraftFull(draftId: string): Promise<GmailDraftFull> {
+  /**
+   * Fetch a draft MIME tree while retaining detached attachment bodies as lazy IDs. `signal` ends
+   * the request, and the reading of its answer.
+   */
+  async getDraftFull(draftId: string, signal?: AbortSignal): Promise<GmailDraftFull> {
     validateGmailId(draftId, "draft ID");
     const response = await this.authedFetch(
-      `https://gmail.googleapis.com/gmail/v1/users/me/drafts/${draftId}?format=full`);
+      `https://gmail.googleapis.com/gmail/v1/users/me/drafts/${draftId}?format=full`,
+      signal && {signal});
     if (!response.ok) await gmailApiFailure("drafts.get", response);
     const draft = await response.json() as GmailDraftFull;
     if (!draft.id || !draft.message?.id) throw new Error("Gmail returned an invalid draft resource.");
@@ -3522,6 +3634,23 @@ export class GmailApi {
     const profile = await response.json() as {emailAddress?: unknown; historyId?: unknown};
     if (typeof profile.emailAddress !== "string") throw new Error("Gmail returned an invalid profile.");
     return {emailAddress: profile.emailAddress, historyId: gmailHistoryId(profile.historyId)};
+  }
+
+  /**
+   * The addresses Gmail's compose menu offers to send from: the primary, and each alias Gmail has
+   * verified. Read fresh on every call, so a change in Gmail's settings applies at once.
+   */
+  async listSendAs(): Promise<GmailSendAs[]> {
+    const response = await this.authedFetch(
+      "https://gmail.googleapis.com/gmail/v1/users/me/settings/sendAs");
+    if (!response.ok) await gmailApiFailure("users.settings.sendAs.list", response);
+    let value: unknown;
+    try {
+      value = await response.json();
+    } catch {
+      throw new Error("Gmail users.settings.sendAs.list returned invalid JSON.");
+    }
+    return usableGmailSendAs(value, this.selfEmail);
   }
 
   /**

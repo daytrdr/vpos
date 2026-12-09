@@ -12,7 +12,7 @@ import {
   DEFAULT_ADMIN_AUDIT_RETENTION_DAYS, DEFAULT_ADMIN_WORKSPACE_ACCESS, DEFAULT_BANNER_COLOR,
   DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES, DEFAULT_UPDATE_MINIMUM_AGE_HOURS,
   DEFAULT_UPDATE_NOTICE_SNOOZE_HOURS,
-  type AdminWorkspaceAccess, type AgentHarness,
+  type AdminContentRequest, type AdminWorkspaceAccess, type AgentHarness,
   type AiModelProvider, type AmbientGatekeeperMode, type BannerConfig, type BlueprintOutput,
   type BlueprintPublicInfo, type GatewayModel, type GatewayModelMode, type GatewayModelSettings,
   type ReasoningLevel,
@@ -31,6 +31,13 @@ export type AdminConfig = {
    * is maintained either way, and this switch just controls user access.
    */
   userSearchEnabled: boolean;
+  /**
+   * Whether gadgets may be shared to view only, as static snapshots (default true; see
+   * Overseer.getGadgetSnapshot). A view grant shows its holder what the gadget stored without
+   * verifying them as an observer. While false, no one may make a view grant or open or refresh a
+   * snapshot; the view grants already made are kept, and open again once it is true.
+   */
+  snapshotSharingEnabled: boolean;
   /**
    * Site name shown next to the top-bar logo, or "" to use DEFAULT_SITE_NAME. Resolve it for
    * display with `resolveSiteName()`.
@@ -60,9 +67,11 @@ export type AdminConfig = {
   ambientGatekeeperModes: Record<string, AmbientGatekeeperMode>;
   /**
    * The hosts `webFetch` may reach without asking in a workspace that has observed restricted data
-   * (see Overseer.authorizeWebFetch), as lowercase ASCII host names. A host
+   * (see OverseerImpl.authorizeFetch), as lowercase ASCII host names. A host
    * belongs here only if everyone who can see requests to it is cleared for that data: its logs,
-   * analytics and caches, and anything it fetches on a request's behalf.
+   * analytics and caches, and anything it fetches on a request's behalf. Code a gatekeeper hosts
+   * reaches these hosts without asking the workspace, which does not record those requests
+   * (see ApprovalQueue.getFetcher()).
    */
   restrictedWebFetchHosts: string[];
   /**
@@ -189,6 +198,7 @@ export type FormatCuration = {
 export const DEFAULT_ADMIN_CONFIG: AdminConfig = {
   signupsEnabled: true,
   userSearchEnabled: false,
+  snapshotSharingEnabled: true,
   siteName: "",
   siteLogoConfigured: false,
   instanceInstructions: "",
@@ -238,6 +248,12 @@ export function makeAdminSettingsStorage(storage: DurableObjectStorage) {
       // Mirror of the currently-featured blueprint public records. The user DO owns the
       // authoritative featured bit; this DO keeps the publishable deployment-wide copy.
       featuredBlueprints: collection<BlueprintPublicInfo>()({
+        primaryKey: 'id',
+      }),
+
+      // The requests admins made to read a workspace's content without its owner, by id: the
+      // pending ones and, for a day after, the resolved ones.
+      contentAccessRequests: collection<AdminContentRequest>()({
         primaryKey: 'id',
       }),
     },

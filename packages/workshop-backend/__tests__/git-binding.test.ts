@@ -30,6 +30,8 @@ async function withImpl(
   await runInDurableObject(stub, async (instance: OverseerDurableObject) => {
     let impl = (instance as unknown as { impl: any }).impl;
     impl.ownerId = "owner-user-do";
+    // As an owner's open() caches it: the listing's delivery looks up no profile.
+    impl.ownerProfileId = ownerProfile.id;
     impl.users = {
       idFromString: (id: string) => id,
       idFromName: (name: string) => name,
@@ -382,7 +384,7 @@ describe("env.GIT presence", () => {
     seedGadget(impl, 100, { GIT: { target: 1 } });
     for (let id of [1, 2]) {
       impl.storage.chatMeta.put(
-          { id, title: "Chat", started: new Date(0), lastActive: new Date(id) });
+          { id, title: "Chat", mode: "auto", started: new Date(0), lastActive: new Date(id) });
     }
 
     await impl.prepareChatBindings(1, []);
@@ -402,7 +404,7 @@ describe("env.GIT presence", () => {
       let ownerId = impl.users.newUniqueId().toString();
       impl.ownerId = ownerId;
       impl.ensureAmbientCapsules = async () => {};
-      impl.markOutputsDirty = () => {};
+      impl.markListingDirty = () => {};
       let client = await instance.open(
           ownerId, "owner-profile", new RpcStub<() => void>(() => {}));
       seedGadget(impl, 100);
