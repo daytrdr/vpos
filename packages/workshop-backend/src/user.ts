@@ -277,6 +277,13 @@ function resolveWithheldSecrets(
 export type ChatAiModel = UserAiModelRecord & {
   /** The harness the turn runs in; absent runs Pi. Chosen per turn, never stored with the model. */
   harness?: AgentHarness;
+
+  /**
+   * The image model the turn's generateImage tool draws with: the first that listModels("image")
+   * lists, which on an AI Gateway deployment must be one the deployment itself offers. Absent
+   * when there is none, and the turn has no such tool.
+   */
+  imageModel?: AiModelConfig;
 };
 
 export type UserChatContext = {
@@ -2034,6 +2041,12 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
         if (stored) models?.refuseUserModel(stored.profile.name);
         throw new Error(`No such model: ${modelId}`);
       }
+      // On an AI Gateway deployment the deployment pays for every image, whichever record names
+      // the model (see getImageModel()), so there only a model it offers will do, and never one
+      // a user added, which could name a model the admin has not enabled.
+      let [image] = models ? models.list("image") : await this.listModels("image");
+      let imageModel = image && this.#resolveModel(image.id, models)?.config;
+      if (imageModel) result.aiModel = {...result.aiModel, imageModel};
     }
 
     // Resolve the quick model (used for lightweight tasks like title generation): the user's

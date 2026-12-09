@@ -11,6 +11,7 @@ export type ToolSection = { label: string; text: string }
 const ICONS: Record<ToolName, ToolIcon> = {
   readFile: 'file',
   writeFile: 'file',
+  generateImage: 'file',
   editFile: 'edit',
   grep: 'search',
   describeBinding: 'search',
@@ -72,6 +73,8 @@ const describe = (call: AiToolCall): { verb: string; target?: string } => {
       return { verb: 'Stopped' }
     case 'webFetch':
       return { verb: 'Fetched', target: host(call.input.url) }
+    case 'generateImage':
+      return { verb: 'Generated image', target: call.input.filename }
     case 'observeUserChanges':
       return { verb: 'Observed your changes' }
     case 'listBlueprints':
@@ -111,6 +114,7 @@ const IN_PROGRESS: Record<ToolName, string> = {
   createWorktree: 'Creating worktree',
   executeCode: 'Running code',
   webFetch: 'Fetching',
+  generateImage: 'Generating image',
   observeUserChanges: 'Observing your changes',
   giveUp: 'Stopping',
   listBlueprints: 'Listing blueprints',
@@ -160,6 +164,8 @@ export const toolSections = (call: AiToolCall): ToolSection[] => {
     }
     case 'webFetch':
       return [...section('URL', call.input.url), ...section('Response', call.output)]
+    case 'generateImage':
+      return section('Prompt', call.input.prompt)
     case 'describeBinding':
     case 'listBlueprints':
     case 'listConnectableResources':

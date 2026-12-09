@@ -56,6 +56,7 @@ import {
   ShieldCheck,
   Terminal,
   Globe,
+  Image as ImageIcon,
   MagnifyingGlass,
   Question,
   ArrowUpRight,
@@ -710,6 +711,8 @@ function getToolCallSummary(
       }
       return { verb: "Fetched", target };
     }
+    case "generateImage":
+      return { verb: "Generated image", target: tc.input.filename };
     case "observeUserChanges":
       return { verb: "Observed user changes" };
     case "listBlueprints":
@@ -795,6 +798,8 @@ function describeToolCallCount(toolName: AiToolCall["toolName"], count: number):
       return count === 1 ? "Searched files" : `Searched files ${formatTimes(count)}`;
     case "webFetch":
       return `Fetched ${pluralize(count, "page")}`;
+    case "generateImage":
+      return `Generated ${pluralize(count, "image")}`;
     case "executeCode":
       return count === 1 ? "Ran code" : `Ran code ${formatTimes(count)}`;
     case "describeBinding":
@@ -842,6 +847,8 @@ function getToolIcon(
       return Terminal;
     case "webFetch":
       return Globe;
+    case "generateImage":
+      return ImageIcon;
     case "grep":
     case "describeBinding":
       return MagnifyingGlass;
@@ -892,6 +899,8 @@ function getProvisionalToolLabel(toolName: AiToolCall["toolName"] | null | undef
       return "Running code";
     case "webFetch":
       return "Fetching web page";
+    case "generateImage":
+      return "Generating image";
     case "observeUserChanges":
       return "Observing user changes";
     case "giveUp":
@@ -920,6 +929,7 @@ function getProvisionalToolVerb(toolName: AiToolCall["toolName"]): string {
     case "createWorktree": return "Creating worktree";
     case "executeCode": return "Running code";
     case "webFetch": return "Fetching";
+    case "generateImage": return "Generating image";
     case "observeUserChanges": return "Observing user changes";
     case "giveUp": return "Stopping";
     case "listBlueprints": return "Listing blueprints";
@@ -940,6 +950,7 @@ function describeProvisionalToolCount(toolName: AiToolCall["toolName"], count: n
     case "editFile": return `Making ${count} edits`;
     case "grep": return `Searching files ${formatTimes(count)}`;
     case "webFetch": return `Fetching ${pluralize(count, "page")}`;
+    case "generateImage": return `Generating ${pluralize(count, "image")}`;
     case "executeCode": return count === 1 ? "Running code" : `Running code ${formatTimes(count)}`;
     case "describeBinding": return `Inspecting ${pluralize(count, "binding")}`;
     case "setBindingHook": return `Connecting ${pluralize(count, "binding")}`;

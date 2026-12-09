@@ -1420,16 +1420,18 @@ async function bindingConfig(
 }
 
 /**
- * The config an image model binding runs with, or a refusal to run it. It is read before every
- * image rather than once a session, because every image is billed. On an AI Gateway deployment
+ * The config an image model runs with, for a binding or the agent's generateImage tool, or a
+ * refusal to run it. It is read before every image rather than once a session or a turn, because
+ * every image is billed. On an AI Gateway deployment
  * the deployment pays (see getImageModel()), so there the model must be one its gateway offers
  * now: a model the table lacks, as when its provider was turned off, is refused, where
  * bindingConfig() would take it for a user's own. The table is built from the config the
  * AdminSettings object holds, not its KV mirror, which may trail a change by a minute.
  */
-async function imageBindingConfig(
-    env: Cloudflare.Env, ctx: DurableObjectState<AiModelGatekeeperProps>): Promise<AiModelConfig> {
-  let { config, displayName } = ctx.props;
+export async function imageBindingConfig(
+    env: Cloudflare.Env, ctx: Pick<DurableObjectState, "exports">,
+    { config, displayName }: Pick<AiModelGatekeeperProps, "config" | "displayName">)
+    : Promise<AiModelConfig> {
   let gateway = getAiGatewayConfig(env);
   if (!gateway) return config;
   let models = new GatewayModels(
@@ -1646,7 +1648,7 @@ class ImageModelBindingImpl extends RpcTarget implements ImageModelBinding {
   }
 
   async generate(request: ImageRequest): Promise<GeneratedImage> {
-    let config = await imageBindingConfig(this.env, this.ctx);
+    let config = await imageBindingConfig(this.env, this.ctx, this.ctx.props);
     let { initiator, metadata } = this.ctx.props;
     return await getImageModel(this.env, config, initiator, metadata)(request);
   }

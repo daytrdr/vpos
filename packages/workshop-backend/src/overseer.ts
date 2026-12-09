@@ -65,9 +65,12 @@ import type { Usage } from "@earendil-works/pi-ai";
 import {
   AiModelGatekeeperProps,
   billsUserAccount,
+  getImageModel,
   getModel,
+  imageBindingConfig,
   UserGatewayRouting,
 } from "./ai-models";
+import type { ImageRequest } from "./image-model-binding";
 import { AgentTurnError, completeText } from "./ai-invoke";
 import {
   AiGatewayLogRetryableError,
@@ -3631,6 +3634,18 @@ class OverseerImpl implements AgentHooks {
   // WorkspaceGitCache.assertWorktreePathWritable).
   assertWorktreePathWritable(commit: string, path: string): Promise<void> {
     return this.gitCache.assertWorktreePathWritable(commit, path);
+  }
+
+  // AgentHooks implementation: the generateImage tool's image, stored where a worktree file can
+  // hold it (see WorkspaceGitCache.writeBlob). The turn resolved `model` when it started, so
+  // whether the deployment still lets it run is checked again here, before every image.
+  async generateImage(chatId: number, model: AiModelConfig, initiator: AiChatAuthorInfo,
+                      request: ImageRequest): Promise<BytesRef> {
+    let config = await imageBindingConfig(
+        this.env, this.ctx, {config: model, displayName: model.model});
+    let image = await getImageModel(this.env, config, initiator,
+        {source: "chat", gadgetId: this.ctx.id.toString(), chatId})(request);
+    return this.gitCache.writeBlob(Uint8Array.fromBase64(image.data));
   }
 
   // AgentHooks implementation: the grep tool's scan (see scanWorkpieceForGrep).
@@ -10720,7 +10735,9 @@ class OverseerImpl implements AgentHooks {
             aiModel.harness === "opencode"
               ? openCodeLoop(this.env.OPENCODE_HARNESS.getByName(
                   `${this.ctx.id.toString()}:${chatId}`))
-              : undefined);
+              : undefined,
+            // A turn a gadget started has no user present, and every image is billed.
+            callbackInitiated ? undefined : aiModel.imageModel);
         finished = true;
         turnLogger.debug("agent run finished", {
           event: "agent.run.finished", outcome: "ok",

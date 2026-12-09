@@ -8190,6 +8190,37 @@ export type AiToolCall = {
    */
   output?: string;
 } | {
+  /**
+   * Make one picture with the image model the chat's turn was given (the first the turn's user
+   * may run, see AuthenticatedApi.listModels()) and save it as a file in a worktree, which the
+   * agent's answer then shows by its `worktree://` URL. Offered only on a turn that has such a
+   * model. Every image is billed.
+   */
+  toolName: "generateImage";
+  input: {
+    /** What the image should show. */
+    prompt: string;
+
+    /** The chat binding name of the worktree the image is saved in. */
+    workpiece: string;
+
+    /** The file's path in the worktree. Its extension chooses the format: JPEG, PNG or WebP. */
+    filename: string;
+
+    /** The image's shape: 1024x1024, 1536x1024 or 1024x1536 pixels. Absent means square. */
+    shape?: "square" | "landscape" | "portrait";
+
+    /** How much work the model puts in, each level costing more. Absent means medium. */
+    quality?: "low" | "medium" | "high";
+  };
+
+  /**
+   * What the agent was told once the image was saved. Recorded so that replay never makes the
+   * image again: the file itself is in the step's "changes" message, like a file that
+   * `executeCode` wrote.
+   */
+  output?: string;
+} | {
   /** This actually shouldn't ever appear in logs unless the agent misunderstands the tool. */
   toolName: "observeUserChanges";
   input: {};

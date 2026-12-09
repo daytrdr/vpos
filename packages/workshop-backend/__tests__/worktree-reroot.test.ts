@@ -196,8 +196,8 @@ function touchedPaths(impl: any, id: number): string[] {
   return [...touched.get(id) ?? []].toSorted();
 }
 
-const GUARD = "An executeCode call earlier in this step changed files, which take effect when " +
-    "the step ends. End this response and call this tool again in your next step.";
+const GUARD = "An executeCode or generateImage call earlier in this step changed files, which " +
+    "take effect when the step ends. End this response and call this tool again in your next step.";
 
 describe("re-rooting a worktree's chat pin in an agent step", () => {
   it("shows in live reads for the rest of the step, and its message declares it",
