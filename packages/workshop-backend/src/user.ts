@@ -279,8 +279,9 @@ export type ChatAiModel = UserAiModelRecord & {
   harness?: AgentHarness;
 
   /**
-   * The image model the turn's generateImage tool draws with: the first the user may run, as
-   * listModels("image") orders them. Absent when they have none, and the turn has no such tool.
+   * The image model the turn's generateImage tool draws with: the first that listModels("image")
+   * lists, which on an AI Gateway deployment must be one the deployment itself offers. Absent
+   * when there is none, and the turn has no such tool.
    */
   imageModel?: AiModelConfig;
 };
@@ -1802,10 +1803,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   async listModels(kind: ModelKind = "language"): Promise<AiChatAuthorInfo[]> {
-    return this.#listModels(kind, await getGatewayModels(this.env));
-  }
-
-  #listModels(kind: ModelKind, models: GatewayModels | null): AiChatAuthorInfo[] {
+    let models = await getGatewayModels(this.env);
     let result: AiChatAuthorInfo[] = [];
 
     // When AI Gateway mode is active, include the gateway models the deployment offers.
@@ -2043,7 +2041,10 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
         if (stored) models?.refuseUserModel(stored.profile.name);
         throw new Error(`No such model: ${modelId}`);
       }
-      let [image] = this.#listModels("image", models);
+      // On an AI Gateway deployment the deployment pays for every image, whichever record names
+      // the model (see getImageModel()), so there only a model it offers will do, and never one
+      // a user added, which could name a model the admin has not enabled.
+      let [image] = models ? models.list("image") : await this.listModels("image");
       let imageModel = image && this.#resolveModel(image.id, models)?.config;
       if (imageModel) result.aiModel = {...result.aiModel, imageModel};
     }

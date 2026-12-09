@@ -4105,9 +4105,17 @@ async function runAgentPass(
             throw new Error("The filename must end in .jpg, .jpeg, .png or .webp, which " +
                 "chooses the image's format.");
           }
-          // Every image is billed, so a file that could not be written is refused before one
-          // is made.
-          validateCodeChangeSchema({[workpieceId]: [[filename, {set: ""}]]});
+          // Every image is billed, so a file that could not be written, or a change the step
+          // has no room left for (see appendAgentEdit), is refused before one is made. The
+          // stand-in has the size of the image's change, whatever the image's.
+          let standIn: CodeChange = {[workpieceId]: [[filename,
+              {setBytes: {oid: "0".repeat(40), byteLength: 0}}]]};
+          validateCodeChangeSchema(standIn);
+          if (stepBuffer.bytes + codeChangeSerializedSize(standIn) > MAX_CODE_CHANGE_SIZE) {
+            throw new Error("Too many code changes in one step. End this response; the " +
+                "changes made so far are being saved, and you can make the image in your " +
+                "next step.");
+          }
           await assertWorktreeFileWritable(workpieceId, filename);
 
           let image = await hooks.generateImage(

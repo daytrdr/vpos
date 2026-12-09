@@ -74,12 +74,13 @@ the Worker with `opencodeHarness: true`).
 ## The agent's image tool
 
 A turn whose user has an enabled image model (`ChatAiModel.imageModel`, resolved with the chat's
-model in `getChatContext`) offers the agent `generateImage`, which draws with that model and saves
+model in `getChatContext`, and checked again before every image by `imageBindingConfig()`) offers
+the agent `generateImage`, which draws with that model and saves
 the picture as a file in a worktree, for the answer to show by its `worktree://` URL. It is the one
 tool besides `executeCode` whose file change replay does not re-run, since every image is billed:
 its result is recorded on the tool call, its file arrives with the step's "changes" message, and
 the file tools after it in the same step refuse to run (`assertNoExecutedChanges` in `agent.ts`).
-Agents that gadgets spawn do not get it.
+Agents that gadgets spawn do not get it, nor does a turn a gadget's callback starts.
 
 ## Auto-provisioned gatekeepers
 

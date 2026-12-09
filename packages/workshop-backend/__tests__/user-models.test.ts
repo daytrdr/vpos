@@ -493,8 +493,18 @@ describe("UserDurableObject gateway model modes", () => {
         async user => (await user.getChatContext(ENABLED_ID)).aiModel?.imageModel,
         { addedProviders: ["openai"], ...config });
     expect(await imageModel({})).toBeUndefined();
+    expect(await imageModel({ modelModes: { [IMAGE_ID]: "hidden" } })).toBeUndefined();
     expect(await imageModel({ modelModes: { [IMAGE_ID]: "enabled" } }))
         .toMatchObject({ provider: "openai", model: IMAGE_ID });
+
+    // The deployment pays for an image whichever record names the model, so a model the user
+    // added under a name of their own does not stand in for one the admin has not enabled.
+    expect(await inGatewayUser(async user => {
+      await user.addModel({ ...PROFILE, id: "my-image" },
+          { provider: "openai", model: IMAGE_ID, apiToken: "" });
+      expect((await user.listModels("image")).map(model => model.id)).toEqual(["my-image"]);
+      return (await user.getChatContext(ENABLED_ID)).aiModel?.imageModel;
+    }, { addedProviders: ["openai"] })).toBeUndefined();
   });
 
   // Chats and spawners take the language models, which no decision model can serve.

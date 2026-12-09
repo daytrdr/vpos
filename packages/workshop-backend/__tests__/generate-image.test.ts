@@ -10,10 +10,11 @@ import {
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { keyString } from "@gadgets/typed-storage";
+import { codeChangeSerializedSize, MAX_CODE_CHANGE_SIZE } from "@gadgets/workshop-shared/code-change";
 import type {
   AiChatAuthorInfo, AiChatMessage, AiModelConfig,
 } from "@gadgets/workshop-shared/api";
-import { runAgent } from "../src/agent";
+import { runAgent, type WorktreeTurnAccess } from "../src/agent";
 import type { OverseerDurableObject } from "../src/overseer.js";
 
 declare module "cloudflare:workers" {
@@ -140,6 +141,39 @@ describe("the agent's generateImage tool", () => {
     ]);
     expect(requests).toEqual([]);
     expect(chatMessages(impl).some(msg => msg.type === "changes" && msg.change)).toBe(false);
+  }));
+
+  it("refuses an image the step has no room left to save", () => withChat(async (impl, ids) => {
+    let requests = stubImagesApi();
+    // Code that leaves the step's change budget 100 units short of full, standing in for
+    // executeCodeMode.
+    let empty = codeChangeSerializedSize({ [ids.worktree]: [["big.txt", { set: "" }]] });
+    impl.executeCodeMode = async (...args: unknown[]) => {
+      (args[6] as WorktreeTurnAccess).appendChange(
+          ids.worktree, "big.txt", { set: "x".repeat((MAX_CODE_CHANGE_SIZE - empty - 100) / 2) });
+      return "filled";
+    };
+    let { turn } = await agentTurn(impl, [[
+      fauxToolCall("executeCode", { code: "fill" }), generate({}),
+    ]], IMAGE_MODEL);
+    expect(turn).toEqual(["filled", expect.stringContaining("Too many code changes in one step.")]);
+    expect(requests).toEqual([]);
+  }));
+
+  it("asks the deployment again before every image", () => withChat(async impl => {
+    let requests = stubImagesApi();
+    // An AI Gateway deployment, on which an image model is disabled until the admin enables it:
+    // the turn got the model when it started, and the admin has disabled it since.
+    let gateway: Record<string | symbol, unknown> = {
+      CF_AI_GATEWAY: "platform-gateway", CF_AI_GATEWAY_ACCOUNT_ID: "account-id",
+      CF_AI_GATEWAY_API_TOKEN: "gateway-token", CF_AI_GATEWAY_PROVIDERS: "openai",
+    };
+    impl.env = new Proxy(impl.env, {
+      get: (target, key) => key in gateway ? gateway[key] : Reflect.get(target, key),
+    });
+    let { turn } = await agentTurn(impl, [[generate({})]], IMAGE_MODEL);
+    expect(turn).toEqual([expect.stringContaining("is disabled on this deployment")]);
+    expect(requests).toEqual([]);
   }));
 
   it("reports the image model's failure in the tool's own words", () => withChat(async impl => {
