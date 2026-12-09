@@ -13,6 +13,8 @@ function TemplatePage() {
   const router = useRouter()
   return (
     <TemplatePane
+      // Another template starts over: what was chosen to set one up is not another's.
+      key={templateId}
       templateId={templateId}
       onOpenTemplate={({ id }) => navigate({ to: '/library/templates/$templateId', params: { templateId: id } })}
       templateHref={({ id }) => router.buildLocation({ to: '/library/templates/$templateId', params: { templateId: id } }).href}

@@ -198,7 +198,7 @@ export const GadgetSettingsView = ({
       onOpen={binding.kind === 'agent' && binding.chatId === undefined && onOpenAgent ? () => onOpenAgent(binding.target) : undefined}
       href={binding.kind === 'agent' && binding.chatId === undefined ? agentHref?.(binding.target) : undefined}
       attention={binding.kind === 'agent' ? agentAttention?.(binding.target) : undefined}
-      onChangeModel={binding.kind === 'model' && binding.chatId === undefined ? () => setModelDialog({ open: true, changing: binding.name, initial: binding.modelId }) : undefined}
+      onChangeModel={binding.kind === 'model' && !binding.imageModel && binding.chatId === undefined ? () => setModelDialog({ open: true, changing: binding.name, initial: binding.modelId }) : undefined}
     />
   )
 

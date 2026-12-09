@@ -10,6 +10,7 @@ import {
   type ModelKind,
   type WorkpieceSummary,
   type WorkpiecesSubscriber,
+  modelKind,
   validateBindingName,
 } from '@gadgets/workshop-shared/api'
 
@@ -25,6 +26,12 @@ export type GadgetBinding = Omit<GadgetBindingInfo, 'kind'> & {
   model?: string
   /** Which of the user's models a model is (`listModels()`), to name it as they know it and to change it. */
   modelId?: string
+  /**
+   * Set for an image model. The models offered here are the language and decision models
+   * (`useBindableModels`), and code written for an image model cannot call one of those, so an
+   * image model is not changed here.
+   */
+  imageModel?: true
 }
 
 /** One of the lists a gadget's settings show, as far as it has got. */
@@ -90,7 +97,12 @@ export const describeBinding = (
       return { ...binding, kind: 'agent', ...(model ? { model } : {}) }
     }
     case 'aiModel':
-      return { ...binding, kind: 'model', ...(spec?.type === 'aiModel' ? { model: spec.modelName, modelId: spec.modelId } : {}) }
+      return {
+        ...binding,
+        kind: 'model',
+        ...(spec?.type === 'aiModel' ? { model: spec.modelName, modelId: spec.modelId } : {}),
+        ...(spec?.type === 'aiModel' && modelKind(spec.provider, spec.modelName) === 'image' ? { imageModel: true as const } : {}),
+      }
     default:
       return { ...binding, kind: 'service' }
   }
