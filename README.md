@@ -31,7 +31,7 @@ These are the features on the `brandon-ai` branch beyond upstream Cloudflare OS:
 
 * **OpenCode harness.** A chat turn can run in [OpenCode](https://opencode.ai) as well as Pi, through the kernel's own tools and model routing. Admins choose which harnesses to offer. OpenCode runs in its own Worker (`packages/opencode-harness`), so it adds nothing to the backend's memory. Evals run across harnesses as well as models.
 * **OpenRouter provider.** Admins can enable OpenRouter on the Models tab and offer any OpenRouter model (about 400 come with full metadata), routed through the AI Gateway with the key stored there.
-* **Image generation.** Image is a third model kind, beside language and decision models. A gadget or workflow can bind an OpenAI image model and call `generate({ prompt, shape, quality, format })`. The model starts out disabled until an admin enables it, because every image is billed.
+* **Image generation.** Image is a third model kind, beside language and decision models. A gadget or workflow can bind an OpenAI image model and call `generate({ prompt, shape, quality, format })`, and in a chat the agent makes a picture with its `generateImage` tool, saved as a file the answer shows. The model starts out disabled until an admin enables it, because every image is billed.
 * **Web search through OpenRouter.** The Web Search gatekeeper searches through OpenRouter's Exa search with the stored OpenRouter key. Switching back to Ceramic is a one-constant change.
 
 ### Blueprints

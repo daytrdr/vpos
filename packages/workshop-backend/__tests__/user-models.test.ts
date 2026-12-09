@@ -154,6 +154,19 @@ describe("UserDurableObject model editing", () => {
           .rejects.toThrow("The Auto Router model runs only through an AI Gateway.");
     });
   });
+
+  it("gives a turn the first image model the user has, and none when they have none", async () => {
+    const { inDo } = await userWithModel();
+    const image = { provider: "openai" as const, model: "gpt-image-2.6-sunburst", apiToken: "sk-image" };
+    await inDo(async user => {
+      expect((await user.getChatContext(PROFILE.id)).aiModel).toEqual({ profile: PROFILE, config: CONFIG });
+      await user.addModel({ ...PROFILE, id: "my-image" }, image);
+      await user.addModel({ ...PROFILE, id: "other-image" }, { ...image, apiToken: "sk-other" });
+      expect((await user.getChatContext(PROFILE.id)).aiModel?.imageModel).toEqual(image);
+      // Only a turn has one, and a turn has a model.
+      expect(await user.getChatContext(null)).not.toHaveProperty("aiModel");
+    });
+  });
 });
 
 const listedIds = async (user: UserDurableObject) =>
@@ -471,6 +484,17 @@ describe("UserDurableObject gateway model modes", () => {
       expect((await user.getChatContext("claude-haiku-4-5")).aiModel?.profile.name)
           .toBe("Claude Haiku 4.5");
     }, DISABLED));
+  });
+
+  // Every image is billed, so an image model is disabled until the admin enables it.
+  it("gives a turn the deployment's image model only once the admin enables it", async () => {
+    const IMAGE_ID = "gpt-image-2.6-sunburst";
+    const imageModel = (config: Partial<AdminConfig>) => inGatewayUser(
+        async user => (await user.getChatContext(ENABLED_ID)).aiModel?.imageModel,
+        { addedProviders: ["openai"], ...config });
+    expect(await imageModel({})).toBeUndefined();
+    expect(await imageModel({ modelModes: { [IMAGE_ID]: "enabled" } }))
+        .toMatchObject({ provider: "openai", model: IMAGE_ID });
   });
 
   // Chats and spawners take the language models, which no decision model can serve.

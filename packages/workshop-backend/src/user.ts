@@ -277,6 +277,12 @@ function resolveWithheldSecrets(
 export type ChatAiModel = UserAiModelRecord & {
   /** The harness the turn runs in; absent runs Pi. Chosen per turn, never stored with the model. */
   harness?: AgentHarness;
+
+  /**
+   * The image model the turn's generateImage tool draws with: the first the user may run, as
+   * listModels("image") orders them. Absent when they have none, and the turn has no such tool.
+   */
+  imageModel?: AiModelConfig;
 };
 
 export type UserChatContext = {
@@ -1796,7 +1802,10 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   async listModels(kind: ModelKind = "language"): Promise<AiChatAuthorInfo[]> {
-    let models = await getGatewayModels(this.env);
+    return this.#listModels(kind, await getGatewayModels(this.env));
+  }
+
+  #listModels(kind: ModelKind, models: GatewayModels | null): AiChatAuthorInfo[] {
     let result: AiChatAuthorInfo[] = [];
 
     // When AI Gateway mode is active, include the gateway models the deployment offers.
@@ -2034,6 +2043,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
         if (stored) models?.refuseUserModel(stored.profile.name);
         throw new Error(`No such model: ${modelId}`);
       }
+      let [image] = this.#listModels("image", models);
+      let imageModel = image && this.#resolveModel(image.id, models)?.config;
+      if (imageModel) result.aiModel = {...result.aiModel, imageModel};
     }
 
     // Resolve the quick model (used for lightweight tasks like title generation): the user's

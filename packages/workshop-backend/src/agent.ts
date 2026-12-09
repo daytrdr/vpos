@@ -1,6 +1,6 @@
 import { AGENT_SPAWNER_CONNECTION_ID, AiChatMessage, AiChatAuthorInfo, AiToolCall, AiChatMessageBody, AiChatStreamEvent, AlwaysAvailableResource, BlueprintBinding, BlueprintMerge, BlueprintOutput, ChatGadgetPinRecord, MainlineMergeGadget, ModelKind, WorkpieceId, type AiModelConfig, isTextLikeAttachmentMimeType, validateBindingName } from '@gadgets/workshop-shared/api';
 import { applyCodeChange, codeChangeSerializedSize, MAX_CODE_CHANGE_SIZE, replaceSpanChange, validateCodeChangeSchema,
-  validateCodeChangeContent, type FileContent, type CodeContent, type CodeChange,
+  validateCodeChangeContent, type BytesRef, type FileContent, type CodeContent, type CodeChange,
   type FileChange } from '@gadgets/workshop-shared/code-change';
 import { PDF_MIME_TYPE, modelApiSupportsPdfAttachments } from './chat-attachment-pdf';
 import { snapshotChatEmbeds } from './chat-embeds';
@@ -34,6 +34,7 @@ import { traceRejectedToolCall, traceTool } from "./agent-tracing";
 import { AgentTurnError, completeText, httpStatusFromError, zeroUsage } from "./ai-invoke";
 import type { CachedRequest, ModelHandle } from "./ai-models";
 import type { AgentLoop } from "./opencode-loop";
+import type { ImageRequest } from "./image-model-binding";
 import { blobOid } from "./git-codec";
 import { assertNoNul, type WholeTextReadOptions } from "./git-cache";
 import type {
@@ -585,6 +586,15 @@ export interface AgentHooks {
    * (a whole-file write is coherent against any base).
    */
   assertWorktreePathWritable(commit: string, path: string): Promise<void>;
+
+  /**
+   * Make one image with `model` for the generateImage tool, and store it as a blob in the
+   * workspace's Git store for a worktree file to hold. Billed as `model` bills, on `initiator`'s
+   * behalf. Throws if the model refuses the prompt, takes too long or fails, in words that repeat
+   * nothing of the prompt or the provider's answer (see getImageModel()).
+   */
+  generateImage(chatId: number, model: AiModelConfig, initiator: AiChatAuthorInfo,
+                request: ImageRequest): Promise<BytesRef>;
 
   /**
    * The grep tool's scan: the lines matching `pattern` in the searchable files under `path` in
@@ -1465,6 +1475,18 @@ Omit \`commitId\` to start empty, for example for generated images, scripts, or 
 In \`executeCode\`, the worktree's env binding additionally offers a programmatic API — \`listFiles\`, \`grep\`, \`commit\` (write a git commit of the worktree's content), \`diff\`, and more; use \`describeBinding\` to see it.
 `.trim();
 
+let GENERATE_IMAGE_TOOL_DESCRIPTION = `
+Make a picture from a description with an AI image model, and save it as a file in a worktree. Use it when the user asks for an image, illustration, photo or other picture a model should draw. Draw charts, diagrams and anything that must show exact figures or wording yourself instead, as an inline view or an SVG file: an image model invents such details.
+
+The image is saved at \`filename\` in the worktree \`workpiece\` names. Use a suitable existing worktree, or create an empty one with \`createWorktree\` first. The filename's extension chooses the format: \`.jpg\` (the smallest, and the usual choice), \`.png\` or \`.webp\`. Show the image in your answer with \`![description](worktree://BINDING/filename)\`. To look at it yourself, read the file with \`readFile\` in a later step.
+
+The image model sees only \`prompt\`, and nothing else of this conversation, so describe everything the picture should show. Every image is billed and can take a minute or two: make one per request unless the user asks for more, and make it again only when the user asks for a change. \`quality\` defaults to "medium"; "low" suits drafts, and "high" costs several times as much, so use it only when asked.
+`.trim();
+
+// The image formats the generateImage tool saves, by the filename extension that chooses each.
+const IMAGE_FILE_FORMATS = new Map<string, NonNullable<ImageRequest["format"]>>(
+    [["jpg", "jpeg"], ["jpeg", "jpeg"], ["png", "png"], ["webp", "webp"]]);
+
 let GREP_TOOL_DESCRIPTION = `
 Search a workpiece's files for lines matching a regular expression (JavaScript syntax, matched one line at a time; case-sensitive unless the pattern starts with \`(?i)\`). Each match is reported as \`path:line:text\`, like \`grep -n\`. With \`path\` omitted the whole workpiece is searched; a file path searches that file, a directory path searches it recursively. Very long results are cut short and end with a line saying how many matches were left out; narrow the pattern or the path to see them.
 
@@ -1749,7 +1771,8 @@ export async function runAgent(
     abortSignal: AbortSignal,
     initiator: AiChatAuthorInfo,
     modelConfig: AiModelConfig,
-    loop: AgentLoop = runAgentLoopContinue): Promise<CachedRequest | undefined> {
+    loop: AgentLoop = runAgentLoopContinue,
+    imageModel?: AiModelConfig): Promise<CachedRequest | undefined> {
   // Provider retries and compaction reloads are passes of this execution, not new executions.
   const progress: AgentProgress = {
     executionId: crypto.randomUUID(),
@@ -1759,7 +1782,8 @@ export async function runAgent(
   while (true) {
     let history = hooks.loadChatHistory(chatId);
     let outcome = await runAgentPass(
-        hooks, handle, chatId, author, history, abortSignal, initiator, modelConfig, progress, loop);
+        hooks, handle, chatId, author, history, abortSignal, initiator, modelConfig, progress, loop,
+        imageModel);
     if (outcome.type === "transientFailure") {
       if (++retries > TRANSIENT_FAILURE_RETRIES) throw outcome.error;
       // The failed request persisted nothing, so the retry starts from the last saved step. What
@@ -1784,7 +1808,8 @@ async function runAgentPass(
     initiator: AiChatAuthorInfo,
     modelConfig: AiModelConfig,
     progress: AgentProgress,
-    loop: AgentLoop): Promise<AgentPassOutcome> {
+    loop: AgentLoop,
+    imageModel: AiModelConfig | undefined): Promise<AgentPassOutcome> {
   const progressLogger = logger.with({chatId, executionId: progress.executionId});
 
   // The workspace's gadget registry, snapshotted at the start of the turn (gadgets provisional
@@ -2962,6 +2987,14 @@ async function runAgentPass(
                   }
                   toolOutput = {text: toolCall.output};
                   break;
+                case "generateImage":
+                  // Recorded rather than re-run, which would bill another image. The file it
+                  // saved is in the step's "changes" message, as for executeCode.
+                  if (toolCall.output === undefined) {
+                    throw new Error("generateImage tool call in log is missing output");
+                  }
+                  toolOutput = {text: toolCall.output};
+                  break;
                 case "observeUserChanges":
                   // The agent shouldn't call this tool explicitly (synthetic calls are
                   // reconstructed from "changes"/"revert" messages, not stored in the log), but
@@ -3336,17 +3369,17 @@ async function runAgentPass(
   let revisions = new Map<WorkpieceId, number>();
   let bumpRevision = (id: WorkpieceId) => revisions.set(id, (revisions.get(id) ?? 0) + 1);
 
-  // Whether an executeCode call this step changed files: buffered changes, or re-rooted a
-  // worktree. Replay re-runs no executeCode, so a file tool later in the step would replay
+  // Whether an executeCode or generateImage call this step changed files: buffered changes, or
+  // re-rooted a worktree. Replay re-runs neither, so a file tool later in the step would replay
   // against content without those changes; the file tools refuse to run instead (see
   // assertNoExecutedChanges). Nothing is lost, since every tool call of a step is made before
   // any of them runs, so such a call was made without seeing the execution's result anyway.
   let executedCodeChangedFiles = false;
   let assertNoExecutedChanges = () => {
     if (executedCodeChangedFiles) {
-      throw new Error("An executeCode call earlier in this step changed files, which take " +
-          "effect when the step ends. End this response and call this tool again in your next " +
-          "step.");
+      throw new Error("An executeCode or generateImage call earlier in this step changed " +
+          "files, which take effect when the step ends. End this response and call this tool " +
+          "again in your next step.");
     }
   };
 
@@ -3728,6 +3761,20 @@ async function runAgentPass(
         "in the system prompt or chosen when creating it.",
   });
 
+  // Writing over a worktree's symlink or submodule entry is rejected with the same descriptive
+  // error reading one gets, and a base *directory* path too -- such a write could never commit
+  // (a whole-file write needs no readable *content*, so this is the one base check the set path
+  // makes). A removed path is a new file: the base entry it displaced is already gone, so no
+  // check applies. Nor does any to a gadget's file.
+  let assertWorktreeFileWritable = async (workpieceId: WorkpieceId, filename: string) => {
+    let base = worktreeBase(workpieceId);
+    if (base !== undefined &&
+        !sessionContent.get(workpieceId)?.has(filename) &&
+        !worktreeRemovedPaths.get(workpieceId)?.has(filename)) {
+      await hooks.assertWorktreePathWritable(base, filename);
+    }
+  };
+
   // The images readFile has shown in the current step, and their bytes.
   let stepImages = 0, stepImageBytes = 0;
   let tools: Record<string, AgentTool> = {
@@ -3837,17 +3884,7 @@ async function runAgentPass(
               hooks.resolveWorkpieceRoot(resolveToolWorkpieceId(workpiece), true, chatId);
           assertMayModifyWorkpiece(resolved.workpieceId);
 
-          // Writing over a worktree's symlink or submodule entry is rejected with the same
-          // descriptive error reading one gets, and a base *directory* path too -- such a
-          // write could never commit (a whole-file write needs no readable *content*, so this
-          // is the one base check the set path makes). A removed path is a new file: the base
-          // entry it displaced is already gone, so no check applies.
-          let base = worktreeBase(resolved.workpieceId);
-          if (base !== undefined &&
-              !sessionContent.get(resolved.workpieceId)?.has(filename) &&
-              !worktreeRemovedPaths.get(resolved.workpieceId)?.has(filename)) {
-            await hooks.assertWorktreePathWritable(base, filename);
-          }
+          await assertWorktreeFileWritable(resolved.workpieceId, filename);
 
           // The first write to an unpinned gadget with committed code pins it at the current
           // head (a whole-file overwrite is coherent against any base, so no read gate here --
@@ -4032,6 +4069,65 @@ async function runAgentPass(
         }
       }
     }),
+
+    // Offered only on a turn that has an image model (see ChatAiModel.imageModel).
+    ...(imageModel && {generateImage: defineTool({
+      name: "generateImage",
+      label: "Generate image",
+      description: GENERATE_IMAGE_TOOL_DESCRIPTION,
+      parameters: Type.Object({
+        prompt: Type.String({description: "What the image should show."}),
+        workpiece: Type.String({
+          description: "Env binding name of the worktree to save the image in.",
+        }),
+        filename: Type.String({
+          description: "Path of the image file in the worktree, ending in .jpg, .png or .webp.",
+        }),
+        shape: Type.Optional(Type.Union(
+            [Type.Literal("square"), Type.Literal("landscape"), Type.Literal("portrait")],
+            {description: "1024x1024, 1536x1024 or 1024x1536 pixels. Default: square."})),
+        quality: Type.Optional(Type.Union(
+            [Type.Literal("low"), Type.Literal("medium"), Type.Literal("high")],
+            {description: "How much work the model puts in. Default: medium."})),
+      }),
+      execute: async (toolCallId, {prompt, workpiece, filename, shape, quality}) => {
+        try {
+          let {workpieceId} =
+              hooks.resolveWorkpieceRoot(resolveToolWorkpieceId(workpiece), true, chatId);
+          if (!hooks.isWorktree(workpieceId)) {
+            throw new Error("An image is saved in a worktree, and this is not one. Pass a " +
+                "worktree's env name, creating an empty worktree with createWorktree if the " +
+                "chat has none for generated files.");
+          }
+          let format = IMAGE_FILE_FORMATS.get(
+              /\.(\w+)$/.exec(filename)?.[1].toLowerCase() ?? "");
+          if (format === undefined) {
+            throw new Error("The filename must end in .jpg, .jpeg, .png or .webp, which " +
+                "chooses the image's format.");
+          }
+          // Every image is billed, so a file that could not be written is refused before one
+          // is made.
+          validateCodeChangeSchema({[workpieceId]: [[filename, {set: ""}]]});
+          await assertWorktreeFileWritable(workpieceId, filename);
+
+          let image = await hooks.generateImage(
+              chatId, imageModel, initiator, {prompt, shape, quality, format});
+          // Buffered as the worktree binding's writeBytes() buffers a file (see
+          // WorktreeSessionImpl), and likewise not re-run on replay.
+          worktreeTurnAccess.appendChange(workpieceId, filename, {setBytes: image});
+          executedCodeChangedFiles = true;
+
+          let url = `worktree://${workpiece.replace(/^env\./, "")}/` +
+              filename.split("/").map(encodeURIComponent).join("/");
+          let output = `Saved the image (${image.byteLength} bytes) as ${filename}. Show it ` +
+              `in your answer with ![description](${url}).`;
+          return toolResult(output, {output} as Partial<AiToolCall>);
+        } catch (error) {
+          toolCallNotes.set(toolCallId, {error: toolErrorText(error)});
+          throw error;
+        }
+      }
+    })}),
 
     observeUserChanges: defineTool({
       name: "observeUserChanges",
