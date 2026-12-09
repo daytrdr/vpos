@@ -29,7 +29,7 @@ import { killProcessTree, killProcessTreeEscalating } from "../kill-process-tree
 import { mapConcurrent } from "../map-concurrent.ts";
 import { vpRunEnv } from "../vp/concurrency.ts";
 import {
-  collectAssets, collectModules, stableStringify, type CollectedAssets,
+  collectAssets, collectModules, firstTwoByteCharacter, stableStringify, type CollectedAssets,
 } from "./hash-lib.ts";
 import {
   generateManifest, readDeployablePackages, readDeployInputs,
@@ -39,6 +39,12 @@ import {
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const PACKAGES_DIR = join(ROOT, "packages");
 const FRONTEND_DIR = join(PACKAGES_DIR, "workshop-frontend");
+
+// The Workers whose bundles may hold a character above U+00FF (see the check in main()). OpenCode,
+// nearly all of the OpenCode harness's bundle, ships such characters in regular expressions of its
+// own (curly quotes it normalizes, a provider's error text), which only patching its packages
+// would remove. That Worker's isolate holds one chat turn's OpenCode and nothing else.
+const TWO_BYTE_BUNDLES: ReadonlySet<string> = new Set(["opencode-harness"]);
 
 // Captured rather than inherited (see `run`), so it has to be bounded. Wrangler's dry-run output is
 // a few KiB; this is a ceiling on a pathological build, not a budget.
@@ -362,6 +368,26 @@ async function main() {
 
   // 1. Every bundle, overlapping.
   const { bundles, assets } = await buildAll(packages, args.concurrency);
+
+  // V8 would store a bundle that holds a character above U+00FF two bytes per character.
+  // Wrangler escapes those in strings, and minifying drops ordinary comments, but a regular
+  // expression literal and a legal comment (`/*!`, `@license`) reach the bundle as written.
+  // Checked here, not as each bundle is collected, so one run names every Worker. Text modules
+  // are left out: some hold such characters today. So is a Worker in TWO_BYTE_BUNDLES.
+  const twoByte = packages.flatMap((pkg, i) => bundles[i].modules.flatMap((mod) => {
+    const found = mod.type === "esm" && !TWO_BYTE_BUNDLES.has(pkg.name)
+        ? firstTwoByteCharacter(mod.bytes) : undefined;
+    if (!found) return [];
+    const codePoint = found.codePoint.toString(16).toUpperCase().padStart(4, "0");
+    return [`${pkg.name} (${mod.name}): U+${codePoint} in ${JSON.stringify(found.excerpt)}`];
+  }));
+  if (twoByte.length > 0) {
+    throw new Error(
+        "a Worker bundle holds a character above U+00FF, so V8 would store all of its source " +
+        "two bytes per character. In a regular expression of ours, write the character as a " +
+        "\\u escape. In a dependency, patch the regular expression or licence comment that " +
+        `holds it.\n${twoByte.map((line) => `      ${line}`).join("\n")}`);
+  }
 
   // 2. Everything below is ordered by package, so the release bytes do not depend on which build
   //    finished first.

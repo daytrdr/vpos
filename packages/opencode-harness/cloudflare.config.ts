@@ -19,10 +19,6 @@ export const wrangler = {
   // `import.meta.url` as undefined, which @effect/platform-node passes to createRequire() as it
   // loads. Nothing else in the Worker reads it.
   define: { "import.meta.url": JSON.stringify("file:///index.js") },
-  // OpenCode is nearly all of the bundle, and a Durable Object's isolate keeps its source in
-  // memory, so it is minified. Wrangler keeps function and class names (`keep_names`), so stack
-  // traces still name them.
-  minify: true,
 } satisfies WranglerExtras;
 
 export const migrations: DurableObjectMigration[] = [

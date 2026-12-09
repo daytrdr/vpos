@@ -32,6 +32,17 @@ describe("parseAdminConfig", () => {
     expect(normalizeAdminConfig({ signupsEnabled: false }).userSearchEnabled).toBe(true);
   });
 
+  it("allows snapshot sharing unless that is stored as off, on configs stored before it too", () => {
+    expect(parseAdminConfig(null).snapshotSharingEnabled).toBe(true);
+    for (let stored of ['{"signupsEnabled":false}', '{"snapshotSharingEnabled":null}',
+        '{"snapshotSharingEnabled":"false"}', '{"snapshotSharingEnabled":0}']) {
+      expect(parseAdminConfig(stored).snapshotSharingEnabled, stored).toBe(true);
+    }
+    expect(parseAdminConfig(serializeAdminConfig(
+        { ...DEFAULT_ADMIN_CONFIG, snapshotSharingEnabled: false })).snapshotSharingEnabled)
+        .toBe(false);
+  });
+
   it("drops malformed format entries rather than the whole list", () => {
     let config = parseAdminConfig(JSON.stringify({
       formats: [
@@ -637,7 +648,7 @@ describe("admin config admin access", () => {
   // The environment's bounds are applied where the choice is enforced, never here, so a stored
   // choice outside today's bounds is kept for when they change.
   it("keeps a stored choice whatever the environment's bounds", () => {
-    for (let level of ["off", "metadata"] as const) {
+    for (let level of ["off", "metadata", "content"] as const) {
       expect(normalizeAdminConfig({ adminWorkspaceAccess: level }).adminWorkspaceAccess).toBe(level);
     }
     for (let days of [1, 7, 365, MAX_ADMIN_AUDIT_RETENTION_DAYS]) {
@@ -655,6 +666,11 @@ describe("admin config admin access", () => {
     // The mirror's path: readAdminConfig() parses what the KV key holds.
     expect(parseAdminConfig(JSON.stringify({ adminWorkspaceAccess: "full" })).adminWorkspaceAccess)
         .toBe("off");
+  });
+
+  it("keeps a stored content level through the mirror", () => {
+    let mirror = serializeAdminConfig({ ...DEFAULT_ADMIN_CONFIG, adminWorkspaceAccess: "content" });
+    expect(parseAdminConfig(mirror).adminWorkspaceAccess).toBe("content");
   });
 
   it("defaults an access level that was never stored", () => {

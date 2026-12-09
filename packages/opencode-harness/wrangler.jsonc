@@ -18,10 +18,11 @@
       "head_sampling_rate": 0.5
     }
   },
+  "minify": true,
+  "upload_source_maps": true,
   "define": {
     "import.meta.url": "\"file:///index.js\""
   },
-  "minify": true,
   "migrations": [
     {
       "tag": "v1",

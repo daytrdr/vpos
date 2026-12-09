@@ -11,6 +11,7 @@ import '../styles.css'
 
 vi.mock('@tanstack/react-router', () => ({ useNavigate: () => () => undefined }))
 vi.mock('../useAvatar', () => ({ useAvatar: () => null }))
+vi.mock('../FeatureFlagsContext', () => ({ useUiFeatureFlag: () => ({ enabled: false, loading: false }) }))
 vi.mock('../AuthContext', () => ({
   useAuthenticatedApi: () => ({
     authenticatedApi: {}, logout: () => undefined, currentUser: { id: 'ada@example.test', name: 'Ada' }, isAdmin: false,

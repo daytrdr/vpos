@@ -92,7 +92,7 @@ Approval happens *asynchronously*. The gatekeeper simulates the outcome so the a
 
 ### Sandboxing and capabilities
 
-* A gadget's server runs in a [Dynamic Worker](https://blog.cloudflare.com/dynamic-workers/) with no internet access. It can reach only the bindings you grant it.
+* A gadget's server runs in a [Dynamic Worker](https://blog.cloudflare.com/dynamic-workers/) with limited internet access. By default it can read public web sites, but not write to them or reach private data. Beyond that, it can reach only the bindings you grant it.
 * A gadget's client runs in a sandboxed iframe that talks to its server only over Cap'n Web via `postMessage`.
 * Agents and gadgets start with access to nothing. You *introduce* them to resources, such as a repo, a doc or a calendar, one at a time.
 

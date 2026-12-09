@@ -137,10 +137,11 @@ describe('AdminActivityPanel', () => {
   const figures = () => Object.fromEntries([...container.querySelectorAll('dl > div')]
     .map((figure) => [figure.querySelector('dt')?.textContent, figure.querySelector('dd')?.textContent]))
 
-  // The select labelled `name`.
+  // The select labelled `name`: its trigger points to its field's label with aria-labelledby.
   const select = (name: string) => {
     const element = [...container.querySelectorAll<HTMLElement>('[role="combobox"]')]
-      .find((combobox) => combobox.getAttribute('aria-label') === name)
+      .find((combobox) => (combobox.getAttribute('aria-labelledby') ?? '').split(' ')
+        .some((id) => document.getElementById(id)?.textContent === name))
     if (!element) throw new Error(`no select ${name}`)
     return element
   }

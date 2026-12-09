@@ -22,7 +22,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "jsonc-parser";
 import { resolveBinEntry } from "./bin-entry.ts";
-import { getDevServerConfig } from "./dev-server-config.ts";
+import { devAdmins, getDevServerConfig } from "./dev-server-config.ts";
 import { generateWorkerConfigs } from "./generate-worker-configs.ts";
 import { killProcessTree } from "./kill-process-tree.ts";
 import { pnpmCommand } from "./pnpm-command.ts";
@@ -601,9 +601,12 @@ for (const dir of INTERNAL_WORKER_DIRS) {
 
   config.services = config.services || [];
 
-  // For local testing, create an account named "admin" to test admin features.
+  // For local testing, create an account named "admin" to test admin features. ADMINS in the
+  // shell, comma-separated usernames, replaces that list: `ADMINS=admin,grace pnpm dev-server`
+  // gives a second admin, which approving a request for content access needs. Local development
+  // only: no deployment path reads it.
   config.vars = config.vars || {};
-  config.vars.ADMINS = ["admin"];
+  config.vars.ADMINS = devAdmins(process.env.ADMINS);
   // A local instance, where `cf-os api` may act as anyone. Never set by a deployment.
   config.vars.WORKSHOP_ENVIRONMENT = "development";
 
@@ -619,17 +622,17 @@ for (const dir of INTERNAL_WORKER_DIRS) {
     "DISABLE_PASSWORD_AUTH", "AUTH_GATEKEEPERS", "SESSION_LIFETIME_HOURS", "ENABLE_CLOUDFLARE_LIMITS",
     "PUBLIC_BASE_URL",
     "DAILY_LLM_CALL_LIMIT", "MINIMUM_CLOUDFLARE_BALANCE",
-    // Platform AI Gateway — makes the cross-provider model catalog available. CF_AI_GATEWAY
-    // always needs CF_AI_GATEWAY_ACCOUNT_ID plus one transport: the WORKERS_AI binding
-    // (start with --use-workers-ai-binding; CF_AI_GATEWAY_USE_BINDING=false opts out, e.g.
-    // when the gateway lives in a different account than the dev binding) or
-    // CF_AI_GATEWAY_API_TOKEN over HTTPS. The google provider can't ride the binding and
-    // needs the token even when the binding is present.
+    // Platform AI Gateway -- makes the cross-provider model catalog available.
+    // CF_AI_GATEWAY always needs CF_AI_GATEWAY_ACCOUNT_ID plus one transport:
+    // the WORKERS_AI binding (start with --use-workers-ai-binding;
+    // CF_AI_GATEWAY_USE_BINDING=false opts out, e.g. when the gateway lives in
+    // a different account than the dev binding) or CF_AI_GATEWAY_API_TOKEN.
     "CF_AI_GATEWAY", "CF_AI_GATEWAY_PROVIDERS", "CF_AI_GATEWAY_ACCOUNT_ID",
     "CF_AI_GATEWAY_API_TOKEN", "CF_AI_GATEWAY_USE_BINDING",
     // The bounds on admin access to workspaces (see docs/admin-access.md), e.g.
-    // `ADMIN_WORKSPACE_ACCESS_MAX=off pnpm dev-server` turns the dev admin's inspection off.
-    "ADMIN_WORKSPACE_ACCESS_MAX", "ADMIN_AUDIT_RETENTION_MIN_DAYS",
+    // `ADMIN_WORKSPACE_ACCESS_MAX=off pnpm dev-server` turns the dev admin's inspection off, and
+    // `ADMIN_WORKSPACE_WRITES=on pnpm dev-server` lets the dev admin write to workspaces.
+    "ADMIN_WORKSPACE_ACCESS_MAX", "ADMIN_AUDIT_RETENTION_MIN_DAYS", "ADMIN_WORKSPACE_WRITES",
   ];
   // OAuth app credentials (GOOGLE_/GITHUB_/CLOUDFLARE_OAUTH_*) are NOT passed to the backend anymore;
   // they are injected into the gatekeeper Workers (see SHARED_GATEKEEPER_CREDS below).

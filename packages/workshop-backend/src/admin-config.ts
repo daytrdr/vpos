@@ -10,9 +10,10 @@
 // here — it stays env-var driven so it can't be changed by a compromised admin session. Everything
 // here is enabled by default; the admin UI opts things *out*.
 
-import { AGENT_HARNESSES, AdminSettingChange, AiModelProvider, AmbientGatekeeperMode, BlueprintBinding, BlueprintMetadata, BlueprintOutput, DEFAULT_BANNER_COLOR, GatewayModel, GatewayModelCapabilities, GatewayModelMode, GatewayModelSettings, MAX_ADMIN_AUDIT_RETENTION_DAYS, MAX_UPDATE_CHECK_INTERVAL_MINUTES, MAX_UPDATE_HOURS, OutputFormatOffer, REASONING_LEVELS, SUGGESTED_MODELS, isAdminWorkspaceAccess, isAmbientGatekeeperMode, isBannerColor, isGatewayModelMode, isOutputIcon, isReasoningLevel } from "@gadgets/workshop-shared/api";
+import { AGENT_HARNESSES, AdminSettingChange, AiModelProvider, AmbientGatekeeperMode, BlueprintBinding, BlueprintMetadata, BlueprintOutput, DEFAULT_BANNER_COLOR, GatewayModel, GatewayModelCapabilities, GatewayModelMode, GatewayModelSettings, ADMIN_CONNECTION_ID, MAX_ADMIN_AUDIT_RETENTION_DAYS, MAX_UPDATE_CHECK_INTERVAL_MINUTES, MAX_UPDATE_HOURS, OutputFormatOffer, REASONING_LEVELS, SUGGESTED_MODELS, isAdminWorkspaceAccess, isAmbientGatekeeperMode, isBannerColor, isGatewayModelMode, isOutputIcon, isReasoningLevel } from "@gadgets/workshop-shared/api";
 import { SupportedResource, getResourceTypeId } from "@gadgets/workshop-shared/gatekeeper";
 import { adminSettingChange } from "./admin-access.js";
+import { canonicalJson } from "./canonical-json.js";
 import { sanitizeBlueprintOutput } from "./blueprint-archive.js";
 import { DEFAULT_ADMIN_CONFIG, type AdminConfig, type FormatCuration } from "./storage-schema/admin-settings-storage.js";
 import { ADMIN_CONFIG_KEY, BlueprintKvEnv, readBlueprintKvRecord } from "./storage-schema/blueprints-kv.js";
@@ -405,6 +406,9 @@ export function normalizeAdminConfig(p: Partial<AdminConfig>): AdminConfig {
     userSearchEnabled: typeof p.userSearchEnabled === "boolean"
       ? p.userSearchEnabled
       : !signupsEnabled,
+    snapshotSharingEnabled: typeof p.snapshotSharingEnabled === "boolean"
+      ? p.snapshotSharingEnabled
+      : DEFAULT_ADMIN_CONFIG.snapshotSharingEnabled,
     siteName: typeof p.siteName === "string" ? p.siteName : "",
     siteLogoConfigured: typeof p.siteLogoConfigured === "boolean" ? p.siteLogoConfigured : false,
     instanceInstructions: typeof p.instanceInstructions === "string" ? p.instanceInstructions : "",
@@ -646,13 +650,6 @@ export function changesModelSettings(current: AdminConfig, next: AdminConfig): b
       field => canonicalJson(current[field]) !== canonicalJson(next[field]));
 }
 
-function canonicalJson(value: unknown): string {
-  return JSON.stringify(value, (_key, v: unknown) =>
-      v && typeof v === "object" && !Array.isArray(v)
-          ? Object.fromEntries(Object.entries(v).toSorted(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
-          : v);
-}
-
 export function parseAdminConfig(raw: string | null, seed: AdminConfigSeed = {}): AdminConfig {
   if (!raw) return effectiveAdminConfig(null, seed);
   let stored: Partial<AdminConfig>;
@@ -674,6 +671,14 @@ export async function readAdminConfig(env: Cloudflare.Env): Promise<AdminConfig>
 }
 
 // --- Resource-disable helpers ---
+
+/**
+ * Whether the admin connection is on (see ServerConfig.adminConnectionEnabled): it is disabled
+ * under its own id, as a vendor is.
+ */
+export function adminConnectionEnabled(config: AdminConfig): boolean {
+  return !config.disabledGatekeepers.includes(ADMIN_CONNECTION_ID);
+}
 
 /** Legacy restrictions whose type can no longer be identified without an admin's decision. */
 export function unresolvedResourceRestrictions(

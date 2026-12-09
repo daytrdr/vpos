@@ -74,7 +74,7 @@ async function seededGadgets(stack: DisposableStack, ws: RpcStub<Overseer>,
       .map(title => stack.use(ws.createGadget(title, undefined, title.toUpperCase())));
   const ids = await Promise.all(gadgets.map(gadget => gadget.getId()));
   const empty = await Promise.all(ids.map(id => headOf(workpieces, id)));
-  const chatId = await ws.newChat("Seed", null);
+  const chatId = await ws.newChat("Seed", null, "auto");
   await ws.submitCodeChange(chatId, {
     generation: 0, revision: 0, clientId: "seed", seq: 1,
     pins: ids.map((gadgetId, i) => ({ gadgetId, baseCommit: empty[i]! })),
@@ -110,7 +110,7 @@ it("counts what people do, by kind and output format, under their names", async 
 
   // A workspace, a chat with a second message, and a gadget made in it directly.
   const ws = stack.use(await user.newWorkspace());
-  const chatId = await ws.newChat("hello", null);
+  const chatId = await ws.newChat("hello", null, "auto");
   await ws.sendChatMessage(chatId, "and again", null);
   stack.use(ws.createGadget("Notes", undefined, "NOTES"));
   // A workspace from the deployment's bundled Workflow format.
@@ -199,7 +199,7 @@ it("counts a format its blueprint does not declare without naming it, and its id
   const proposal = await other.applyBlueprint(blueprintId, { modelId: null, allowUnrelated: true });
   expect(proposal.outcome).toBe("proposed");
   // A chat with a message after it, so that the counts above have landed when it has.
-  await ws.newChat("After the proposal", null);
+  await ws.newChat("After the proposal", null, "auto");
 
   const after = await countsOf(name!, "the instantiation and the last chat to be counted",
       counts => counts.gadgetCreated === seeded.gadgetCreated + 1 &&
@@ -245,7 +245,7 @@ it("counts no workspace from a blueprint whose code cannot be read, and so is ne
   // A chat after it. The counts' calls are not ordered among themselves, so this cannot prove
   // that nothing more is to land, but a workspace or gadget the failure counted would have been
   // sent well before the chat's count was.
-  await ws.newChat("After the failure", null);
+  await ws.newChat("After the failure", null, "auto");
   const after = await countsOf(name!, "the chat after the failure to be counted",
       counts => counts.chatStarted === before.chatStarted + 1 &&
           counts.workspaceOpened === before.workspaceOpened + 1);
