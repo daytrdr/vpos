@@ -42,6 +42,8 @@ export default defineGadgetsWorker({
     BLUEPRINTS: bindings.kv(),
     AVATARS: bindings.kv(),
     BLUEPRINT_CONTENT: bindings.r2({ name: "gadgets-blueprint-content" }),
+    // The images of feedback reports (feedback-reports.ts), and nothing else.
+    FEEDBACK_IMAGES: bindings.r2({ name: "gadgets-feedback-images" }),
     LOADER: bindings.workerLoader(),
 
     // The OpenCode agent harness's Durable Object, one per chat (see opencode-loop.ts), in a Worker
@@ -92,4 +94,7 @@ export const migrations: DurableObjectMigration[] = [
   { tag: "v5", new_sqlite_classes: ["OpenCodeHarness"] },
   // The deployment-wide counts behind the admin activity report (admin-activity.ts).
   { tag: "v6", new_sqlite_classes: ["AdminActivityDurableObject"] },
+  // The deployment-wide store of feedback reports (feedback-reports.ts). Tagged v7 here (upstream
+  // tags it v5) because v5 and v6 are already applied on the live deployment.
+  { tag: "v7", new_sqlite_classes: ["FeedbackReportsDurableObject"] },
 ];

@@ -71,14 +71,18 @@ it("is added only by a workspace owner who is a deployment admin", async () => {
   const turn = await agentTurn(outsider, theirs.ws, `out.admin = { value: typeof env.ADMIN };`);
   expect(await turn.results()).toEqual({ admin: { value: "undefined" } });
 
+  // The owner adds it while nobody else has the workspace open: with a "build" collaborator's
+  // session live, adding it restarts the workspace about 100ms later, and the calls that follow
+  // would race that restart.
+  const desk = await newWorkspace(suite, owner, "Triage, shared");
+  await addAdminConnection(desk.ws);
+
   // A deployment admin who collaborates in the owner's workspace cannot add it there either: it
   // would read as the owner.
-  const desk = await newWorkspace(suite, owner, "Triage, shared");
   expect(await desk.ws.addCollaborator(GRACE, "workspace")).not.toBeNull();
   using graceWs = await openAs(suite, grace, desk.id);
   await expect(graceWs.newAdminGatekeeper()).rejects.toThrow(ONLY_ADMIN_OWNER);
 
-  await addAdminConnection(desk.ws);
   expect(await connectionKinds(admin, desk.id)).toEqual(["admin"]);
   expect(await connectionKinds(admin, theirs.id)).toEqual([]);
 });
@@ -149,12 +153,12 @@ it("refuses the methods the binding lacks, and changes nothing", async () => {
   const turn = await agentTurn(owner, triage.ws, `
     await attempt("setSiteName", () => env.ADMIN.setSiteName("Renamed by an agent"));
     await attempt("setSignupsEnabled", () => env.ADMIN.setSignupsEnabled(${!signupsEnabled}));
-    await attempt("writeWorkspace", () => env.ADMIN.writeWorkspace(
-        ${JSON.stringify(triage.id)}, "Restarting", "restartWorkspace", {}));
+    await attempt("approveContentAccess", () => env.ADMIN.approveContentAccess(
+        "00000000-0000-4000-8000-000000000000"));
     await attempt("getUpdateStatus", () => env.ADMIN.getUpdateStatus());`, { connection });
   const results = await turn.results();
   expect(Object.keys(results)).toEqual(
-      ["setSiteName", "setSignupsEnabled", "writeWorkspace", "getUpdateStatus"]);
+      ["setSiteName", "setSignupsEnabled", "approveContentAccess", "getUpdateStatus"]);
   for (const [name, attempt] of Object.entries(results)) {
     expect(attempt, name).toEqual(
         { error: `The RPC receiver does not implement the method "${name}".` });

@@ -20,7 +20,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import { createTypedStorage, collection, singleton, keyString } from "@gadgets/typed-storage";
 import {
-  actionChangeTime, isAgentRun,
+  ADMIN_CONNECTION_ID, actionChangeTime, isAgentRun,
   type ActionState, type AdminAccessGrant, type AgentHarness, type AgentSpawnerConfig,
   type AiChatAuthorInfo,
   type AiChatMessage,
@@ -54,8 +54,12 @@ export type GatekeeperRecord = {
   class: GatekeeperClass,
   hook?: string,  // export name to which the gatekeeper's hook is connected
 
-  /** Records how this gatekeeper was originally created, enabling blueprint metadata derivation. */
-  creationSpec?: GatekeeperCreationSpec;
+  /**
+   * Records how this gatekeeper was originally created, enabling blueprint metadata derivation
+   * and naming what verifies collaborators who observe through it (see "Authorization model" in
+   * docs/sharing.md for since when every connection has one).
+   */
+  creationSpec: GatekeeperCreationSpec;
 
   /**
    * Set the first time the gatekeeper is found to implement Gatekeeper.applyActions(): the
@@ -74,6 +78,20 @@ export type GatekeeperRecord = {
    * resource created in a turn that has no record.
    */
   createdBy?: AiChatAuthorInfo;
+
+  /**
+   * Hex DO ID of the user whose account created this gatekeeper (for external resources and agent
+   * spawners). Used to guard `GatekeeperClient.getCreatedAccountId()` so a user's private account
+   * ID is never exposed to collaborators, and as the authoritative model-owning user for an agent
+   * spawner after an in-place edit changes its model.
+   */
+  creatorUserId?: string;
+
+  /**
+   * Connected account ID (in `creatorUserId`'s User DO) used to create this external-resource
+   * gatekeeper. Absent on vendorless connections and records created before this was recorded.
+   */
+  createdAccountId?: number;
 
   /**
    * Present on agent spawners only: the bindings given to each agent the spawner starts, keyed
@@ -96,7 +114,7 @@ export type GatekeeperRecord = {
 /**
  * The vendor a connection belongs to, as its creationSpec names it (case preserved, as account
  * selection and the User DO's getVerifier() expect it). Undefined for vendorless records
- * (aiModel/agentSpawner) and legacy ones with no creationSpec.
+ * (aiModel/agentSpawner).
  */
 export function connectionVendorId(record: GatekeeperRecord | undefined): string | undefined {
   let spec = record?.creationSpec;
@@ -104,15 +122,24 @@ export function connectionVendorId(record: GatekeeperRecord | undefined): string
 }
 
 /**
+ * The vendor a connection is known by where it needs one (an observer's need, a hook's firing):
+ * its vendor's id, or ADMIN_CONNECTION_ID for the built-in admin connection, which has no vendor
+ * of its own. Undefined for a connection that has neither (aiModel, agentSpawner).
+ */
+export function connectionOrAdminVendorId(record: GatekeeperRecord | undefined)
+    : string | undefined {
+  return record?.creationSpec.type === "admin" ? ADMIN_CONNECTION_ID : connectionVendorId(record);
+}
+
+/**
  * What verifies a collaborator who observes through a connection: an account of the connection's
  * vendor, which the collaborator chooses; "kernel" for a built-in connection that verifies who the
  * collaborator is, with a verifier the Workshop mints and no account chosen (see
- * KernelObserverVerifier); undefined for a connection that verifies nobody (aiModel/agentSpawner)
- * and for a legacy record with no creationSpec.
+ * KernelObserverVerifier); undefined for a connection that verifies nobody (aiModel/agentSpawner).
  */
 export function observerVerifierSource(record: GatekeeperRecord | undefined)
     : {vendorId: string} | "kernel" | undefined {
-  if (record?.creationSpec?.type === "admin") return "kernel";
+  if (record?.creationSpec.type === "admin") return "kernel";
   let vendorId = connectionVendorId(record);
   return vendorId === undefined ? undefined : {vendorId};
 }
@@ -1529,6 +1556,8 @@ export function makeOverseerStorage(storage: DurableObjectStorage) {
       //  10 = no pending action is on a connection the workspace no longer has.
       //  11 = staged actions pending from before staging applied at once are marked
       //       ActionRecord.heldForReview.
+      //  12 = every connection has a creationSpec (see migrateToCreationSpecs() in
+      //       overseer-migrations.ts).
       version: 0,
 
       // The workspace title. (Each chat, gatekeeper, and gadget has its own title, elsewhere.)

@@ -4,6 +4,7 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useKumoToastManager } from "@cloudflare/kumo";
 import { ChatComposer } from "../features/chat/composer/ChatComposer";
 import { useAgentHarness } from "../features/chat/composer/useAgentHarness";
+import { newCapsuleGatekeeper } from "../features/chat/composer/useComposerResources";
 import MeshBackground from "../components/MeshBackground";
 import HomeTaskSuggestions from "../components/AppShell/HomeTaskSuggestions";
 import { UpdateAvailableNotice } from "../features/deployment-updates/UpdateAvailableNotice";
@@ -180,7 +181,7 @@ export function HomePageContent({ prompt }: HomeSearch) {
   const createCapsuleGatekeeper = useCallback(
     (accountId: number, url: string) => {
       ensureProvisionalGadget();
-      return provisionalOverseerRef.current!.stub.newGatekeeper(accountId, url);
+      return newCapsuleGatekeeper(provisionalOverseerRef.current!.stub, accountId, url);
     },
     [ensureProvisionalGadget],
   );
