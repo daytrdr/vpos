@@ -35,15 +35,26 @@ async function signUp(api: RpcStub<PublicApi>, username: string): Promise<string
   return token;
 }
 
+// Cap'n Web closes the socket with this message when the server aborts the connection because
+// the session reached its lifetime after `UserDurableObject.authenticate()` accepted it (either
+// before `PublicApiImpl.authenticate()` returned or before `whoami()` answered).
+const SESSION_ABORTED =
+    "Peer closed WebSocket: 3000 RPC session was shut down by disposing the main stub";
+
 /** Whether `token` still authenticates, on a connection of its own. */
 async function authenticates(token: string): Promise<boolean> {
   using api = connect(harness.url);
+  let authenticated = false;
   try {
     using session = await api.authenticate(token) as unknown as RpcStub<AuthenticatedApi>;
+    authenticated = true;
     await session.whoami();
     return true;
   } catch (error) {
-    expect((error as Error).message).toContain("invalid session token");
+    const message = (error as Error).message;
+    if (message === SESSION_ABORTED) return false;
+    expect(authenticated).toBe(false);
+    expect(message).toContain("invalid session token");
     return false;
   }
 }
