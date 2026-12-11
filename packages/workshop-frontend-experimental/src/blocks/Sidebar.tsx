@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import {
-  AppWindowIcon, ArrowLeftRightIcon, DashboardCircleIcon, FlashIcon, Folder02Icon, Logout05Icon, PuzzleIcon,
+  AppWindowIcon, ArrowLeftRightIcon, Bug01Icon, LibrariesIcon, FlashIcon, Folder02Icon, Logout05Icon, PuzzleIcon,
   Search01Icon, Settings01Icon,
 } from '@/components/icons'
 import { cn } from '@cloudflare/kumo/utils'
@@ -13,9 +13,9 @@ import { FOCUS_RING } from '@/components/focusRing'
 import { useWorkspaceUnderlay } from './useWorkspaceUnderlay'
 import type { SidebarChat } from './SidebarChatItem'
 import type { SidebarActions } from './SidebarMenus'
-import { WorkspaceNav, type SidebarWorkspace } from './WorkspaceNav'
+import { WorkspaceNav, type SidebarPin, type SidebarWorkspace } from './WorkspaceNav'
 
-export type { SidebarActions, SidebarChat, SidebarWorkspace }
+export type { SidebarActions, SidebarChat, SidebarPin, SidebarWorkspace }
 
 /** A service as the connect button shows it. */
 export type SidebarConnection = {
@@ -35,10 +35,13 @@ export type SidebarApp = {
 
 export type SidebarProps = {
   user: { name: string; avatarUrl?: string }
-  /** The workspaces pinned to the sidebar, as tiles over the rest (`WorkspaceNav`). */
-  pinned?: SidebarWorkspace[]
-  /** Puts the pinned workspaces in another order, giving their ids in the new one. */
-  onReorderPinned?: (ids: string[]) => void
+  /** What is pinned to the sidebar, workspaces and apps among each other, as tiles over the rest (`WorkspaceNav`). */
+  pinned?: SidebarPin[]
+  /** Puts what is pinned in another order, giving their keys (`prefs/pinKeys.ts`) in the new one. */
+  onReorderPinned?: (keys: string[]) => void
+  /** The pinned app that is open, by its id. */
+  selectedAppId?: string
+  onSelectApp?: (id: string) => void
   /** Workspaces listed as rows before the chats: in the app, the latest, while there is nothing else to list. */
   workspaces: SidebarWorkspace[]
   selectedWorkspaceId?: string
@@ -84,6 +87,12 @@ export type SidebarProps = {
    * the settings show.
    */
   settingsPage?: { current: boolean; onOpen: () => void }
+  /**
+   * Feedback, which the user's own menu has after the settings: `onOpen` opens Report feedback
+   * where the menu is, `current` is set while the page of the user's feedback reports shows, and
+   * `unseen` is how many of them hold a reply they have not seen, which marks the menu's button.
+   */
+  feedbackPage?: { current: boolean; onOpen: () => void; unseen?: number }
   /** Signs the user out: the user's own menu has it after the settings, when given. */
   onSignOut?: () => void
   /**
@@ -184,6 +193,8 @@ export const Sidebar = ({
   user,
   pinned,
   onReorderPinned,
+  selectedAppId,
+  onSelectApp,
   workspaces,
   selectedWorkspaceId,
   onSelectWorkspace,
@@ -203,6 +214,7 @@ export const Sidebar = ({
   apps = [],
   connectionsPage,
   settingsPage,
+  feedbackPage,
   onSignOut,
   onUseClassicDesign,
   onSearch,
@@ -238,7 +250,7 @@ export const Sidebar = ({
   const libraryButton = (
     <span className="relative flex">
       <Button
-        icon={DashboardCircleIcon}
+        icon={LibrariesIcon}
         aria-label={waitingLabel('Library', waiting) ?? 'Library'}
         aria-current={library?.current ? 'page' : undefined}
         onClick={library?.onOpen}
@@ -267,18 +279,29 @@ export const Sidebar = ({
     />
   ))
   const search = <Button icon={Search01Icon} aria-label="Search" onClick={onSearch} />
+  const unseen = feedbackPage?.unseen ?? 0
   const account = (
     <DropdownMenu
-      icon={<Avatar name={user.name} src={user.avatarUrl} />}
-      aria-label={`Account, ${user.name}`}
+      icon={(
+        <span className="relative flex">
+          <Avatar name={user.name} src={user.avatarUrl} />
+          {unseen > 0 && <span aria-hidden="true" className="absolute -top-0.5 -right-0.5 size-2.5 rounded-full bg-kumo-brand ring-2 ring-kumo-canvas" />}
+        </span>
+      )}
+      aria-label={unseen > 0 ? `Account, ${user.name}, ${unseen} feedback ${unseen === 1 ? 'report' : 'reports'} with a new reply` : `Account, ${user.name}`}
       keepTrigger
       side="top"
       align="start"
-      triggerClassName={settingsPage?.current ? 'bg-kumo-tint' : undefined}
+      triggerClassName={settingsPage?.current || feedbackPage?.current ? 'bg-kumo-tint' : undefined}
       // About the sidebar's own width (248px, from 208), rather than as wide as two short words.
       popupClassName="w-56 max-w-(--available-width)"
     >
       <DropdownMenu.Item icon={Settings01Icon} onSelect={settingsPage?.onOpen}>Settings</DropdownMenu.Item>
+      {feedbackPage && (
+        <DropdownMenu.Item icon={Bug01Icon} onSelect={feedbackPage.onOpen} description={unseen > 0 ? `${unseen} with a new reply` : undefined}>
+          Feedback
+        </DropdownMenu.Item>
+      )}
       {onUseClassicDesign && <DropdownMenu.Item icon={ArrowLeftRightIcon} onSelect={onUseClassicDesign}>Use the classic design</DropdownMenu.Item>}
       {onSignOut && <DropdownMenu.Item icon={Logout05Icon} onSelect={onSignOut}>Sign out</DropdownMenu.Item>}
     </DropdownMenu>
@@ -300,6 +323,8 @@ export const Sidebar = ({
       key={collapsed ? 'rail' : 'list'}
       pinned={pinned}
       onReorderPinned={onReorderPinned}
+      selectedAppId={selectedAppId}
+      onSelectApp={onSelectApp}
       workspaces={workspaces}
       selectedWorkspaceId={selectedWorkspaceId}
       onSelectWorkspace={onSelectWorkspace}
@@ -374,7 +399,7 @@ export const Sidebar = ({
           <NavRows>
             <NavRow icon={<Folder02Icon />} label="Workspaces" current={workspacesPage?.current} onClick={workspacesPage?.onOpen} />
             <NavRow
-              icon={<DashboardCircleIcon />}
+              icon={<LibrariesIcon />}
               label="Library"
               aria-label={waitingLabel('Library', waiting)}
               current={library?.current}

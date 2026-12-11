@@ -79,13 +79,22 @@ export const providerChoices = (info: AiGatewayInfo): AiModelProvider[] =>
     provider !== 'cloudflare-auto-router' && (!info.enabled || info.enabledProviders.includes(provider)))
 
 /**
- * The models the Workshop knows of a provider, offered by name, that can chat. None with AI
- * Gateway, whose deployment offers them already, so that one only adds a model it does not.
+ * Whether a model judges rather than chats (a decision model): a gadget can be given it, but it
+ * answers no chat, so it is never the default or the quick model.
  */
-export const knownModels = (provider: AiModelProvider, gateway: boolean): { id: string; name: string }[] =>
+export const decides = (provider: AiModelProvider | undefined, model: string) =>
+  provider !== undefined && modelKind(provider, model.trim()) === 'decision'
+
+/**
+ * The models the Workshop knows of a provider, offered by name: those that chat, then those that
+ * only decide, which say so (image models are not listed here). None with AI Gateway, whose
+ * deployment offers them already, so that one only adds a model it does not.
+ */
+export const knownModels = (provider: AiModelProvider, gateway: boolean): { id: string; name: string; decides: boolean }[] =>
   gateway ? [] : Object.entries(SUGGESTED_MODELS[provider])
-    .filter(([id, model]) => !model.hidden && modelKind(provider, id) === 'language')
-    .map(([id, { name }]) => ({ id, name }))
+    .filter(([id, model]) => !model.hidden && modelKind(provider, id) !== 'image')
+    .map(([id, { name }]) => ({ id, name, decides: decides(provider, id) }))
+    .toSorted((a, b) => Number(a.decides) - Number(b.decides))
 
 // Providers that can send no key at all, so that a proxy the extra headers sign in to can add its
 // own. Google's always sends one, and Workers AI cannot be sent to a proxy.
@@ -229,8 +238,8 @@ export const problemsOf = (form: ModelForm, { gateway, mode }: ModelFormContext)
   const usable = savedSecretsUsable(form, mode)
 
   if (!model) problems.model = 'Choose a model, or enter its name as the provider gives it.'
-  // The models listed are those that can chat, so one that only decides or makes images would not be shown.
-  else if (mode.kind !== 'edit' && modelKind(provider, model) !== 'language') problems.model = 'This model can’t chat, so it can’t be added here.'
+  // The models listed here are language and decision models, so an image model would not be shown.
+  else if (mode.kind !== 'edit' && modelKind(provider, model) === 'image') problems.model = 'This model makes images, so it can’t be added here.'
 
   if (fields.key === 'required') {
     if (form.apiToken === null && !usable) problems.apiToken = 'Enter the API key again, as the address changed.'

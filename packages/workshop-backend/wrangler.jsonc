@@ -40,6 +40,10 @@
     {
       "binding": "BLUEPRINT_CONTENT",
       "bucket_name": "gadgets-blueprint-content"
+    },
+    {
+      "binding": "FEEDBACK_IMAGES",
+      "bucket_name": "gadgets-feedback-images"
     }
   ],
   "worker_loaders": [
@@ -104,6 +108,12 @@
       "tag": "v6",
       "new_sqlite_classes": [
         "AdminActivityDurableObject"
+      ]
+    },
+    {
+      "tag": "v7",
+      "new_sqlite_classes": [
+        "FeedbackReportsDurableObject"
       ]
     }
   ]

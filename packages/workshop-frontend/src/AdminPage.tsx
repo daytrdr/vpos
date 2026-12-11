@@ -6,6 +6,7 @@ import { Eye, Hexagon, MagnifyingGlass, ShieldWarning, UserPlus } from '@phospho
 import { useAuthenticatedApi } from './AuthContext'
 import { ADMIN_CONNECTION_ID, AdminApi, AdminFormat, AgentHarness, AdminResourceVendor, AdminSettingsView, AmbientGatekeeperMode, DeploymentUpdateStatus, MAX_INSTANCE_INSTRUCTIONS_LENGTH, MAX_ANNOUNCEMENT_LENGTH, MAX_SITE_NAME_LENGTH, DEFAULT_SITE_NAME, BannerColor, BANNER_COLORS, DEFAULT_BANNER_COLOR } from '@gadgets/workshop-shared/api'
 import { useRefreshServerConfig } from './ServerConfigContext'
+import { useUiFeatureFlag } from './FeatureFlagsContext'
 import { applyAccentColor, DEFAULT_ACCENT_COLOR } from './theme'
 import { cacheBustSiteLogoUrl, prepareSiteLogo } from './siteLogoUtils'
 import SiteLogo from './components/SiteLogo'
@@ -16,7 +17,11 @@ import { AdminUpdatesPanel } from './features/deployment-updates/AdminUpdatesPan
 import { AdminAuditPanel } from './features/admin-audit/AdminAuditPanel'
 import { AdminUsersPanel } from './features/admin-users/AdminUsersPanel'
 import { AdminActivityPanel } from './features/admin-activity/AdminActivityPanel'
+import { auditFilterOf } from './features/admin-audit/auditFilter'
 import { auditSettingsOf, type AuditSettings } from './features/admin-audit/auditSettings'
+import { AdminReportsPanel } from './features/admin-reports/AdminReportsPanel'
+import { reportSearchOf } from './features/admin-reports/reportFilter'
+import { reportRetentionOf, type ReportRetention } from './features/admin-reports/reportSettings'
 import { latestReads } from './features/deployment-updates/latestReads'
 import { probeRouterTag } from './features/deployment-updates/probeRouterTag'
 import { RestrictedWebFetchCard } from './features/web-fetch/RestrictedWebFetchCard'
@@ -123,14 +128,25 @@ export default function AdminPage() {
   const [reloadAuditSettings] = useState(() =>
     latestReads<AdminSettingsView>((view) => setAuditSettings(auditSettingsOf(view))))
 
-  // The tab lives in the URL so the notice can link to one, and so do the Audit tab's filters;
-  // changing either replaces the history entry on the same route, which keeps this component and
-  // its drafts.
+  // How long feedback reports are kept, null while the backend has no feedback report store or takes no
+  // reports, and so no Reports tab.
+  const [reportRetention, setReportRetention] = useState<ReportRetention | null>(null)
+  const [reloadReportRetention] = useState(() =>
+    latestReads<AdminSettingsView>((view) => setReportRetention(reportRetentionOf(view))))
+  // The Reports tab's retention, null too while the user's `feedback-reports` flag is off.
+  const reportsTab = useUiFeatureFlag('feedback-reports').enabled ? reportRetention : null
+
+  // The tab lives in the URL so the notice can link to one, and so do the Audit tab's filters and
+  // the Reports tab's, with the report that is open; changing any of them stays on the same route,
+  // which keeps this component and its drafts.
   const navigate = useNavigate()
-  const { tab: requestedTab, ...auditFilter } = useSearch({ from: '/admin' })
-  const activeTab = resolveAdminTab(requestedTab, {
+  const search = useSearch({ from: '/admin' })
+  const auditFilter = auditFilterOf(search)
+  const { report: openReportId, ...reportFilter } = reportSearchOf(search)
+  const activeTab = resolveAdminTab(search.tab, {
     updatesAvailable: updateStatus === 'pending' ? 'pending' : updateStatus !== null,
     auditAvailable: auditSettings !== null,
+    reportsAvailable: reportsTab !== null,
   })
   const handleTabChange = (tab: string) => {
     if (isAdminTab(tab)) void navigate({ to: '/admin', search: { tab }, replace: true })
@@ -172,6 +188,7 @@ export default function AdminPage() {
     setFormats(view.formats)
     setGatewayModels(view.gatewayModels)
     setAuditSettings(auditSettingsOf(view))
+    setReportRetention(reportRetentionOf(view))
   }
 
   // Mint the admin capability once (the access check happens server-side) and load settings.
@@ -528,6 +545,7 @@ export default function AdminPage() {
                 { value: 'audit', label: 'Audit' },
               ]
             : []),
+          ...(reportsTab !== null ? [{ value: 'reports', label: 'Reports' }] : []),
           // Also listed while a requested Updates tab waits for the status, so it shows as selected.
           ...(activeTab === 'updates' || (updateStatus !== null && updateStatus !== 'pending')
             ? [{ value: 'updates', label: 'Updates' }]
@@ -567,6 +585,19 @@ export default function AdminPage() {
           onSettingsChanged={() => reloadAuditSettings(() => admin.api.getSettings())}
           filter={auditFilter}
           onFilterChange={(filter) => void navigate({ to: '/admin', search: { tab: 'audit', ...filter }, replace: true })}
+        />
+      )}
+
+      {/* Feedback reports and their retention */}
+      {activeTab === 'reports' && reportsTab !== null && (
+        <AdminReportsPanel
+          admin={admin.api}
+          retention={reportsTab}
+          onSettingsChanged={() => reloadReportRetention(() => admin.api.getSettings())}
+          filter={reportFilter}
+          // Keeps the open report out of the URL: a change of filter is made from the list.
+          onFilterChange={(filter) => void navigate({ to: '/admin', search: { tab: 'reports', ...filter }, replace: true })}
+          reportId={openReportId}
         />
       )}
 
