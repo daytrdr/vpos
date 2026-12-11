@@ -41,8 +41,14 @@ async function signUp(api: RpcStub<PublicApi>, username: string): Promise<string
 const SESSION_ABORTED =
     "Peer closed WebSocket: 3000 RPC session was shut down by disposing the main stub";
 
-/** Whether `token` still authenticates, on a connection of its own. */
-async function authenticates(token: string): Promise<boolean> {
+/**
+ * Whether `token` still authenticates, on a connection of its own. By default, any failure other
+ * than `authenticate()` rejecting with "invalid session token" fails the test. Pass
+ * `allowExpiryAbort: true` only when polling across a session's lifetime boundary, where the
+ * server may accept `authenticate()` and then abort the socket before `whoami()` answers.
+ */
+async function authenticates(
+    token: string, { allowExpiryAbort = false } = {}): Promise<boolean> {
   using api = connect(harness.url);
   let authenticated = false;
   try {
@@ -52,7 +58,7 @@ async function authenticates(token: string): Promise<boolean> {
     return true;
   } catch (error) {
     const message = (error as Error).message;
-    if (message === SESSION_ABORTED) return false;
+    if (allowExpiryAbort && message === SESSION_ABORTED) return false;
     expect(authenticated).toBe(false);
     expect(message).toContain("invalid session token");
     return false;
@@ -103,8 +109,13 @@ it("bounds sessions by the lifetime the deployment sets, and closes a connection
     config.vars = { ...config.vars, SESSION_LIFETIME_HOURS: LIFETIME_HOURS };
   });
 
-  // The session made before the limit existed ends once it is older than the limit.
-  await waitFor("the earlier session to end", async () => await authenticates(made) ? null : true);
+  // The session made before the limit existed ends once it is older than the limit. Polling
+  // across the boundary can catch the server aborting the connection right after `authenticate()`
+  // (see SESSION_ABORTED), so tolerate that abort during the poll and then strictly confirm the
+  // expired token is refused with "invalid session token".
+  await waitFor("the earlier session to end",
+      async () => await authenticates(made, { allowExpiryAbort: true }) ? null : true);
+  expect(await authenticates(made)).toBe(false);
 
   using api = connect(harness.url);
   let closedAt: number | undefined;
