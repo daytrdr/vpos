@@ -85,9 +85,9 @@ describe('describeBinding', () => {
     expect(describeBinding({ ...binding, kind: 'ambient' })).toEqual({ ...binding, kind: 'service', ambient: true })
     // One whose kind is not recorded says what its title says.
     expect(describeBinding(binding)).toEqual({ ...binding, kind: 'service' })
-    // An image model is marked, so that it is not offered a language or decision model in its place.
+    // An image model keeps its kind, so that it is not offered a language or decision model in its place.
     const image = { type: 'aiModel' as const, modelId: 'sunburst', provider: 'openai', modelName: 'gpt-image-2.6-sunburst' }
-    expect(describeBinding({ ...binding, kind: 'aiModel' }, { spec: image })).toEqual({ ...binding, kind: 'model', model: image.modelName, modelId: 'sunburst', imageModel: true })
+    expect(describeBinding({ ...binding, kind: 'aiModel' }, { spec: image })).toEqual({ ...binding, kind: 'model', model: image.modelName, modelId: 'sunburst', modelKind: 'image' })
   })
 
   it('names no model for an agent that runs none, or whose spawner is not listed', () => {

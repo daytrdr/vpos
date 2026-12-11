@@ -30,8 +30,8 @@ export type ConnectionRequest = {
   resourceUrlPattern?: string
   /** Which one, as far as the agent could tell, to fill the service's form in with. */
   resourceUrl?: string
-  /** The kind of model asked for, where it is one of the user's models. */
-  modelKind?: ModelKind
+  /** The kind of model asked for, where it is one of the user's models (language or decision). */
+  modelKind?: Exclude<ModelKind, 'image'>
 }
 
 export type SetUpConnectionProps = {

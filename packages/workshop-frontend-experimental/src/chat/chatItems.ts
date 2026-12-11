@@ -157,8 +157,8 @@ export type ConnectionItem = Row & {
   resourceUrlPattern?: string
   /** Which one, as far as the agent could tell. */
   resourceUrl?: string
-  /** The kind of model asked for, where it is one of the user's models. */
-  modelKind?: ModelKind
+  /** The kind of model asked for, where it is one of the user's models (language or decision). */
+  modelKind?: Exclude<ModelKind, 'image'>
   reason: string
   state: 'pending' | 'connected' | 'denied'
 }

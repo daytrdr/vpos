@@ -1349,4 +1349,25 @@ describe('GatekeeperModal edit mode', () => {
     expect(onSave).toHaveBeenCalledWith('m1', 'PRIMARY_LLM')
     expect(onClose).toHaveBeenCalledTimes(1)
   })
+
+  it.each([
+    { modelKind: 'language' as const, modelId: 'chat-model', modelName: 'Chat model', offered: ['Chat model'] },
+    { modelKind: 'decision' as const, modelId: 'decision-model', modelName: 'Decision model', offered: ['Decision model'] },
+    { modelKind: 'image' as const, modelId: 'image-model', modelName: 'Image model', offered: ['Image model'] },
+  ])('offers only $modelKind models when editing a $modelKind binding', async ({ modelKind, modelId, modelName, offered }) => {
+    await renderModal({
+      editMode: {
+        kind: 'aiModel',
+        bindingName: 'MODEL',
+        modelId,
+        modelName,
+        modelKind,
+        onSave: async () => {},
+      },
+    })
+    const picker = document.body.querySelector<HTMLButtonElement>('[aria-label="Select an AI model"]')!
+    await act(async () => picker.click())
+    expect(Array.from(document.body.querySelectorAll('[role="option"]'), option => option.textContent))
+      .toEqual(offered)
+  })
 })

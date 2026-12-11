@@ -215,8 +215,9 @@ export const GadgetSettingsView = ({
     if (binding.kind === 'model') {
       // Image models are not offered by `useBindableModels`, so an image binding is not changed
       // through the language/decision model picker.
-      if (binding.modelKind === 'image') return undefined
-      return () => setModelDialog({ open: true, changing: binding.name, target: binding.target, initial: binding.modelId, kind: binding.modelKind })
+      const kind = binding.modelKind
+      if (kind === 'image') return undefined
+      return () => setModelDialog({ open: true, changing: binding.name, target: binding.target, initial: binding.modelId, kind })
     }
     if (binding.kind === 'service' && !binding.ambient && binding.vendorId !== undefined && onEditService) return () => onEditService(binding)
     if (binding.kind === 'agent' && binding.agentConfig && onUpdateAgent) return () => setAgentDialog({ open: true, binding })

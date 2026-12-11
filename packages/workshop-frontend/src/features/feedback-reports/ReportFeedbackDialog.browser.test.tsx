@@ -34,6 +34,7 @@ vi.mock('../../AuthContext', () => ({
 }))
 vi.mock('../../ServerConfigContext', () => ({
   useServerConfig: () => ({ adminContentGrants: true, feedbackReports: true }),
+  useAuthVendors: () => [],
 }))
 vi.mock('../../useAvatar', () => ({ useAvatar: () => null }))
 // Each flag by its name: feedback reports on, the rest off.

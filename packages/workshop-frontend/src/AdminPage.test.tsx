@@ -176,6 +176,7 @@ const settingsView = (overrides: Partial<AdminSettingsView> = {}): AdminSettings
   accentColor: '',
   restrictedWebFetchHosts: [],
   restrictedWebFetchApprovals: false,
+  agentHarnesses: ['pi'],
   resourceVendors: [],
   formats: [],
   ...overrides,

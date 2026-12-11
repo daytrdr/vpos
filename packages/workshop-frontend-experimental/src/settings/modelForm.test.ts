@@ -143,6 +143,11 @@ describe('problemsOf', () => {
     })
   })
 
+  it('refuses an image model, which is not listed here', () => {
+    expect(knownModels('openai', false).map(({ id }) => id)).not.toContain('gpt-image-2.6-sunburst')
+    expect(problemsOf(form({ provider: 'openai', model: 'gpt-image-2.6-sunburst', apiToken: 'k' }), { ...direct, mode: ADD }).model).toBeDefined()
+  })
+
   it('asks for the key again once the address changes', () => {
     const moved = { ...formOf(EDIT), apiUrl: 'https://elsewhere.example' }
     const problems = problemsOf(moved, { ...direct, mode: EDIT })
