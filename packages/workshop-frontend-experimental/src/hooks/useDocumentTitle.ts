@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 
-const APP = 'Cloudflare OS'
+const APP = 'Brandon AI'
 
 /**
  * Names the browser tab after what the page shows, while the calling component is mounted, so
