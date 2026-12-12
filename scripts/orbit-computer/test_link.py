@@ -20,9 +20,9 @@ class TestLink(TestCase):
 
     def test_one_line_unicode_matches_the_model_schema(self):
         encode = relay["packet"]
-        greeting = "Hello\u00a0there"
-        self.assertEqual(len(encode({"action": "type", "text": greeting})), len(greeting) * 16)
-        for text in ["line\u2028break", "hidden\u200bformat", "x\t", "\x00", "😀" * 251]:
+        for text in ["Hello\u00a0there", "😀" * 250, "a" * 498 + "😀"]:
+            self.assertEqual(len(encode({"action": "type", "text": text})), len(text) * 16)
+        for text in ["line\u2028break", "hidden\u200bformat", "x\t", "\x00", "😀" * 251, "a" * 499 + "😀"]:
             with self.assertRaises(ValueError):
                 encode({"action": "type", "text": text})
 

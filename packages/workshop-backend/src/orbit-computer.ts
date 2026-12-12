@@ -2,7 +2,8 @@ import { z } from "zod";
 import type { OrbitComputerRequest, OrbitComputerStep } from "@gadgets/workshop-shared/api";
 import type { ModelHandle } from "./ai-models";
 
-const printable = z.string().min(1).max(500).regex(/^[^\p{C}\p{Zl}\p{Zp}]+$/u);
+// Match the launcher and input history in UTF-16 units. Zod's max counts code points.
+const printable = z.string().regex(/^[^\p{C}\p{Zl}\p{Zp}]+$/u).refine(text => text.length <= 500);
 const step = z.union([
   z.object({action: z.enum(["click", "doubleClick", "scrollUp", "scrollDown"]),
     x: z.number().int().min(0).max(1439), y: z.number().int().min(0).max(899), reason: printable}).strict(),
@@ -30,7 +31,7 @@ const prompt = [
   "Return exactly ONE JSON object, without markdown. Include a short plain-text reason.",
   'Use {"action":"click","x":720,"y":850,"reason":"Open Notes"} for absolute pixel coordinates.',
   "Other pointer actions are doubleClick, scrollUp and scrollDown. Origin is the top left.",
-  'Use {"action":"type","text":"one printable line","reason":"..."} for up to 500 characters.',
+  'Use {"action":"type","text":"one printable line","reason":"..."} for up to 500 UTF-16 code units.',
   'Use {"action":"key","key":"Ctrl+s","reason":"..."} for a single shortcut or key.',
   "Keys: Enter Escape Tab Backspace Up Down Left Right Ctrl+a Ctrl+l Ctrl+s.",
   'Use {"action":"done","reason":"..."} when verified complete, or action "ask" for help.',
