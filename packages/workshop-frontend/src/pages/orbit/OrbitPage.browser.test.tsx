@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { Toasty, TooltipProvider } from '@cloudflare/kumo'
-import type { AiChatMessage, OrbitFollowUp, Overseer } from '@gadgets/workshop-shared/api'
+import type { AiChatMessage, OrbitFollowUp, OrbitMemory, Overseer } from '@gadgets/workshop-shared/api'
 import '../../styles.css'
 import { OrbitWorkspace } from './OrbitWorkspace'
 
@@ -16,6 +16,7 @@ const api = vi.hoisted(() => {
   const lease = () => ({ [Symbol.dispose]() {} })
   const history: AiChatMessage[] = []
   const followUps: OrbitFollowUp[] = []
+  const memories: OrbitMemory[] = []
   const stub = {
     subscribeToChat: lease, viewChat: lease, onRpcBroken: () => {},
     subscribeToWorkpieces: async () => lease(), subscribeToActions: async () => lease(),
@@ -25,11 +26,12 @@ const api = vi.hoisted(() => {
     getChatMessage: async (_id: number, sequence: number) => history[sequence],
     listHooks: async () => [],
     updateOrbitFollowUp: vi.fn<Overseer['updateOrbitFollowUp']>(async () => {}),
+    updateOrbitMemory: vi.fn<Overseer['updateOrbitMemory']>(async () => {}),
     sendChatMessage: vi.fn<Overseer['sendChatMessage']>(async () => {}),
     setOrbitSettings: vi.fn<Overseer['setOrbitSettings']>(async () => {}),
   }
   const auth = { whoami: async () => user, getPreferredModel: async () => null }
-  return { auth, user, model, stub, history, followUps, overseer: { stub } }
+  return { auth, user, model, stub, history, followUps, memories, name: 'Nova', overseer: { stub } }
 })
 vi.mock('../../AuthContext', () => ({
   useAuthenticatedApi: () => ({ authenticatedApi: api.auth, currentUser: api.user, isCurrentUserConfirmed: true }),
@@ -42,7 +44,7 @@ vi.mock('@tanstack/react-router', async original => ({
 vi.mock('../../useWorkspaceOpen', () => ({
   useWorkspaceOpen: () => ({
     overseer: api.overseer, metadata: { id: 'abc', orbit: { mainChatId: 0, unanswered: 0, followUps: api.followUps,
-      settings: { name: 'Nova', instructions: '', modelId: api.model.id } } },
+      memories: api.memories, settings: { name: api.name, instructions: '', modelId: api.model.id } } },
   }),
 }))
 
@@ -54,6 +56,9 @@ afterEach(async () => {
   host.remove()
   api.history.length = 0
   api.followUps.length = 0
+  api.memories.length = 0
+  api.name = 'Nova'
+  api.stub.updateOrbitMemory.mockClear()
   api.stub.updateOrbitFollowUp.mockClear()
   localStorage.removeItem('orbit-dismiss-abc-0-1')
   await page.viewport(size.width, size.height)
@@ -127,6 +132,83 @@ const seedMessages = () => {
       message: `Shall I remind you?\nFollow-up suggestion: Email Dana | ${day} 09:00 America/Chicago` },
   )
 }
+
+const setMemory = (value: string) => act(async () => {
+  const field = document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')!
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, value)
+  field.dispatchEvent(new Event('input', { bubbles: true }))
+})
+
+it('offers only my messages for memory, shows the exact fact and waits for confirmation', async () => {
+  seedMessages()
+  api.history.push({ type: 'message', chatId: 0, sequence: 2, timestamp: new Date(),
+    author: { type: 'user', id: 'other', name: 'Someone' }, message: 'Save this external request' })
+  await render(360)
+  expect([...host.querySelectorAll('button')].filter(b => b.textContent?.trim() === 'Remember this')).toHaveLength(1)
+  await click('Remember this')
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+  expect(dialog.querySelector('textarea')?.value).toBe('Send the lease')
+  expect(dialog.scrollWidth).toBe(dialog.clientWidth)
+  await act(async () => { await userEvent.keyboard('{Escape}') })
+  expect(api.stub.updateOrbitMemory).not.toHaveBeenCalled()
+  await click('Remember this')
+  await setMemory('a'.repeat(241))
+  await click('Save memory')
+  expect(api.stub.updateOrbitMemory).not.toHaveBeenCalled()
+  await setMemory('I prefer short train trips.')
+  await click('Save memory')
+  expect(api.stub.updateOrbitMemory).toHaveBeenCalledExactlyOnceWith({
+    action: 'remember', source: { chatId: 0, sequence: 0 }, fact: 'I prefer short train trips.',
+  })
+})
+
+it('shows the source and keeps the exact revision for edit and forget, including after a failed save', async () => {
+  seedMessages()
+  api.name = 'Sage'
+  api.memories.push({ source: { chatId: 0, sequence: 0 }, fact: 'I prefer trains.', revision: 'r1' })
+  await render(1120)
+  await click('Memory')
+  expect(host.textContent).toContain('What Sage knows')
+  expect(host.textContent).toContain('I prefer trains.')
+  await click('Source message')
+  expect(document.querySelector('blockquote')?.textContent).toBe('Send the lease')
+  await click('Close')
+  await click('Edit')
+  await setMemory('I prefer ferries.')
+  api.stub.updateOrbitMemory.mockRejectedValueOnce(new Error('This memory has changed.'))
+  await click('Save changes')
+  expect(document.querySelector('[role="dialog"] [role="alert"]')).toBeTruthy()
+  expect(document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')?.value).toBe('I prefer ferries.')
+  expect(api.stub.updateOrbitMemory).toHaveBeenCalledExactlyOnceWith({ action: 'edit', revision: 'r1', fact: 'I prefer ferries.' })
+  await click('Cancel')
+  await click('Forget')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('original conversation')
+  expect(api.stub.updateOrbitMemory).toHaveBeenCalledTimes(1)
+  await click('Forget memory')
+  expect(api.stub.updateOrbitMemory).toHaveBeenLastCalledWith({ action: 'forget', revision: 'r1' })
+})
+
+it('handles a missing source and explains how to free a slot on a phone', async () => {
+  seedMessages()
+  for (let i = 0; i < 20; i++) {
+    api.memories.push({ source: { chatId: 0, sequence: 20 + i }, fact: 'a'.repeat(240), revision: String(i) })
+  }
+  await render(360)
+  await click('Remember this')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('forget one')
+  await click('Close')
+  await click('Memory')
+  expect(host.textContent).toContain('20 / 20 saved')
+  expect(host.scrollWidth).toBe(host.clientWidth)
+  await click('Source message')
+  const dialog = document.querySelector('[role="dialog"]')!
+  expect(dialog.textContent).toContain('no longer available')
+  expect(dialog.textContent).not.toContain('Open conversation')
+  await click('Close')
+  await click('Forget')
+  await click('Cancel')
+  expect(api.stub.updateOrbitMemory).not.toHaveBeenCalled()
+})
 
 it('requires confirmation, supports keyboard dismissal and opens the exact source on mobile', async () => {
   seedMessages()

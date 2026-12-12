@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button } from '@cloudflare/kumo'
-import { ChatCircleDots, Desktop, ListChecks, Planet, SlidersHorizontal } from '@phosphor-icons/react'
+import { BookOpen, ChatCircleDots, Desktop, ListChecks, Planet, SlidersHorizontal } from '@phosphor-icons/react'
 import { useNavigate } from '@tanstack/react-router'
 import type { AiChatAuthorInfo, AiChatMetadata, WorkpieceId } from '@gadgets/workshop-shared/api'
 import { useAuthenticatedApi } from '../../AuthContext'
@@ -8,7 +8,8 @@ import ChatInterface from '../../ChatInterface'
 import { reportVisibleChat } from '../../features/notifications/visibleChat'
 import { OrbitSettingsDialog } from '../../features/orbit/OrbitSettingsDialog'
 import { OrbitWelcome } from '../../features/orbit/OrbitWelcome'
-import { OrbitFollowUps } from '../../features/orbit/OrbitFollowUps'
+import { OrbitActions } from '../../features/orbit/OrbitActions'
+import { OrbitMemories } from '../../features/orbit/OrbitMemories'
 import { OrbitTasks } from '../../features/orbit/OrbitTasks'
 import { OrbitComputer } from '../../features/orbit/OrbitComputer'
 import { useWorkpieces } from '../../hooks/useWorkpieces'
@@ -16,7 +17,10 @@ import { useWorkspaceOpen } from '../../useWorkspaceOpen'
 
 export type OrbitWorkspaceProps = { id: string; models: AiChatAuthorInfo[] }
 
-const panels = [['chat', ChatCircleDots, 'Chat'], ['tasks', ListChecks, 'Tasks'], ['computer', Desktop, 'Computer']] as const
+const panels = [
+  ['chat', ChatCircleDots, 'Chat'], ['tasks', ListChecks, 'Tasks'],
+  ['memory', BookOpen, 'Memory'], ['computer', Desktop, 'Computer'],
+] as const
 
 export const OrbitWorkspace = ({ id, models }: OrbitWorkspaceProps) => {
   const { authenticatedApi } = useAuthenticatedApi()
@@ -26,7 +30,7 @@ export const OrbitWorkspace = ({ id, models }: OrbitWorkspaceProps) => {
   })
   const { workpieces } = useWorkpieces(id, overseer?.stub)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [panel, setPanel] = useState<'computer' | 'tasks'>('computer')
+  const [panel, setPanel] = useState<Exclude<typeof panels[number][0], 'chat'>>('computer')
   const [showSide, setShowSide] = useState(false)
   const [wide, setWide] = useState(false)
   const container = useRef<HTMLDivElement>(null)
@@ -97,7 +101,7 @@ export const OrbitWorkspace = ({ id, models }: OrbitWorkspaceProps) => {
       {notice && <div role="status" className="flex items-center justify-between gap-2 bg-kumo-warning-tint px-4 py-2 text-xs">
         {notice}<Button size="xs" onClick={personalize}>Settings</Button>
       </div>}
-      <OrbitFollowUps state={orbit} overseer={overseer.stub} onOpen={openChat}>
+      <OrbitActions state={orbit} overseer={overseer.stub} onOpen={openChat}>
       <div className="flex min-h-0 flex-1">
         <div ref={chatPane} className={`min-w-0 flex-1 @4xl:block @4xl:flex-[4] @4xl:border-r @4xl:border-kumo-line ${showSide ? 'hidden' : ''}`}>
           <ChatInterface
@@ -112,17 +116,18 @@ export const OrbitWorkspace = ({ id, models }: OrbitWorkspaceProps) => {
           />
         </div>
         <div className={`min-w-0 flex-1 @4xl:block @4xl:flex-[5] ${!showSide ? 'hidden' : ''}`}>
-          <div className={panel === 'tasks' ? 'h-full overflow-auto' : 'hidden'}>
-            {panel === 'tasks' && <OrbitTasks workspaceId={id} state={orbit} chats={chats} chatId={chatId}
-              overseer={overseer.stub} onOpen={openChat} onPersonalize={personalize} />}
-          </div>
+          {panel !== 'computer' && <div key={panel} className="h-full overflow-auto">
+            {panel === 'memory' ? <OrbitMemories /> :
+              <OrbitTasks workspaceId={id} state={orbit} chats={chats} chatId={chatId}
+                overseer={overseer.stub} onOpen={openChat} onPersonalize={personalize} />}
+          </div>}
           <div className={panel === 'computer' ? 'h-full p-2 @lg:p-3' : 'hidden'}>
             <OrbitComputer name={name} workpieces={[...workpieces.values()].filter(w => w.chatId == null || w.chatId === chatId)}
               onOpen={openPiece} />
           </div>
         </div>
       </div>
-      </OrbitFollowUps>
+      </OrbitActions>
       {settingsOpen && <OrbitSettingsDialog state={orbit} models={models} onClose={() => setSettingsOpen(false)}
         onSave={settings => overseer.stub.setOrbitSettings(settings)} />}
     </div>

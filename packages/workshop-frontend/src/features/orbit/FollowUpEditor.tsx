@@ -2,11 +2,11 @@ import { useState } from 'react'
 import { Button, Dialog, Input } from '@cloudflare/kumo'
 import { orbitLocalTime } from '@gadgets/workshop-shared/orbit-time'
 import { rpcFailureDescription } from '../../rpcErrors'
-import { useFollowUps } from './followUpContext'
+import { useOrbitActions } from './orbitActionContext'
 import { exactMinute, type FollowUpDraft } from './followUps'
 
 export const FollowUpEditor = ({ draft, onClose }: { draft: FollowUpDraft; onClose: () => void }) => {
-  const { state, change } = useFollowUps()
+  const { state, change } = useOrbitActions()
   const [title, setTitle] = useState(draft.title)
   const [zone, setZone] = useState(draft.timeZone)
   const [local, setLocal] = useState(() => orbitLocalTime(draft.dueAt, draft.timeZone))

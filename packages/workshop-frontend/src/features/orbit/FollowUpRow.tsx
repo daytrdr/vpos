@@ -2,13 +2,13 @@ import { useState } from 'react'
 import { Button } from '@cloudflare/kumo'
 import type { OrbitFollowUp } from '@gadgets/workshop-shared/api'
 import { rpcFailureDescription } from '../../rpcErrors'
-import { useFollowUps } from './followUpContext'
+import { useOrbitActions } from './orbitActionContext'
 import { isOpen, whenDue } from './followUps'
 
 export const FollowUpRow = ({ item, reminder = false, now }: {
   item: OrbitFollowUp; reminder?: boolean; now: number
 }) => {
-  const { edit, view, change } = useFollowUps()
+  const { edit, view, change } = useOrbitActions()
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const { title, dueAt, timeZone, source, revision, status } = item

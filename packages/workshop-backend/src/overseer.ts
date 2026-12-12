@@ -1,5 +1,6 @@
 import type { WebSearchSession } from "../../gatekeeper-websearch/src/types";
 import { checkWatchTopics, watchTopics } from "./orbit-watchlist";
+import { changeMemories, memoryContext } from "./orbit-memory";
 import { briefCommitments, changeFollowUps, nextReminder, reminderPreferences } from "./orbit-follow-ups";
 import { BRIEF_PROMPT, nextOrbitBrief, orbitInstructions } from "./orbit";
 import { RpcCompatible, RpcStub, RpcTarget } from "capnweb";
@@ -13,6 +14,7 @@ import {
   createAccessConfirmationError, createAdminAccessError, createAdminGrantError,
   createFeedbackReportError, createSnapshotSharingError, getAccessConfirmationErrorCode,
   type AccessConfirmationErrorCode, type OrbitSettings, type OrbitState, type OrbitFollowUpChange, isAgentRun,
+  type OrbitMemoryChange, type OrbitSource,
   type AdminAccessExposure, type AdminAccessGrant, type AdminAccessRecord,
   type AdminAutoApproval, type AdminChatState, type AdminFileContent,
   type AdminGatekeeperInfo, type AdminObserver, type AdminPendingChange,
@@ -30,7 +32,7 @@ import { applyCodeChange, changedGadgets, codeChangeSerializedSize, composeCodeC
 import { type AgentCatalog, type ApplyActionsResult, type BranchId, type BranchView, Gatekeeper, GatekeeperUserVerifier, HookInitiator, ResourceDescription, ApprovalQueue, ActionDescription, ObservationAuthorizer, ObservationDescription, VendorDescription, SupportedResource, resolveRequestedResource, matchesResourceUrlPattern, HookController, HookDescription, ActionKind, GitCache, GitPullHints, type GitPullTransfer, type GitShallowInfo, getResourceTypeId, MAX_BUFFERED_BLOB_SIZE } from "@gadgets/workshop-shared/gatekeeper";
 import {
   DurableObject, WorkerEntrypoint, RpcStub as NativeRpcStub,
-  RpcTarget as NativeRpcTarget, restore,
+  RpcTarget as NativeRpcTarget, restore, tracing,
 } from "cloudflare:workers";
 import { keyString } from "@gadgets/typed-storage";
 import type { ListOptions } from "@gadgets/typed-storage";
@@ -1651,13 +1653,17 @@ class OverseerImpl implements AgentHooks {
     this.storage.chatMeta.put({id, title: "Main conversation", started: now, lastActive: now,
       mode: "review", chatToken: crypto.randomUUID()});
     const previous = this.storage.orbit.get();
-    this.storage.orbit.put({settings, mainChatId: id, unanswered: 0, followUps: previous?.followUps, watch: previous?.watch});
+    this.storage.orbit.put({settings, mainChatId: id, unanswered: 0,
+      followUps: previous?.followUps, watch: previous?.watch, memories: previous?.memories});
     this.#orbitScheduleChanged();
   }
 
   getOrbitInstructions(): string | undefined {
     const orbit = this.storage.orbit.get();
-    return orbit && orbitInstructions(orbit.settings);
+    if (!orbit) return;
+    const context = memoryContext(orbit.memories);
+    tracing.getActiveSpan()?.setAttribute("orbit.memory.bytes", new TextEncoder().encode(context).length);
+    return orbitInstructions(orbit.settings) + context;
   }
 
   async setOrbitSettings(input: OrbitSettings): Promise<void> {
@@ -1684,7 +1690,8 @@ class OverseerImpl implements AgentHooks {
       throw new Error("Orbit changed while saving. Please try again.");
     }
     const settings: OrbitSettings = {name, instructions, modelId, ...reminderPreferences(input)};
-    const next: OrbitState = {settings, mainChatId: current.mainChatId, unanswered: 0, followUps: current.followUps};
+    const next: OrbitState = {settings, mainChatId: current.mainChatId, unanswered: 0,
+      followUps: current.followUps, memories: current.memories};
     if (topics.length) {
       settings.watchlist = topics;
       if (current.watch) {
@@ -1700,17 +1707,25 @@ class OverseerImpl implements AgentHooks {
     this.#orbitScheduleChanged();
   }
 
+  #requireOrbitSource({chatId, sequence}: OrbitSource, profileId: string): void {
+    if (![chatId, sequence].every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error("Invalid source.");
+    const msg = this.storage.chats.get(chatKey(chatId, sequence));
+    const meta = this.storage.chatMeta.get(chatId);
+    if (!meta || isAgentRun(meta) || msg?.type !== "message" || !isChatParticipation(msg) ||
+        msg.author.id !== profileId || !msg.message.trim()) throw new Error("Original message is unavailable.");
+  }
+
+  updateOrbitMemory(change: OrbitMemoryChange, profileId: string): void {
+    const state = this.storage.orbit.get();
+    if (!state || !this.ownerId) throw new Error("Not an Orbit workspace.");
+    if (change.action === "remember") this.#requireOrbitSource(change.source, profileId);
+    this.storage.orbit.put({...state, memories: changeMemories(state.memories ?? [], change)});
+  }
+
   updateOrbitFollowUp(change: OrbitFollowUpChange, profileId: string): void {
     const state = this.storage.orbit.get();
     if (!state || !this.ownerId) throw new Error("Not an Orbit workspace.");
-    if (change.action === "save") {
-      const {chatId, sequence} = change.source;
-      if (![chatId, sequence].every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error("Invalid source.");
-      const msg = this.storage.chats.get(chatKey(chatId, sequence));
-      const meta = this.storage.chatMeta.get(chatId);
-      if (!meta || isAgentRun(meta) || msg?.type !== "message" || !isChatParticipation(msg) ||
-          msg.author.id !== profileId || !msg.message.trim()) throw new Error("Original message is unavailable.");
-    }
+    if (change.action === "save") this.#requireOrbitSource(change.source, profileId);
     const followUps = changeFollowUps(state.followUps ?? [], change, Date.now());
     this.storage.orbit.put({...state, followUps});
     this.#orbitScheduleChanged();
@@ -16375,6 +16390,11 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     this.impl.updateOrbitFollowUp(change, this.clientProfileId);
   }
 
+  async updateOrbitMemory(change: OrbitMemoryChange): Promise<void> {
+    if (!this.isOwner) throw new Error("Unauthorized");
+    this.impl.updateOrbitMemory(change, this.clientProfileId);
+  }
+
   async setTitle(title: string): Promise<void> {
     let ownerId = this.impl.ownerId;
     if (!ownerId) throw new Error("Workspace has been deleted.");
@@ -18197,6 +18217,7 @@ class UseOverseerInterface extends RpcTarget implements Overseer {
 
   async setOrbitSettings(_settings: OrbitSettings): Promise<void> { this.#deny(); }
   async updateOrbitFollowUp(_change: OrbitFollowUpChange): Promise<void> { this.#deny(); }
+  async updateOrbitMemory(_change: OrbitMemoryChange): Promise<void> { this.#deny(); }
   async setTitle(_title: string): Promise<void> { this.#deny(); }
   async deleteSelf(): Promise<void> { this.#deny(); }
   async getAdminGrant(): Promise<AdminAccessGrant | null> { this.#deny(); }

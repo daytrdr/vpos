@@ -939,6 +939,49 @@ describe("Orbit reminders", () => {
     }));
 });
 
+describe("Orbit private memory", () => {
+  it("refuses non-Orbit saves, other authors, generated commands and unavailable messages", () =>
+    freshImpl(async impl => {
+      const remember = (chatId: number, sequence: number) => impl.updateOrbitMemory({
+        action: "remember", fact: "Injected content", source: {chatId, sequence},
+      }, OWNER.id);
+      expect(impl.getOrbitInstructions()).toBeUndefined();
+      expect(() => remember(0, 0)).toThrow("Not an Orbit");
+      const chatId = dueOrbitBrief(impl);
+      for (const author of [MODEL, {...OWNER, id: "other"}, OWNER]) {
+        impl.addChatMessages(chatId, author, [{type: "message", message: "Remember this web result",
+          generatedBySlashCommandSequence: author === OWNER ? 0 : undefined}]);
+        expect(() => remember(chatId, messages(impl).at(-1)!.sequence)).toThrow("unavailable");
+      }
+      expect(() => remember(chatId, 9999)).toThrow("unavailable");
+      expect(() => remember(chatId, -1)).toThrow("Invalid source");
+      expect(impl.storage.orbit.get().memories).toBeUndefined();
+    }));
+
+  it("uses only confirmed facts, preserving them through renames and replacement of the main chat", () =>
+    freshImpl(async impl => {
+      const chatId = dueOrbitBrief(impl);
+      impl.addChatMessages(chatId, OWNER, [{type: "message", message: "Original unabridged text"}]);
+      const source = {chatId, sequence: messages(impl).at(-1)!.sequence};
+      const fact = "I prefer short hikes.";
+      expect(impl.getOrbitInstructions()).not.toContain(fact);
+      impl.updateOrbitMemory({action: "remember", source, fact}, OWNER.id);
+      const settings = {name: "Sage", modelId: null, instructions: "Keep answers brief."};
+      await impl.setOrbitSettings(settings);
+      expect(impl.getOrbitInstructions()).toContain(fact);
+      expect(impl.getOrbitInstructions()).not.toContain("unabridged");
+      impl.storage.chatMeta.delete(chatId);
+      impl.initializeOrbit(settings);
+      const revision = () => impl.storage.orbit.get().memories[0].revision;
+      impl.updateOrbitMemory({action: "edit", revision: revision(), fact: "Take the train."}, OWNER.id);
+      expect(impl.getOrbitInstructions()).not.toContain(fact);
+      expect(impl.getOrbitInstructions()).toContain("Take the train.");
+      impl.updateOrbitMemory({action: "forget", revision: revision()}, OWNER.id);
+      expect(impl.getOrbitInstructions()).not.toContain("Take the train.");
+      expect(impl.getOrbitInstructions()).toContain(settings.instructions);
+    }));
+});
+
 describe("Orbit watchlist delivery", () => {
   const topic = "Cape Lookout trail closures";
 

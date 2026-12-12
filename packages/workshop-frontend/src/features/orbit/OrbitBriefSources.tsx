@@ -1,8 +1,8 @@
 import type { OrbitSource } from '@gadgets/workshop-shared/api'
-import { useFollowUps } from './followUpContext'
+import { useOrbitActions } from './orbitActionContext'
 
 export const OrbitBriefSources = ({ sources }: { sources: { title: string; source: OrbitSource }[] }) => {
-  const { view } = useFollowUps()
+  const { view } = useOrbitActions()
   return (
     <details className="mt-2 text-xs text-kumo-subtle">
       <summary className="cursor-pointer">Follow-ups in this brief ({sources.length})</summary>
