@@ -122,7 +122,9 @@ export const OrbitWorkspace = ({ id, models }: OrbitWorkspaceProps) => {
                 overseer={overseer.stub} onOpen={openChat} onPersonalize={personalize} />}
           </div>}
           <div className={panel === 'computer' ? 'h-full p-2 @lg:p-3' : 'hidden'}>
-            <OrbitComputer name={name} workpieces={[...workpieces.values()].filter(w => w.chatId == null || w.chatId === chatId)}
+            <OrbitComputer name={name} control={panel === 'computer' && (wide || showSide)
+                ? { modelId, suggest: request => overseer.stub.suggestOrbitComputerStep(request) } : undefined}
+              workpieces={[...workpieces.values()].filter(w => w.chatId == null || w.chatId === chatId)}
               onOpen={openPiece} />
           </div>
         </div>

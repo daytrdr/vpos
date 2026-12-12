@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Button } from '@cloudflare/kumo'
 import { ArrowSquareOut, Compass, Cursor, Desktop, FolderOpen, NotePencil, Play, Stop } from '@phosphor-icons/react'
 import type { WorkpieceId, WorkpieceSummary } from '@gadgets/workshop-shared/api'
+import { OrbitLiveComputer, type ComputerControl } from './OrbitLiveComputer'
 import { DesktopWindow } from './DesktopWindow'
 import { Landscape } from './Landscape'
 import { DemoBrowser } from './DemoBrowser'
@@ -18,11 +19,13 @@ const tour = [
   [51, 97, 'Opening Notes'], [36, 43, 'Writing the shortlist'],
 ] as const
 
-export const OrbitComputer = ({ name, workpieces, onOpen }: {
+export const OrbitComputer = ({ name, workpieces, onOpen, control }: {
+  control?: ComputerControl
   name: string
   workpieces: WorkpieceSummary[]
   onOpen: (id: WorkpieceId) => void
 }) => {
+  const [connecting, setConnecting] = useState(false)
   const [time, setTime] = useState(() => new Date())
   const [stack, setStack] = useState<App[]>(['Browser'])
   const [minimized, setMinimized] = useState<App[]>([])
@@ -64,6 +67,9 @@ export const OrbitComputer = ({ name, workpieces, onOpen }: {
     }, step === 4 ? 70 : 1700)
     return () => clearTimeout(timer)
   }, [step, typed])
+
+  if (connecting && control) return <OrbitLiveComputer key={control.modelId} name={name}
+    control={control} onBack={() => setConnecting(false)} />
 
   const visible = stack.filter(app => !minimized.includes(app))
   const computerTitle = `${name}’s computer`
@@ -127,6 +133,7 @@ export const OrbitComputer = ({ name, workpieces, onOpen }: {
       </div>
       <div className="relative flex min-h-12 shrink-0 items-center gap-2 bg-kumo-base/95 px-3 py-2">
         <span className="flex-1 text-kumo-subtle">{playing ? `Demo · ${tour[step][2]}` : 'Local preview · No computer access'}</span>
+        {control && !playing && <Button size="sm" variant="primary" onClick={() => setConnecting(true)}>Connect</Button>}
         <Button size="sm" variant="outline" icon={playing ? Stop : Play} onClick={playing ? stop : play}>
           {playing ? 'Take control' : 'Play demo'}
         </Button>
