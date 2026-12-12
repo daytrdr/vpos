@@ -864,6 +864,36 @@ describe("Orbit daily brief", () => {
 });
 
 describe("Orbit reminders", () => {
+  it("delivers a deadline moved forward while the alarm is holding a long turn", () =>
+    freshImpl(async impl => {
+      const chatId = dueOrbitBrief(impl);
+      await impl.setOrbitSettings({name: "Nova", instructions: "", modelId: MODEL.id});
+      impl.addChatMessages(chatId, OWNER, [{type: "message", message: "Send the lease"}]);
+      const source = {chatId, sequence: messages(impl).at(-1)!.sequence};
+      const save = {action: "save", source, title: "Send the lease", timeZone: "UTC"};
+      impl.updateOrbitFollowUp({...save, dueAt: Date.now() + 3_600_000}, OWNER.id);
+      const {revision} = impl.storage.orbit.get().followUps[0];
+      const gate = Promise.withResolvers<void>();
+      impl.reconcilePendingGadgets = () => gate.promise;
+      await deliver(impl, "longTurn", []);
+      await waitFor(() => !!impl.storage.chatMeta.get(CHAT_ID).activeAgent);
+      const alarm = impl.runAlarmTasks();
+      try {
+        // Let the alarm finish its initial pass over the original, far-off deadline.
+        await new Promise(resolve => setTimeout(resolve, 10));
+        const dueAt = Date.now() + 50;
+        impl.updateOrbitFollowUp({...save, revision, dueAt}, OWNER.id);
+        await waitFor(() => messages(impl).some(m => m.type === "orbitReminder"));
+        expect(Date.now()).toBeGreaterThanOrEqual(dueAt);
+        expect(impl.storage.chatMeta.get(CHAT_ID).activeAgent).toEqual(MODEL);
+      } finally {
+        gate.resolve();
+        await alarm;
+      }
+      await impl.runAlarmTasks(1);
+      expect(messages(impl).filter(m => m.type === "orbitReminder")).toHaveLength(1);
+    }));
+
   it("delivers one unread batch without a model or a brief, preserving the decision in progress", () =>
     freshImpl(async impl => {
       const id = dueOrbitBrief(impl);

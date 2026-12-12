@@ -217,6 +217,12 @@ describe("compaction trigger", () => {
     });
     let error = record(2, agent, {type: "error", message: "The summary request failed."});
     expect(isCompactionTurn([record(3, user, {type: "agentNudge"}), error, compact])).toBe(true);
+    const reminder = record(3, {...user, type: "gadget"}, {
+      type: "orbitReminder", items: [{title: "Send the lease", revision: "1"}],
+    });
+    expect(isCompactionTurn([record(4, user, {type: "agentNudge"}), reminder, error, compact])).toBe(true);
+    expect(isCompactionTurn([reminder, record(2, user, {type: "agentNudge"}), compact])).toBe(true);
+    expect(isCompactionTurn([message(4, user, "hi"), reminder, error, compact])).toBe(false);
     // The user's edits, saved as Retry or a turn starts, ask the model for nothing either.
     expect(isCompactionTurn([record(3, user, {type: "changes"}), error, compact])).toBe(true);
     expect(isCompactionTurn([record(2, user, {type: "changes"}), compact])).toBe(true);

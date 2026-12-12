@@ -1534,11 +1534,8 @@ class OverseerImpl implements AgentHooks {
     }
 
     let times: number[] = [];
-    const orbit = this.storage.orbit.get();
-    const reminder = orbit && nextReminder(orbit, Date.now());
-    if (reminder !== undefined) times.push(reminder);
-    const brief = orbit?.nextBriefAt;
-    if (brief !== undefined) times.push(brief);
+    const deadline = this.#orbitDeadline();
+    if (deadline !== undefined) times.push(deadline);
     if (this.#userUpdatesQueued()) {
       times.push(this.#userUpdatesRetryAt || Date.now() + 1_000);
     }
@@ -1620,14 +1617,17 @@ class OverseerImpl implements AgentHooks {
       }
       do {
         this.#resumeInterruptedAgents();
-        let results = await Promise.allSettled([
+        const work = Promise.allSettled([
           this.waitForAllAgentsToComplete(),
-          this.#runOrbitSchedule(),
           this.drainAllPendingAgentCalls(),
           this.deliverDirtyChats(),
           this.deliverUserUpdates(),
         ]);
-        for (let result of results) {
+        if (this.storage.orbit.get()) {
+          // Even a failed schedule lookup must keep the other work alive until it settles.
+          await this.#watchOrbitSchedule(work).finally(() => work);
+        }
+        for (let result of await work) {
           if (result.status === "rejected") throw result.reason;
         }
         if (this.#resumeErrors.size > 0) throw this.#resumeErrors.values().next().value;
@@ -1649,7 +1649,7 @@ class OverseerImpl implements AgentHooks {
     this.storage.chatMeta.put({id, title: "Main conversation", started: now, lastActive: now,
       mode: "review", chatToken: crypto.randomUUID()});
     this.storage.orbit.put({settings, mainChatId: id, unanswered: 0, followUps: this.storage.orbit.get()?.followUps});
-    this.#updateAlarm();
+    this.#orbitScheduleChanged();
   }
 
   getOrbitInstructions(): string | undefined {
@@ -1680,7 +1680,7 @@ class OverseerImpl implements AgentHooks {
       if (current.nextBriefAt !== undefined) next.unanswered = current.unanswered;
     }
     this.storage.orbit.put(next);
-    this.#updateAlarm();
+    this.#orbitScheduleChanged();
   }
 
   updateOrbitFollowUp(change: OrbitFollowUpChange, profileId: string): void {
@@ -1696,7 +1696,46 @@ class OverseerImpl implements AgentHooks {
     }
     const followUps = changeFollowUps(state.followUps ?? [], change, Date.now());
     this.storage.orbit.put({...state, followUps});
+    this.#orbitScheduleChanged();
+  }
+
+  #orbitDeadline(): number | undefined {
+    const state = this.storage.orbit.get();
+    if (!state) return;
+    const reminder = nextReminder(state, Date.now());
+    return reminder === undefined ? state.nextBriefAt : Math.min(reminder, state.nextBriefAt ?? Infinity);
+  }
+
+  #wakeOrbit?: () => void;
+
+  #orbitScheduleChanged(): void {
+    this.#wakeOrbit?.();
     this.#updateAlarm();
+  }
+
+  // A live alarm can span many turns and re-armed invocations. While it owns the DO, wake
+  // this same run at the next deadline, on an edit, or when the rest of the pass finishes.
+  async #watchOrbitSchedule(work: Promise<unknown>): Promise<void> {
+    let finished = false;
+    void work.then(() => {
+      finished = true;
+      this.#wakeOrbit?.();
+    });
+    for (;;) {
+      await this.#runOrbitSchedule();
+      if (finished || !this.ownerId || this.storage.deleting.get()) return;
+      const next = this.#orbitDeadline();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await new Promise<void>(resolve => {
+        this.#wakeOrbit = resolve;
+        if (next !== undefined) {
+          timer = setTimeout(resolve, Math.max(0, Math.min(next - Date.now(), ALARM_HANDLER_BUDGET_MS)));
+        }
+      });
+      clearTimeout(timer);
+      this.#wakeOrbit = undefined;
+      if (finished) return;
+    }
   }
 
   async #runOrbitSchedule(): Promise<void> {
