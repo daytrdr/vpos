@@ -33,6 +33,21 @@ describe("Orbit public watchlist", () => {
     ]}]);
   });
 
+  it("deduplicates tagged sources and suppresses tracking changes in both directions", async () => {
+    const clean = {...trail, url: trail.url + "?area=Cape%20Lookout"};
+    const tagged = {...trail, url: clean.url + "&utm_source=brief"};
+    const first = await checkWatchTopics([topic], [], {search: async () => [clean, tagged]}, 1);
+    expect(first.snapshots[0].links).toHaveLength(1);
+    expect(first.checks).toMatchObject([{status: "changed", links: [{url: clean.url}]}]);
+    const second = await checkWatchTopics([topic], first.snapshots, {search: async () => [tagged]}, 2);
+    expect(second).toMatchObject({checks: [], repeats: 1});
+    const third = await checkWatchTopics([topic], second.snapshots, {search: async () => [clean]}, 3);
+    expect(third).toMatchObject({checks: [], repeats: 1});
+    const other = {...trail, url: trail.url + "?area=Cape%2BLookout"};
+    const fourth = await checkWatchTopics([topic], third.snapshots, {search: async () => [other]}, 4);
+    expect(fourth.checks[0]).toMatchObject({status: "changed", links: [{url: other.url}]});
+  });
+
   it("keeps the previous successful data when a grant disappears or a provider fails", async () => {
     const prior = [{topic, checkedAt: 1, links: [trail]}];
     const unavailable = await checkWatchTopics([topic], prior, undefined, 2);

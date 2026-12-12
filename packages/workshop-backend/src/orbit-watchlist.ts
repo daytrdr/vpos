@@ -16,6 +16,12 @@ export function watchTopics(input: string[] = []): string[] {
 const plain = (s: string, limit: number) =>
   s.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim().slice(0, limit);
 
+// Deleting a tracking tag re-encodes spaces as '+'. Compare both forms with the same
+// serializer without rewriting the destination of an otherwise untouched link.
+function sourceKey(url: URL): string {
+  return url.origin + url.pathname + "?" + url.searchParams.toString();
+}
+
 function sources(results: WebSearchResult[]): OrbitWatchLink[] {
   const links = new Map<string, OrbitWatchLink>();
   for (const result of results) {
@@ -25,9 +31,10 @@ function sources(results: WebSearchResult[]): OrbitWatchLink[] {
     url.hash = "";
     const tracking = [...url.searchParams.keys()].filter(key => /^(utm_|fbclid$|gclid$)/i.test(key));
     for (const key of tracking) url.searchParams.delete(key);
-    if (links.has(url.href)) continue;
+    const key = sourceKey(url);
+    if (links.has(key)) continue;
     const date = Date.parse(result.lastModifiedDate ?? "");
-    links.set(url.href, {
+    links.set(key, {
       url: url.href, title: plain(result.title, 160) || url.hostname,
       excerpt: plain(result.description ?? "", 240) || undefined,
       modifiedAt: Number.isFinite(date) ? date : undefined,
@@ -39,7 +46,8 @@ function sources(results: WebSearchResult[]): OrbitWatchLink[] {
 
 /** Reordering, tracking tags and formatting changes are not new information. */
 function changed(link: OrbitWatchLink, previous?: OrbitWatchSnapshot): boolean {
-  const old = previous?.links.find(other => other.url === link.url);
+  const key = sourceKey(new URL(link.url));
+  const old = previous?.links.find(other => sourceKey(new URL(other.url)) === key);
   return !old || old.title !== link.title || old.excerpt !== link.excerpt;
 }
 
