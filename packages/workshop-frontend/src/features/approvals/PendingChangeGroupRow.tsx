@@ -83,7 +83,7 @@ export const PendingChangeGroupRow = ({
           type="button"
           onClick={onToggle}
           aria-expanded={open}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left after:absolute after:inset-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-ring"
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 @max-xs:gap-1 text-left after:absolute after:inset-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-ring"
         >
           <GatekeeperIcon
             vendorId={vendorId}

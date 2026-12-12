@@ -85,6 +85,7 @@ type UseSurface = "getMetadata" | "subscribeToMetadata" | "subscribeToPresence" 
 const DENIED_OVERSEER: Record<Exclude<keyof Overseer, keyof RpcTarget | UseSurface>,
     (ws: RpcStub<Overseer>) => unknown> = {
   setTitle: ws => ws.setTitle("Title"),
+  setOrbitSettings: ws => ws.setOrbitSettings({ name: "Nova", instructions: "", modelId: null }),
   deleteSelf: ws => ws.deleteSelf(),
   getAdminGrant: ws => ws.getAdminGrant(),
   grantAdminAccess: ws => ws.grantAdminAccess(),

@@ -677,6 +677,7 @@ export interface AgentHooks {
    * "" when none are set. Read on each turn so admin edits take effect promptly.
    */
   getInstanceInstructions(): Promise<string>;
+  getOrbitInstructions(): string | undefined;
 
   /** A random string that belongs to this workspace and never changes. */
   getPromptCacheSalt(): string;
@@ -3735,6 +3736,9 @@ async function runAgentPass(
   if (instanceInstructions) {
     systemPromptSlots[0] += `\n\n${instanceInstructions}`;
   }
+  // The name and standing preferences belong behind the workspace cache salt.
+  const orbit = !agentContext.spawnerConfig && hooks.getOrbitInstructions();
+  if (orbit) systemPromptSlots[1] += "\n\n" + orbit;
   // Prompt caches are shared across the provider account, so anyone on it could probe for a cached
   // prefix. The workspace's random salt leads the project-specific part, so nobody without this
   // prompt can probe that part, or the chat after it.

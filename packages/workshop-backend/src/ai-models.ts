@@ -1,3 +1,4 @@
+import { BEDROCK_OPUS, OPUS } from "./orbit";
 import { DurableObject, RpcStub, RpcTarget } from "cloudflare:workers";
 import { validateRpc } from "capnweb-validate";
 import type {
@@ -1080,7 +1081,9 @@ function directAuth(config: AiModelConfig, keyHeader: string): Pick<HandleArgs, 
 
 // Direct provider access using the credentials in the model config itself (no AI Gateway).
 function getModelDirect(config: AiModelConfig, sessionAffinity?: string): ModelHandle {
-  const catalog = catalogModel(config.provider, config.model);
+  // Bedrock Mantle keeps its provider ID on the wire but speaks the Opus Messages format.
+  const catalog = catalogModel(config.provider,
+      config.provider === "anthropic" && config.model === BEDROCK_OPUS ? OPUS : config.model);
   const window = modelTokenWindow(config, catalog);
   switch (config.provider) {
     case "anthropic":
@@ -1100,6 +1103,8 @@ function getModelDirect(config: AiModelConfig, sessionAffinity?: string): ModelH
           compat: catalog?.compat,
         },
         ...directAuth(config, "x-api-key"),
+        reasoning: config.reasoning,
+        formatId: catalog?.id,
         sessionAffinity,
       });
     case "cloudflare": {

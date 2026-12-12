@@ -352,6 +352,7 @@ export function makeUserStorage(storage: DurableObjectStorage) {
       },
       quickModel: <string | null>null,
       preferredModel: <string | null>null,
+      orbitWorkspaceId: <string | null>null,
       onboardingCompleted: false,
 
       // Central push subscriptions, keyed by the install-scoped device key the service returns, so a

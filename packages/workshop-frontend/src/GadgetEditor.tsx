@@ -1,3 +1,4 @@
+import { useWorkpieces } from './hooks/useWorkpieces'
 import { useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore, type ComponentProps, type PointerEvent as ReactPointerEvent } from 'react'
 import { useParams, useNavigate, useSearch, Link } from '@tanstack/react-router'
 import { DropdownMenu, useKumoToastManager } from '@cloudflare/kumo'
@@ -34,7 +35,6 @@ import {
   GadgetSummary,
   WorktreeSummary,
   BlueprintOutput,
-  WorkpiecesSubscriber,
   NotificationMute,
   AiChatMetadata,
   SNAPSHOT_SHARING_ERROR_CODES,
@@ -135,59 +135,6 @@ class ConsoleLogSubscriberImpl extends RpcTarget implements ConsoleLogSubscriber
       this.logBufferRef.current.push(...logs.map(l => ({ ...l, source: 'server' as const })))
       this.onBufferUpdated()
     }
-  }
-}
-
-// ─── workpieces subscriber ────────────────────────────────────────────────────
-
-// Receives the workspace's workpiece list (see Overseer.subscribeToWorkpieces()). Entries
-// received before ready() are buffered so a (re)subscription replaces the list atomically instead
-// of flashing a partially-populated one.
-class WorkpiecesSubscriberImpl extends RpcTarget implements WorkpiecesSubscriber {
-  private buffer: Map<WorkpieceId, WorkpieceSummary> | null = new Map()
-  private cancelled = false
-
-  constructor(
-    private onUpdate: (
-      update: (prev: Map<WorkpieceId, WorkpieceSummary>) => Map<WorkpieceId, WorkpieceSummary>,
-    ) => void,
-    private onReady: (initial: Map<WorkpieceId, WorkpieceSummary>) => void,
-  ) {
-    super()
-  }
-
-  entry(summary: WorkpieceSummary) {
-    if (this.cancelled) return
-    if (this.buffer) {
-      this.buffer.set(summary.id, summary)
-      return
-    }
-    this.onUpdate(prev => new Map(prev).set(summary.id, summary))
-  }
-
-  removed(id: WorkpieceId) {
-    if (this.cancelled) return
-    if (this.buffer) {
-      this.buffer.delete(id)
-      return
-    }
-    this.onUpdate(prev => {
-      const next = new Map(prev)
-      next.delete(id)
-      return next
-    })
-  }
-
-  ready() {
-    if (this.cancelled) return
-    const initial = this.buffer ?? new Map<WorkpieceId, WorkpieceSummary>()
-    this.buffer = null
-    this.onReady(initial)
-  }
-
-  // local call
-  cancel() {
-    this.cancelled = true
   }
 }
 
@@ -490,10 +437,6 @@ export default function GadgetEditor() {
   const toasts = useKumoToastManager()
 
   // ── core state ──────────────────────────────────────────────────────────────
-  // The workspace's workpiece list (gadget-type workpieces only in v1), kept live via
-  // subscribeToWorkpieces(). `workpiecesReady` flips once the initial listing has arrived.
-  const [workpieces, setWorkpieces] = useState<Map<WorkpieceId, WorkpieceSummary>>(new Map())
-  const [workpiecesReady, setWorkpiecesReady] = useState(false)
   // The workspace the per-workspace state was last reset for.
   const [resetWorkspaceId, setResetWorkspaceId] = useState(id)
   const knownWorkpieceIdsRef = useRef<Set<WorkpieceId> | null>(null)
@@ -544,6 +487,7 @@ export default function GadgetEditor() {
       toasts.add({ title: 'Invalid or expired share link.', variant: 'error' })
     },
   })
+  const { workpieces, workpiecesReady } = useWorkpieces(id, overseer?.stub)
   const [userInfo, setUserInfo] = useState<AiChatAuthorInfo | null>(null)
 
   // The workspace-level flag covers reopen failures; the socket-level flag covers the outage
@@ -1324,8 +1268,6 @@ export default function GadgetEditor() {
     activityReturnViewRef.current = null
     setActivityClosing(false)
     setWorkspaceTransitionEnabled(false)
-    setWorkpieces(new Map())
-    setWorkpiecesReady(false)
     knownWorkpieceIdsRef.current = null
     turnOutputRef.current = null
     setUserNavigatedToList(false)
@@ -1555,32 +1497,6 @@ export default function GadgetEditor() {
       document.body.style.cursor = ''
     }
   }, [isResizing])
-
-  // ── workpiece list subscription ───────────────────────────────────────────────
-  useEffect(() => {
-    if (!overseer) return
-    let sub: RpcStub<{}> | null = null
-    let cancelled = false
-    const subscriber = new WorkpiecesSubscriberImpl(
-      update => setWorkpieces(update),
-      initial => {
-        setWorkpieces(initial)
-        setWorkpiecesReady(true)
-      },
-    )
-    overseer.stub
-      .subscribeToWorkpieces(subscriber)
-      .then(s => {
-        if (cancelled) { s[Symbol.dispose](); return }
-        sub = s
-      })
-      .catch(err => console.error('Failed to subscribe to workpieces:', err))
-    return () => {
-      cancelled = true
-      subscriber.cancel()
-      sub?.[Symbol.dispose]()
-    }
-  }, [overseer])
 
   // ── selected gadget stub ────────────────────────────────────────────────────────
   // Open a GadgetClient for the selected workpiece when it is a gadget. (A worktree has no
@@ -2141,13 +2057,15 @@ export default function GadgetEditor() {
 
           {showReconnecting && <ReconnectingChip />}
 
-          <WorkshopIconButton
+          {metadata.orbit ? <Link to="/orbit" className="text-sm font-medium text-kumo-link">
+            Back to Orbit
+          </Link> : <WorkshopIconButton
             onClick={() => openShareModal(null)}
             title="Invite to workspace"
             aria-label="Invite to workspace"
           >
             <UserPlus size={15} />
-          </WorkshopIconButton>
+          </WorkshopIconButton>}
 
           <DropdownMenu>
             <DropdownMenu.Trigger
@@ -2308,9 +2226,9 @@ export default function GadgetEditor() {
             <DropdownMenu.Item onClick={() => setIsEditingTitle(true)} className={MENU_ITEM}>
               Rename workspace
             </DropdownMenu.Item>
-            <DropdownMenu.Item onClick={() => openShareModal(null)} className={MENU_ITEM}>
+            {!metadata.orbit && <DropdownMenu.Item onClick={() => openShareModal(null)} className={MENU_ITEM}>
               Invite to workspace
-            </DropdownMenu.Item>
+            </DropdownMenu.Item>}
             {workspaceMute && workspaceMute.workspaceId === id && (
               <WorkspaceNotificationsMenu
                 workspaceId={workspaceMute.workspaceId}
@@ -2324,13 +2242,13 @@ export default function GadgetEditor() {
                 desktop header leaves out its full-screen button. */}
             {selectedWorkpieceSummary?.type !== 'worktree' && (
               <>
-                <DropdownMenu.Item
+                {!metadata.orbit && <DropdownMenu.Item
                   disabled={selectedGadgetSummary === undefined || selectedGadgetSummary.chatId !== undefined}
                   onClick={() => { if (selectedGadgetSummary) openShareModal(selectedGadgetSummary.id) }}
                   className={MENU_ITEM}
                 >
                   Share gadget
-                </DropdownMenu.Item>
+                </DropdownMenu.Item>}
                 <DropdownMenu.Item
                   disabled={!selectedGadgetStub}
                   onClick={() => setBlueprintModalOpen(true)}
@@ -2408,6 +2326,7 @@ export default function GadgetEditor() {
                   key={id}
                   workspaceId={id}
                   overseer={overseer.stub}
+                  orbit={metadata.orbit && { modelId: metadata.orbit.settings.modelId }}
                   restricted={metadata?.containsRestrictedData === true}
                   modeReadOnly={isUseOnly}
                   ownsWorkspace={metadata !== null && !metadata.owner}
@@ -2557,7 +2476,7 @@ export default function GadgetEditor() {
               )}
 
               {/* A draft belongs to its chat until accepted, and only accepted gadgets can be shared. */}
-              {!paneShowsActivity && selectedGadgetSummary && (
+              {!metadata.orbit && !paneShowsActivity && selectedGadgetSummary && (
                 <WorkshopIconButton
                   aria-label="Share gadget"
                   title={selectedGadgetSummary.chatId === undefined ? 'Share gadget' : 'Accept this draft to share it'}

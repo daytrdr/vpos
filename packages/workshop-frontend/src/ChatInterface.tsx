@@ -2433,6 +2433,8 @@ function fallbackToStoredModelSelection(
 }
 
 interface ChatInterfaceProps {
+  // Orbit conversations share one owner-selected Opus profile and always use Review.
+  orbit?: { modelId: string | null; name?: string; welcome?: React.ReactNode; seed?: {text: string; nonce: number} };
   workspaceId: string | undefined;
   overseer: RpcStub<Overseer>;
   // True once the workspace has read restricted data (WorkspaceMetadata.containsRestrictedData),
@@ -2689,6 +2691,7 @@ function getOrCreateProvisionalToolCall(
 }
 
 function ChatInterface({
+  orbit,
   workspaceId,
   overseer,
   restricted,
@@ -2893,7 +2896,9 @@ function ChatInterface({
   });
   // Starts on what this browser last saw, so a new chat's selector doesn't wait on the server.
   const [availableModels, setAvailableModels] = useState<AiChatAuthorInfo[]>(() => getCachedModels(userId));
-  const [selectedModel, setSelectedModel] = useState<string | null>(null);
+  const [chatModel, setSelectedModel] = useState<string | null>(null);
+  const selectedModel = orbit ? orbit.modelId : chatModel;
+  const modelBlock = orbit && !selectedModel ? "Choose an available Opus 5.5 profile in Orbit settings." : undefined;
   const [modelsLoading, setModelsLoading] = useState(true);
   const [sidebarActiveTab, setSidebarActiveTab] = useState<
     "chat" | "connections"
@@ -3270,13 +3275,13 @@ function ChatInterface({
     [currentMessages],
   );
   // While one of these is pending, neither the composer nor a view's Send can add a message.
-  const sendBlockedReason = hasPendingConnectionRequest
+  const sendBlockedReason = modelBlock ?? (hasPendingConnectionRequest
     ? "Set up or deny the connection request above to continue."
     : hasPendingAwaitedAction
       ? "Approve or reject the pending action above to continue."
       : pendingWebFetchRequestIds.length > 0
         ? "Approve or deny the web fetch request above to continue."
-        : undefined;
+        : undefined);
   // A gadget's stamped format, looked up by the id a finished createGadget call reports, so the
   // transcript can say "Created Doc" with the Doc icon.
   const resolveToolOutput = useCallback(
@@ -4287,9 +4292,9 @@ function ChatInterface({
   // permit Auto, so a remembered Auto starts it in Review, and stays remembered for other
   // workspaces: only a mode the user chose here is remembered when the chat starts.
   const [newChatModeChoice, setNewChatModeChoice] = useState<ChatMode | null>(null);
-  const startMode = newChatMode(userId, restricted === true, newChatModeChoice);
+  const startMode = orbit ? "review" : newChatMode(userId, restricted === true, newChatModeChoice);
   const rememberNewChatMode = () => {
-    if (newChatModeChoice === startMode) storeChatMode(userId, startMode);
+    if (!orbit && newChatModeChoice === startMode) storeChatMode(userId, startMode);
   };
 
   // Handle sending a message (always called from ChatComposer with explicit messageText)
@@ -4308,13 +4313,13 @@ function ChatInterface({
       if (selectedChatId === null) {
         // Create a new chat (with optional capsules).
         const newChatId = await overseer.newChat(
-            message, model, startMode, { ...options, ...harness.options(model, false) });
+            message, model, startMode, { ...options, ...(!orbit && harness.options(model, false)) });
         rememberNewChatMode();
         onNavigateToChatRef.current(newChatId);
       } else {
         // Send message to existing chat.
         await overseer.sendChatMessage(
-            selectedChatId, message, model, { ...options, ...harness.options(model, isAgentActive) });
+            selectedChatId, message, model, { ...options, ...(!orbit && harness.options(model, isAgentActive)) });
       }
     } catch (err) {
       harness.reload();
@@ -4340,7 +4345,7 @@ function ChatInterface({
     const model = modelId !== undefined ? modelId : selectedModel;
     try {
       const newChatId = await overseer.newChat(
-          message, model, startMode, { ...options, ...harness.options(model, false) });
+          message, model, startMode, { ...options, ...(!orbit && harness.options(model, false)) });
       rememberNewChatMode();
       onNavigateToChatRef.current(newChatId);
     } catch (err) {
@@ -5163,7 +5168,7 @@ function ChatInterface({
     }
 
     try {
-      await overseer.retryAgent(selectedChatId, selectedModel, harness.options(selectedModel, false));
+      await overseer.retryAgent(selectedChatId, selectedModel, orbit ? undefined : harness.options(selectedModel, false));
     } catch (err) {
       console.error("Failed to retry agent:", err);
       harness.reload();
@@ -6053,6 +6058,7 @@ function ChatInterface({
             getOverseer={getOverseer}
             deferToReplacementSession
             onSend={handleNewChatSend}
+            blockedReason={modelBlock}
             focusOffer={focusForChat(unusedPaneFocus, null)}
             onFocusOfferUsed={onFocusOfferUsed}
             latestFocusOffer={latestFocusOffer}
@@ -6060,12 +6066,12 @@ function ChatInterface({
             models={availableModels}
             selectedModel={selectedModel === null ? null : { id: selectedModel }}
             modelsLoading={modelsLoading}
-            onModelChange={handleModelChange}
+            onModelChange={orbit ? undefined : handleModelChange}
             harness={harness}
             mode={{
               mode: startMode,
               restricted: restricted === true,
-              onModeChange: setNewChatModeChoice,
+              onModeChange: orbit ? undefined : setNewChatModeChoice,
             }}
             showThinkingTraces={showThinkingTraces}
             onToggleThinkingTraces={toggleShowThinkingTraces}
@@ -6271,6 +6277,7 @@ function ChatInterface({
                       </div>
                     )}
 
+                    {currentMessages.length === 0 && orbit?.welcome}
                     {displayEntries.map((entry, entryIndex) => {
                       const entryTopClass = entryTopClasses[entryIndex] ?? "";
                       if (entry.type === "compactionCut") {
@@ -6911,6 +6918,13 @@ function ChatInterface({
                             );
                           })()}
 
+                        {msg.type === "agentNudge" && msg.orbitBrief && (
+                          <div className="flex items-center gap-2 text-xs font-medium text-kumo-subtle">
+                            <span className="h-px flex-1 bg-kumo-line" />
+                            Daily brief · {formatFullTimestamp(msg.timestamp)}
+                            <span className="h-px flex-1 bg-kumo-line" />
+                          </div>
+                        )}
                         {msg.type === "agentCallback" && (
                           <div className="max-w-[860px] text-[14px] leading-5 tracking-[-0.25px] text-kumo-subtle">
                             <Tooltip content={`Call received at ${formatFullTimestamp(msg.timestamp)}`} asChild>
@@ -7167,6 +7181,10 @@ function ChatInterface({
                     getOverseer={getOverseer}
                     deferToReplacementSession
                     onSend={handleSend}
+                    seedText={orbit?.seed?.text}
+                    appendSeed={!!orbit}
+                    messagePlaceholder={orbit?.name && `Message ${orbit.name}…`}
+                    seedNonce={orbit?.seed?.nonce}
                     focusOffer={focusForChat(unusedPaneFocus, selectedChatId)}
                     onFocusOfferUsed={onFocusOfferUsed}
                     latestFocusOffer={latestFocusOffer}
@@ -7177,12 +7195,12 @@ function ChatInterface({
                       name: chatAgent?.id === selectedModel ? chatAgent.name : undefined,
                     }}
                     modelsLoading={modelsLoading}
-                    onModelChange={handleModelChange}
+                    onModelChange={orbit ? undefined : handleModelChange}
                     harness={harness}
                     mode={{
                       mode: openChatMode,
                       restricted: restricted === true,
-                      onModeChange: modeReadOnly
+                      onModeChange: orbit || modeReadOnly
                         ? undefined
                         : (mode) => { void handleChatModeChange(mode); },
                     }}

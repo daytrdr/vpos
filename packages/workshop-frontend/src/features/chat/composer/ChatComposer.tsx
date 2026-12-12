@@ -109,6 +109,8 @@ export const ChatComposer = ({
   autoFocus = false,
   minRows = 2,
   seedText,
+  appendSeed,
+  messagePlaceholder,
   seedNonce,
   draftStorageKey,
   draftUpdateBanner,
@@ -157,7 +159,8 @@ export const ChatComposer = ({
   selectedModel: SelectedModel;
   /** True until `models` and the model a new chat starts on have loaded. */
   modelsLoading?: boolean;
-  onModelChange: (modelId: string | null) => void;
+  /** Omit for a fixed model managed outside the composer. */
+  onModelChange?: (modelId: string | null) => void;
   /** The agent harnesses offered; picked in the model's menu when there is more than one. */
   harness?: AgentHarnessChoice;
   /** The chat's mode, or for a new chat the mode it starts in, shown beside the model. */
@@ -180,6 +183,8 @@ export const ChatComposer = ({
   /** Optional starter text to drop into the composer (e.g. a Home task suggestion). Applied
    * whenever `seedNonce` changes, so the same text can be re-seeded by bumping the nonce. */
   seedText?: string;
+  appendSeed?: boolean;
+  messagePlaceholder?: string;
   seedNonce?: number;
   /** Session-storage key used to recover this composer's draft prompt after a page refresh. */
   draftStorageKey?: string;
@@ -391,8 +396,9 @@ export const ChatComposer = ({
   useEffect(() => {
     if (seedNonce === undefined) return;
     recordDraftEdit();
-    const text = seedText ?? "";
-    replaceComposerDocument({ text, capsules: [], formats: [], command: null });
+    const text = appendSeed && inputValue ? inputValue + "\n\n" + seedText : seedText ?? "";
+    if (appendSeed) setInputValue(text);
+    else replaceComposerDocument({ text, capsules: [], formats: [], command: null });
     requestAnimationFrame(() => {
       const ta = composerTextareaRef.current;
       if (!ta) return;
@@ -952,7 +958,7 @@ export const ChatComposer = ({
                     ? "Message the agent while it works…"
                     : newChat
                       ? "Start a new conversation…"
-                      : "Ask a follow-up…"
+                      : messagePlaceholder ?? "Ask a follow-up…"
               }
               autoFocus={autoFocus}
               rows={minRows}
@@ -1152,13 +1158,13 @@ export const ChatComposer = ({
           {/* Right actions */}
           <div className="ml-auto flex min-w-0 flex-1 basis-[13rem] items-center justify-end gap-1.5">
               {mode && <ComposerModeSelector {...mode} />}
-              <ComposerModelSelector
+              {onModelChange && <ComposerModelSelector
                 models={models}
                 selectedModel={selectedModel}
                 loading={modelsLoading}
                 onModelChange={onModelChange}
                 harness={harness && harness.offered.length > 1 ? harness : undefined}
-              />
+              />}
               {isAgentActive && onStop && (
                 // A steer still being sent can't be handed back to the draft yet.
                 <WorkshopIconButton

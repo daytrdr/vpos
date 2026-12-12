@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Orbit · Personal assistant architecture</title>
+<style>
+:root {
+  color-scheme: light dark;
+  font: 14px/1.46 var(--font-sans, ui-sans-serif, system-ui, sans-serif);
+  color: var(--foreground, CanvasText);
+  --line: var(--border, color-mix(in srgb, currentColor 19%, transparent));
+  --dim: color-mix(in srgb, var(--foreground, CanvasText) 76%, var(--background, Canvas));
+  --blue: var(--chart-1, light-dark(#305fcb, #85afff));
+  --sea: var(--chart-2, light-dark(#007c70, #59d4c0));
+  --purple: var(--chart-4, light-dark(#7641ab, #bf9bfe));
+  --round: var(--radius, 14px);
+}
+* { box-sizing: border-box }
+body { max-width: 960px; margin: 0 auto }
+nav, .tag, .name, .ports, footer, summary { display: flex; align-items: center }
+nav { justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 12px 0 22px }
+.name { gap: 8px; font-size: 19px; letter-spacing: -.7px; font-weight: 650 }
+.name svg { color: var(--sea); width: 33px; height: 33px }
+.name small { font-weight: 450; font-size: 13px; color: var(--dim); letter-spacing: -.1px }
+button { cursor: pointer; background: transparent; color: var(--dim); font: inherit; font-size: 13px;
+  border: 1px solid transparent; padding: 7px 13px; border-radius: 24px }
+button[aria-pressed=true] { background: var(--foreground, CanvasText); color: var(--background, Canvas); font-weight: 570 }
+button:hover { border-color: var(--line) }
+button:focus-visible, summary:focus-visible { outline: 2px solid var(--sea) }
+svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round }
+.row, .bus { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)) }
+article, aside, details { border: 1px solid var(--line); padding: 16px; border-radius: var(--round) }
+article { --ink: var(--blue); background: var(--card, Canvas); position: relative; overflow-wrap: anywhere }
+.tag { gap: 8px; color: var(--ink); font: 600 11px/1.35 var(--font-mono, ui-monospace, monospace); letter-spacing: .07em; text-transform: uppercase }
+.tag svg { width: 19px; height: 19px; flex-shrink: 0 }
+h2 { margin: 9px 0 4px; font-size: clamp(15px, 2.45vw, 18px); letter-spacing: -.45px; line-height: 1.22; font-weight: 635 }
+p { margin: 0; color: var(--dim); font-size: 13px; line-height: 1.52 }
+.bus span { display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--dim); font-size: 11px }
+.bus svg { height: 40px; width: 14px; color: var(--dim); flex-shrink: 0 }
+.core { --ink: var(--sea); border-color: var(--ink); background: color-mix(in srgb, var(--ink) 6%, transparent) }
+.core h2 { font-size: clamp(18px, 3.2vw, 22px); letter-spacing: -.65px }
+.ports { margin-top: 13px; padding-top: 12px; border-top: 1px solid color-mix(in srgb, var(--ink) 25%, transparent); gap: 5px 8px; flex-wrap: wrap }
+.ports strong { font-size: 13px; margin-right: auto }
+.ports span { padding: 3px 8px; font-size: 11px; border-radius: 20px; color: var(--foreground, CanvasText); background: color-mix(in srgb, var(--ink) 11%, transparent) }
+.out article { --ink: var(--purple) }
+aside { --ink: var(--dim); border-style: dashed; margin-top: 15px; display: grid; grid-template-columns: minmax(135px, 1fr) 3fr; align-items: start; gap: 12px }
+aside strong { display: block; margin-top: 5px; font-weight: 600 }
+details { margin-top: 12px; font-size: 13px }
+summary { cursor: pointer; font-weight: 570; justify-content: space-between }
+summary::after { content: '+'; font-size: 17px }
+details[open] summary::after { content: '−' }
+ol { padding-left: 20px; margin: 12px 0 0 }
+li+li { margin-top: 6px }
+code { font-size: 12px; overflow-wrap: anywhere }
+footer { gap: 7px 14px; margin: 14px 0; flex-wrap: wrap; color: var(--dim); font-size: 11px }
+a { color: inherit; text-underline-offset: 3px }
+[hidden] { display: none !important }
+@media(max-width: 540px) {
+  nav { margin-bottom: 12px; gap: 8px }
+  .row, .bus { gap: 6px }
+  .tag { font-size: 10px; letter-spacing: 0; gap: 5px }
+  article, aside { padding: 12px }
+  p { font-size: 12px }
+  aside { display: block }
+  aside p { margin-top: 5px }
+  .bus span { font-size: 10px; gap: 3px }
+  .ports strong { width: 100% }
+}
+@media print {
+  section[hidden] { display: block !important; break-before: page }
+  section::before { content: attr(aria-label); font-size: 18px; display: block; margin-bottom: 10px }
+  nav div:last-child, details { display: none }
+  article, aside { break-inside: avoid }
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="planet" viewBox="0 0 32 32"><circle cx="16" cy="16" r="10"/><ellipse cx="16" cy="16" rx="16" ry="5" transform="rotate(-32 16 16)"/><circle cx="24" cy="5" r="2" fill="currentColor"/></symbol>
+    <symbol id="screen" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="15" rx="3"/><path d="M7 21h10m-5-3v3M2 8h20M6 5.5h.5"/></symbol>
+    <symbol id="time" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l5 2"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="M12 2 3 6v5q1 8 9 11 8-3 9-11V6zM8 12l3 3 5-6"/></symbol>
+    <symbol id="data" viewBox="0 0 24 24"><ellipse cx="12" cy="5.5" rx="8" ry="3.5"/><path d="M4 6v12c0 5 16 5 16 0V6M4 12c0 5 16 5 16 0"/></symbol>
+    <symbol id="down" viewBox="0 0 14 40"><path d="M7 0v37m-5-5 5 5 5-5"/></symbol>
+    <symbol id="both" viewBox="0 0 14 40"><path d="M2 8l5-5 5 5M7 3v34m-5-5 5 5 5-5"/></symbol>
+  </defs>
+</svg>
+<nav aria-label="Architecture view">
+  <div class="name"><svg aria-hidden="true"><use href="#planet"/></svg>Orbit <small>Personal assistant</small></div>
+  <div><button aria-pressed="true" aria-controls="today">In this PR</button><button aria-pressed="false" aria-controls="aws">AWS reference design</button></div>
+</nav>
+<section id="today" aria-label="Orbit in Workshop">
+  <div class="row">
+    <article><div class="tag"><svg><use href="#screen"/></svg>On demand</div>
+      <h2>Workshop app</h2><p>Name your assistant, set preferences and send a task by text or dictation. Attach files and review requests.</p></article>
+    <article><div class="tag"><svg><use href="#time"/></svg>Proactive</div>
+      <h2>Daily brief</h2><p>An opt-in Durable Object alarm wakes Orbit at the chosen local time, even with the browser closed.</p></article>
+  </div>
+  <div class="bus"><span><svg><use href="#both"/></svg>WebSocket RPC</span><span><svg><use href="#down"/></svg>Due time</span></div>
+  <article class="core">
+    <div class="tag"><svg><use href="#planet"/></svg>Private workspace · Cloudflare</div>
+    <h2>One assistant per account</h2>
+    <p>The User Durable Object selects the workspace. Its Overseer runs each conversation, waits for decisions and posts briefs to the main thread. Busy chats skip a day. Three unanswered briefs pause delivery.</p>
+    <div class="ports"><strong>Claude Opus 5.5 · High</strong><span>Anthropic</span><span>Bedrock Mantle</span><span>Azure Foundry</span></div>
+  </article>
+  <div class="bus"><span><svg><use href="#both"/></svg>Granted access</span><span><svg><use href="#both"/></svg>Results &amp; receipts</span></div>
+  <div class="row out">
+    <article><div class="tag"><svg><use href="#shield"/></svg>Actions</div>
+      <h2>Gatekeepers</h2><p>Use connected services through scoped permissions in Review mode. Custom routines require Scheduled Tasks and explicit activation.</p></article>
+    <article><div class="tag"><svg><use href="#data"/></svg>Return path</div>
+      <h2>History &amp; notifications</h2><p>Keep tasks, files and decisions in workspace storage. Deliver replies through live chat, unread counts and enabled notifications.</p></article>
+  </div>
+  <aside><div><div class="tag"><svg><use href="#screen"/></svg>Simulated</div><strong>Desktop demo</strong></div>
+    <p>The windows, guided pointer and travel guide run in your browser. The Files window links to real workspace outputs. The demo has no operating system access and cannot approve actions.</p></aside>
+</section>
+<section id="aws" hidden aria-label="AWS reference design · proposed">
+  <div class="row">
+    <article><div class="tag"><svg><use href="#screen"/></svg>Edge &amp; identity</div>
+      <h2>CloudFront + S3</h2><p>Serve Workshop behind AWS WAF. Verify Cognito sessions at the WebSocket service behind an Application Load Balancer.</p></article>
+    <article><div class="tag"><svg><use href="#time"/></svg>Scheduling</div>
+      <h2>EventBridge Scheduler</h2><p>Replace workspace alarms with time zone schedules. Queue due events in SQS and isolate failed deliveries in a dead-letter queue.</p></article>
+  </div>
+  <div class="bus"><span><svg><use href="#both"/></svg>Signed-in session</span><span><svg><use href="#down"/></svg>Schedule ID + time</span></div>
+  <article class="core">
+    <div class="tag"><svg><use href="#planet"/></svg>Proposed orchestrator · AWS</div>
+    <h2>Amazon ECS on Fargate</h2>
+    <p>Replace Overseer with a service that claims a workspace lease, deduplicates events and checks consent and budget. Save a checkpoint before awaiting approval. Resume only from the recorded decision.</p>
+    <div class="ports"><strong>Claude Opus 5.5 · High</strong><span>Bedrock Mantle</span><span>Azure Foundry</span><span>Anthropic</span></div>
+  </article>
+  <div class="bus"><span><svg><use href="#both"/></svg>Scoped requests</span><span><svg><use href="#both"/></svg>Conditional writes</span></div>
+  <div class="row out">
+    <article><div class="tag"><svg><use href="#shield"/></svg>Isolation</div>
+      <h2>Connector services</h2><p>Give each connector its own IAM role and Secrets Manager entries. Run workspace code in separate tasks with controlled network access.</p></article>
+    <article><div class="tag"><svg><use href="#data"/></svg>State &amp; delivery</div>
+      <h2>DynamoDB + S3</h2><p>Partition threads and decisions by account and workspace. Encrypt files with KMS. Use DynamoDB Streams to trigger WebSocket and push delivery.</p></article>
+  </div>
+  <aside><div><div class="tag"><svg><use href="#screen"/></svg>Future option</div><strong>EC2 + Amazon DCV</strong></div>
+    <p>Broker a short-lived session to an isolated desktop per user. Separate human and agent control, keep connector credentials outside the machine and expire idle sessions. This proposal provisions no AWS resources.</p></aside>
+</section>
+<details>
+  <summary>How model routing works</summary>
+  <ol>
+    <li>Choose an available profile in Orbit. Every assistant turn requests high effort. If the profile is unavailable or its deployment policy conflicts, the turn stops.</li>
+    <li>For direct connections, use the Anthropic Messages provider and a separate profile ID per endpoint. Use <code>claude-opus-5-5</code> for Anthropic or an Azure Foundry deployment of the same name, with the Foundry base URL ending in <code>/anthropic</code>.</li>
+    <li>For Bedrock Mantle use <code>anthropic.claude-opus-5-5</code> and <code>https://bedrock-mantle.{region}.api.aws/anthropic</code>. The direct adapter uses API keys. Gateway deployments retain their administrator’s routing.</li>
+  </ol>
+</details>
+<footer>References
+  <a href="https://platform.claude.com/docs/en/build-with-claude/effort">Effort</a>
+  <a href="https://platform.claude.com/docs/en/build-with-claude/claude-in-amazon-bedrock">Bedrock</a>
+  <a href="https://platform.claude.com/docs/en/build-with-claude/claude-in-microsoft-foundry">Foundry</a>
+  <a href="https://docs.aws.amazon.com/scheduler/latest/UserGuide/managing-schedule.html">EventBridge</a>
+  <a href="https://docs.aws.amazon.com/dcv/latest/adminguide/">Amazon DCV</a>
+</footer>
+<script>
+const buttons = document.querySelectorAll('nav button');
+function select(view) {
+  for (const button of buttons) {
+    const id = button.getAttribute('aria-controls');
+    button.setAttribute('aria-pressed', String(view === id));
+    document.getElementById(id).hidden = view !== id;
+  }
+}
+for (const button of buttons) button.onclick = () => select(button.getAttribute('aria-controls'));
+if (location.hash === '#aws') select('aws');
+</script>
+</body>
+</html>

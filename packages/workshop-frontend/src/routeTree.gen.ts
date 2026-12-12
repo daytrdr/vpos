@@ -16,6 +16,7 @@ import { Route as ContextRouteImport } from './routes/context'
 import { Route as ExploreRouteImport } from './routes/explore'
 import { Route as FeedbackRouteImport } from './routes/feedback'
 import { Route as GatekeepersRouteImport } from './routes/gatekeepers'
+import { Route as OrbitRouteImport } from './routes/orbit'
 import { Route as OutputsRouteImport } from './routes/outputs'
 import { Route as ProfileRouteImport } from './routes/profile'
 import { Route as ProvidersRouteImport } from './routes/providers'
@@ -61,6 +62,11 @@ const FeedbackRoute = FeedbackRouteImport.update({
 const GatekeepersRoute = GatekeepersRouteImport.update({
   id: '/gatekeepers',
   path: '/gatekeepers',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const OrbitRoute = OrbitRouteImport.update({
+  id: '/orbit',
+  path: '/orbit',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OutputsRoute = OutputsRouteImport.update({
@@ -127,6 +133,7 @@ export interface FileRoutesByFullPath {
   '/explore': typeof ExploreRoute
   '/feedback': typeof FeedbackRoute
   '/gatekeepers': typeof GatekeepersRoute
+  '/orbit': typeof OrbitRoute
   '/outputs': typeof OutputsRoute
   '/profile': typeof ProfileRoute
   '/providers': typeof ProvidersRoute
@@ -147,6 +154,7 @@ export interface FileRoutesByTo {
   '/explore': typeof ExploreRoute
   '/feedback': typeof FeedbackRoute
   '/gatekeepers': typeof GatekeepersRoute
+  '/orbit': typeof OrbitRoute
   '/outputs': typeof OutputsRoute
   '/profile': typeof ProfileRoute
   '/providers': typeof ProvidersRoute
@@ -168,6 +176,7 @@ export interface FileRoutesById {
   '/explore': typeof ExploreRoute
   '/feedback': typeof FeedbackRoute
   '/gatekeepers': typeof GatekeepersRoute
+  '/orbit': typeof OrbitRoute
   '/outputs': typeof OutputsRoute
   '/profile': typeof ProfileRoute
   '/providers': typeof ProvidersRoute
@@ -190,6 +199,7 @@ export interface FileRouteTypes {
     | '/explore'
     | '/feedback'
     | '/gatekeepers'
+    | '/orbit'
     | '/outputs'
     | '/profile'
     | '/providers'
@@ -210,6 +220,7 @@ export interface FileRouteTypes {
     | '/explore'
     | '/feedback'
     | '/gatekeepers'
+    | '/orbit'
     | '/outputs'
     | '/profile'
     | '/providers'
@@ -230,6 +241,7 @@ export interface FileRouteTypes {
     | '/explore'
     | '/feedback'
     | '/gatekeepers'
+    | '/orbit'
     | '/outputs'
     | '/profile'
     | '/providers'
@@ -251,6 +263,7 @@ export interface RootRouteChildren {
   ExploreRoute: typeof ExploreRoute
   FeedbackRoute: typeof FeedbackRoute
   GatekeepersRoute: typeof GatekeepersRoute
+  OrbitRoute: typeof OrbitRoute
   OutputsRoute: typeof OutputsRoute
   ProfileRoute: typeof ProfileRoute
   ProvidersRoute: typeof ProvidersRoute
@@ -313,6 +326,13 @@ declare module '@tanstack/react-router' {
       path: '/gatekeepers'
       fullPath: '/gatekeepers'
       preLoaderRoute: typeof GatekeepersRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/orbit': {
+      id: '/orbit'
+      path: '/orbit'
+      fullPath: '/orbit'
+      preLoaderRoute: typeof OrbitRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/outputs': {
@@ -403,6 +423,7 @@ const rootRouteChildren: RootRouteChildren = {
   ExploreRoute: ExploreRoute,
   FeedbackRoute: FeedbackRoute,
   GatekeepersRoute: GatekeepersRoute,
+  OrbitRoute: OrbitRoute,
   OutputsRoute: OutputsRoute,
   ProfileRoute: ProfileRoute,
   ProvidersRoute: ProvidersRoute,

@@ -6,6 +6,7 @@ import {
   Compass,
   Hexagon,
   House,
+  Planet,
   MagnifyingGlass,
   SidebarSimple,
   SquaresFour,
@@ -124,6 +125,12 @@ export default function Sidebar({
               to="/"
               label="Home"
               icon={<House size={14} weight="regular" />}
+              collapsed={collapsed}
+            />
+            <SidebarItem
+              to="/orbit"
+              label="Orbit"
+              icon={<Planet size={16} />}
               collapsed={collapsed}
             />
             <SidebarItem
