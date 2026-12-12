@@ -29,7 +29,7 @@ import { applyCodeChange, changedGadgets, codeChangeSerializedSize, composeCodeC
   MAX_CODE_CHANGE_SIZE, transformCodeChange, validateCodeChangeContent, validateCodeChangeSchema,
   isGitlinkRef, requireTextFiles, submoduleMessage, type BytesRef, type FileContent,
   type CodeContent, type CodeChange } from "@gadgets/workshop-shared/code-change";
-import { type AgentCatalog, type ApplyActionsResult, type BranchId, type BranchView, Gatekeeper, GatekeeperUserVerifier, HookInitiator, ResourceDescription, ApprovalQueue, ActionDescription, ObservationAuthorizer, ObservationDescription, VendorDescription, SupportedResource, resolveRequestedResource, matchesResourceUrlPattern, HookController, HookDescription, ActionKind, GitCache, GitPullHints, type GitPullTransfer, type GitShallowInfo, getResourceTypeId, MAX_BUFFERED_BLOB_SIZE } from "@gadgets/workshop-shared/gatekeeper";
+import { type AgentCatalog, type ApplyActionsResult, type BranchId, type BranchView, Gatekeeper, GatekeeperUserVerifier, HookInitiator, ResourceDescription, ApprovalQueue, ActionDescription, ObservationAuthorizer, ObservationDescription, VendorDescription, SupportedResource, resolveRequestedResource, matchesResourceUrlPattern, HookController, HookDescription, ActionKind, GitCache, GitPullHints, type GitPullTransfer, type GitShallowInfo, getResourceTypeId, findResourceType, MAX_BUFFERED_BLOB_SIZE } from "@gadgets/workshop-shared/gatekeeper";
 import {
   DurableObject, WorkerEntrypoint, RpcStub as NativeRpcStub,
   RpcTarget as NativeRpcTarget, restore, tracing,
@@ -10172,14 +10172,23 @@ class OverseerImpl implements AgentHooks {
     this.assertGatekeeperUsable(id);
     if (caller.from === "agent" && this.storage.orbit.get()?.mainChatId === caller.chatId) {
       const spec = this.storage.gatekeepers.get(id)?.creationSpec;
-      const calendarOrMail = spec?.type === "gatekeeper" && spec.vendorId === "google" &&
-        ["calendar", "meeting-prep", "gmail", "group"].includes(spec.resourceTypeId ?? "");
+      const google = spec?.type === "gatekeeper" && spec.vendorId === "google";
       // The automatic turn cannot initiate additional lookups, including after a resume.
-      if (calendarOrMail || (spec?.type === "ambient" && spec.vendorId === "websearch")) {
+      if (google || (spec?.type === "ambient" && spec.vendorId === "websearch")) {
         for (const row of this.storage.chats.list({prefix: chatKeyPrefix(caller.chatId), reverse: true})) {
           if (row.type === "agentNudge" && row.orbitBrief) {
-            if (calendarOrMail) throw new Error("The daily brief cannot access Google Calendar or mail.");
-            throw new Error("Only the owner's approved watchlist can search during a daily brief.");
+            if (!google) throw new Error("Only the owner's approved watchlist can search during a daily brief.");
+            let type = spec.resourceTypeId;
+            if (type === undefined) {
+              // Older connections carry only the original pattern. Never guess from a URL.
+              const vendor = (await this.#listGatekeeperVendorsCached()).find(v => v.id === spec.vendorId);
+              type = findResourceType(vendor?.supportedResources ?? [], undefined, spec.typeUrlPattern)?.id;
+              if (!type) throw new Error("The daily brief cannot identify this Google connection.");
+            }
+            if (["calendar", "meeting-prep", "gmail", "group"].includes(type)) {
+              throw new Error("The daily brief cannot access Google Calendar or mail.");
+            }
+            break;
           }
           if (isTurnPrompt(row) || row.type === "agentCallback" || row.type === "slashCommand") break;
         }
