@@ -11,6 +11,7 @@ import { OrbitReminder } from "./features/orbit/OrbitReminder";
 import { OrbitSuggestion } from "./features/orbit/OrbitSuggestion";
 import { OrbitWatchUpdates } from "./features/orbit/OrbitWatchUpdates";
 import { OrbitBriefSources } from "./features/orbit/OrbitBriefSources";
+import { OrbitBriefMeeting } from "./features/orbit/OrbitBriefMeeting";
 import { suggestionsFor } from "./features/orbit/followUps";
 import { timelineReadRanges } from "./features/notifications/timelineReadRanges";
 import {
@@ -6941,6 +6942,8 @@ function ChatInterface({
                             <span className="h-px flex-1 bg-kumo-line" />
                           </div>
                         )}
+                        {orbit && msg.type === "agentNudge" && msg.orbitBrief &&
+                          <OrbitBriefMeeting overseer={overseer} message={msg} />}
                         {orbit && workspaceId && msg.type === "agentNudge" && !!msg.orbitWatch?.length &&
                           <OrbitWatchUpdates workspaceId={workspaceId} checks={msg.orbitWatch} timestamp={msg.timestamp} />}
                         {orbit && msg.type === "agentNudge" && !!msg.orbitSources?.length &&
