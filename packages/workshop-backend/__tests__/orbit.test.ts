@@ -1,7 +1,17 @@
 import {describe, expect, it} from "vitest";
+import {openFakeOverseer} from "./fixtures";
 import {nextOrbitBrief, supportsOrbit} from "../src/orbit";
 
 describe("Orbit", () => {
+  it("denies collaborator opens and share links even for individual gadgets", async () => {
+    const privateStorage = {orbit: {get: () => ({mainChatId: 0})}};
+    await expect(openFakeOverseer(privateStorage, {role: "use"})).rejects.toThrow("access");
+    await expect(openFakeOverseer(privateStorage, {userId: "other"})).rejects.toThrow("access");
+    const owner = await openFakeOverseer(privateStorage);
+    await expect(owner.createShareLink("workspace")).rejects.toThrow("private");
+    await expect(owner.createShareLink({gadgetId: 1})).rejects.toThrow("private");
+  });
+
   it.each([
     ["08:00", "2026-03-07T14:00:00Z", "2026-03-08T13:00:00Z"],
     ["02:30", "2026-03-08T07:55:00Z", "2026-03-08T08:00:00Z"],

@@ -819,6 +819,17 @@ describe("Orbit daily brief", () => {
       expect(impl.storage.orbit.get().unanswered).toBe(0);
     }));
 
+  it("pauses a brief when the configured profile is unavailable", () =>
+    freshImpl(async impl => {
+      dueOrbitBrief(impl);
+      const get = impl.users.get;
+      impl.users.get = () => ({...get(), getChatContext: async () => { throw new Error("disabled"); }});
+      await impl.runAlarmTasks();
+      expect(messages(impl)).toEqual([]);
+      expect(impl.storage.orbit.get().paused).toBe("model");
+      expect(impl.storage.orbit.get().nextBriefAt).toBeUndefined();
+    }));
+
   it("does not start a turn after a concurrent opt-out", () =>
     freshImpl(async impl => {
       dueOrbitBrief(impl);

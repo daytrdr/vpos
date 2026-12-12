@@ -117,6 +117,7 @@ export async function openFakeOverseer(
         }),
       },
       storage: Object.assign(storage, {
+        ...("orbit" in storage ? {} : {orbit: { get: () => undefined }}),
         ownerId: { get: () => ownerId },
         deleting: { get: () => false },
         containsRestrictedData: { get: () => false },

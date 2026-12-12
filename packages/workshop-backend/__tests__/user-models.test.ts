@@ -228,6 +228,26 @@ describe("UserDurableObject gateway model modes", () => {
     });
   }
 
+  it("pins Orbit to high without overriding explicit gateway restrictions", async () => {
+    await inGatewayUser(async user => {
+      expect((await user.getOrbitWorkspace()).models.map(m => m.id)).toEqual([ENABLED_ID]);
+      expect((await user.getChatContext(ENABLED_ID, undefined, true)).aiModel?.config.reasoning)
+          .toBe("high");
+      expect((await user.getChatContext(ENABLED_ID)).aiModel?.config.reasoning).toBe("medium");
+    }, {defaultReasoning: "medium"});
+    const restricted: Partial<AdminConfig>[] = [
+      DISABLED,
+      {modelModes: {[ENABLED_ID]: "hidden"}},
+      {modelSettings: {[ENABLED_ID]: {reasoning: "medium"}}},
+    ];
+    for (const config of restricted) {
+      await inGatewayUser(async user => {
+        expect((await user.getOrbitWorkspace()).models).toEqual([]);
+        await expect(user.getChatContext(ENABLED_ID, undefined, true)).rejects.toThrow("Opus");
+      }, config);
+    }
+  });
+
   it("runs a turn in a harness only while the deployment offers it", async () => {
     const { inDo } = await userWithModel();
     // Pi needs no admin config, which this pool can't read.
