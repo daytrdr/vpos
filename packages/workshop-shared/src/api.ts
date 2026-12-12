@@ -5846,6 +5846,20 @@ export type OrbitWatchCheck =
 /** A durable link to a message in the assistant's private workspace. */
 export type OrbitSource = {chatId: number, sequence: number};
 
+/** Maximum number of facts the owner can save across Orbit conversations. */
+export const ORBIT_MEMORY_LIMIT = 20;
+/** Maximum length in UTF-16 code units of one confirmed fact. */
+export const ORBIT_MEMORY_LENGTH = 240;
+
+/** An explicitly saved fact. Only the owner can replace or forget its current revision. */
+export type OrbitMemory = {source: OrbitSource, fact: string, revision: string};
+
+/** New facts need an original message. Editing preserves that source even after chat deletion. */
+export type OrbitMemoryChange =
+  | {action: "remember", source: OrbitSource, fact: string}
+  | {action: "edit", revision: string, fact: string}
+  | {action: "forget", revision: string};
+
 /** One owner-confirmed commitment per source. A revision identifies a single actionable version. */
 export type OrbitFollowUp = {
   source: OrbitSource;
@@ -5875,6 +5889,8 @@ export type OrbitState = {
   paused?: "unanswered" | "model";
   /** Open commitments and a bounded history of completed or cancelled ones. */
   followUps?: OrbitFollowUp[];
+  /** Private, owner-confirmed facts for future Orbit turns. */
+  memories?: OrbitMemory[];
   /** Latest public results and aggregate search usage for this assistant. */
   watch?: {snapshots: OrbitWatchSnapshot[], searches: number, repeats: number, updates: number};
 };
@@ -6636,6 +6652,8 @@ export interface Overseer extends RpcTarget {
   setOrbitSettings(settings: OrbitSettings): Promise<void>;
   /** Confirm, edit or resolve a personal follow-up. Only the Orbit owner can do this. */
   updateOrbitFollowUp(change: OrbitFollowUpChange): Promise<void>;
+  /** Save, edit or forget one private memory on the owner's explicit request. */
+  updateOrbitMemory(change: OrbitMemoryChange): Promise<void>;
 
   /**
    * Get metadata describing this workspace and subscribe to changes.
