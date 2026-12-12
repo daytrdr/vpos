@@ -5893,6 +5893,8 @@ export type OrbitState = {
   memories?: OrbitMemory[];
   /** Owner-selected read-only connection and the latest brief that can show its live card. */
   meetingPrep?: {id: WorkpieceId, title: string, briefSequence?: number};
+  /** Separately selected connection for owner-reviewed Gmail drafts. */
+  draftMailbox?: {id: WorkpieceId, title: string};
   /** Latest public results and aggregate search usage for this assistant. */
   watch?: {snapshots: OrbitWatchSnapshot[], searches: number, repeats: number, updates: number};
 };
@@ -6658,6 +6660,8 @@ export interface Overseer extends RpcTarget {
   updateOrbitMemory(change: OrbitMemoryChange): Promise<void>;
   /** Opt into meeting prep from one read-only Google connection, or pass null to stop. */
   setOrbitCalendar(id: WorkpieceId | null): Promise<void>;
+  /** Select a compose-only Gmail connection for follow-ups, or pass null to remove it. */
+  setOrbitDraftMailbox(id: WorkpieceId | null): Promise<void>;
 
   /**
    * Get metadata describing this workspace and subscribe to changes.

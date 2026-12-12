@@ -982,6 +982,35 @@ describe("Orbit private memory", () => {
     }));
 });
 
+describe("Orbit drafts", () => {
+  it("keeps the selected connection private to direct owner sessions, including after settings changes", () =>
+    freshImpl(async impl => {
+      const chatId = dueOrbitBrief(impl);
+      const connect = (id: number, resourceTypeId: string, creatorUserId = OWNER_USER_ID) =>
+        impl.storage.gatekeepers.put({id, creatorUserId, createdAccountId: 1, resourceTitle: "Pilot", class: {},
+          creationSpec: {type: "gatekeeper", vendorId: "google", resourceTypeId}});
+      connect(1, "gmail");
+      connect(2, "gmail-drafts", "other");
+      connect(3, "meeting-prep");
+      connect(4, "gmail-drafts");
+      for (const id of [1, 2, 3, 5]) expect(() => impl.setOrbitDraftMailbox(id)).toThrow("Gmail drafts");
+      const open = (from: string, chat?: number) => impl.openGatekeeperSession(4,
+        {startSession: async () => "opened"}, {from, chatId: chat});
+      await expect(open("user")).rejects.toThrow("Orbit owner");
+      impl.setOrbitDraftMailbox(4);
+      impl.setOrbitCalendar(3);
+      await impl.setOrbitSettings({...impl.storage.orbit.get().settings, name: "Dawn"});
+      expect(impl.storage.orbit.get().draftMailbox).toEqual({id: 4, title: "Pilot"});
+      for (const caller of ["gadget", "agent", "hook", "user"]) {
+        await expect(open(caller, chatId)).rejects.toThrow("Orbit owner");
+      }
+      await expect(open("user")).resolves.toBe("opened");
+      impl.setOrbitDraftMailbox(null);
+      await expect(open("user")).rejects.toThrow("Orbit owner");
+      expect(impl.storage.orbit.get().meetingPrep.id).toBe(3);
+    }));
+});
+
 describe("Orbit meeting preparation", () => {
   it("checks legacy Google types on a resumed brief without restricting a later owner turn", () =>
     freshImpl(async impl => {

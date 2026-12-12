@@ -596,8 +596,8 @@ export type ActionRecord = {
   applying?: true;
 
   /**
-   * Set on a staged action that waits for a user's review instead of applying at once: one a
-   * gadget submitted while a "use" collaborator was using it, or had just been (see
+   * Set on a staged action that waits for a user's review instead of applying at once: an
+   * Orbit follow-up draft, an action a gadget submitted during or just after collaborator use (see
    * OverseerImpl.submitAction), and, by the version 11 migration, each one pending from before
    * staging applied actions at once. Staging holds it, and what follows it on its connection,
    * until a user decides it (see OverseerImpl.#stagedRun). Meaningless once it is decided.

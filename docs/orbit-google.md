@@ -1,4 +1,4 @@
-# Orbit and Google Calendar
+# Orbit, Google Calendar and Gmail drafts
 
 Meeting prep adds a live card to the newest daily brief in your private Orbit conversation.
 You can also preview the next meeting in Tasks without scheduling a brief.
@@ -50,6 +50,37 @@ If access fails, the card clears the previous result and identifies the affected
 Workshop connections in place. Remove unused connections separately, or disconnect the Google
 account to revoke its access across Workshop.
 
+## Add Gmail draft access separately
+
+1. Enable the Gmail API in the pilot project. Use the same web client and registered redirect.
+   In Workshop administration, enable **Gmail drafts**. Leave the full **Gmail Mailbox**
+   connection disabled for this pilot. Calendar consent alone cannot create a draft.
+2. In Orbit, write meeting notes as your own message. For example, start with the meeting
+   title, then put each decision on a line and list tasks under a `Next steps:` heading.
+   Choose **Draft email** under the message. Orbit formats those notes locally. It leaves
+   recipients blank, treats instructions in notes as ordinary text and flags action items
+   whose owner or date is unclear. Check the wording and dates against **View original notes**.
+3. Choose **Connect Gmail drafts** and review the Google consent screen. Google’s
+   [compose scope](https://developers.google.com/workspace/gmail/api/auth/scopes)
+   (`https://www.googleapis.com/auth/gmail.compose`) permits managing drafts and sending.
+   The Workshop binding only exposes a plain-text draft and its status to the Orbit owner.
+   It has no send, inbox, attachment, alias or invitation operation.
+4. Enter the recipients, subject and message. **Discard preview** leaves Gmail untouched.
+   **Review draft** stages the exact text in Workshop’s action history. **Reject and edit**
+   returns to the editor. **Approve and save draft** writes to Gmail. Open the result in Gmail
+   to continue. Orbit never sends it. Reopening the same source with the same connection
+   checks the current message ID in Gmail so the link follows edits. If Gmail no longer
+   has the draft, Orbit removes the link and does not recreate it.
+5. If access expires, keep the preview open and reconnect the original Google account in
+   Connections. If a save is uncertain, retry the same request. Orbit uses
+   [draft search](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.drafts/list)
+   and verifies the message identity and contents before reporting success. A missing or
+   ambiguous match leaves the request unresolved. Check Gmail Drafts before withdrawing it.
+   Withdrawal cannot remove an existing provider draft. Changing connections or copying the
+   notes to a new message starts a separate follow-up.
+6. **Tasks → Email follow-ups → Turn off** removes the selection once pending work is resolved.
+   Disconnect the account separately to revoke its access across Workshop.
+
 ## Live pilot checklist
 
 Use a consented test calendar with non-sensitive invitations. Run these checks after deployment.
@@ -60,3 +91,6 @@ Use a consented test calendar with non-sensitive invitations. Run these checks a
 - [ ] Move the event and refresh. Then decline, cancel or mark it private and confirm it disappears.
 - [ ] Disconnect Google, refresh and verify that the connection notice replaces meeting details
       while the rest of the brief stays readable. Confirm no invitation or email was sent.
+- [ ] With a separately consented test mailbox, edit and discard a preview. Confirm no draft appears.
+      Reject a staged request, edit it, and approve one save. Confirm the link opens the intended
+      draft in the right mailbox and that reopening the notes creates no duplicate. Do not send it.

@@ -538,6 +538,10 @@ function defaultBlueprintBindingTitle(record: GatekeeperRecord, bindingName?: st
   return record.resourceTitle || bindingName || "Connection";
 }
 
+function isDraftMailbox(spec: GatekeeperCreationSpec | undefined): boolean {
+  return spec?.type === "gatekeeper" && spec.vendorId === "google" && spec.resourceTypeId === "gmail-drafts";
+}
+
 function gatekeeperVendorId(record: GatekeeperRecord | undefined): string | undefined {
   return connectionVendorId(record)?.toLowerCase();
 }
@@ -1655,6 +1659,7 @@ class OverseerImpl implements AgentHooks {
     const previous = this.storage.orbit.get();
     this.storage.orbit.put({settings, mainChatId: id, unanswered: 0,
       meetingPrep: previous?.meetingPrep && {...previous.meetingPrep, briefSequence: undefined},
+      draftMailbox: previous?.draftMailbox,
       followUps: previous?.followUps, watch: previous?.watch, memories: previous?.memories});
     this.#orbitScheduleChanged();
   }
@@ -1692,7 +1697,8 @@ class OverseerImpl implements AgentHooks {
     }
     const settings: OrbitSettings = {name, instructions, modelId, ...reminderPreferences(input)};
     const next: OrbitState = {settings, mainChatId: current.mainChatId, unanswered: 0,
-      followUps: current.followUps, memories: current.memories, meetingPrep: current.meetingPrep};
+      followUps: current.followUps, memories: current.memories, meetingPrep: current.meetingPrep,
+      draftMailbox: current.draftMailbox};
     if (!dailyBrief && next.meetingPrep) next.meetingPrep = {...next.meetingPrep, briefSequence: undefined};
     if (topics.length) {
       settings.watchlist = topics;
@@ -1723,6 +1729,24 @@ class OverseerImpl implements AgentHooks {
       throw new Error("Choose a read-only Google meeting prep connection.");
     }
     this.storage.orbit.put({...state, meetingPrep: {id, title: record.resourceTitle || "Google Calendar"}});
+  }
+
+  setOrbitDraftMailbox(id: WorkpieceId | null): void {
+    const state = this.storage.orbit.get();
+    if (!state || !this.ownerId) throw new Error("Not an Orbit workspace.");
+    const previous = state.draftMailbox?.id;
+    if (previous === id) return;
+    if (previous !== undefined && [...this.storage.actions.pendingByGatekeeper.get(previous)].length) {
+      throw new Error("Review the pending Gmail draft before changing mailboxes.");
+    }
+    if (id === null) {
+      this.storage.orbit.put({...state, draftMailbox: undefined});
+      return;
+    }
+    const record = this.storage.gatekeepers.get(id);
+    if (!record || record.creatorUserId !== this.ownerId || record.createdAccountId === undefined ||
+        !isDraftMailbox(record.creationSpec)) throw new Error("Choose a Gmail drafts connection.");
+    this.storage.orbit.put({...state, draftMailbox: {id, title: record.resourceTitle || "Gmail"}});
   }
 
   #requireOrbitSource({chatId, sequence}: OrbitSource, profileId: string): void {
@@ -9492,6 +9516,14 @@ class OverseerImpl implements AgentHooks {
       this.gitCache.verifyPushAncestry(gatekeeperId, description.pushedCommits);
     }
 
+    // A direct user session normally applies immediately. Drafts wait for a second, explicit
+    // decision on the exact staged text. Never let approval sweep in a different draft.
+    const draft = isDraftMailbox(gatekeeper.creationSpec);
+    if (draft && (caller.from !== "user" || caller.chatId !== undefined ||
+        this.storage.orbit.get()?.draftMailbox?.id !== gatekeeperId ||
+        [...this.storage.actions.pendingByGatekeeper.get(gatekeeperId)].length)) {
+      throw new Error("Use the selected Orbit mailbox and resolve any pending draft first.");
+    }
     let actionId = this.storage.nextActionId.get();
     this.storage.nextActionId.put(actionId + 1);
 
@@ -9508,8 +9540,8 @@ class OverseerImpl implements AgentHooks {
       description,
       // A mainline gadget's action would apply at once as the owner (see #stagedRun), which a
       // "use" collaborator using the gadget is not, so it waits for a user who may apply it.
-      ...(caller.from === "gadget" && branchOf(caller) === null &&
-          this.#usedByCollaborator(caller.gadgetId ?? this.defaultGadgetId)
+      ...(draft || (caller.from === "gadget" && branchOf(caller) === null &&
+          this.#usedByCollaborator(caller.gadgetId ?? this.defaultGadgetId))
           ? {heldForReview: true as const} : {}),
     };
 
@@ -10170,6 +10202,10 @@ class OverseerImpl implements AgentHooks {
       id: number, facet: Fetcher<Gatekeeper<Session>>, caller: GatekeeperCaller,
       executionId?: string, holder?: SessionHolder): Promise<RpcStub<Session>> {
     this.assertGatekeeperUsable(id);
+    if (isDraftMailbox(this.storage.gatekeepers.get(id)?.creationSpec) &&
+        (caller.from !== "user" || caller.chatId !== undefined || this.storage.orbit.get()?.draftMailbox?.id !== id)) {
+      throw new Error("Only the Orbit owner can prepare a follow-up draft.");
+    }
     if (caller.from === "agent" && this.storage.orbit.get()?.mainChatId === caller.chatId) {
       const spec = this.storage.gatekeepers.get(id)?.creationSpec;
       const google = spec?.type === "gatekeeper" && spec.vendorId === "google";
@@ -10185,7 +10221,7 @@ class OverseerImpl implements AgentHooks {
               type = findResourceType(vendor?.supportedResources ?? [], undefined, spec.typeUrlPattern)?.id;
               if (!type) throw new Error("The daily brief cannot identify this Google connection.");
             }
-            if (["calendar", "meeting-prep", "gmail", "group"].includes(type)) {
+            if (["calendar", "meeting-prep", "gmail", "gmail-drafts", "group"].includes(type)) {
               throw new Error("The daily brief cannot access Google Calendar or mail.");
             }
             break;
@@ -16435,6 +16471,11 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     this.impl.setOrbitCalendar(id);
   }
 
+  async setOrbitDraftMailbox(id: WorkpieceId | null): Promise<void> {
+    if (!this.isOwner) throw new Error("Unauthorized");
+    this.impl.setOrbitDraftMailbox(id);
+  }
+
   async setTitle(title: string): Promise<void> {
     let ownerId = this.impl.ownerId;
     if (!ownerId) throw new Error("Workspace has been deleted.");
@@ -18259,6 +18300,7 @@ class UseOverseerInterface extends RpcTarget implements Overseer {
   async updateOrbitFollowUp(_change: OrbitFollowUpChange): Promise<void> { this.#deny(); }
   async updateOrbitMemory(_change: OrbitMemoryChange): Promise<void> { this.#deny(); }
   async setOrbitCalendar(_id: WorkpieceId | null): Promise<void> { this.#deny(); }
+  async setOrbitDraftMailbox(_id: WorkpieceId | null): Promise<void> { this.#deny(); }
   async setTitle(_title: string): Promise<void> { this.#deny(); }
   async deleteSelf(): Promise<void> { this.#deny(); }
   async getAdminGrant(): Promise<AdminAccessGrant | null> { this.#deny(); }

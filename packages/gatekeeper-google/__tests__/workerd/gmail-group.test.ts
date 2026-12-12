@@ -6,6 +6,9 @@ import {runInDurableObject} from "cloudflare:test";
 import {afterEach, describe, expect, it, vi} from "vitest";
 import type {ActionKind, Cursor, ResourceDescription} from "@gadgets/workshop-shared/gatekeeper";
 import type {GmailGatekeeperImplProps} from "../../src/gmail";
+import {
+  GMAIL_DRAFTS_RESOURCE, GOOGLE_GROUP_RESOURCE, GROUP_MAIL_GRANT, resourceUrlPatternsToOAuthScopes,
+} from "../../src/resources";
 import type {
   GmailAttachment, GmailGroupMessage, GmailGroupMessageInfo, GmailGroupSession, GmailGroupThread, GmailGroupThreadEntry,
   GmailGroupThreadInfo,
@@ -128,7 +131,7 @@ type Backend = {
   attachmentReads: number;
 };
 
-function harness(binding: Pick<GmailGatekeeperImplProps, "groupOutsideSenders"> = {}) {
+function harness(binding: Pick<GmailGatekeeperImplProps, "groupOutsideSenders"> = {}, grants?: string[]) {
   const backend: Backend = {
     members: new Set(), groupAddress: GROUP, groupCreated: "2020-01-01T00:00:00Z", groupAliases: [], identityRequests: 0, accountRequests: 0,
     extra: [], threads: new Map(), observerVerified: true, queries: [], attachmentReads: 0,
@@ -241,6 +244,10 @@ function harness(binding: Pick<GmailGatekeeperImplProps, "groupOutsideSenders"> 
   const seed = (userObject: DurableObjectId, token: string) =>
     runInDurableObject(testEnv.UserAccount.get(userObject), (_instance: unknown, state: DurableObjectState) => {
       state.storage.kv.put("refreshToken", `${token}-refresh`);
+      if (grants && token === "access-token") {
+        state.storage.kv.put("grantedResources", grants);
+        state.storage.kv.put("grantedScopes", resourceUrlPatternsToOAuthScopes(grants));
+      }
       state.storage.kv.put("accessToken", {token, expires: new Date(Date.now() + 3_600_000)});
     });
   const run = <T>(callback: (instance: TestHooks) => T | Promise<T>) =>
@@ -286,6 +293,13 @@ afterEach(() => {
 });
 
 describe("Gmail group binding", () => {
+  it("opens a fresh read-only group session with draft consent but no whole-mailbox grant", async () => {
+    const gmail = harness({}, [GOOGLE_GROUP_RESOURCE.urlPattern, GROUP_MAIL_GRANT, GMAIL_DRAFTS_RESOURCE.urlPattern]);
+    using session = await gmail.session();
+    const threads = await drain(await session.listThreads() as never);
+    expect(threads.map(thread => thread.id)).toEqual(["f2", "f1", "f4"]);
+  });
+
   it("shows only the group's messages, and describes threads by them alone", async () => {
     const gmail = harness();
     using session = await gmail.session();
