@@ -4,6 +4,7 @@ import { Link } from '@tanstack/react-router'
 import type { RpcStub } from 'capnweb'
 import type { AiChatMetadata, OrbitState, Overseer } from '@gadgets/workshop-shared/api'
 import { unreadCountOf, useUnreadState } from '../notifications/UnreadStateBridge'
+import { OrbitCommitments } from './OrbitCommitments'
 import { OrbitRoutines } from './OrbitRoutines'
 
 const status = (chat: AiChatMetadata) => {
@@ -51,6 +52,7 @@ export const OrbitTasks = ({ workspaceId, state, chats, chatId, overseer, onOpen
           )
         })}
       </div>
+      <OrbitCommitments />
       <div className="flex items-center gap-3 rounded-xl border border-kumo-line p-4">
         <BellRinging className="shrink-0 text-kumo-brand" size={22} weight="duotone" />
         <div className="flex-1">

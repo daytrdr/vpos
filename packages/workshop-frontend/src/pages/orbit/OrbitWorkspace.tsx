@@ -8,6 +8,7 @@ import ChatInterface from '../../ChatInterface'
 import { reportVisibleChat } from '../../features/notifications/visibleChat'
 import { OrbitSettingsDialog } from '../../features/orbit/OrbitSettingsDialog'
 import { OrbitWelcome } from '../../features/orbit/OrbitWelcome'
+import { OrbitFollowUps } from '../../features/orbit/OrbitFollowUps'
 import { OrbitTasks } from '../../features/orbit/OrbitTasks'
 import { OrbitComputer } from '../../features/orbit/OrbitComputer'
 import { useWorkpieces } from '../../hooks/useWorkpieces'
@@ -96,6 +97,7 @@ export const OrbitWorkspace = ({ id, models }: OrbitWorkspaceProps) => {
       {notice && <div role="status" className="flex items-center justify-between gap-2 bg-kumo-warning-tint px-4 py-2 text-xs">
         {notice}<Button size="xs" onClick={personalize}>Settings</Button>
       </div>}
+      <OrbitFollowUps state={orbit} overseer={overseer.stub} onOpen={openChat}>
       <div className="flex min-h-0 flex-1">
         <div ref={chatPane} className={`min-w-0 flex-1 @4xl:block @4xl:flex-[4] @4xl:border-r @4xl:border-kumo-line ${showSide ? 'hidden' : ''}`}>
           <ChatInterface
@@ -120,6 +122,7 @@ export const OrbitWorkspace = ({ id, models }: OrbitWorkspaceProps) => {
           </div>
         </div>
       </div>
+      </OrbitFollowUps>
       {settingsOpen && <OrbitSettingsDialog state={orbit} models={models} onClose={() => setSettingsOpen(false)}
         onSave={settings => overseer.stub.setOrbitSettings(settings)} />}
     </div>

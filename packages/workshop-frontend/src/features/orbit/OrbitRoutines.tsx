@@ -53,7 +53,7 @@ export const OrbitRoutines = ({ overseer }: { overseer: RpcStub<Overseer> }) => 
         ))}
       <p className="text-xs leading-5 text-kumo-subtle">
         Connect <Link to="/gatekeepers" className="text-kumo-link underline">Scheduled Tasks</Link> if available.
-        Ask for reminders or recurring work in chat, including your time zone. Enable each routine here after review.
+        Ask for recurring work in chat, including your time zone. Enable each routine here after review.
       </p>
     </section>
   )

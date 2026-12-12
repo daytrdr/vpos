@@ -1,28 +1,35 @@
 /* eslint-disable react/react-in-jsx-scope */
-import { act } from 'react'
+import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
-import { page } from 'vitest/browser'
+import { page, userEvent } from 'vitest/browser'
 import { Toasty, TooltipProvider } from '@cloudflare/kumo'
-import type { Overseer } from '@gadgets/workshop-shared/api'
+import type { AiChatMessage, OrbitFollowUp, Overseer } from '@gadgets/workshop-shared/api'
 import '../../styles.css'
 import { OrbitWorkspace } from './OrbitWorkspace'
+
+;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 const api = vi.hoisted(() => {
   const user = { id: 'example', name: 'Example', type: 'user' }
   const model = { id: 'opus-foundry', name: 'Opus on Azure', type: 'agent' as const }
   const lease = () => ({ [Symbol.dispose]() {} })
+  const history: AiChatMessage[] = []
+  const followUps: OrbitFollowUp[] = []
   const stub = {
     subscribeToChat: lease, viewChat: lease, onRpcBroken: () => {},
     subscribeToWorkpieces: async () => lease(), subscribeToActions: async () => lease(),
     listActions: async () => ({ entries: [] }), listPreApprovableActions: async () => [],
     listChats: async () => [{ id: 0, title: 'Main conversation', mode: 'review', lastActive: new Date(), started: new Date() }],
-    listModels: async () => [model], getChatHistory: async () => ({ messages: [] }),
+    listModels: async () => [model], getChatHistory: async () => ({ messages: history }),
+    getChatMessage: async (_id: number, sequence: number) => history[sequence],
+    listHooks: async () => [],
+    updateOrbitFollowUp: vi.fn<Overseer['updateOrbitFollowUp']>(async () => {}),
     sendChatMessage: vi.fn<Overseer['sendChatMessage']>(async () => {}),
     setOrbitSettings: vi.fn<Overseer['setOrbitSettings']>(async () => {}),
   }
   const auth = { whoami: async () => user, getPreferredModel: async () => null }
-  return { auth, user, model, stub, overseer: { stub } }
+  return { auth, user, model, stub, history, followUps, overseer: { stub } }
 })
 vi.mock('../../AuthContext', () => ({
   useAuthenticatedApi: () => ({ authenticatedApi: api.auth, currentUser: api.user, isCurrentUserConfirmed: true }),
@@ -30,10 +37,11 @@ vi.mock('../../AuthContext', () => ({
 }))
 vi.mock('@tanstack/react-router', async original => ({
   ...await original<typeof import('@tanstack/react-router')>(), useNavigate: () => () => {},
+  Link: ({ children }: { children: ReactNode }) => <span>{children}</span>,
 }))
 vi.mock('../../useWorkspaceOpen', () => ({
   useWorkspaceOpen: () => ({
-    overseer: api.overseer, metadata: { id: 'abc', orbit: { mainChatId: 0, unanswered: 0,
+    overseer: api.overseer, metadata: { id: 'abc', orbit: { mainChatId: 0, unanswered: 0, followUps: api.followUps,
       settings: { name: 'Nova', instructions: '', modelId: api.model.id } } },
   }),
 }))
@@ -44,6 +52,10 @@ const size = { width: window.innerWidth, height: window.innerHeight }
 afterEach(async () => {
   await act(async () => root.unmount())
   host.remove()
+  api.history.length = 0
+  api.followUps.length = 0
+  api.stub.updateOrbitFollowUp.mockClear()
+  localStorage.removeItem('orbit-dismiss-abc-0-1')
   await page.viewport(size.width, size.height)
 })
 
@@ -104,4 +116,64 @@ it('opens chat first on a phone and blocks sending without an eligible model', a
   expect(host.scrollWidth).toBe(host.clientWidth)
   await click('Chat')
   expect(desktop.getClientRects()).toHaveLength(0)
+})
+
+const seedMessages = () => {
+  const timestamp = new Date()
+  const day = new Date(Date.now() + 86400000 * 2).toISOString().slice(0, 10)
+  api.history.push(
+    { type: 'message', chatId: 0, sequence: 0, timestamp, author: { ...api.user, type: 'user' }, message: 'Send the lease' },
+    { type: 'message', chatId: 0, sequence: 1, timestamp, author: api.model,
+      message: `Shall I remind you?\nFollow-up suggestion: Email Dana | ${day} 09:00 America/Chicago` },
+  )
+}
+
+it('requires confirmation, supports keyboard dismissal and opens the exact source on mobile', async () => {
+  seedMessages()
+  await render(360)
+  expect(host.textContent).toContain('Suggested follow-up')
+  expect(host.textContent).toContain('America/Chicago')
+  await click('Your message')
+  expect(document.querySelector('blockquote')?.textContent).toBe('Send the lease')
+  await click('Close')
+  await click('Change time')
+  const editor = document.querySelector<HTMLElement>('[role="dialog"]')!
+  expect(editor.scrollWidth).toBe(editor.clientWidth)
+  expect(editor.querySelector<HTMLInputElement>('input')?.value).toBe('Email Dana')
+  await act(async () => { await userEvent.keyboard('{Escape}') })
+  await click('Dismiss')
+  expect(api.stub.updateOrbitFollowUp).not.toHaveBeenCalled()
+  expect(host.textContent).not.toContain('Suggested follow-up')
+  await click('Follow up')
+  await click('Confirm')
+  expect(api.stub.updateOrbitFollowUp).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    action: 'save', title: 'Send the lease', source: { chatId: 0, sequence: 0 },
+  }))
+})
+
+it('confirms the proposed reminder with its displayed zone', async () => {
+  seedMessages()
+  await render(1120)
+  await click('Confirm')
+  expect(api.stub.updateOrbitFollowUp).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    action: 'save', title: 'Email Dana', timeZone: 'America/Chicago', source: { chatId: 0, sequence: 0 },
+  }))
+})
+
+it('surfaces the due item in the timeline and Tasks with the same revision', async () => {
+  seedMessages()
+  const item: OrbitFollowUp = { source: { chatId: 0, sequence: 0 }, title: 'Email Dana', status: 'reminded',
+    dueAt: Date.now() - 60000, timeZone: 'UTC', revision: 'r1' }
+  api.followUps.push(item)
+  api.history.push({ chatId: 0, sequence: 2, timestamp: new Date(), author: { id: 'example', name: 'Nova', type: 'gadget' },
+    type: 'orbitReminder', items: [{ title: item.title, revision: item.revision }] })
+  await render(360)
+  expect(host.textContent).toContain('Follow-up reminder')
+  expect(host.textContent).not.toContain('Suggested follow-up')
+  await click('Snooze 3h')
+  expect(api.stub.updateOrbitFollowUp).toHaveBeenCalledWith({ action: 'snooze', revision: 'r1' })
+  await click('Tasks')
+  expect(host.textContent).toContain('1 open')
+  await click('Source message')
+  expect(document.querySelector('blockquote')?.textContent).toBe('Send the lease')
 })

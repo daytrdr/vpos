@@ -6,6 +6,11 @@ import { unreadCountOf, useUnreadState } from "./features/notifications/UnreadSt
 import { UnreadBadge } from "./features/notifications/UnreadBadge";
 import { ReadTimeline } from "./features/notifications/ReadTimeline";
 import { TimelineReadItem } from "./features/notifications/TimelineReadItem";
+import { OrbitMessageActions } from "./features/orbit/OrbitMessageActions";
+import { OrbitReminder } from "./features/orbit/OrbitReminder";
+import { OrbitSuggestion } from "./features/orbit/OrbitSuggestion";
+import { OrbitBriefSources } from "./features/orbit/OrbitBriefSources";
+import { suggestionsFor } from "./features/orbit/followUps";
 import { timelineReadRanges } from "./features/notifications/timelineReadRanges";
 import {
   Fragment,
@@ -3244,6 +3249,9 @@ function ChatInterface({
       (msg) => msg !== undefined,
     );
   }, [selectedChatId, updateCounter]);
+  const orbitOwner = orbit && currentUser?.id;
+  const suggestions = useMemo(() => orbitOwner ? suggestionsFor(currentMessages, orbitOwner) : undefined,
+    [currentMessages, orbitOwner]);
   const currentCompactions = useMemo(() => {
     if (selectedChatId === null) return [];
     return cacheRef.current.compacted.get(selectedChatId) ?? [];
@@ -6603,6 +6611,9 @@ function ChatInterface({
                                   )}
                                 </div>
                               )}
+                              {orbitOwner && msg.author.id === orbitOwner && !entry.slashCommand &&
+                                msg.generatedBySlashCommandSequence === undefined && !!msg.message.trim() &&
+                                <OrbitMessageActions source={{chatId: msg.chatId, sequence: msg.sequence}} text={msg.message} />}
                               {msg.focus && (
                                 <MessageFocusChip focus={msg.focus} onOpenFocus={onOpenFocus} />
                               )}
@@ -6624,6 +6635,7 @@ function ChatInterface({
                               )}
                             </div>
                           ) : (() => {
+                            const proposal = !entry.streaming ? suggestions?.get(msg.sequence) : undefined;
                             const messageToolGroups = entry.toolCallGroups;
                             const hasMessageText = msg.message.trim().length > 0;
                             const showReasoning = showThinkingTraces && !!msg.reasoning;
@@ -6657,7 +6669,7 @@ function ChatInterface({
                                 <div className={`text-[14px] leading-[22px] tracking-[-0.25px] text-kumo-default ${styles.markdownContent}`}>
                                   {msg.author.type === "agent" ? (
                                     <AgentAnswer
-                                      message={msg.message}
+                                      message={proposal?.answer ?? msg.message}
                                       blocks={{ onSendMessage: handleSend, sendBlockedReason, onHeightChange: keepAtBottom,
                                         scrollRoot: messagesContainerRef, files: msg.embeds ? {oids: msg.embeds, readBlob: readFileBlob} : undefined }}
                                       streaming={entry.streaming === true}
@@ -6672,6 +6684,8 @@ function ChatInterface({
                                 </div>
                               )}
 
+                              {proposal && <OrbitSuggestion draft={proposal.draft}
+                                dismissKey={`orbit-dismiss-${workspaceId}-${msg.chatId}-${msg.sequence}`} />}
                               {showActions && (
                                 <div className={`mt-0.5 -ml-1 flex items-center gap-1 transition-opacity duration-150 ease-out ${
                                   keepActionsVisible
@@ -6918,6 +6932,7 @@ function ChatInterface({
                             );
                           })()}
 
+                        {msg.type === "orbitReminder" && <OrbitReminder message={msg} />}
                         {msg.type === "agentNudge" && msg.orbitBrief && (
                           <div className="flex items-center gap-2 text-xs font-medium text-kumo-subtle">
                             <span className="h-px flex-1 bg-kumo-line" />
@@ -6925,6 +6940,8 @@ function ChatInterface({
                             <span className="h-px flex-1 bg-kumo-line" />
                           </div>
                         )}
+                        {orbit && msg.type === "agentNudge" && !!msg.orbitSources?.length &&
+                          <OrbitBriefSources sources={msg.orbitSources} />}
                         {msg.type === "agentCallback" && (
                           <div className="max-w-[860px] text-[14px] leading-5 tracking-[-0.25px] text-kumo-subtle">
                             <Tooltip content={`Call received at ${formatFullTimestamp(msg.timestamp)}`} asChild>

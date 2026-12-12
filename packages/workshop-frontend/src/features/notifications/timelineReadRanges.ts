@@ -18,9 +18,9 @@ export const timelineReadRanges = (
       const message = messages[messageIndex--];
       // Bookkeeping belongs to the receipt range, but cannot make an already-read response
       // the first unread item. Match the source's text/attachment counting rule.
-      if (unreadEnd === null && message.type === "message" &&
+      if (unreadEnd === null && (message.type === "orbitReminder" || message.type === "message" &&
           message.generatedBySlashCommandSequence === undefined &&
-          (message.message.trim() || message.attachments?.length)) unreadEnd = message.sequence;
+          (message.message.trim() || message.attachments?.length))) unreadEnd = message.sequence;
     }
     ranges[index] = { start, end, unreadEnd, previousUnreadEnd: -1 };
   }
