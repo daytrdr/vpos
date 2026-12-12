@@ -5891,6 +5891,8 @@ export type OrbitState = {
   followUps?: OrbitFollowUp[];
   /** Private, owner-confirmed facts for future Orbit turns. */
   memories?: OrbitMemory[];
+  /** Owner-selected read-only connection and the latest brief that can show its live card. */
+  meetingPrep?: {id: WorkpieceId, title: string, briefSequence?: number};
   /** Latest public results and aggregate search usage for this assistant. */
   watch?: {snapshots: OrbitWatchSnapshot[], searches: number, repeats: number, updates: number};
 };
@@ -6654,6 +6656,8 @@ export interface Overseer extends RpcTarget {
   updateOrbitFollowUp(change: OrbitFollowUpChange): Promise<void>;
   /** Save, edit or forget one private memory on the owner's explicit request. */
   updateOrbitMemory(change: OrbitMemoryChange): Promise<void>;
+  /** Opt into meeting prep from one read-only Google connection, or pass null to stop. */
+  setOrbitCalendar(id: WorkpieceId | null): Promise<void>;
 
   /**
    * Get metadata describing this workspace and subscribe to changes.

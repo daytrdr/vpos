@@ -982,6 +982,37 @@ describe("Orbit private memory", () => {
     }));
 });
 
+describe("Orbit meeting preparation", () => {
+  it("requires a read-only owner connection and records only the current brief pointer", () =>
+    freshImpl(async impl => {
+      expect(() => impl.setOrbitCalendar(2)).toThrow("Not an Orbit");
+      const chatId = dueOrbitBrief(impl);
+      impl.startAgent = () => {};
+      const connect = (id: number, resourceTypeId: string, creatorUserId = OWNER_USER_ID) =>
+        impl.storage.gatekeepers.put({id, creatorUserId, createdAccountId: 1, resourceTitle: "Team", class: {},
+          creationSpec: {type: "gatekeeper", vendorId: "google", resourceTypeId}});
+      connect(1, "calendar");
+      connect(2, "meeting-prep", "someone else");
+      connect(3, "meeting-prep");
+      connect(4, "gmail");
+      for (const id of [1, 2, 4, 5]) expect(() => impl.setOrbitCalendar(id)).toThrow("read-only");
+      impl.setOrbitCalendar(3);
+      const current = () => impl.storage.orbit.get();
+      expect(current().meetingPrep).toEqual({id: 3, title: "Team"});
+      await impl.runAlarmTasks();
+      const brief = messages(impl).find(m => m.type === "agentNudge")!;
+      expect(current().meetingPrep).toEqual({id: 3, title: "Team", briefSequence: brief.sequence});
+      expect(JSON.stringify(brief)).not.toContain("Team");
+      for (const id of [1, 3, 4]) {
+        await expect(impl.openGatekeeperSession(id, {}, {from: "agent", chatId})).rejects.toThrow("daily brief");
+      }
+      await impl.setOrbitSettings({...current().settings, dailyBrief: undefined});
+      expect(current().meetingPrep).toEqual({id: 3, title: "Team"});
+      impl.setOrbitCalendar(null);
+      expect(current().meetingPrep).toBeUndefined();
+    }));
+});
+
 describe("Orbit watchlist delivery", () => {
   const topic = "Cape Lookout trail closures";
 

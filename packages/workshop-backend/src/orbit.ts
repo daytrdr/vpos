@@ -41,7 +41,8 @@ export function orbitInstructions({name, instructions, dailyBrief, timeZone}: Or
 }
 
 export const BRIEF_PROMPT = "Automated Orbit check-in. Prepare a concise daily brief. Review " +
-    "our open commitments and any relevant, already granted calendar and inbox sources. " +
+    "our open commitments. Meeting prep is displayed separately when enabled. " +
+    "Do not access calendars or mail, or comment on their availability. " +
     "Highlight what changed, deadlines and one useful next step. Be clear about missing sources. " +
     "Read only. Do not request access, change anything, send messages or schedule further work.";
 
