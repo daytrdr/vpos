@@ -1361,6 +1361,9 @@ export interface AuthenticatedApi extends RpcTarget {
    */
   newWorkspace(): Promise<RpcStub<Overseer>>;
 
+  /** Find or reserve the signed-in user's private Orbit workspace and list eligible model routes. */
+  getOrbitWorkspace(): Promise<{id: string, models: AiChatAuthorInfo[]}>;
+
   /**
    * List metadata about all the user's workspaces, which hold their gadgets. Used to display the
    * front-page listing.
@@ -5806,11 +5809,40 @@ export function modelKind(provider: string, model: string): ModelKind {
   return SUGGESTED_MODELS[provider as AiModelProvider]?.[model]?.kind ?? "language";
 }
 
+/** Owner preferences shared by the conversations in one personal assistant workspace. */
+export type OrbitSettings = {
+  /** What the assistant calls itself. */
+  name: string;
+  /** User-supplied context for future turns, at most 2,000 characters. */
+  instructions: string;
+  /** Explicit Opus 5.5 profile, or null until configured. */
+  modelId: string | null;
+  /** Opt in to one daily check-in at HH:mm in the selected IANA time zone. */
+  dailyBrief?: {time: string, timeZone: string};
+};
+
+/** Live state of the owner's personal assistant, delivered with open workspace metadata. */
+export type OrbitState = {
+  /** The preferences in effect. */
+  settings: OrbitSettings;
+  /** The ongoing conversation to open by default and deliver briefs to. */
+  mainChatId: number;
+  /** Next scheduled wake-up in epoch milliseconds. Absent while paused. */
+  nextBriefAt?: number;
+  /** Consecutive scheduled briefs without a reply in the main conversation. */
+  unanswered: number;
+  /** Why the server stopped automatic check-ins, if it did. */
+  paused?: "unanswered" | "model";
+};
+
 /**
  * Metadata about a workspace (one Overseer DO and everything in it). Includes everything needed
  * to render the workspace list on the front page.
  */
 export type WorkspaceMetadata = {
+  /** Present only on the owner's open Orbit workspace, never in shared workspace listings. */
+  orbit?: OrbitState;
+
   /**
    * Unique ID for this workspace, used with `openWorkspace()`. This is a url-safe base64 value
    * chosen randomly when the workspace is created.
@@ -6555,6 +6587,9 @@ export const ADMIN_CONNECTION_ID = "deployment-admin";
 export interface Overseer extends RpcTarget {
   /** Get metadata describing this workspace. */
   getMetadata(): Promise<WorkspaceMetadata>;
+
+  /** Update the owner's Orbit preferences and schedule. Refused in ordinary workspaces. */
+  setOrbitSettings(settings: OrbitSettings): Promise<void>;
 
   /**
    * Get metadata describing this workspace and subscribe to changes.
@@ -8537,11 +8572,13 @@ export type AiChatMessageBody = {
 } | {
   /**
    * A control record for an approved-decision handoff, explicit Retry, or Stop. It ends the
-   * preceding decision segment for recovery. Not rendered in the chat UI: the decision cards and
-   * turn controls already show these transitions to the user.
+   * preceding decision segment for recovery. Only an Orbit check-in displays a separate row.
+   * The decision cards and turn controls already show the other transitions to the user.
    * Older logs used this variant to nudge an agent whose callbacks were still unresolved.
    */
   type: "agentNudge";
+  /** An automatic daily brief, attributed to Orbit rather than a message from the owner. */
+  orbitBrief?: true;
   /**
    * The note the model reads, as a user message. Absent when the record only marks the segment
    * boundary, as for Stop and for a Retry with nothing to tell the agent, which then reruns on

@@ -96,6 +96,21 @@ describe("getModel AI Gateway routing", () => {
     capturedRequests.length = 0;
   });
 
+  it.each([
+    ["https://api.anthropic.com", "claude-opus-5-5"],
+    ["https://bedrock-mantle.us-east-1.api.aws/anthropic", "anthropic.claude-opus-5-5"],
+    ["https://example.services.ai.azure.com/anthropic", "claude-opus-5-5"],
+  ])("sends Opus high via the configured Messages endpoint %s", async (apiUrl, model) => {
+    const handle = getModel(env({CF_AI_GATEWAY: undefined}),
+        {...ANTHROPIC_CONFIG, apiUrl, model, reasoning: "high"}, INITIATOR);
+    const request = await captureRequest(handle);
+    expect(urlWithoutQuery(request.url)).toBe(apiUrl + "/v1/messages");
+    const body = JSON.parse(request.body);
+    expect(body.model).toBe(model);
+    expect(body.messages.at(-1)).toMatchObject({role: "system", output_config: {effort: "high"}});
+    expect(body.thinking.type).toBe("adaptive");
+  });
+
   it("routes non-Workers providers through the platform gateway", async () => {
     const handle = getModel(env(), ANTHROPIC_CONFIG, INITIATOR, {
       metadata: { source: "chat", gadgetId: "gadget-123", chatId: 7 },

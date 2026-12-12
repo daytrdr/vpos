@@ -42,6 +42,24 @@ async function userWithModel() {
 }
 
 describe("UserDurableObject model editing", () => {
+  it("keeps Orbit account-scoped, requires Opus and leaves ordinary chat defaults alone", async () => {
+    const {inDo} = await userWithModel();
+    await inDo(async user => {
+      const first = await user.getOrbitWorkspace();
+      expect(first.models).toEqual([]);
+      await expect(user.getChatContext(PROFILE.id, undefined, true)).rejects.toThrow("Opus");
+      const profile = {...PROFILE, id: "azure-opus"};
+      const config = {provider: "anthropic" as const, model: "claude-opus-5-5", apiToken: "test",
+        apiUrl: "https://example.services.ai.azure.com/anthropic"};
+      await user.addModel(profile, config);
+      expect(await user.getOrbitWorkspace()).toEqual({id: first.id, models: [profile]});
+      expect((await user.getChatContext(profile.id, undefined, true)).aiModel?.config.reasoning).toBe("high");
+      expect((await user.getChatContext(profile.id)).aiModel?.config.reasoning).toBeUndefined();
+      await user.deleteWorkspace(first.id);
+      expect((await user.getOrbitWorkspace()).id).not.toBe(first.id);
+    });
+  });
+
   it("replaces secrets that are supplied, and drops headers that are omitted", async () => {
     const { user, stored } = await userWithModel();
     await user.updateModel(PROFILE, {

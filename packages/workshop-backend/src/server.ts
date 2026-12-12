@@ -430,6 +430,10 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     return this.#openWorkspaceInternal(id, shareKey, configureObservers);
   }
 
+  async getOrbitWorkspace() {
+    return retryOnDoReset(() => this.#user.getOrbitWorkspace());
+  }
+
   async newWorkspace(): Promise<RpcStub<Overseer>> {
     let id = this.overseers.newUniqueId().toString();
     await this.#user.newWorkspace(id, "Untitled Workspace");

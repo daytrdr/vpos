@@ -1,3 +1,4 @@
+import { BRIEF_PROMPT, nextOrbitBrief, orbitInstructions } from "./orbit";
 import { RpcCompatible, RpcStub, RpcTarget } from "capnweb";
 import type { ChatTimelineHead, GadgetSnapshotClient } from "@gadgets/workshop-shared/api";
 import { skipRpcValidation, validateRpc } from "capnweb-validate";
@@ -8,7 +9,7 @@ import {
   MAX_ADMIN_AUDIT_ARG_LENGTH, SNAPSHOT_SHARING_ERROR_CODES,
   createAccessConfirmationError, createAdminAccessError, createAdminGrantError,
   createFeedbackReportError, createSnapshotSharingError, getAccessConfirmationErrorCode,
-  type AccessConfirmationErrorCode,
+  type AccessConfirmationErrorCode, type OrbitSettings, type OrbitState, isAgentRun,
   type AdminAccessExposure, type AdminAccessGrant, type AdminAccessRecord,
   type AdminAutoApproval, type AdminChatState, type AdminFileContent,
   type AdminGatekeeperInfo, type AdminObserver, type AdminPendingChange,
@@ -1531,6 +1532,8 @@ class OverseerImpl implements AgentHooks {
     }
 
     let times: number[] = [];
+    const brief = this.storage.orbit.get()?.nextBriefAt;
+    if (brief !== undefined) times.push(brief);
     if (this.#userUpdatesQueued()) {
       times.push(this.#userUpdatesRetryAt || Date.now() + 1_000);
     }
@@ -1614,6 +1617,7 @@ class OverseerImpl implements AgentHooks {
         this.#resumeInterruptedAgents();
         let results = await Promise.allSettled([
           this.waitForAllAgentsToComplete(),
+          this.#runOrbitBrief(),
           this.drainAllPendingAgentCalls(),
           this.deliverDirtyChats(),
           this.deliverUserUpdates(),
@@ -1631,6 +1635,89 @@ class OverseerImpl implements AgentHooks {
       this.#agentKeepAliveTime = undefined;
       if (!failed) this.#updateAlarm();
     }
+  }
+
+  // A built-in daily check-in needs neither a gadget nor a connection. Custom routines
+  // still go through the Scheduler. The main thread always stays in Review.
+  initializeOrbit(settings: OrbitSettings): void {
+    const id = this.nextChatId(), now = this.getChatTimestamp();
+    this.storage.chatMeta.put({id, title: "Main conversation", started: now, lastActive: now,
+      mode: "review", chatToken: crypto.randomUUID()});
+    this.storage.orbit.put({settings, mainChatId: id, unanswered: 0});
+    this.#updateAlarm();
+  }
+
+  getOrbitInstructions(): string | undefined {
+    const orbit = this.storage.orbit.get();
+    return orbit && orbitInstructions(orbit.settings);
+  }
+
+  async setOrbitSettings(input: OrbitSettings): Promise<void> {
+    const current = this.storage.orbit.get();
+    if (!current || !this.ownerId) throw new Error("Not an Orbit workspace.");
+    const name = input.name.trim(), instructions = input.instructions.trim();
+    if (!name || name.length > 48 || [...name].some(c => c.charCodeAt(0) < 32) || instructions.length > 2000) {
+      throw new Error("Use a name of 1-48 characters and up to 2000 characters of instructions.");
+    }
+    const {modelId, dailyBrief} = input;
+    if (dailyBrief || (modelId !== null && modelId !== current.settings.modelId)) {
+      await this.ownerUserDo().getChatContext(modelId, undefined, true);
+    }
+    const latest = this.storage.orbit.get();
+    if (!this.ownerId || !latest || JSON.stringify(latest) !== JSON.stringify(current)) {
+      throw new Error("Orbit changed while saving. Please try again.");
+    }
+    const settings: OrbitSettings = {name, instructions, modelId};
+    const next: OrbitState = {settings, mainChatId: current.mainChatId, unanswered: 0};
+    if (dailyBrief) {
+      settings.dailyBrief = {time: dailyBrief.time, timeZone: dailyBrief.timeZone};
+      next.nextBriefAt = nextOrbitBrief(dailyBrief, Date.now());
+      if (current.nextBriefAt !== undefined) next.unanswered = current.unanswered;
+    }
+    this.storage.orbit.put(next);
+    this.#updateAlarm();
+  }
+
+  async #runOrbitBrief(): Promise<void> {
+    const state = this.storage.orbit.get();
+    if (!state?.settings.dailyBrief || state.nextBriefAt === undefined ||
+        state.nextBriefAt > Date.now() || !this.ownerId) return;
+    const id = state.mainChatId;
+    const sequence = this.nextChatSequencePeek(id);
+    let context: UserChatContext | undefined;
+    try {
+      context = await retryOnDoReset(() => this.ownerUserDo().getChatContext(
+          state.settings.modelId, undefined, true), this.logger);
+    } catch (error) {
+      this.logger.warn("Orbit brief model unavailable", {event: "orbit.brief.unavailable", error});
+    }
+    // A pause, deletion, turn or decision during model lookup wins. Advance the slot
+    // and record any resulting turn without an intervening await, including on alarm retry.
+    if (!this.ownerId || JSON.stringify(this.storage.orbit.get()) !== JSON.stringify(state)) return;
+    const meta = this.storage.chatMeta.get(id);
+    if (!context?.aiModel || !meta) {
+      this.storage.orbit.put({...state, nextBriefAt: undefined, paused: "model"});
+      return;
+    }
+    const nextBriefAt = nextOrbitBrief(state.settings.dailyBrief, Date.now());
+    if (meta.activeAgent || this.isPreparingChatMessage(id) || this.hasPendingAgentCalls(id) ||
+        sequence !== this.nextChatSequencePeek(id) || this.#decisionWait(id)?.pending ||
+        this.#hasChanges(id, meta) || this.#chatChangeLocks.has(id)) {
+      this.storage.orbit.put({...state, nextBriefAt});
+      return;
+    }
+    const unanswered = state.unanswered + 1;
+    this.storage.orbit.put({...state, unanswered, ...(unanswered >= 3
+        ? {paused: "unanswered" as const, nextBriefAt: undefined} : {nextBriefAt})});
+    this.enrollChatParticipant(id, context.profile.id);
+    this.addChatMessages(id, this.gadgetAuthorFor(context.profile), [{
+      type: "agentNudge", orbitBrief: true,
+      text: BRIEF_PROMPT + " Local time zone: " + state.settings.dailyBrief.timeZone,
+    }]);
+    meta.activeAgent = context.aiModel.profile;
+    meta.lastActive = this.getChatTimestamp();
+    this.storage.chatMeta.put(meta);
+    this.startAgent(id, context.aiModel, context.profile, this.ownerId, true);
   }
 
   #unreadRetryAt = 0;
@@ -2477,7 +2564,13 @@ class OverseerImpl implements AgentHooks {
     const stamp = (message: StoredChatMessage, old?: StoredChatMessage) => {
       if (old) { message.visibleThroughSequence = old.visibleThroughSequence; return; }
       if (!this.ownerId) return;
-      if (isChatParticipation(message)) this.enrollChatParticipant(message.chatId, message.author.id);
+      if (isChatParticipation(message)) {
+        this.enrollChatParticipant(message.chatId, message.author.id);
+        const orbit = this.storage.orbit.get();
+        if (orbit?.mainChatId === message.chatId && orbit.unanswered) {
+          this.storage.orbit.put({...orbit, unanswered: 0});
+        }
+      }
       let counter = this.storage.nextChatSequences.get(message.chatId) ?? {chatId: message.chatId, nextSequence: 0};
       let visible = counter.visibleThroughSequence ?? 0;
       if (isCountableChatMessage(message)) visible++;
@@ -2629,7 +2722,8 @@ class OverseerImpl implements AgentHooks {
     using _resumeSession = {[Symbol.dispose]: () => leaveSession()};
     try {
       let userMeta = await retryOnDoReset(() => this.users.get(
-          this.users.idFromString(record.initiatorUserId)).getChatContext(record.modelId),
+          this.users.idFromString(record.initiatorUserId)).getChatContext(record.modelId, undefined,
+              !!this.storage.orbit.get() && !isAgentRun(this.getChatMetaOrThrow(record.chatId))),
           this.logger);
       // A turn ends in the harness it started in, even one the deployment has stopped offering.
       aiModel = userMeta.aiModel && record.harness
@@ -4309,6 +4403,9 @@ class OverseerImpl implements AgentHooks {
   // Refuses Auto (see chatMode) while the workspace has latched restricted-data mode, in which
   // every change must be reviewed.
   assertChatModePermitted(mode: ChatMode): void {
+    if (this.storage.orbit.get() && mode !== "review") {
+      throw new Error("Orbit conversations use Review mode.");
+    }
     if (mode === "auto" && this.storage.containsRestrictedData.get()) {
       throw new Error("This workspace has read restricted data, so every change must be " +
           "reviewed. Choose Review or Fork.");
@@ -11242,7 +11339,8 @@ class OverseerImpl implements AgentHooks {
       let userMeta: UserChatContext;
       let modelError: unknown;
       try {
-        userMeta = await user.getChatContext(first.initiatorModelId);
+        userMeta = await user.getChatContext(first.initiatorModelId, undefined,
+            !!this.storage.orbit.get() && !isAgentRun(this.getChatMetaOrThrow(chatId)));
       } catch (err) {
         if (first.initiatorModelId === null) throw err;  // nothing model-related to fall back from
         modelError = err;
@@ -14745,12 +14843,19 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
           this.impl.storage.ownerId.put(userId);
 
           this.#initializeNewWorkspace();
+          if (meta.orbitModelId !== undefined) {
+            this.impl.storage.title.put("Orbit");
+            this.impl.initializeOrbit({name: "Nova", instructions: "", modelId: meta.orbitModelId});
+          }
           return true;
         });
         if (!found) throw createOpenWorkspaceError(OPEN_WORKSPACE_ERROR_CODES.workspaceNotFound);
       }
 
       let isOwner = (userId == this.impl.ownerId);
+      if (!isOwner && this.impl.storage.orbit.get()) {
+        throw createOpenWorkspaceError(OPEN_WORKSPACE_ERROR_CODES.workspaceAccessDenied);
+      }
 
       // Cache the owner's profileId in memory when the owner opens.
       if (isOwner) {
@@ -15918,6 +16023,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
 
   // Per-session caller identity for the SharingManager.
   #sharingCaller(): SharingCaller {
+    if (this.impl.storage.orbit.get()) throw new Error("Orbit workspaces are private.");
     return { profileId: this.clientProfileId, isOwner: this.isOwner };
   }
 
@@ -15972,6 +16078,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
       containsRestrictedData: this.impl.storage.containsRestrictedData.get(),
       stagedActions: this.impl.stagedActionCount(),
       ownerInvitesOnly: this.impl.storage.ownerInvitesOnly.get(),
+      orbit: this.impl.storage.orbit.get(),
       role: "build",
       defaultGadgetId: this.impl.defaultGadgetId,
       storageBytes: this.impl.reportedStorageBytes(),
@@ -15999,6 +16106,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
       containsRestrictedData: this.impl.storage.containsRestrictedData.get(),
       stagedActions: this.impl.stagedActionCount(),
       ownerInvitesOnly: this.impl.storage.ownerInvitesOnly.get(),
+      orbit: this.impl.storage.orbit.get(),
       role: "build",
       defaultGadgetId: this.impl.defaultGadgetId,
       storageBytes: this.impl.reportedStorageBytes(),
@@ -16020,6 +16128,12 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     let restrictedDataSubscriber = {
       update(value: boolean | undefined) {
         metadata.containsRestrictedData = value;
+        callback(metadata).catch(unsubscribe);
+      }
+    };
+    const orbitSubscriber = {
+      update(value: OrbitState | undefined) {
+        metadata.orbit = value;
         callback(metadata).catch(unsubscribe);
       }
     };
@@ -16056,6 +16170,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
       this.impl.storage.totalCost.unsubscribe(costSubscriber);
       this.impl.storage.containsRestrictedData.unsubscribe(restrictedDataSubscriber);
       this.impl.storage.ownerInvitesOnly.unsubscribe(ownerInvitesOnlySubscriber);
+      this.impl.storage.orbit.unsubscribe(orbitSubscriber);
       this.impl.storage.actions.unsubscribe(actionsSubscriber);
       this.impl.storageBytesSubscribers.delete(storageSubscriber);
       callback[Symbol.dispose]();
@@ -16065,6 +16180,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     this.impl.storage.totalCost.subscribe(costSubscriber);
     this.impl.storage.containsRestrictedData.subscribe(restrictedDataSubscriber);
     this.impl.storage.ownerInvitesOnly.subscribe(ownerInvitesOnlySubscriber);
+    this.impl.storage.orbit.subscribe(orbitSubscriber);
     this.impl.storage.actions.subscribe(actionsSubscriber);
     this.impl.storageBytesSubscribers.add(storageSubscriber);
 
@@ -16081,6 +16197,11 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
   async subscribeToPresence(
       subscriber: RpcStub<PresenceSubscriber>): Promise<RpcStub<{}>> {
     return this.#subscriptionLease(this.impl.addPresenceSubscriber(subscriber));
+  }
+
+  async setOrbitSettings(settings: OrbitSettings): Promise<void> {
+    if (!this.isOwner) throw new Error("Unauthorized");
+    await this.impl.setOrbitSettings(settings);
   }
 
   async setTitle(title: string): Promise<void> {
@@ -17246,10 +17367,16 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     }));
   }
 
+  #turnContext(modelId: string | null, options?: Pick<ChatMessageOptions, "harness">) {
+    const orbit = this.impl.storage.orbit.get();
+    return retryOnDoReset(() => orbit
+        ? this.#clientUser.getChatContext(orbit.settings.modelId, undefined, true)
+        : this.#clientUser.getChatContext(modelId, options?.harness), this.impl.logger);
+  }
+
   async newChat(initialMessage: string | SlashCommandRequest, chosenModelId: string | null,
                 mode: ChatMode, options?: ChatMessageOptions): Promise<number> {
-    let userMeta = await retryOnDoReset(
-        () => this.#clientUser.getChatContext(chosenModelId, options?.harness), this.impl.logger);
+    let userMeta = await this.#turnContext(chosenModelId, options);
     return this.impl.newChat(this.#clientUser, userMeta, initialMessage, mode, options);
   }
 
@@ -17263,8 +17390,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     if (this.impl.steerRunningTurn(chatId, this.clientUserId, author, message, options)) {
       return;
     }
-    let userMeta = await retryOnDoReset(
-        () => this.#clientUser.getChatContext(chosenModelId, options?.harness), this.impl.logger);
+    let userMeta = await this.#turnContext(chosenModelId, options);
     return this.impl.sendChatMessage(this.#clientUser, userMeta, chatId, message, options);
   }
 
@@ -17323,6 +17449,10 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     await this.impl.removeChatWorkpieces(chatId);
     this.impl.proposedChangesChanged(chatId);
     this.impl.storage.chatMeta.delete(chatId);
+    const orbit = this.impl.storage.orbit.get();
+    if (orbit?.mainChatId === chatId) {
+      this.impl.initializeOrbit({...orbit.settings, dailyBrief: undefined});
+    }
     this.impl.storage.chatContext.delete(chatId);
     for (let event of Array.from(this.impl.storage.chatNotifications.list({prefix: chatKeyPrefix(chatId)}))) {
       this.impl.storage.chatNotifications.deleteRecord(event);
@@ -17403,8 +17533,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
   async retryAgent(chatId: number, modelId: string,
                    options?: Pick<ChatMessageOptions, "harness">): Promise<void> {
     using _starting = this.#startingTurn(chatId);
-    let userMeta = await retryOnDoReset(
-        () => this.#clientUser.getChatContext(modelId, options?.harness), this.impl.logger);
+    let userMeta = await this.#turnContext(modelId, options);
 
     let meta = this.impl.assertChatNotActive(chatId);
     if (!userMeta.aiModel) {
@@ -17895,6 +18024,7 @@ class UseOverseerInterface extends RpcTarget implements Overseer {
 
   // --- Denied methods (build-only) ---
 
+  async setOrbitSettings(_settings: OrbitSettings): Promise<void> { this.#deny(); }
   async setTitle(_title: string): Promise<void> { this.#deny(); }
   async deleteSelf(): Promise<void> { this.#deny(); }
   async getAdminGrant(): Promise<AdminAccessGrant | null> { this.#deny(); }

@@ -782,3 +782,52 @@ describe("durable agent calls", () => {
     });
   });
 });
+
+function dueOrbitBrief(impl: any, unanswered = 0) {
+  seedChat(impl);
+  fakeUsers(impl);
+  impl.users.idFromName = () => OWNER_USER_ID;
+  impl.storage.title.put("Orbit");
+  impl.initializeOrbit({name: "Nova", instructions: "", modelId: MODEL.id});
+  const state = impl.storage.orbit.get();
+  state.settings.dailyBrief = {time: "08:00", timeZone: "UTC"};
+  impl.storage.orbit.put({...state, unanswered, nextBriefAt: Date.now() - 1});
+  return state.mainChatId;
+}
+
+describe("Orbit daily brief", () => {
+  it("delivers once in Review, labels the trigger and pauses on the third unanswered brief", () =>
+    freshImpl(async impl => {
+      const id = dueOrbitBrief(impl, 2);
+      await impl.runAlarmTasks();
+      await impl.runAlarmTasks();
+      expect(impl.storage.chatMeta.get(id).mode).toBe("review");
+      expect(messages(impl).filter(m => m.type === "agentNudge")).toEqual([
+        expect.objectContaining({chatId: id, author: expect.objectContaining({type: "gadget"}), orbitBrief: true}),
+      ]);
+      expect(impl.storage.orbit.get()).toMatchObject({paused: "unanswered", unanswered: 3});
+      expect(impl.storage.orbit.get().nextBriefAt).toBeUndefined();
+    }));
+
+  it("skips a busy conversation and advances without counting a brief", () =>
+    freshImpl(async impl => {
+      const id = dueOrbitBrief(impl);
+      impl.isPreparingChatMessage = (chat: number) => chat === id;
+      await impl.runAlarmTasks();
+      expect(messages(impl)).toEqual([]);
+      expect(impl.storage.orbit.get().nextBriefAt).toBeGreaterThan(Date.now());
+      expect(impl.storage.orbit.get().unanswered).toBe(0);
+    }));
+
+  it("does not start a turn after a concurrent opt-out", () =>
+    freshImpl(async impl => {
+      dueOrbitBrief(impl);
+      const release = gatedFakeUsers(impl);
+      const run = impl.runAlarmTasks();
+      await impl.setOrbitSettings({name: "Nova", instructions: "", modelId: MODEL.id});
+      release();
+      await run;
+      expect(messages(impl)).toEqual([]);
+      expect(impl.storage.orbit.get().nextBriefAt).toBeUndefined();
+    }));
+});

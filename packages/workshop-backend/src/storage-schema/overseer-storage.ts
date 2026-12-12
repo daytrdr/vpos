@@ -22,7 +22,7 @@ import { createTypedStorage, collection, singleton, keyString } from "@gadgets/t
 import {
   ADMIN_CONNECTION_ID, actionChangeTime, isAgentRun,
   type ActionState, type AdminAccessGrant, type AgentHarness, type AgentSpawnerConfig,
-  type AiChatAuthorInfo,
+  type AiChatAuthorInfo, type OrbitState,
   type AiChatMessage,
   type AlwaysAvailableResource,
   type AiChatMetadata, type BlueprintBindingAnnotation, type BlueprintMetadata,
@@ -1511,6 +1511,7 @@ export function makeOverseerStorage(storage: DurableObjectStorage) {
     singletons: {
       // Initialized on first startup.
       ownerId: <string | undefined>undefined,
+      orbit: <OrbitState | undefined>undefined,
       // Set when the workspace starts being deleted. From then on it can't be opened. Its storage is
       // wiped only after every user who had it listed has confirmed removing it, along with their
       // unread state and queued notifications for it (see pendingUserUpdates).
