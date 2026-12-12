@@ -132,6 +132,15 @@ export const GOOGLE_SLIDES_RESOURCE: SupportedResource = {
   groupedWith: "drive",
 };
 
+/** A separate consent card, never grouped with writable Calendar. */
+export const GOOGLE_MEETING_RESOURCE: SupportedResource = {
+  id: "meeting-prep",
+  urlPattern: "https://calendar.google.com/agenda/:calendarId/*",
+  title: "Meeting prep",
+  description: "Read the next confirmed meeting on one Google calendar. No edits, invitations or email.",
+  grantable: true,
+};
+
 /** A single Google Calendar. */
 export const GOOGLE_CALENDAR_RESOURCE: SupportedResource = {
   id: "calendar",
@@ -406,6 +415,13 @@ export const RESOURCE_SCOPES: {resource: SupportedResource, scopes: string[]}[] 
     ],
   },
   {
+    resource: GOOGLE_MEETING_RESOURCE,
+    scopes: [
+      "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+      "https://www.googleapis.com/auth/calendar.events.readonly",
+    ],
+  },
+  {
     resource: GOOGLE_DRIVE_RESOURCE,
     scopes: [
       // File content, not only metadata, so PDFs and other files can be downloaded.
@@ -650,6 +666,10 @@ const SCOPE_COVERED_BY: Record<string, readonly string[]> = {
   "https://www.googleapis.com/auth/spreadsheets": [DRIVE_READWRITE_SCOPE],
   [DRIVE_READONLY_SCOPE]: [DRIVE_READWRITE_SCOPE],
   [DRIVE_FILE_SCOPE]: [DRIVE_READWRITE_SCOPE],
+  "https://www.googleapis.com/auth/calendar.events.readonly": [
+    "https://www.googleapis.com/auth/calendar.events", "https://www.googleapis.com/auth/calendar.readonly",
+    "https://www.googleapis.com/auth/calendar",
+  ],
   "https://www.googleapis.com/auth/calendar.events.freebusy": [
     "https://www.googleapis.com/auth/calendar", "https://www.googleapis.com/auth/calendar.readonly",
   ],
@@ -784,6 +804,7 @@ export type ResourceTarget =
   | { kind: "sheets"; spreadsheetId: string }
   | { kind: "slides"; presentationId: string }
   | { kind: "calendar"; calendarId: string; availabilityMode: CalendarAvailabilityMode }
+  | { kind: "meeting"; calendarId: string; materials: boolean }
   | {
       kind: "bigquery"; projectId: string; datasetId?: string; tableId?: string;
       /** Where query jobs run and are billed when not the data's own project (see parseBigQueryUrl). */
@@ -807,6 +828,7 @@ export const RESOURCE_BY_KIND: Record<ResourceTarget["kind"], SupportedResource>
   sheets: GOOGLE_SHEETS_RESOURCE,
   slides: GOOGLE_SLIDES_RESOURCE,
   calendar: GOOGLE_CALENDAR_RESOURCE,
+  meeting: GOOGLE_MEETING_RESOURCE,
   bigquery: BIGQUERY_RESOURCE,
   driveAccount: GOOGLE_DRIVE_RESOURCE,
   driveFolder: GOOGLE_DRIVE_FOLDER_RESOURCE,
@@ -998,6 +1020,14 @@ function parseDocsUrl(parsed: URL): ResourceTarget {
 }
 
 function parseCalendarUrl(parsed: URL): ResourceTarget {
+  if (parsed.pathname.startsWith("/agenda/")) {
+    const calendarId = decodeURIComponent(parsed.pathname.split("/")[2] ?? "");
+    if (!calendarId || calendarId.toLowerCase() === "primary" || calendarId.trim() !== calendarId ||
+        /[/\\\p{Cc}]/u.test(calendarId) || !/^\/agenda\/[^/]+\/?$/.test(parsed.pathname)) {
+      throw new Error("Select one Google calendar by its stable ID.");
+    }
+    return {kind: "meeting", calendarId, materials: parsed.searchParams.get("materials") === "links"};
+  }
   if (!parsed.pathname.startsWith("/calendar/")) {
     throw new Error(`Unsupported Google Calendar resource URL: ${describeUrl(parsed)}`);
   }

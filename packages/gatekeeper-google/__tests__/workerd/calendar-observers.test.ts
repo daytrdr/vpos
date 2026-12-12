@@ -65,7 +65,8 @@ async function connectAccount(name: string, token: string): Promise<string> {
   return id.toString();
 }
 
-function calendarHarness(availabilityMode: GoogleCalendarGatekeeperImplProps["availabilityMode"] = "allVisible") {
+function calendarHarness(availabilityMode: GoogleCalendarGatekeeperImplProps["availabilityMode"] = "allVisible",
+    meeting?: GoogleCalendarGatekeeperImplProps["meeting"]) {
   const backend: CalendarBackend = {
     freeBusy: {owner: id => [BOUND, ALICE, HOLIDAYS].includes(id)},
     freeBusyStatus: {},
@@ -81,6 +82,7 @@ function calendarHarness(availabilityMode: GoogleCalendarGatekeeperImplProps["av
   vi.stubGlobal("fetch", async (input: string | URL | Request, init: RequestInit = {}) => {
     const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
     const token = new Headers(init.headers).get("Authorization")?.replace(/^Bearer /, "") ?? "";
+    if (meeting && url.pathname === "/oauth2/v3/userinfo") return json({sub: token});
     if (url.pathname === "/calendar/v3/freeBusy" && init.method === "POST") {
       // Shaped by the gatekeeper's own freeBusy(), the only caller of this endpoint.
       const request: {items: {id: string}[]} = JSON.parse(String(init.body));
@@ -108,7 +110,7 @@ function calendarHarness(availabilityMode: GoogleCalendarGatekeeperImplProps["av
         : json({error: {code: 404}}, 404);
     }
     if (url.pathname === `/calendar/v3/calendars/${encodeURIComponent(BOUND)}/events`) {
-      return json({items: backend.events});
+      return json({items: backend.events, accessRole: "reader"});
     }
     return json({error: {code: 404}}, 404);
   });
@@ -119,7 +121,15 @@ function calendarHarness(availabilityMode: GoogleCalendarGatekeeperImplProps["av
   const facetName = `calendar-${name}`;
   const queueId = `queue-${crypto.randomUUID()}`;
   const ready = connectAccount(name, "owner").then(async userObjectId => {
-    const props: GoogleCalendarGatekeeperImplProps = {userObjectId, calendarId: BOUND, availabilityMode};
+    const props: GoogleCalendarGatekeeperImplProps = {userObjectId, calendarId: BOUND, availabilityMode, meeting};
+    if (meeting) {
+      await runInDurableObject(testEnv.UserAccount.get(testEnv.UserAccount.idFromString(userObjectId)),
+        (_instance: unknown, state: DurableObjectState) => {
+          state.storage.kv.put("grantedResources", ["https://calendar.google.com/agenda/:calendarId/*"]);
+          state.storage.kv.put("grantedScopes", ["https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+            "https://www.googleapis.com/auth/calendar.events.readonly"]);
+        });
+    }
     await hook.calendarStartSession(facetName, id, props, queueId);
     return props;
   });
@@ -127,6 +137,13 @@ function calendarHarness(availabilityMode: GoogleCalendarGatekeeperImplProps["av
   return {
     backend,
     session: async () => hook.openCalendarSession(facetName, id, await ready, queueId),
+    meetingSession: async () => hook.openMeetingSession(facetName, id, await ready, queueId),
+    revokeMeeting: async () => {
+      const id = testEnv.UserAccount.idFromString((await ready).userObjectId);
+      await runInDurableObject(testEnv.UserAccount.get(id), (_instance: unknown, state: DurableObjectState) => {
+        state.storage.kv.put("grantedScopes", []);
+      });
+    },
     observations: async () => {
       await ready;
       // Read in the object: what the queue recorded is `unknown` to the stub's types.
@@ -170,6 +187,35 @@ function calendarHarness(availabilityMode: GoogleCalendarGatekeeperImplProps["av
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+describe("read-only meeting prep", () => {
+  it("authorizes even empty reads, refuses observers and rechecks the grant in an existing session", async () => {
+    const calendar = calendarHarness("thisCalendar", {accountSubject: "owner", materials: false});
+    using session = await calendar.meetingSession();
+    calendar.backend.events = [];
+    expect(await session.nextMeeting()).toBeNull();
+    const now = Date.now();
+    const event = {id: "1", summary: "Release review", status: "confirmed",
+      htmlLink: "https://www.google.com/calendar/event?eid=review",
+      start: {dateTime: new Date(now + 3600000).toISOString()}, end: {dateTime: new Date(now + 7200000).toISOString()}};
+    calendar.backend.events = [event];
+    expect(await session.nextMeeting()).toMatchObject({title: "Release review"});
+    expect(await calendar.observations()).toMatchObject([
+      {subresources: [BOUND_CALENDAR]}, {subresources: [BOUND_CALENDAR]},
+    ]);
+    expect(await calendar.verify({bob: "bob"}, [BOUND_CALENDAR])).toEqual({allowedObserverIds: []});
+    await calendar.revokeMeeting();
+    await expect(Promise.resolve(session.nextMeeting())).rejects.toThrow();
+    expect(await calendar.observations()).toHaveLength(2);
+  });
+
+  it("does not follow a grant to a different Google identity", async () => {
+    const calendar = calendarHarness("thisCalendar", {accountSubject: "other", materials: false});
+    using session = await calendar.meetingSession();
+    await expect(Promise.resolve(session.nextMeeting())).rejects.toThrow("original Google account");
+    expect(await calendar.observations()).toEqual([]);
+  });
 });
 
 describe("Google Calendar subresources", () => {

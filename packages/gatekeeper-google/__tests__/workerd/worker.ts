@@ -29,6 +29,7 @@ import type {
   GmailMessageInfo, GmailPdfText, GmailReplyOptions, GmailScopedSession, GmailSession, GmailThread,
 } from "../../src/types";
 import type { GoogleCalendarSession } from "../../src/calendar-types";
+import type { GoogleMeetingSession } from "../../src/meeting-types";
 import type {
   ChatListMessagesOptions, ChatMessageInfo, ChatNewMessageEntry, ChatSession, ChatSpace, ChatSubscribeOptions,
   ChatThread,
@@ -972,7 +973,17 @@ export class TestHooks extends DurableObject<Cloudflare.Env> {
     const queue = this.#queues.get(queueId);
     if (!queue) throw new Error(`Unknown test approval queue: ${queueId}`);
     using queueStub = new RpcStub(queue);
-    return await this.#calendar(facetName, id, props).startSession(queueStub);
+    if (props.meeting) throw new Error("Use openMeetingSession for a meeting grant.");
+    return await this.#calendar(facetName, id, props).startSession(queueStub) as GoogleCalendarSession;
+  }
+
+  async openMeetingSession(
+      facetName: string, id: string, props: GoogleCalendarGatekeeperImplProps, queueId: string,
+  ): Promise<GoogleMeetingSession> {
+    const queue = this.#queues.get(queueId);
+    if (!queue || !props.meeting) throw new Error("Missing meeting fixture.");
+    using queueStub = new RpcStub(queue);
+    return await this.#calendar(facetName, id, props).startSession(queueStub) as GoogleMeetingSession;
   }
 
   async calendarAddObserver(

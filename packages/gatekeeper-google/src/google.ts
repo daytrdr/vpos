@@ -148,6 +148,8 @@ import CHAT_TYPES_CODE from "./chat-types.txt";
 import DOCS_READ_TYPES_CODE from "./docs-read-types.txt";
 import BIGQUERY_TYPES_CODE from "./bigquery-types.txt";
 import CALENDAR_TYPES_CODE from "./calendar-types.txt";
+import MEETING_TYPES_CODE from "./meeting-types.txt";
+import type { GoogleMeeting, GoogleMeetingSession } from "./meeting-types";
 import DRIVE_READ_TYPES_CODE from "./drive-read-types.txt";
 import DRIVE_TYPES_CODE from "./drive-types.txt";
 import COMMENT_TYPES_CODE from "./comment-types.txt";
@@ -165,6 +167,7 @@ import {
 } from "./google-configurators";
 import BIGQUERY_CONFIGURATOR_HTML from "./generated/bigquery-configurator-ui.txt";
 import CALENDAR_CONFIGURATOR_HTML from "./generated/calendar-configurator-ui.txt";
+import MEETING_CONFIGURATOR_HTML from "./generated/meeting-configurator-ui.txt";
 import CHAT_ACCOUNT_CONFIGURATOR_HTML from "./generated/chat-account-configurator-ui.txt";
 import CHAT_SPACE_CONFIGURATOR_HTML from "./generated/chat-space-configurator-ui.txt";
 import CHAT_THREAD_CONFIGURATOR_HTML from "./generated/chat-thread-configurator-ui.txt";
@@ -194,6 +197,7 @@ import {
 import { saveFile } from "./save-file";
 import {
   BIGQUERY_HOST, BIGQUERY_QUERY_PROJECT_PARAM, BIGQUERY_RESOURCE, GMAIL_RESOURCE, GOOGLE_CALENDAR_RESOURCE,
+  GOOGLE_MEETING_RESOURCE,
   GOOGLE_CHAT_RESOURCE, GOOGLE_CHAT_SPACE_RESOURCE, GOOGLE_CHAT_THREAD_RESOURCE,
   GOOGLE_DRIVE_RESOURCE, GOOGLE_GROUP_RESOURCE, GOOGLE_TASK_LIST_RESOURCE, GOOGLE_TASKS_RESOURCE,
   RESOURCE_BY_KIND,
@@ -1342,6 +1346,11 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
         return {class: this.ctx.exports.GoogleSlidesGatekeeperImpl({props}), resource};
       }
       case "calendar": {
+        const account = this.ctx.exports.UserAccount.get(this.ctx.exports.UserAccount.idFromString(userObjectId));
+        const granted = await account.getGrantedResourceUrlPatterns();
+        if (granted.includes(GOOGLE_MEETING_RESOURCE.urlPattern) && !granted.includes(resource.urlPattern)) {
+          throw new Error("Meeting prep does not grant the full Google Calendar connection.");
+        }
         let props: GoogleCalendarGatekeeperImplProps = {
           userObjectId, calendarId: target.calendarId, availabilityMode: target.availabilityMode,
         };
@@ -1367,6 +1376,7 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
         };
         return { class: this.ctx.exports.GoogleChatGatekeeperImpl({ props }), resource };
       }
+      case "meeting":
       case "tasksAccount":
       case "taskList": {
         let account = this.ctx.exports.UserAccount.get(
@@ -1390,6 +1400,13 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
         });
         if ((await account.getCredentialsId()) !== snap.credentialsId) {
           throw new Error("Google account credentials changed while creating binding.");
+        }
+        if (target.kind === "meeting") {
+          const props: GoogleCalendarGatekeeperImplProps = {
+            userObjectId, calendarId: target.calendarId, availabilityMode: "thisCalendar",
+            meeting: {accountSubject, materials: target.materials},
+          };
+          return {class: this.ctx.exports.GoogleCalendarGatekeeperImpl({props}), resource};
         }
         let props: GoogleTasksGatekeeperImplProps = {
           userObjectId,
@@ -1465,6 +1482,13 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
       };
     }
 
+    if (resourceUrlPattern === GOOGLE_MEETING_RESOURCE.urlPattern) {
+      if (!await holds(resourceUrlPattern)) throw new Error("Connect Google Calendar for meeting prep.");
+      return {
+        iframeHtml: MEETING_CONFIGURATOR_HTML,
+        ui: new RpcStub(new CalendarConfiguratorUI(getToken, true)),
+      };
+    }
     if (resourceUrlPattern === GOOGLE_CALENDAR_RESOURCE.urlPattern) {
       return {
         iframeHtml: CALENDAR_CONFIGURATOR_HTML,
@@ -1964,6 +1988,8 @@ export type GoogleCalendarGatekeeperImplProps = {
   userObjectId: string;
   calendarId: string;
   availabilityMode: CalendarAvailabilityMode;
+  /** A read-only session with an independent grant and account identity. */
+  meeting?: {accountSubject: string; materials: boolean};
 }
 
 function pendingCalendarEventFromDraft(
@@ -2143,7 +2169,7 @@ function parseCalendarSubresource(subresource: string)
 
 export class GoogleCalendarGatekeeperImpl
     extends DurableObject<Env, GoogleCalendarGatekeeperImplProps>
-    implements Gatekeeper<GoogleCalendarSession> {
+    implements Gatekeeper<GoogleCalendarSession | GoogleMeetingSession> {
   #tokens = new AccessTokenCache(opts => {
     let stub: DurableObjectStub<UserAccount> = this.ctx.exports.UserAccount.get(
         this.ctx.exports.UserAccount.idFromString(this.ctx.props.userObjectId));
@@ -2160,7 +2186,42 @@ export class GoogleCalendarGatekeeperImpl
     return this.#tokens.get(opts);
   }
 
+  // The subject must still match after reconnect. A credential change during pagination,
+  // refresh or observation invalidates the entire result, including an empty answer.
+  async #readMeeting<T>(read: (api: GoogleCalendarApi) => Promise<T>): Promise<T> {
+    const {meeting, userObjectId} = this.ctx.props;
+    if (!meeting) throw new Error("Meeting prep is unavailable.");
+    const account = this.ctx.exports.UserAccount.get(this.ctx.exports.UserAccount.idFromString(userObjectId));
+    const grants = [GOOGLE_MEETING_RESOURCE.urlPattern];
+    let snapshot = await account.getGrantedCredentialSnapshot(grants);
+    const changed = new Error("Reconnect meeting prep with the original Google account.");
+    const token = async (opts?: AccessTokenRequest) => {
+      if (!opts) return snapshot.token.token;
+      const refreshed = await account.getGrantedCredentialSnapshot(grants, opts);
+      if (refreshed.credentialsId !== snapshot.credentialsId) throw changed;
+      snapshot = refreshed;
+      return refreshed.token.token;
+    };
+    if ((await getGoogleAccountProfile(token)).sub !== meeting.accountSubject) throw changed;
+    const result = await read(new GoogleCalendarApi(token)).catch(error => {
+      if (error instanceof GoogleCalendarApiError) {
+        throw new Error(`Cannot read this Google calendar (HTTP ${error.status}).`);
+      }
+      throw error;
+    });
+    if (await account.getCredentialsId() !== snapshot.credentialsId) throw changed;
+    return result;
+  }
+
   async describe(): Promise<ResourceDescription> {
+    if (this.ctx.props.meeting) {
+      const calendar = await this.#readMeeting(api => api.getCalendar(this.ctx.props.calendarId));
+      return {
+        title: calendar.summary, snippet: "Next confirmed Google Calendar meeting. Read only.",
+        url: `https://calendar.google.com/calendar/u/0/r?cid=${encodeURIComponent(calendar.id)}`,
+        suggestedBindingName: "MEETING_PREP", tsType: "GoogleMeetingSession",
+      };
+    }
     let api = new GoogleCalendarApi(opts => this.#getAccessToken(opts));
     let calendar = await api.getCalendar(this.ctx.props.calendarId);
     let availability = this.ctx.props.availabilityMode === "allVisible"
@@ -2176,15 +2237,26 @@ export class GoogleCalendarGatekeeperImpl
   }
 
   async getTypeScriptTypes(): Promise<string> {
-    return CALENDAR_TYPES_CODE;
+    return this.ctx.props.meeting ? MEETING_TYPES_CODE : CALENDAR_TYPES_CODE;
   }
 
   async getAutoApprovableActions(): Promise<ActionKind[]> {
-    return [CALENDAR_EVENTS_ACTION, CALENDAR_INVITATIONS_ACTION];
+    return this.ctx.props.meeting ? [] : [CALENDAR_EVENTS_ACTION, CALENDAR_INVITATIONS_ACTION];
   }
 
   async startSession(approvalQueue: RpcStub<ApprovalQueue>)
-      : Promise<GoogleCalendarSession> {
+      : Promise<GoogleCalendarSession | GoogleMeetingSession> {
+    const {meeting, calendarId} = this.ctx.props;
+    if (meeting) {
+      return new GoogleMeetingSessionImpl(approvalQueue, queue => this.#readMeeting(async api => {
+        const result = await api.nextMeeting(calendarId, meeting.materials);
+        await queue.authorizeObservation({
+          title: "Check next meeting", description: "Read the next meeting on the selected Google calendar.",
+          subresources: [calendarSubresourceId(calendarId)],
+        });
+        return result;
+      }));
+    }
     let api = new GoogleCalendarApi(opts => this.#getAccessToken(opts));
     let pendingActions = new PendingActionStore<GoogleCalendarAction>(this.ctx.storage.kv);
     return new GoogleCalendarSessionImpl(
@@ -2341,6 +2413,7 @@ export class GoogleCalendarGatekeeperImpl
   }
 
   async addObserver(id: string, user: Fetcher<GatekeeperUserVerifier>): Promise<void> {
+    if (this.ctx.props.meeting) throw new Error("Meeting prep is private to the connected account.");
     let verifier = user as unknown as Fetcher<GoogleVerifierApi>;
     if (!(await verifier.hasCalendarWriterAccess(this.ctx.props.calendarId))) {
       throw new Error(
@@ -2363,9 +2436,24 @@ export class GoogleCalendarGatekeeperImpl
       subresources: string[]): Promise<{allowedObserverIds: string[]}> {
     // Refused here rather than by the account, which also checks other Google gatekeepers'
     // subresources.
+    // The agenda is personalized using the owner's attendance response.
+    if (this.ctx.props.meeting) return {allowedObserverIds: []};
     for (let subresource of subresources) parseCalendarSubresource(subresource);
     return verifyGoogleSubresourceAccess(observers, subresources);
   }
+}
+
+@validateRpc()
+class GoogleMeetingSessionImpl extends RpcTarget implements GoogleMeetingSession {
+  #queue: RpcStub<ApprovalQueue>;
+  #read: (queue: RpcStub<ApprovalQueue>) => Promise<GoogleMeeting | null>;
+  constructor(queue: RpcStub<ApprovalQueue>, read: (queue: RpcStub<ApprovalQueue>) => Promise<GoogleMeeting | null>) {
+    super();
+    this.#queue = queue.dup();
+    this.#read = read;
+  }
+  nextMeeting(): Promise<GoogleMeeting | null> { return this.#read(this.#queue); }
+  [Symbol.dispose]() { this.#queue[Symbol.dispose](); }
 }
 
 class GoogleCalendarSessionImpl extends RpcTarget implements GoogleCalendarSession {
