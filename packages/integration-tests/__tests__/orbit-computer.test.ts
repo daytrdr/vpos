@@ -33,7 +33,7 @@ it("only the Orbit owner can submit a frame to the selected high-effort model wi
       using connection = connect(harness.url);
       using api = await signUp(connection, username!);
       await api.addModel({id: request.modelId, name: "Pilot", type: "agent"},
-          {model, provider: "anthropic", apiUrl: "https://orbit-model.example", apiToken: "test", reasoning: "low"});
+          {model, provider: "anthropic", apiUrl: "https://orbit-model.example", apiToken: "test"});
       using other = await api.newWorkspace();
       await expect(Promise.resolve(other.suggestOrbitComputerStep(request))).rejects.toThrow("Open Orbit");
       const {id} = await api.getOrbitWorkspace();
