@@ -15,6 +15,8 @@ it("requires separate consent, holds the exact draft, and reconciles a lost Gmai
   const url = "https://gmail.googleapis.com" + path;
   let loseResponse = false;
   let visible = false;
+  let revision: string | undefined;
+  let failure: number | undefined;
   const provider = () => ({id: "draft" + writes.length, message: {
     id: "abc" + writes.length, threadId: "def", internalDate: "1", raw: writes.at(-1),
   }});
@@ -29,7 +31,12 @@ it("requires separate consent, holds the exact draft, and reconciles a lost Gmai
       lookups.push(requestUrl.searchParams.get("q") ?? "");
       return Response.json({drafts: visible ? [provider()] : []});
     }
-    if (requestUrl.pathname === path + "/" + provider().id) return Response.json(provider());
+    if (requestUrl.pathname === path + "/" + provider().id) {
+      if (requestUrl.searchParams.get("format") !== "minimal") return Response.json(provider());
+      if (requestUrl.searchParams.get("fields") !== "id,message(id)") return null;
+      if (failure) return new Response(null, {status: failure});
+      return Response.json({id: provider().id, message: {id: revision ?? provider().message.id}});
+    }
     return null;
   };
   const network = new NetworkInterceptor({handlers: [drafts, google.handler]});
@@ -83,7 +90,16 @@ it("requires separate consent, holds the exact draft, and reconciles a lost Gmai
       expect(writes).toHaveLength(0);
       await ws.approveAction(action!.id);
       expect(await session.status(source)).toEqual({state: "saved", messageId: "abc1"});
+      revision = "abc9";
+      expect(await session.status(source)).toEqual({state: "saved", messageId: "abc9"});
+      failure = 503;
+      await expect(Promise.resolve(session.status(source))).rejects.toThrow();
+      failure = 404;
+      expect(await session.status(source)).toEqual({state: "missing"});
       await session.prepare(source, input);
+      expect(await session.status(source)).toEqual({state: "missing"});
+      failure = undefined;
+      revision = undefined;
       expect(await pending()).toHaveLength(0);
       expect(writes).toHaveLength(1);
       expect(Buffer.from(writes[0]!, "base64url").toString()).toContain("dana@example.com");

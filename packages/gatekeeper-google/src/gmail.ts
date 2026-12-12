@@ -2986,7 +2986,8 @@ class GmailDraftsSessionImpl extends ApprovalQueueRpcTarget implements GmailDraf
     const resource = store.getDraft(id);
     if (!resource || resource.status === "rejected") return {state: "empty"};
     if (resource.providerId && resource.attachmentMessageId) {
-      return {state: "saved", messageId: resource.attachmentMessageId};
+      const messageId = await this.#ctx.api.currentDraftMessageId(resource.providerId);
+      return messageId ? {state: "saved", messageId} : {state: "missing"};
     }
     for (const {id: actionId, action} of store.listActions()) {
       if (action.type !== "draftCreate" || action.draft.logicalId !== id) continue;
@@ -5373,7 +5374,8 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
   #tokens = new AccessTokenCache(opts => {
     const account = this.ctx.exports.UserAccount.get(
       this.ctx.exports.UserAccount.idFromString(this.ctx.props.userObjectId));
-    return account.getAccessToken(opts, true);
+    // A Google Group reads through its own read-only grant and never has send authority.
+    return account.getAccessToken(opts, this.ctx.props.groupAddress === undefined);
   });
 
   async #getTokenSubject(token: string): Promise<string> {

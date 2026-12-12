@@ -3466,6 +3466,26 @@ export class GmailApi {
     };
   }
 
+  /** Gmail replaces the message on edit. Resolve the link without reading the edited contents. */
+  async currentDraftMessageId(draftId: string): Promise<string | null> {
+    validateGmailId(draftId, "draft ID");
+    const url = new URL(`https://gmail.googleapis.com/gmail/v1/users/me/drafts/${draftId}`);
+    url.searchParams.set("format", "minimal");
+    url.searchParams.set("fields", "id,message(id)");
+    const response = await this.authedFetch(url.href);
+    if (response.status === 404) {
+      await response.body?.cancel();
+      return null;
+    }
+    if (!response.ok) await gmailApiFailure("drafts.get", response);
+    const draft = await response.json() as GmailDraftRef;
+    if (draft.id !== draftId || typeof draft.message?.id !== "string") {
+      throw new Error("Gmail returned an invalid draft reference.");
+    }
+    validateGmailId(draft.message.id, "draft message ID");
+    return draft.message.id;
+  }
+
   /** Fetch a draft's MIME whole. `signal` ends the request, and the reading of its answer. */
   async getDraft(draftId: string, signal?: AbortSignal): Promise<GmailDraftRaw> {
     validateGmailId(draftId, "draft ID");

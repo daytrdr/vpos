@@ -222,6 +222,23 @@ it('keeps edits through reconnect and approves only the matching pending draft',
   expect(api.dispose).toHaveBeenCalledTimes(8)
 })
 
+it('does not offer a stale link or a replacement when the saved draft is missing', async () => {
+  seedMessages()
+  api.mailbox = { id: 7, title: 'owner@example.org' }
+  api.status.mockResolvedValueOnce({ state: 'missing' })
+  await render(360)
+  await click('Draft email')
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+  expect(dialog.textContent).toContain('Draft no longer available')
+  expect(dialog.querySelector('a, input, textarea')).toBeNull()
+  expect(dialog.textContent).not.toContain('Review draft')
+  api.status.mockResolvedValueOnce({ state: 'saved', messageId: 'abc9' })
+  await click('Retry check')
+  expect(dialog.querySelector<HTMLAnchorElement>('a')?.href).toContain('#drafts?compose=abc9')
+  expect(api.prepare).not.toHaveBeenCalled()
+  expect(api.stub.approveAction).not.toHaveBeenCalled()
+})
+
 it('offers only my messages for memory, shows the exact fact and waits for confirmation', async () => {
   seedMessages()
   api.history.push({ type: 'message', chatId: 0, sequence: 2, timestamp: new Date(),

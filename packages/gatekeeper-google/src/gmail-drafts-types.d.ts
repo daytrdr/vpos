@@ -3,7 +3,7 @@ export type FollowUpMail = {to: string[]; subject: string; text: string};
 
 /** The state of one follow-up, scoped to its connected mailbox. */
 export type FollowUpMailStatus =
-  | {state: "empty" | "uncertain"}
+  | {state: "empty" | "uncertain" | "missing"}
   | {state: "pending"; messageId: string; mail: FollowUpMail; attempted: boolean}
   | {state: "saved"; messageId: string};
 

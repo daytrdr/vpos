@@ -30,6 +30,7 @@ export const OrbitMailDialog = ({ notes, overseer, onClose }: {
   const [attempt, retry] = useState(0)
   const pending = review?.state === 'pending' ? review : undefined
   const saved = review?.state === 'saved' ? review : undefined
+  const missing = review?.state === 'missing'
   const checking = id !== undefined && !review && !error
   const locked = !!pending || busy || checking || review?.state === 'uncertain'
   const fields = pending ? { ...pending.mail, to: pending.mail.to.join(', ') } : editing
@@ -90,10 +91,11 @@ export const OrbitMailDialog = ({ notes, overseer, onClose }: {
           </span>
           <div className="min-w-0">
             <Dialog.Title className="text-lg font-semibold">
-              {saved ? 'Saved in Gmail' : pending ? 'Review your draft' : 'Draft a follow-up'}
+              {missing ? 'Draft no longer available' : saved ? 'Saved in Gmail' : pending ? 'Review your draft' : 'Draft a follow-up'}
             </Dialog.Title>
             <Dialog.Description className="break-words text-sm text-kumo-subtle">
-              {saved ? 'Nothing was sent. Open the draft to continue in Gmail.'
+              {missing ? 'Gmail could not find this draft. It may have been sent or deleted. Orbit won’t create another copy.'
+                : saved ? 'Open the draft to continue in Gmail.'
                 : mailbox ? 'From ' + mailbox.title + ' · Only you can send it in Gmail.'
                   : 'Edit the preview here. Saving requires a separate Gmail connection and your approval.'}
             </Dialog.Description>
@@ -101,10 +103,10 @@ export const OrbitMailDialog = ({ notes, overseer, onClose }: {
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Button size="sm" variant="ghost" icon={NotePencil} onClick={() => view(notes.source)}>View original notes</Button>
-          <span className="text-xs text-kumo-subtle">{checking ? 'Checking Gmail…' : saved ? 'Draft saved'
-            : pending ? '2 of 2 · Approval' : '1 of 2 · Preview'}</span>
+          {!missing && <span className="text-xs text-kumo-subtle">{checking ? 'Checking Gmail…' : saved ? 'Draft saved'
+            : pending ? '2 of 2 · Approval' : '1 of 2 · Preview'}</span>}
         </div>
-        {!saved && <>
+        {!saved && !missing && <>
           <Input label="To" value={fields.to} readOnly={locked} placeholder="dana@example.com"
             description="Separate email addresses with commas." error={fields.to && !to ? 'Check the recipient addresses.' : undefined}
             onChange={e => edit({ ...editing, to: e.target.value })} />
@@ -133,7 +135,7 @@ export const OrbitMailDialog = ({ notes, overseer, onClose }: {
           <Link to="/gatekeepers" target="_blank" rel="noopener noreferrer" className="underline">Connections</Link>
         </p>}
         <div className="flex flex-wrap justify-end gap-2">
-          <Button disabled={busy} onClick={onClose}>{pending || saved || review?.state === 'uncertain' ? 'Close' : 'Discard preview'}</Button>
+          <Button disabled={busy} onClick={onClose}>{pending || saved || missing || review?.state === 'uncertain' ? 'Close' : 'Discard preview'}</Button>
           {saved && mailbox ? (
             <a className="flex items-center gap-1 rounded-lg bg-kumo-brand px-4 text-sm font-medium text-kumo-inverse"
               target="_blank" rel="noopener noreferrer"
@@ -147,7 +149,7 @@ export const OrbitMailDialog = ({ notes, overseer, onClose }: {
             </Button>
           </> : id === undefined ? (
             available && <Button variant="primary" onClick={() => choose(true)}>Connect Gmail drafts</Button>
-          ) : error || review?.state === 'uncertain' ? (
+          ) : error || missing || review?.state === 'uncertain' ? (
             <Button disabled={busy} onClick={() => retry(n => n + 1)}>Retry check</Button>
           ) : (
             <Button variant="primary" disabled={locked || invalid} loading={busy} onClick={() => void decide('prepare')}>Review draft</Button>

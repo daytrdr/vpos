@@ -69,7 +69,8 @@ account to revoke its access across Workshop.
    **Review draft** stages the exact text in Workshop’s action history. **Reject and edit**
    returns to the editor. **Approve and save draft** writes to Gmail. Open the result in Gmail
    to continue. Orbit never sends it. Reopening the same source with the same connection
-   retrieves its status, including after a reload.
+   checks the current message ID in Gmail so the link follows edits. If Gmail no longer
+   has the draft, Orbit removes the link and does not recreate it.
 5. If access expires, keep the preview open and reconnect the original Google account in
    Connections. If a save is uncertain, retry the same request. Orbit uses
    [draft search](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.drafts/list)
