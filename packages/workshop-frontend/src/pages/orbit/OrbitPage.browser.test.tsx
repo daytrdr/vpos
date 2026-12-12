@@ -68,7 +68,7 @@ const click = (label: string) => act(async () => {
 it('opens the main chat beside the desktop and sends a starter with the pinned profile', async () => {
   await render(1120)
   expect(host.textContent).toContain('Meet Nova')
-  expect(host.querySelector('[aria-label="Simulated desktop"]')!.getClientRects()).toHaveLength(1)
+  expect(host.querySelector('[aria-label="Nova’s computer"]')!.getClientRects()).toHaveLength(1)
   await click('Plan my day')
   await click('Send message')
   expect(api.stub.sendChatMessage).toHaveBeenCalledWith(0, expect.stringContaining('plan today'), api.model.id, expect.anything())
@@ -84,7 +84,7 @@ it('opens the main chat beside the desktop and sends a starter with the pinned p
 
 it('opens chat first on a phone and blocks sending without an eligible model', async () => {
   await render(360, false)
-  const desktop = host.querySelector('[aria-label="Simulated desktop"]')!
+  const desktop = host.querySelector('[aria-label="Nova’s computer"]')!
   expect(desktop.getClientRects()).toHaveLength(0)
   expect(host.querySelector<HTMLTextAreaElement>('textarea')!.disabled).toBe(true)
   await click('Computer')

@@ -16,10 +16,11 @@ const render = async (width: number) => {
   host.style.cssText = `height:650px;width:${width}px`
   root = createRoot(host)
   const open = vi.fn<(id: number) => void>()
-  await act(async () => root.render(
-    <TooltipProvider><OrbitComputer name="Nova" workpieces={[{ type: 'gadget', id: 0, title: 'My trip' }]} onOpen={open} /></TooltipProvider>,
+  const rename = (name: string) => act(async () => root.render(
+    <TooltipProvider><OrbitComputer name={name} workpieces={[{ type: 'gadget', id: 0, title: 'My trip' }]} onOpen={open} /></TooltipProvider>,
   ))
-  return open
+  await rename('Nova')
+  return { open, rename }
 }
 afterEach(async () => {
   await act(async () => root.unmount())
@@ -28,9 +29,25 @@ afterEach(async () => {
 
 const click = (label: string) => act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click())
 
+it('renames the computer in place and keeps the suffix visible on a narrow screen', async () => {
+  const { rename } = await render(320)
+  const computer = host.querySelector('[aria-label="Nova’s computer"]')!
+  const title = computer.querySelector('strong')!
+  expect(title.textContent).toBe('Nova’s computer')
+  await click('Notes')
+  const scratchpad = host.querySelector('textarea')
+  await rename('Sage')
+  expect(computer.getAttribute('aria-label')).toBe('Sage’s computer')
+  expect(title.textContent).toBe('Sage’s computer')
+  expect(host.querySelector('textarea')).toBe(scratchpad)
+  await rename('W'.repeat(48))
+  expect(title.scrollWidth).toBe(title.clientWidth)
+  expect(title.lastElementChild!.getBoundingClientRect().right).toBeLessThanOrEqual(computer.querySelector('time')!.getBoundingClientRect().left)
+})
+
 it('keeps a simulated window inside the desktop, supports restoring it and links only real outputs', async () => {
-  const open = await render(545)
-  const browser = host.querySelector<HTMLElement>('[aria-label="Browser · Simulated"]')!
+  const { open } = await render(545)
+  const browser = host.querySelector<HTMLElement>('[aria-label="Browser window"]')!
   const stage = browser.parentElement!.getBoundingClientRect()
   expect(browser.getBoundingClientRect().width).toBeLessThan(stage.width)
   await click('Maximize Browser')
@@ -43,7 +60,7 @@ it('keeps a simulated window inside the desktop, supports restoring it and links
   await click('Browser')
   expect(browser.hidden).toBe(false)
   await click('Files')
-  const link = host.querySelector<HTMLButtonElement>('[aria-label="Files · Simulated"] button:not([aria-label])')!
+  const link = host.querySelector<HTMLButtonElement>('[aria-label="Files window"] button:not([aria-label])')!
   expect(link.textContent).toContain('My trip')
   expect(open).not.toHaveBeenCalled()
   await act(async () => link.click())

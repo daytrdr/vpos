@@ -21,7 +21,7 @@ export const DesktopWindow = ({ title, front, visible, children, index, layer, o
   const toggle = () => setFull(v => !v)
   const bounds = full ? { x: 0, y: 0, w: 100, h: 100 } : box
   return (
-    <section aria-label={title + ' · Simulated'} hidden={!visible}
+    <section aria-label={title + ' window'} hidden={!visible}
       className={`absolute overflow-hidden rounded-xl border border-kumo-line bg-kumo-base shadow-2xl ${front ? 'ring-1 ring-kumo-contrast/10' : ''}`}
       style={{ zIndex: layer, left: bounds.x + '%', top: bounds.y + '%', width: bounds.w + '%', height: bounds.h + '%' }}
       onPointerDownCapture={onFocus} onFocus={onFocus}
@@ -56,8 +56,7 @@ export const DesktopWindow = ({ title, front, visible, children, index, layer, o
             className="grid size-5 place-items-center rounded-full bg-kumo-success/15 text-kumo-success hover:bg-kumo-success/30">
             {full ? <ArrowsInSimple size={12} /> : <ArrowsOutSimple size={12} />}
           </button>
-          <span className="min-w-0 flex-1 truncate px-2 text-center text-xs font-medium">{title}</span>
-          <span className="text-[10px] text-kumo-subtle">Simulated</span>
+          <span className="mr-18 min-w-0 flex-1 truncate text-center text-xs font-medium">{title}</span>
         </div>
         <div className="min-h-0 flex-1 overflow-auto">{children}</div>
         {!full && <div data-handle="resize" className="absolute bottom-0 right-0 size-5 cursor-nwse-resize touch-none p-1">

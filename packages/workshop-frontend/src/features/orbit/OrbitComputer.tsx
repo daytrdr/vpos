@@ -66,13 +66,16 @@ export const OrbitComputer = ({ name, workpieces, onOpen }: {
   }, [step, typed])
 
   const visible = stack.filter(app => !minimized.includes(app))
+  const computerTitle = `${name}’s computer`
   return (
-    <section aria-label="Simulated desktop" className="relative isolate flex h-full min-h-0 flex-col overflow-hidden rounded-2xl border border-kumo-line bg-kumo-elevated text-xs">
+    <section aria-label={computerTitle} className="relative isolate flex h-full min-h-0 flex-col overflow-hidden rounded-2xl border border-kumo-line bg-kumo-elevated text-xs">
       <Landscape />
       <div className="relative flex min-h-10 shrink-0 items-center gap-2 bg-kumo-base/90 px-3 backdrop-blur-lg">
         <Desktop weight="duotone" size={17} />
-        <strong className="flex-1 font-semibold">Simulated desktop</strong>
-        <time className="font-medium tabular-nums">{time.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</time>
+        <strong title={computerTitle} className="flex min-w-0 flex-1 font-semibold">
+          <bdi className="truncate">{name}</bdi><span className="shrink-0">’s computer</span>
+        </strong>
+        <time className="shrink-0 font-medium tabular-nums">{time.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</time>
       </div>
       <div className="relative min-h-0 flex-1" onPointerDownCapture={stop} onKeyDownCapture={stop}>
         {apps.map(({ title: app }, index) => stack.includes(app) && (
@@ -123,7 +126,7 @@ export const OrbitComputer = ({ name, workpieces, onOpen }: {
         ))}
       </div>
       <div className="relative flex min-h-12 shrink-0 items-center gap-2 bg-kumo-base/95 px-3 py-2">
-        <span className="flex-1 text-kumo-subtle">{playing ? tour[step][2] : 'Local preview · No computer access'}</span>
+        <span className="flex-1 text-kumo-subtle">{playing ? `Demo · ${tour[step][2]}` : 'Local preview · No computer access'}</span>
         <Button size="sm" variant="outline" icon={playing ? Stop : Play} onClick={playing ? stop : play}>
           {playing ? 'Take control' : 'Play demo'}
         </Button>
