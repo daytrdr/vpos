@@ -1,11 +1,11 @@
 import { useState } from 'react'
 import { Button } from '@cloudflare/kumo'
 import { rpcFailureDescription } from '../../rpcErrors'
-import { useFollowUps } from './followUpContext'
+import { useOrbitActions } from './orbitActionContext'
 import { sameSource, whenDue, type FollowUpDraft } from './followUps'
 
 export const OrbitSuggestion = ({ draft, dismissKey }: { draft: FollowUpDraft; dismissKey: string }) => {
-  const { state, edit, view, change } = useFollowUps()
+  const { state, edit, view, change } = useOrbitActions()
   const [hidden, setHidden] = useState(() => {
     try { return localStorage.getItem(dismissKey) === 'dismissed' } catch { return false }
   })

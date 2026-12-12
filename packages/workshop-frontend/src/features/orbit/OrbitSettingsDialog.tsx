@@ -50,7 +50,7 @@ export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
         </Dialog.Description>
         <form className="flex flex-col gap-4" onSubmit={e => { e.preventDefault(); void save() }}>
           <Input label="Assistant name" value={name} required maxLength={48} onChange={e => setName(e.target.value)} />
-          <InputArea label="What should I remember?" rows={3} maxLength={2000} value={instructions}
+          <InputArea label="Standing instructions" rows={3} maxLength={2000} value={instructions}
             placeholder="My working hours, priorities, and how I like to get updates…"
             onChange={e => setInstructions(e.target.value)} />
           {models.length ? (

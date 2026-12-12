@@ -1,11 +1,11 @@
 import { useContext } from 'react'
 import { BellRinging } from '@phosphor-icons/react'
 import type { AiChatMessage } from '@gadgets/workshop-shared/api'
-import { FollowUpContext } from './followUpContext'
+import { OrbitActionContext } from './orbitActionContext'
 import { FollowUpRow } from './FollowUpRow'
 
 export const OrbitReminder = ({ message }: { message: Extract<AiChatMessage, { type: 'orbitReminder' }> }) => {
-  const orbit = useContext(FollowUpContext)
+  const orbit = useContext(OrbitActionContext)
   return (
     <section className="w-full max-w-lg divide-y divide-kumo-line rounded-xl border border-kumo-line bg-kumo-elevated px-4">
       <h3 className="flex items-center gap-2 py-3 text-xs font-medium text-kumo-subtle">

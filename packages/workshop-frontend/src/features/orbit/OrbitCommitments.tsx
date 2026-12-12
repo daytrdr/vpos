@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react'
-import { useFollowUps } from './followUpContext'
+import { useOrbitActions } from './orbitActionContext'
 import { FollowUpRow } from './FollowUpRow'
 import { isOpen } from './followUps'
 
 export const OrbitCommitments = () => {
-  const { state } = useFollowUps()
+  const { state } = useOrbitActions()
   const items = state.followUps ?? []
   const open = items.filter(isOpen).toSorted((a, b) => a.dueAt - b.dueAt)
   const history = items.filter(item => !isOpen(item))
