@@ -1,3 +1,4 @@
+import { suggestComputerStep, checkComputerRequest } from "./orbit-computer";
 import type { WebSearchSession } from "../../gatekeeper-websearch/src/types";
 import { checkWatchTopics, watchTopics } from "./orbit-watchlist";
 import { changeMemories, memoryContext } from "./orbit-memory";
@@ -14,7 +15,7 @@ import {
   createAccessConfirmationError, createAdminAccessError, createAdminGrantError,
   createFeedbackReportError, createSnapshotSharingError, getAccessConfirmationErrorCode,
   type AccessConfirmationErrorCode, type OrbitSettings, type OrbitState, type OrbitFollowUpChange, isAgentRun,
-  type OrbitMemoryChange, type OrbitSource,
+  type OrbitMemoryChange, type OrbitSource, type OrbitComputerRequest, type OrbitComputerStep,
   type AdminAccessExposure, type AdminAccessGrant, type AdminAccessRecord,
   type AdminAutoApproval, type AdminChatState, type AdminFileContent,
   type AdminGatekeeperInfo, type AdminObserver, type AdminPendingChange,
@@ -16471,6 +16472,31 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     this.impl.setOrbitCalendar(id);
   }
 
+  async suggestOrbitComputerStep(request: OrbitComputerRequest): Promise<OrbitComputerStep> {
+    const {storage, ctx, env} = this.impl;
+    const current = () => this.isOwner && this.impl.ownerId === this.clientUserId &&
+        storage.orbit.get()?.settings.modelId === request.modelId;
+    if (!current()) throw new Error("Open Orbit and select an available profile.");
+    checkComputerRequest(request);
+    const owner = this.#owner;
+    const {profile, aiModel} = await owner.getChatContext(request.modelId, undefined, "turn");
+    if (!aiModel || !current()) throw new Error("Orbit profile changed.");
+    const usage = await checkUsageAndBalance(env, owner);
+    if (!usage.allowed || (usage.shouldUseByok && !usage.byokRouting)) {
+      throw new Error(usage.reason ?? "Usage limit reached.");
+    }
+    if (!current()) throw new Error("Orbit profile changed.");
+    const model = getModel(env, aiModel.config, profile, {
+      userGateway: usage.shouldUseByok ? usage.byokRouting : undefined,
+      metadata: {source: "orbit-computer", gadgetId: ctx.id.toString()},
+    });
+    try {
+      return await suggestComputerStep(model, request);
+    } finally {
+      if (usage.shouldUseByok) ctx.waitUntil(refreshCachedBalance(env, owner));
+    }
+  }
+
   async setOrbitDraftMailbox(id: WorkpieceId | null): Promise<void> {
     if (!this.isOwner) throw new Error("Unauthorized");
     this.impl.setOrbitDraftMailbox(id);
@@ -18301,6 +18327,7 @@ class UseOverseerInterface extends RpcTarget implements Overseer {
   async updateOrbitMemory(_change: OrbitMemoryChange): Promise<void> { this.#deny(); }
   async setOrbitCalendar(_id: WorkpieceId | null): Promise<void> { this.#deny(); }
   async setOrbitDraftMailbox(_id: WorkpieceId | null): Promise<void> { this.#deny(); }
+  async suggestOrbitComputerStep(_request: OrbitComputerRequest): Promise<OrbitComputerStep> { return this.#deny(); }
   async setTitle(_title: string): Promise<void> { this.#deny(); }
   async deleteSelf(): Promise<void> { this.#deny(); }
   async getAdminGrant(): Promise<AdminAccessGrant | null> { this.#deny(); }
