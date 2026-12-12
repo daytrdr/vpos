@@ -80,7 +80,9 @@ import {
 import {
   CloudIdentityApi, CloudIdentityApiError, GROUP_NAME_PREFIX, validateGroupName, type CloudIdentityGroup,
 } from "./cloud-identity-api";
-import {groupResourceUrl} from "./resources";
+import {GMAIL_DRAFTS_RESOURCE, groupResourceUrl} from "./resources";
+import type {FollowUpMail, FollowUpMailStatus, GmailDraftsSession} from "./gmail-drafts-types";
+import DRAFTS_TYPES_CODE from "./gmail-drafts-types.txt";
 import TYPES_CODE from "./types.txt";
 
 type Env = Cloudflare.Env & PushHooksEnv;
@@ -109,6 +111,8 @@ function isGmailMessageId(id: string): boolean {
 
 export type GmailGatekeeperImplProps = {
   userObjectId: string;
+  /** The separate compose-only grant, pinned to the original account at binding time. */
+  draftsSubject?: string;
   searchQuery?: string;
   labelName?: string;
   /** Shares the mail addressed to this Google Group with the group's members; see gmail-group.ts. */
@@ -2942,6 +2946,58 @@ const REPLY_INSTEAD_OF_SEND =
 const REPLY_DRAFT_INSTEAD_OF_DRAFT =
   " To draft an answer to a message this connection can read, use that message's createReplyDraft().";
 
+function followUpId(source: string): string {
+  if (!/^[0-9]{1,16}-[0-9]{1,16}$/.test(source)) throw new Error("Invalid follow-up reference.");
+  return "provisional-draft-follow-up-" + source;
+}
+
+/** Never expose a GmailDraft stub here. It would also have update, delete and send methods. */
+@validateRpc()
+class GmailDraftsSessionImpl extends ApprovalQueueRpcTarget implements GmailDraftsSession {
+  #ctx: GmailContext;
+  #check: () => Promise<string>;
+  constructor(ctx: GmailContext, check: () => Promise<string>) {
+    super(ctx.approvalQueue);
+    this.#ctx = ctx;
+    this.#check = check;
+  }
+
+  async prepare(source: string, mail: FollowUpMail): Promise<void> {
+    const logicalId = followUpId(source);
+    if (!mail.to.length || mail.to.length > 20 || mail.to.some(address =>
+        address.length > 254 || !/^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/u.test(address)) ||
+        !mail.subject.trim() || mail.subject.length > 240 || /[\p{Cc}\p{Cf}]/u.test(mail.subject) ||
+        !mail.text.trim() || mail.text.length > 12000) throw new Error("Check the draft fields.");
+    await this.#check();
+    const ctx = this.#ctx;
+    const sender = {from: ctx.selfEmail, replyTo: [], delegated: false};
+    const message = ctx.api.buildSendRaw(sender, mail.to, mail.subject, mail.text, {});
+    await queueDraft(ctx, sender, message, logicalId, {});
+  }
+
+  async status(source: string): Promise<FollowUpMailStatus> {
+    const id = followUpId(source);
+    const {store, approvalQueue, accountSubject} = this.#ctx;
+    await this.#check();
+    await approvalQueue.authorizeObservation({
+      title: "Check follow-up draft", description: "Check the draft prepared from these notes.",
+      subresources: [gmailUserSubresourceId(accountSubject)],
+    });
+    const resource = store.getDraft(id);
+    if (!resource || resource.status === "rejected") return {state: "empty"};
+    if (resource.providerId && resource.attachmentMessageId) {
+      return {state: "saved", messageId: resource.attachmentMessageId};
+    }
+    for (const {id: actionId, action} of store.listActions()) {
+      if (action.type !== "draftCreate" || action.draft.logicalId !== id) continue;
+      const {to, subject, text, rfcMessageId} = action.draft;
+      if (rfcMessageId) return {state: "pending", messageId: rfcMessageId,
+        attempted: store.isApplying(actionId), mail: {to, subject, text}};
+    }
+    return {state: "uncertain"};
+  }
+}
+
 @validateRpc()
 class GmailSessionImpl extends ApprovalQueueRpcTarget implements GmailSession {
   #ctx: GmailContext;
@@ -4443,16 +4499,26 @@ function describeDraftDeletion(state: GmailDraftState): RenderedDescription {
     .finish();
 }
 
+type DraftOptions = {
+  source?: GmailDraftSource;
+  threadId?: string;
+  sourceSnapshot?: GmailSourceAttachment;
+  forwardInput?: {body?: string; options: GmailComposeOptions};
+  uploads?: readonly GmailAttachmentInput[];
+};
+
 async function createDraftFromMessage(
-    ctx: GmailContext, sender: GmailSender, message: GmailOutboundMessage, options: {
-      source?: GmailDraftSource;
-      threadId?: string;
-      sourceSnapshot?: GmailSourceAttachment;
-      forwardInput?: {body?: string; options: GmailComposeOptions};
-      uploads?: readonly GmailAttachmentInput[];
-    } = {}): Promise<GmailDraft> {
-  const {source, threadId, sourceSnapshot, forwardInput} = options;
+    ctx: GmailContext, sender: GmailSender, message: GmailOutboundMessage, options: DraftOptions): Promise<GmailDraft> {
   const logicalId = newGmailLogicalId("draft");
+  await queueDraft(ctx, sender, message, logicalId, options);
+  return new GmailDraftStub(ctx, logicalId);
+}
+
+async function queueDraft(
+    ctx: GmailContext, sender: GmailSender, message: GmailOutboundMessage, logicalId: string,
+    options: DraftOptions): Promise<void> {
+  const {source, threadId, sourceSnapshot, forwardInput} = options;
+  let reserved = false;
   let submitted = false;
   let uploaded: GmailUploadedAttachment[] = [];
   try {
@@ -4511,7 +4577,11 @@ async function createDraftFromMessage(
           ? {forwardHtml: forwardInput.options.html} : {}),
       } : {}),
     };
+    // Test and reserve without yielding. Two tabs or a lost RPC reply share a source id.
+    const existing = ctx.store.getDraft(logicalId);
+    if (existing && existing.status !== "rejected") return;
     ctx.store.putDraft(resource);
+    reserved = true;
     await submitAction(ctx, {
       type: "draftCreate",
       draft: state,
@@ -4522,10 +4592,9 @@ async function createDraftFromMessage(
       ...described,
     });
     submitted = true;
-    return new GmailDraftStub(ctx, logicalId);
   } finally {
     if (!submitted) {
-      ctx.store.deleteDraft(logicalId);
+      if (reserved) ctx.store.deleteDraft(logicalId);
       ctx.store.releaseFile(sourceSnapshot);
       for (const attachment of uploaded) ctx.store.releaseFile(attachment.file);
     }
@@ -5296,7 +5365,7 @@ async function existingMessageIds(api: GmailApi, ids: readonly string[]): Promis
 
 @validateRpc()
 export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplProps>
-    implements Gatekeeper<GmailScopedSession | GmailSession | GmailGroupSession> {
+    implements Gatekeeper<GmailScopedSession | GmailSession | GmailGroupSession | GmailDraftsSession> {
   #applying = new Set<number>();
   #verifiedToken?: string;
   #subjectToken?: string;
@@ -5304,7 +5373,7 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
   #tokens = new AccessTokenCache(opts => {
     const account = this.ctx.exports.UserAccount.get(
       this.ctx.exports.UserAccount.idFromString(this.ctx.props.userObjectId));
-    return account.getAccessToken(opts);
+    return account.getAccessToken(opts, true);
   });
 
   async #getTokenSubject(token: string): Promise<string> {
@@ -5316,6 +5385,16 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
   }
 
   async #getAccessToken(opts?: AccessTokenRequest): Promise<string> {
+    const {draftsSubject, userObjectId} = this.ctx.props;
+    if (draftsSubject) {
+      const account = this.ctx.exports.UserAccount.get(this.ctx.exports.UserAccount.idFromString(userObjectId));
+      const snap = await account.getGrantedCredentialSnapshot([GMAIL_DRAFTS_RESOURCE.urlPattern], opts);
+      if (await this.#getTokenSubject(snap.token.token) !== draftsSubject ||
+          await account.getCredentialsId() !== snap.credentialsId) {
+        throw new Error("Reconnect the original Google account for Gmail drafts.");
+      }
+      return snap.token.token;
+    }
     const token = await this.#tokens.get(opts);
     if (token !== this.#verifiedToken) {
       const pinned = this.ctx.storage.kv.get<string>("gmail:accountSubject");
@@ -5373,6 +5452,12 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
   }
 
   async describe(): Promise<ResourceDescription> {
+    if (this.ctx.props.draftsSubject) {
+      const {email} = await this.#getAccount();
+      return {title: email, url: "https://mail.google.com/mail/#drafts",
+        snippet: "Create a plain-text draft in Gmail. Cannot send mail or read your inbox.",
+        suggestedBindingName: "GMAIL_DRAFTS", tsType: "GmailDraftsSession"};
+    }
     if (this.ctx.props.groupAddress !== undefined) {
       const address = this.ctx.props.groupAddress;
       const outside = this.ctx.props.groupOutsideSenders === true;
@@ -5417,23 +5502,25 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
     };
   }
 
-  async getTypeScriptTypes(): Promise<string> { return TYPES_CODE; }
+  async getTypeScriptTypes(): Promise<string> { return this.ctx.props.draftsSubject ? DRAFTS_TYPES_CODE : TYPES_CODE; }
   async getAutoApprovableActions(): Promise<ActionKind[]> {
-    if (this.ctx.props.groupAddress !== undefined) return [];
+    if (this.ctx.props.groupAddress !== undefined || this.ctx.props.draftsSubject) return [];
     return [...actionKinds(MESSAGE_MUTATION_LABELS), ...actionKinds(RESOURCE_ACTION_LABELS)];
   }
 
   async startSession(
       approvalQueue: RpcStub<ApprovalQueue>,
-  ): Promise<GmailScopedSession | GmailSession | GmailGroupSession> {
+  ): Promise<GmailScopedSession | GmailSession | GmailGroupSession | GmailDraftsSession> {
     if (this.ctx.props.groupAddress !== undefined) {
       return new GmailGroupSessionImpl(this.#groupContext(await this.#groupReadContext(), approvalQueue));
     }
     const ctx = this.#context(await this.#readContext(), approvalQueue);
+    if (this.ctx.props.draftsSubject) return new GmailDraftsSessionImpl(ctx, () => this.#getAccessToken());
     return ctx.restricted ? new GmailScopedSessionImpl(ctx) : new GmailSessionImpl(ctx);
   }
 
   [restore](params: GmailHookParams): GmailHookDelivery {
+    if (this.ctx.props.draftsSubject) throw new Error("Draft connections cannot subscribe to mail.");
     if (this.ctx.props.groupAddress !== undefined) {
       if (params.threadId !== undefined) throw new TypeError("A group binding has no thread hooks.");
       return new GmailGroupHookDelivery(
@@ -5623,6 +5710,9 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
     const store = new GmailStore(this.ctx.storage);
     const initialAction = store.getAction(actionId);
     if (!initialAction) throw new Error(`Unknown pending Gmail action: ${actionId}`);
+    if (this.ctx.props.draftsSubject && initialAction.type !== "draftCreate") {
+      throw new Error("This connection can only create drafts.");
+    }
     if (this.#applying.has(actionId)) throw new Error(`Gmail action ${actionId} is already applying.`);
     this.#applying.add(actionId);
     try {
@@ -5730,7 +5820,14 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
           if (!action.draft.rfcMessageId) {
             throw new Error("The staged Gmail draft has no stable Message-ID for reconciliation.");
           }
-          const existing = await api.findDraftByRfcMessageId(action.draft.rfcMessageId);
+          // Compose grants can search drafts, never messages. Accept one exact match only.
+          let existing: GmailDraftRef | undefined;
+          if (this.ctx.props.draftsSubject) {
+            const page = await api.listDrafts(2, undefined, action.draft.rfcMessageId);
+            if (page.drafts.length === 1 && !page.nextPageToken) existing = page.drafts[0];
+          } else {
+            existing = await api.findDraftByRfcMessageId(action.draft.rfcMessageId);
+          }
           if (!existing) {
             draftSourceSnapshot(action);
             throw new Error(
@@ -5739,6 +5836,10 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
               "clear it.");
           }
           const current = await api.getDraft(existing.id);
+          if (this.ctx.props.draftsSubject &&
+              (await parseSafeGmailDraft(current.message)).messageId !== action.draft.rfcMessageId) {
+            throw new Error("The matching Gmail draft could not be verified.");
+          }
           const receipt = {
             draftId: existing.id,
             messageId: current.message.id,
@@ -6090,7 +6191,7 @@ export class GmailGatekeeperImpl extends DurableObject<Env, GmailGatekeeperImplP
       if (resource) {
         // Rejecting reconciliation cannot undo an identified provider write, so keep it visible.
         // A draft an unidentified write may have created is left in Gmail, untracked.
-        if (receipt?.missing) resource.status = "deleted";
+        if (receipt?.missing || (this.ctx.props.draftsSubject && uncertain)) resource.status = "deleted";
         else if (!resource.providerId) resource.status = "rejected";
         resource.version++;
         store.putDraft(resource);

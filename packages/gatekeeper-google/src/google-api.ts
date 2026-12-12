@@ -3449,12 +3449,13 @@ export class GmailApi {
   // Drafts
   // ─────────────────────────────────────────────────────────────────
 
-  async listDrafts(count: number, pageToken?: string): Promise<{
+  async listDrafts(count: number, pageToken?: string, rfcMessageId?: string): Promise<{
     drafts: GmailDraftRef[];
     nextPageToken?: string;
   }> {
     const url = new URL("https://gmail.googleapis.com/gmail/v1/users/me/drafts");
     url.searchParams.set("maxResults", String(count));
+    if (rfcMessageId) url.searchParams.set("q", "rfc822msgid:" + gmailMessageIdQueryValue(rfcMessageId));
     if (pageToken) url.searchParams.set("pageToken", pageToken);
     const response = await this.authedFetch(url.toString());
     if (!response.ok) await gmailApiFailure("drafts.list", response);

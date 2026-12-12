@@ -28,6 +28,15 @@ export const IDENTITY_SCOPES = [
 ];
 
 
+/** Separate from the mailbox pattern, including when matching a pasted URL. */
+export const GMAIL_DRAFTS_RESOURCE: SupportedResource = {
+  id: "gmail-drafts",
+  urlPattern: "https://gmail.googleapis.com/gmail/v1/users/me/drafts",
+  title: "Gmail drafts",
+  description: "Create plain-text drafts for review in Gmail. No inbox access or sending.",
+  grantable: true,
+};
+
 /** A whole Gmail mailbox, optionally narrowed to one search or label. */
 export const GMAIL_RESOURCE: SupportedResource = {
   id: "gmail",
@@ -376,6 +385,10 @@ export const RESOURCE_SCOPES: {resource: SupportedResource, scopes: string[]}[] 
     ],
   },
   {
+    resource: GMAIL_DRAFTS_RESOURCE,
+    scopes: ["https://www.googleapis.com/auth/gmail.compose"],
+  },
+  {
     resource: GOOGLE_GROUP_RESOURCE,
     scopes: ["https://www.googleapis.com/auth/cloud-identity.groups.readonly"],
   },
@@ -651,6 +664,9 @@ export function resourceUrlPatternsToOAuthScopes(resourceUrlPatterns: readonly s
  * pair should be a row here and nothing else.
  */
 const SCOPE_COVERED_BY: Record<string, readonly string[]> = {
+  "https://www.googleapis.com/auth/gmail.compose": [
+    "https://www.googleapis.com/auth/gmail.modify", "https://mail.google.com/",
+  ],
   "https://www.googleapis.com/auth/drive.metadata.readonly": [
     "https://www.googleapis.com/auth/drive.metadata", DRIVE_READONLY_SCOPE, DRIVE_READWRITE_SCOPE,
   ],
@@ -798,6 +814,7 @@ export type DriveAccessLevel = "write";
 
 /** A resource URL resolved to the binding parameters its gatekeeper takes. */
 export type ResourceTarget =
+  | { kind: "gmailDrafts" }
   | { kind: "gmail"; searchQuery?: string; labelName?: string }
   | { kind: "group"; groupAddress: string; outsideSenders?: true }
   | { kind: "doc"; documentId: string }
@@ -823,6 +840,7 @@ export type ResourceTarget =
 /** The grantable resource each {@link ResourceTarget} kind belongs to. */
 export const RESOURCE_BY_KIND: Record<ResourceTarget["kind"], SupportedResource> = {
   gmail: GMAIL_RESOURCE,
+  gmailDrafts: GMAIL_DRAFTS_RESOURCE,
   group: GOOGLE_GROUP_RESOURCE,
   doc: GOOGLE_DOC_RESOURCE,
   sheets: GOOGLE_SHEETS_RESOURCE,
@@ -912,6 +930,7 @@ export function parseResourceUrl(url: string): ResourceTarget {
     throw new Error(`Google resource URLs must use https, not ${parsed.protocol}`);
   }
 
+  if (parsed.href === GMAIL_DRAFTS_RESOURCE.urlPattern) return {kind: "gmailDrafts"};
   switch (parsed.hostname) {
     case "mail.google.com": return parseGmailUrl(parsed);
     case "groups.google.com": return parseGroupsUrl(parsed);

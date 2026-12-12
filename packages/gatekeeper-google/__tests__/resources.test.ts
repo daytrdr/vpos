@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  BIGQUERY_RESOURCE, CREATED_FILES_GRANT, DRIVE_WRITES_GRANT, GMAIL_RESOURCE, GOOGLE_CALENDAR_RESOURCE,
+  BIGQUERY_RESOURCE, CREATED_FILES_GRANT, DRIVE_WRITES_GRANT, GMAIL_RESOURCE, GMAIL_DRAFTS_RESOURCE, GOOGLE_CALENDAR_RESOURCE,
   GOOGLE_CHAT_RESOURCE, GOOGLE_CHAT_SPACE_RESOURCE, GOOGLE_CHAT_THREAD_RESOURCE,
   GOOGLE_DOC_RESOURCE, GOOGLE_DRIVE_FILE_RESOURCE, GOOGLE_DRIVE_FOLDER_RESOURCE,
   GOOGLE_DRIVE_RESOURCE, GOOGLE_GROUP_RESOURCE, GOOGLE_SHEETS_RESOURCE, GOOGLE_SLIDES_RESOURCE,
@@ -35,6 +35,7 @@ describe("resource declarations", () => {
   it("pins every grantable resource's urlPattern", () => {
     expect(SUPPORTED_RESOURCES.map(r => r.urlPattern)).toEqual([
       "https://mail.google.com/*",
+      "https://gmail.googleapis.com/gmail/v1/users/me/drafts",
       "https://groups.google.com/a/:domain/g/:name",
       "https://docs.google.com/document/d/:docId/*",
       "https://docs.google.com/spreadsheets/d/:spreadsheetId/*",
@@ -195,6 +196,16 @@ describe("resource declarations", () => {
 });
 
 describe("resourceUrlPatternsToOAuthScopes", () => {
+  it("keeps compose separate from the whole mailbox, including after a scope upgrade", () => {
+    const drafts = GMAIL_DRAFTS_RESOURCE.urlPattern;
+    const scopes = resourceUrlPatternsToOAuthScopes([drafts]);
+    expect(scopes).toEqual([...IDENTITY_SCOPES, "https://www.googleapis.com/auth/gmail.compose"]);
+    expect(resourcesCoveredByScopes([drafts, GMAIL_RESOURCE.urlPattern], scopes)).toEqual([drafts]);
+    expect(parseResourceUrl(drafts)).toEqual({kind: "gmailDrafts"});
+    expect(() => parseResourceUrl(drafts + "/send")).toThrow();
+    expect(LEGACY_GRANTED_RESOURCE_URL_PATTERNS).not.toContain(drafts);
+  });
+
   it("always includes the identity scopes", () => {
     expect(resourceUrlPatternsToOAuthScopes([])).toEqual(IDENTITY_SCOPES);
   });

@@ -168,6 +168,7 @@ import {
 import BIGQUERY_CONFIGURATOR_HTML from "./generated/bigquery-configurator-ui.txt";
 import CALENDAR_CONFIGURATOR_HTML from "./generated/calendar-configurator-ui.txt";
 import MEETING_CONFIGURATOR_HTML from "./generated/meeting-configurator-ui.txt";
+import GMAIL_DRAFTS_CONFIGURATOR_HTML from "./generated/gmail-drafts-configurator-ui.txt";
 import CHAT_ACCOUNT_CONFIGURATOR_HTML from "./generated/chat-account-configurator-ui.txt";
 import CHAT_SPACE_CONFIGURATOR_HTML from "./generated/chat-space-configurator-ui.txt";
 import CHAT_THREAD_CONFIGURATOR_HTML from "./generated/chat-thread-configurator-ui.txt";
@@ -197,7 +198,7 @@ import {
 import { saveFile } from "./save-file";
 import {
   BIGQUERY_HOST, BIGQUERY_QUERY_PROJECT_PARAM, BIGQUERY_RESOURCE, GMAIL_RESOURCE, GOOGLE_CALENDAR_RESOURCE,
-  GOOGLE_MEETING_RESOURCE,
+  GOOGLE_MEETING_RESOURCE, GMAIL_DRAFTS_RESOURCE,
   GOOGLE_CHAT_RESOURCE, GOOGLE_CHAT_SPACE_RESOURCE, GOOGLE_CHAT_THREAD_RESOURCE,
   GOOGLE_DRIVE_RESOURCE, GOOGLE_GROUP_RESOURCE, GOOGLE_TASK_LIST_RESOURCE, GOOGLE_TASKS_RESOURCE,
   RESOURCE_BY_KIND,
@@ -1109,7 +1110,14 @@ export class UserAccount extends DurableObject<Env> {
     return !opts?.forceRefresh;
   }
 
-  async getAccessToken(opts?: AccessTokenRequest): Promise<GoogleAccessToken> {
+  async getAccessToken(opts?: AccessTokenRequest, mailbox = false): Promise<GoogleAccessToken> {
+    // An old whole-mailbox binding must not inherit compose's send authority on reconnect.
+    if (mailbox) {
+      const granted = grantedResourceUrlPatterns(this.#recordedGrant());
+      if (granted.includes(GMAIL_DRAFTS_RESOURCE.urlPattern) && !granted.includes(GMAIL_RESOURCE.urlPattern)) {
+        throw new Error("Reconnect the Gmail mailbox to use this connection.");
+      }
+    }
     let { CLIENT_ID: clientId, CLIENT_SECRET: clientSecret } = this.env;
     if (!clientId || !clientSecret) {
       throw new Error("The Google Gatekeeper is not configured.");
@@ -1317,6 +1325,11 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
 
     switch (target.kind) {
       case "gmail": {
+        const account = this.ctx.exports.UserAccount.get(this.ctx.exports.UserAccount.idFromString(userObjectId));
+        const granted = await account.getGrantedResourceUrlPatterns();
+        if (granted.includes(GMAIL_DRAFTS_RESOURCE.urlPattern) && !granted.includes(resource.urlPattern)) {
+          throw new Error("Draft access does not grant the Gmail mailbox.");
+        }
         let props: GmailGatekeeperImplProps = {
           userObjectId, searchQuery: target.searchQuery, labelName: target.labelName,
         };
@@ -1376,6 +1389,7 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
         };
         return { class: this.ctx.exports.GoogleChatGatekeeperImpl({ props }), resource };
       }
+      case "gmailDrafts":
       case "meeting":
       case "tasksAccount":
       case "taskList": {
@@ -1400,6 +1414,10 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
         });
         if ((await account.getCredentialsId()) !== snap.credentialsId) {
           throw new Error("Google account credentials changed while creating binding.");
+        }
+        if (target.kind === "gmailDrafts") {
+          const props: GmailGatekeeperImplProps = {userObjectId, draftsSubject: accountSubject};
+          return {class: this.ctx.exports.GmailGatekeeperImpl({props}), resource};
         }
         if (target.kind === "meeting") {
           const props: GoogleCalendarGatekeeperImplProps = {
@@ -1468,6 +1486,10 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
       };
     }
 
+    if (resourceUrlPattern === GMAIL_DRAFTS_RESOURCE.urlPattern) {
+      if (!await holds(resourceUrlPattern)) throw new Error("Connect Gmail drafts.");
+      return {iframeHtml: GMAIL_DRAFTS_CONFIGURATOR_HTML, ui: new RpcStub(new GmailConfiguratorUI())};
+    }
     if (resourceUrlPattern === GMAIL_RESOURCE.urlPattern) {
       return {
         iframeHtml: GMAIL_CONFIGURATOR_HTML,
