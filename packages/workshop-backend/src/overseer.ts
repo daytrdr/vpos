@@ -1,3 +1,5 @@
+import type { WebSearchSession } from "../../gatekeeper-websearch/src/types";
+import { checkWatchTopics, watchTopics } from "./orbit-watchlist";
 import { briefCommitments, changeFollowUps, nextReminder, reminderPreferences } from "./orbit-follow-ups";
 import { BRIEF_PROMPT, nextOrbitBrief, orbitInstructions } from "./orbit";
 import { RpcCompatible, RpcStub, RpcTarget } from "capnweb";
@@ -1648,7 +1650,8 @@ class OverseerImpl implements AgentHooks {
     const id = this.nextChatId(), now = this.getChatTimestamp();
     this.storage.chatMeta.put({id, title: "Main conversation", started: now, lastActive: now,
       mode: "review", chatToken: crypto.randomUUID()});
-    this.storage.orbit.put({settings, mainChatId: id, unanswered: 0, followUps: this.storage.orbit.get()?.followUps});
+    const previous = this.storage.orbit.get();
+    this.storage.orbit.put({settings, mainChatId: id, unanswered: 0, followUps: previous?.followUps, watch: previous?.watch});
     this.#orbitScheduleChanged();
   }
 
@@ -1665,6 +1668,14 @@ class OverseerImpl implements AgentHooks {
       throw new Error("Use a name of 1-48 characters and up to 2000 characters of instructions.");
     }
     const {modelId, dailyBrief} = input;
+    const topics = watchTopics(input.watchlist);
+    if (topics.length && (topics.some(t => !current.settings.watchlist?.includes(t)) ||
+        (dailyBrief && current.nextBriefAt === undefined))) {
+      // On reopen, the ambient facet may still be installing. Validate the grant directly.
+      if (!await this.ownerUserDo().canSearchForOrbit()) {
+        throw new Error("Enable Web Search in Connections, then reopen Orbit to use the watchlist.");
+      }
+    }
     if (dailyBrief || (modelId !== null && modelId !== current.settings.modelId)) {
       await this.ownerUserDo().getChatContext(modelId, undefined, "turn");
     }
@@ -1674,6 +1685,12 @@ class OverseerImpl implements AgentHooks {
     }
     const settings: OrbitSettings = {name, instructions, modelId, ...reminderPreferences(input)};
     const next: OrbitState = {settings, mainChatId: current.mainChatId, unanswered: 0, followUps: current.followUps};
+    if (topics.length) {
+      settings.watchlist = topics;
+      if (current.watch) {
+        next.watch = {...current.watch, snapshots: current.watch.snapshots.filter(s => topics.includes(s.topic))};
+      }
+    }
     if (dailyBrief) {
       settings.dailyBrief = {time: dailyBrief.time, timeZone: dailyBrief.timeZone};
       next.nextBriefAt = nextOrbitBrief(dailyBrief, Date.now());
@@ -1795,14 +1812,68 @@ class OverseerImpl implements AgentHooks {
         ? {paused: "unanswered" as const, nextBriefAt: undefined} : {nextBriefAt})});
     this.enrollChatParticipant(id, context.profile.id);
     const commitments = briefCommitments(state.followUps);
+    const topics = state.settings.watchlist;
     this.addChatMessages(id, this.gadgetAuthorFor(context.profile), [{
       type: "agentNudge", orbitBrief: true, orbitSources: commitments.sources,
+      orbitWatch: topics?.map(topic => ({topic, status: "checking" as const})),
       text: BRIEF_PROMPT + " Local time zone: " + state.settings.dailyBrief.timeZone + commitments.prompt,
     }]);
     meta.activeAgent = context.aiModel.profile;
     meta.lastActive = this.getChatTimestamp();
     this.storage.chatMeta.put(meta);
     this.startAgent(id, context.aiModel, context.profile, this.ownerId, true);
+    // The slot and the displayed check are committed before any search. Only this initial
+    // delivery runs it. Retrying an alarm or resuming the model cannot buy another search.
+    if (topics?.length) this.ctx.waitUntil(this.#updateWatchlist(id, sequence, topics));
+  }
+
+  #webSearchBinding() {
+    for (const {id, creationSpec: spec} of this.storage.gatekeepers.list()) {
+      if (spec.type === "ambient" && spec.vendorId === "websearch") return {id, accountId: spec.accountId};
+    }
+  }
+
+  async #watchSession() {
+    const binding = this.#webSearchBinding();
+    if (!binding) return;
+    const {id, accountId} = binding;
+    const facet = await this.getGatekeeperFacet(id);
+    const session = await this.openGatekeeperSession<WebSearchSession>(id, facet, {from: "gadget", gadgetId: id});
+    try {
+      // An open workspace can retain a facet after the user opts out. Recheck the actual
+      // account and current admin policy immediately before dispatch, without auto-provisioning.
+      if (await this.ownerUserDo().canSearchForOrbit(accountId) && this.#webSearchBinding()?.id === id) {
+        return session;
+      }
+    } catch {
+      // Fail closed on an unavailable account.
+    }
+    session[Symbol.dispose]();
+  }
+
+  async #updateWatchlist(id: number, sequence: number, topics: string[]): Promise<void> {
+    using session = await this.#watchSession().catch(() => undefined);
+    const current = () => {
+      const state = this.storage.orbit.get();
+      if (this.ownerId && state?.mainChatId === id && state.settings.dailyBrief &&
+          JSON.stringify(state.settings.watchlist) === JSON.stringify(topics)) return state;
+    };
+    const before = current();
+    if (!before) return;
+    const result = await checkWatchTopics(topics, before.watch?.snapshots ?? [], session, Date.now());
+    const state = current();
+    const row = this.storage.chats.get(chatKey(id, sequence));
+    if (!state || row?.type !== "agentNudge" || !row.orbitBrief) return;
+    const watch = {
+      snapshots: result.snapshots,
+      searches: (state.watch?.searches ?? 0) + result.searches,
+      repeats: (state.watch?.repeats ?? 0) + result.repeats,
+      updates: (state.watch?.updates ?? 0) + result.checks.filter(c => c.status === "changed").length,
+    };
+    this.ctx.storage.transactionSync(() => {
+      this.storage.chats.put({...row, orbitWatch: result.checks});
+      this.storage.orbit.put({...state, watch});
+    });
   }
 
   #unreadRetryAt = 0;
@@ -10063,6 +10134,16 @@ class OverseerImpl implements AgentHooks {
       id: number, facet: Fetcher<Gatekeeper<Session>>, caller: GatekeeperCaller,
       executionId?: string, holder?: SessionHolder): Promise<RpcStub<Session>> {
     this.assertGatekeeperUsable(id);
+    if (caller.from === "agent" && this.storage.orbit.get()?.mainChatId === caller.chatId &&
+        this.#webSearchBinding()?.id === id) {
+      // The automatic turn cannot send free-form queries, including on a resumed execution.
+      for (const row of this.storage.chats.list({prefix: chatKeyPrefix(caller.chatId), reverse: true})) {
+        if (row.type === "agentNudge" && row.orbitBrief) {
+          throw new Error("Only the owner's approved watchlist can search during a daily brief.");
+        }
+        if (isTurnPrompt(row) || row.type === "agentCallback" || row.type === "slashCommand") break;
+      }
+    }
     await this.settleMoves(id, facet as unknown as ApplyingGatekeeperFacet);
     let leave = holder && this.joinSession(holder);
     let queue = this.storage.gatekeepers.get(id)?.creationSpec.type === "agentSpawner"

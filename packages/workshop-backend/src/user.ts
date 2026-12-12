@@ -2193,6 +2193,16 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     return this.#listedModels("language", gateway).filter(model => this.#orbitModel(model.id, gateway));
   }
 
+  /** Check an existing Web Search grant for an unattended brief without provisioning an account. */
+  async canSearchForOrbit(accountId?: number): Promise<boolean> {
+    const config = await readAdminConfig(this.env);
+    if (this.#isBlocked() || !this.vendors.has("websearch") || config.disabledGatekeepers.includes("websearch") ||
+        ambientGatekeeperMode(config, "websearch") === "disabled") return false;
+    if (accountId === undefined) return this.#hasAccountForVendor("websearch");
+    const record = this.storage.connectedAccounts.get(accountId);
+    return record?.vendorId === "websearch" && !!record.description.singleton;
+  }
+
   async getOrbitWorkspace(): Promise<{id: string, models: AiChatAuthorInfo[]}> {
     const models = await this.#orbitModels();
     // No await between lookup and registration: concurrent tabs get the same workspace.

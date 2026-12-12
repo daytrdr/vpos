@@ -3,6 +3,7 @@ import { Button, Dialog, Input, InputArea, Select, Switch } from '@cloudflare/ku
 import { Link } from '@tanstack/react-router'
 import { BellRinging, X } from '@phosphor-icons/react'
 import type { AiChatAuthorInfo, OrbitSettings, OrbitState } from '@gadgets/workshop-shared/api'
+import { OrbitWatchEditor } from './OrbitWatchEditor'
 import { rpcFailureDescription } from '../../rpcErrors'
 
 export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
@@ -17,6 +18,7 @@ export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
   const [enabled, setEnabled] = useState(state.nextBriefAt !== undefined)
   const [time, setTime] = useState(settings.dailyBrief?.time ?? '08:00')
   const [zone, setZone] = useState(settings.timeZone ?? settings.dailyBrief?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
+  const [topics, setTopics] = useState(settings.watchlist ?? [])
   const [quiet, setQuiet] = useState(!!settings.quietHours)
   const [start, setStart] = useState(settings.quietHours?.start ?? '22:00')
   const [end, setEnd] = useState(settings.quietHours?.end ?? '07:00')
@@ -28,7 +30,7 @@ export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
     setSaving(true)
     try {
       const timeZone = zone.trim()
-      await onSave({ name, instructions, modelId, timeZone, quietHours: quiet ? { start, end } : undefined,
+      await onSave({ name, instructions, modelId, timeZone, watchlist: topics, quietHours: quiet ? { start, end } : undefined,
         dailyBrief: enabled ? { time, timeZone } : undefined })
       onClose()
     } catch (err) {
@@ -89,10 +91,11 @@ export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
               unanswered briefs pause delivery.
             </p>
             {enabled && <Input label="Time" type="time" value={time} onChange={e => setTime(e.target.value)} required />}
+            {(enabled || topics.length > 0) && <OrbitWatchEditor topics={topics} onChange={setTopics} />}
           </div>
           {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
           <Button type="submit" variant="primary" loading={saving}
-            disabled={!name.trim() || (enabled && !modelId)}>Save preferences</Button>
+            disabled={saving || !name.trim() || (enabled && !modelId) || topics.some(t => !t.trim())}>Save preferences</Button>
         </form>
       </Dialog>
     </Dialog.Root>

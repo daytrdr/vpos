@@ -4,6 +4,7 @@ import { Link } from '@tanstack/react-router'
 import type { RpcStub } from 'capnweb'
 import type { AiChatMetadata, OrbitState, Overseer } from '@gadgets/workshop-shared/api'
 import { unreadCountOf, useUnreadState } from '../notifications/UnreadStateBridge'
+import { OrbitWatchHistory } from './OrbitWatchHistory'
 import { OrbitCommitments } from './OrbitCommitments'
 import { OrbitRoutines } from './OrbitRoutines'
 
@@ -63,6 +64,7 @@ export const OrbitTasks = ({ workspaceId, state, chats, chatId, overseer, onOpen
         </div>
         <Button size="sm" onClick={onPersonalize}>{brief ? 'Manage' : 'Set up'}</Button>
       </div>
+      <OrbitWatchHistory state={state} workspaceId={workspaceId} />
       <OrbitRoutines overseer={overseer} />
       <div className="flex flex-wrap gap-5 border-t border-kumo-line pt-5 text-xs font-medium text-kumo-link">
         <Link to="/gatekeepers">Connections <ArrowUpRight className="inline" /></Link>

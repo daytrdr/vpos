@@ -177,3 +177,45 @@ it('surfaces the due item in the timeline and Tasks with the same revision', asy
   await click('Source message')
   expect(document.querySelector('blockquote')?.textContent).toBe('Send the lease')
 })
+
+it('previews only the approved public queries, limits the count and supports removal on mobile', async () => {
+  await render(360)
+  await click('Personalize Orbit')
+  await click('Daily brief')
+  for (let i = 1; i <= 3; i++) {
+    await click('Add public topic')
+    const field = document.querySelector<HTMLInputElement>(`input[aria-label="Public topic ${i}"]`)!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, 'Trail ' + i)
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+  expect(dialog.textContent).toContain('Search for “Trail 1”')
+  expect(dialog.textContent).not.toContain('Add public topic')
+  expect(dialog.scrollWidth).toBe(dialog.clientWidth)
+  await click('Remove topic 2')
+  await click('Save preferences')
+  expect(api.stub.setOrbitSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+    watchlist: ['Trail 1', 'Trail 3'],
+  }))
+})
+
+it('renders plain source text, dated external links and failures beside a daily brief', async () => {
+  api.history.push({ type: 'agentNudge', chatId: 0, sequence: 0, timestamp: new Date(),
+    author: { type: 'gadget', name: 'Nova', id: 'example' }, orbitBrief: true, orbitWatch: [
+      { topic: 'Trail closures', status: 'changed', links: [
+        { title: '<b>Trail closed</b>', excerpt: 'Repairs', url: 'https://example.org/notice' },
+        { title: 'Invalid source', url: 'javascript:alert(1)' },
+      ] },
+      { topic: 'Storms', status: 'unavailable' },
+    ],
+  })
+  await render(360)
+  const section = host.querySelector('[aria-label="Watchlist updates"]')!
+  expect(section.textContent).toContain('<b>Trail closed</b>')
+  expect(section.textContent).toContain('Checked')
+  expect(section.textContent).toContain('Couldn’t check')
+  expect(section.textContent).not.toContain('Invalid source')
+  expect(section.querySelector('a')?.rel).toContain('noreferrer')
+})
