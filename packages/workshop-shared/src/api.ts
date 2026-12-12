@@ -5809,6 +5809,26 @@ export function modelKind(provider: string, model: string): ModelKind {
   return SUGGESTED_MODELS[provider as AiModelProvider]?.[model]?.kind ?? "language";
 }
 
+/** One owner-selected desktop frame for a single, tool-free Orbit inference. */
+export type OrbitComputerRequest = {
+  /** The selected Orbit profile, checked again before sending the frame. */
+  modelId: string;
+  /** The owner's goal for this session. */
+  task: string;
+  /** Base64 JPEG of the guest display only, excluding the viewer and control bar. */
+  screenshot: string;
+  /** Recent approved input descriptions, local to this task. */
+  completed: string[];
+};
+
+/** One suggested input. Only the owner can apply it to the locally paired display. */
+export type OrbitComputerStep =
+  | {action: "click" | "doubleClick" | "scrollUp" | "scrollDown", x: number, y: number, reason: string}
+  | {action: "key", key: "Enter" | "Escape" | "Tab" | "Backspace" | "Up" | "Down" | "Left" |
+      "Right" | "Ctrl+a" | "Ctrl+l" | "Ctrl+s", reason: string}
+  | {action: "type", text: string, reason: string}
+  | {action: "done" | "ask", reason: string};
+
 /** Owner preferences shared by the conversations in one personal assistant workspace. */
 export type OrbitSettings = {
   /** What the assistant calls itself. */
@@ -6662,6 +6682,8 @@ export interface Overseer extends RpcTarget {
   setOrbitCalendar(id: WorkpieceId | null): Promise<void>;
   /** Select a compose-only Gmail connection for follow-ups, or pass null to remove it. */
   setOrbitDraftMailbox(id: WorkpieceId | null): Promise<void>;
+  /** Suggest one step from a private Orbit screenshot without running tools or writing chat history. */
+  suggestOrbitComputerStep(request: OrbitComputerRequest): Promise<OrbitComputerStep>;
 
   /**
    * Get metadata describing this workspace and subscribe to changes.

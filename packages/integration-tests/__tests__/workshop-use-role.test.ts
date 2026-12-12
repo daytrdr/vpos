@@ -90,6 +90,9 @@ const DENIED_OVERSEER: Record<Exclude<keyof Overseer, keyof RpcTarget | UseSurfa
   updateOrbitMemory: ws => ws.updateOrbitMemory({ action: "forget", revision: "item" }),
   setOrbitCalendar: ws => ws.setOrbitCalendar(null),
   setOrbitDraftMailbox: ws => ws.setOrbitDraftMailbox(null),
+  suggestOrbitComputerStep: ws => ws.suggestOrbitComputerStep({
+    modelId: "test", task: "Open Notes", screenshot: "", completed: [],
+  }),
   deleteSelf: ws => ws.deleteSelf(),
   getAdminGrant: ws => ws.getAdminGrant(),
   grantAdminAccess: ws => ws.grantAdminAccess(),
