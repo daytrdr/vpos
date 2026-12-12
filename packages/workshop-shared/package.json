@@ -3,6 +3,10 @@
   "version": "1.0.0",
   "type": "module",
   "exports": {
+    "./orbit-time": {
+      "types": "./src/orbit-time.ts",
+      "import": "./src/orbit-time.ts"
+    },
     "./api": {
       "types": "./src/api.ts",
       "import": "./src/api.ts"

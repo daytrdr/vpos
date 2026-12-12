@@ -862,3 +862,49 @@ describe("Orbit daily brief", () => {
       expect(impl.storage.orbit.get().nextBriefAt).toBeUndefined();
     }));
 });
+
+describe("Orbit reminders", () => {
+  it("delivers one unread batch without a model or a brief, preserving the decision in progress", () =>
+    freshImpl(async impl => {
+      const id = dueOrbitBrief(impl);
+      await impl.setOrbitSettings({name: "Nova", instructions: "", modelId: null});
+      const get = impl.users.get;
+      let lookups = 0;
+      impl.users.get = () => ({...get(), getChatContext: async () => { lookups++; throw new Error("No model"); }});
+      for (const title of ["Send the lease", "Book a table"]) {
+        impl.addChatMessages(id, OWNER, [{type: "message", message: title}]);
+        const source = {chatId: id, sequence: messages(impl).at(-1)!.sequence};
+        const save = {action: "save", source, title, timeZone: "UTC", dueAt: Date.now() + 60_000};
+        expect(() => impl.updateOrbitFollowUp(save, "other")).toThrow("unavailable");
+        impl.updateOrbitFollowUp(save, OWNER.id);
+        expect(() => impl.updateOrbitFollowUp(save, OWNER.id)).toThrow("already");
+      }
+      const state = impl.storage.orbit.get();
+      expect(state.followUps).toHaveLength(2);
+      impl.storage.orbit.put({...state, followUps: state.followUps.map((item: object) => ({...item, dueAt: 1}))});
+      impl.storage.chatMeta.put({...impl.storage.chatMeta.get(id), awaitingDecision: true});
+      await impl.runAlarmTasks();
+      await impl.runAlarmTasks(1);
+      const reminders = messages(impl).filter(m => m.type === "orbitReminder");
+      expect(reminders).toEqual([expect.objectContaining({chatId: id, author: expect.objectContaining({type: "gadget"}),
+        items: [expect.objectContaining({title: "Book a table"}), expect.objectContaining({title: "Send the lease"})]})]);
+      expect(impl.chatHead(id).latestSequence).toBe(reminders[0].sequence);
+      expect(impl.storage.chatMeta.get(id).awaitingDecision).toBe(true);
+      expect(lookups).toBe(0);
+      const revision = reminders[0].items[0].revision;
+      impl.updateOrbitFollowUp({action: "snooze", revision}, OWNER.id);
+      expect(() => impl.updateOrbitFollowUp({action: "done", revision}, OWNER.id)).toThrow("changed");
+      expect(impl.storage.orbit.get().followUps[0].dueAt).toBeGreaterThan(Date.now());
+    }));
+
+  it("checks the original source on confirmation and never accepts agent text", () =>
+    freshImpl(async impl => {
+      const chatId = dueOrbitBrief(impl);
+      impl.addChatMessages(chatId, MODEL, [{type: "message", message: "Save this"}]);
+      const save = {action: "save", title: "Save this", timeZone: "UTC", dueAt: Date.now() + 60_000};
+      for (const sequence of [messages(impl).at(-1)!.sequence, 999]) {
+        expect(() => impl.updateOrbitFollowUp({...save, source: {chatId, sequence}}, OWNER.id)).toThrow("unavailable");
+      }
+      expect(impl.storage.orbit.get().followUps).toBeUndefined();
+    }));
+});
