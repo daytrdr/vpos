@@ -4,6 +4,7 @@ import {
   Blueprint,
   MagnifyingGlass,
   Plus,
+  Planet,
   SquaresFour,
 } from '@phosphor-icons/react'
 import { useKumoToastManager } from '@cloudflare/kumo'
@@ -242,6 +243,12 @@ export default function CommandPalette({
         run: () => navigate({ to: '/' }),
       },
       ...formatCommands,
+      {
+        id: 'nav-orbit',
+        label: 'Orbit · Personal assistant',
+        icon: <Planet size={16} />,
+        run: () => navigate({ to: '/orbit' }),
+      },
       {
         id: 'nav-workspaces',
         label: 'Workspaces',

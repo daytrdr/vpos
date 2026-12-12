@@ -132,6 +132,7 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
   const [selectValue, setSelectValue] = useState<string | undefined>(undefined)
 
   // Form fields (used for custom models). A null secret keeps the source's withheld value.
+  const [profileId, setProfileId] = useState('')
   const [modelId, setModelId] = useState(editing ? source!.config.model : '')
   const [displayName, setDisplayName] = useState(editing ? source!.profile.name : '')
   const [apiToken, setApiToken] = useState<string | null>(source ? source.config.apiToken : '')
@@ -163,6 +164,7 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
   useEffect(() => {
     if (!visible) {
       setSelection(null)
+      setProfileId('')
       setSelectValue(undefined)
       setModelId('')
       setDisplayName('')
@@ -184,6 +186,7 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
     setHeaderErrors({})
     const sel = decodeSelection(value)
     setSelection(sel)
+    setProfileId('')
 
     if (sel.type === 'custom') {
       setModelId('')
@@ -270,7 +273,8 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
       const profile: AiChatAuthorInfo = {
         type: 'agent',
         // A model's ID is its identity to chats and settings, so editing never changes it.
-        id: editing ? source!.profile.id : finalModelId,
+        id: editing ? source!.profile.id
+          : !gatewayMode && selection!.provider === 'anthropic' ? profileId.trim() || finalModelId : finalModelId,
         name: finalDisplayName,
       }
 
@@ -455,11 +459,18 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
               <Collapsible.DefaultPanel>
                 <div className="space-y-4">
                   {/* Ollama shows its API URL above; Workers AI's endpoint is derived from the account ID. */}
+                  {showCredentials && !editing && selection?.provider === 'anthropic' && (
+                    <Input label="Profile ID (optional)" value={profileId} onChange={e => setProfileId(e.target.value)}
+                      placeholder="opus-azure"
+                      description="Use separate IDs for the same model on different endpoints. Defaults to the model ID." />
+                  )}
                   {showCredentials && !isOllama && !isCloudflare && (
                     <Input
                       label="API URL"
                       placeholder="https://..."
-                      description="Override the default API endpoint (useful for proxies like Cloudflare AI Gateway)"
+                      description={selection?.provider === 'anthropic'
+                        ? 'Use the Messages base URL ending in /anthropic for Azure Foundry or Bedrock Mantle. For Mantle prefix the model ID with anthropic.'
+                        : 'Override the default API endpoint (useful for proxies like Cloudflare AI Gateway)'}
                       value={apiUrl}
                       onChange={(e) => setApiUrl(e.target.value)}
                     />
