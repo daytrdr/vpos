@@ -1,11 +1,11 @@
 import { Button } from '@cloudflare/kumo'
-import { BellSimple, BookmarkSimple } from '@phosphor-icons/react'
+import { BellSimple, BookmarkSimple, EnvelopeSimple } from '@phosphor-icons/react'
 import type { OrbitSource } from '@gadgets/workshop-shared/api'
 import { useOrbitActions } from './orbitActionContext'
 import { isOpen, sameSource } from './followUps'
 
 export const OrbitMessageActions = ({ source, text }: { source: OrbitSource; text: string }) => {
-  const { state, edit, openMemory } = useOrbitActions()
+  const { state, edit, openMemory, openMail } = useOrbitActions()
   const existing = state.followUps?.find(item => sameSource(item.source, source))
   const memory = state.memories?.find(item => sameSource(item.source, source))
   const start = () => {
@@ -26,6 +26,9 @@ export const OrbitMessageActions = ({ source, text }: { source: OrbitSource; tex
           ? { action: 'edit', revision: memory.revision, fact: memory.fact }
           : { action: 'remember', source, fact: text.trim().replace(/\s+/gu, ' ') })}>
         {memory ? 'Edit memory' : 'Remember this'}
+      </Button>
+      <Button variant="ghost" size="xs" icon={EnvelopeSimple} onClick={() => openMail({ source, text })}>
+        Draft email
       </Button>
     </div>
   )

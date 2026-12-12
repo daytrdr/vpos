@@ -6,6 +6,7 @@ import { page, userEvent } from 'vitest/browser'
 import { Toasty, TooltipProvider } from '@cloudflare/kumo'
 import type { AiChatMessage, OrbitFollowUp, OrbitMemory, OrbitState, Overseer } from '@gadgets/workshop-shared/api'
 import type { GoogleMeetingSession } from '../../../../gatekeeper-google/src/meeting-types'
+import type { GmailDraftsSession } from '../../../../gatekeeper-google/src/gmail-drafts-types'
 import '../../styles.css'
 import { OrbitWorkspace } from './OrbitWorkspace'
 
@@ -19,16 +20,23 @@ const api = vi.hoisted(() => {
   const followUps: OrbitFollowUp[] = []
   const memories: OrbitMemory[] = []
   const nextMeeting = vi.fn<GoogleMeetingSession['nextMeeting']>(async () => null)
+  const status = vi.fn<GmailDraftsSession['status']>(async () => ({ state: 'empty' as const }))
+  const prepare = vi.fn<GmailDraftsSession['prepare']>(async () => {})
+  const approvals: { id: number; gatekeeperId: number; type: string; from: string; description: {
+    fields: { label: string; value: string; kind: string }[]
+  } }[] = []
   const dispose = vi.fn<() => void>()
   const meetingConnection = (_id: number) => ({
-    [Symbol.dispose]: dispose, openSession: () => ({ [Symbol.dispose]: dispose, nextMeeting }),
+    [Symbol.dispose]: dispose, openSession: () => ({ [Symbol.dispose]: dispose, nextMeeting, status, prepare }),
   })
   const stub = {
     getGatekeeperById: vi.fn<typeof meetingConnection>(meetingConnection),
     setOrbitCalendar: vi.fn<Overseer['setOrbitCalendar']>(async () => {}),
     subscribeToChat: lease, viewChat: lease, onRpcBroken: () => {},
     subscribeToWorkpieces: async () => lease(), subscribeToActions: async () => lease(),
-    listActions: async () => ({ entries: [] }), listPreApprovableActions: async () => [],
+    listActions: async () => ({ entries: approvals }), listPreApprovableActions: async () => [],
+    approveAction: vi.fn<Overseer['approveAction']>(async () => {}),
+    rejectAction: vi.fn<Overseer['rejectAction']>(async () => {}),
     listChats: async () => [{ id: 0, title: 'Main conversation', mode: 'review', lastActive: new Date(), started: new Date() }],
     listModels: async () => [model], getChatHistory: async () => ({ messages: history }),
     getChatMessage: async (_id: number, sequence: number) => history[sequence],
@@ -42,7 +50,8 @@ const api = vi.hoisted(() => {
     listGatekeeperVendors: async () => [{ id: 'google', description: { displayName: 'Google' },
       supportedResources: [{ id: 'meeting-prep', title: 'Meeting prep', urlPattern: 'https://calendar.google.com/agenda/:calendarId/*' }] }] }
   return { auth, user, model, stub, history, followUps, memories, name: 'Nova', overseer: { stub },
-    calendar: undefined as OrbitState['meetingPrep'], nextMeeting, dispose }
+    calendar: undefined as OrbitState['meetingPrep'], nextMeeting, dispose,
+    mailbox: undefined as OrbitState['draftMailbox'], prepare, status, approvals }
 })
 vi.mock('../../AuthContext', () => ({
   useAuthenticatedApi: () => ({ authenticatedApi: api.auth, currentUser: api.user, isCurrentUserConfirmed: true }),
@@ -55,7 +64,8 @@ vi.mock('@tanstack/react-router', async original => ({
 vi.mock('../../useWorkspaceOpen', () => ({
   useWorkspaceOpen: () => ({
     overseer: api.overseer, metadata: { id: 'abc', orbit: { mainChatId: 0, unanswered: 0, followUps: api.followUps,
-      memories: api.memories, meetingPrep: api.calendar, settings: { name: api.name, instructions: '', modelId: api.model.id,
+      memories: api.memories, meetingPrep: api.calendar, draftMailbox: api.mailbox,
+      settings: { name: api.name, instructions: '', modelId: api.model.id,
         dailyBrief: api.calendar ? { time: '08:00', timeZone: 'America/Chicago' } : undefined } } },
   }),
 }))
@@ -71,6 +81,12 @@ afterEach(async () => {
   api.memories.length = 0
   api.name = 'Nova'
   api.calendar = undefined
+  api.mailbox = undefined
+  api.approvals.length = 0
+  api.status.mockReset()
+  api.prepare.mockReset()
+  api.stub.approveAction.mockClear()
+  api.stub.rejectAction.mockClear()
   api.nextMeeting.mockReset()
   api.dispose.mockClear()
   api.stub.setOrbitCalendar.mockClear()
@@ -154,6 +170,56 @@ const setMemory = (value: string) => act(async () => {
   const field = document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')!
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, value)
   field.dispatchEvent(new Event('input', { bubbles: true }))
+})
+
+it('previews only owner notes, never addresses or saves a draft automatically and can discard', async () => {
+  seedMessages()
+  await render(360)
+  expect([...host.querySelectorAll('button')].filter(b => b.textContent?.trim() === 'Draft email')).toHaveLength(1)
+  await click('Draft email')
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+  expect(dialog.querySelector('input')?.value).toBe('')
+  expect(dialog.querySelector('textarea')?.value).toContain('Send the lease')
+  expect(dialog.scrollWidth).toBe(dialog.clientWidth)
+  await setMemory('• Confirm the amount')
+  expect(dialog.textContent).toContain('Confirm owner and date')
+  await click('View original notes')
+  expect(document.querySelector('blockquote')?.textContent).toBe('Send the lease')
+  await click('Close')
+  await click('Discard preview')
+  expect(api.prepare).not.toHaveBeenCalled()
+  expect(api.stub.approveAction).not.toHaveBeenCalled()
+})
+
+it('keeps edits through reconnect and approves only the matching pending draft', async () => {
+  seedMessages()
+  api.mailbox = { id: 7, title: 'owner@example.org' }
+  api.status.mockRejectedValueOnce(new Error('expired'))
+  await render(1120)
+  await click('Draft email')
+  expect(document.body.textContent).toContain('Check the Gmail connection')
+  await setMemory('• Dana will share the lease by 2027-03-04')
+  const address = document.querySelector<HTMLInputElement>('[role="dialog"] input')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(address, 'dana@example.org')
+    address.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click('Retry check')
+  const mail = { to: ['dana@example.org'], subject: 'Follow-up on our meeting',
+    text: '• Dana will share the lease by 2027-03-04' }
+  for (const id of [10, 11]) api.approvals.push({ id, gatekeeperId: 7, type: 'action', from: 'user',
+    description: { fields: [{ label: 'Message-ID', kind: 'inline', value: '<' + id + '@example.org>' }] } })
+  api.status.mockResolvedValueOnce({ state: 'pending', messageId: '<11@example.org>', mail, attempted: false })
+  await click('Review draft')
+  expect(api.prepare).toHaveBeenCalledExactlyOnceWith('0-0', mail)
+  expect(api.stub.approveAction).not.toHaveBeenCalled()
+  expect(address.readOnly).toBe(true)
+  api.status.mockResolvedValueOnce({ state: 'saved', messageId: 'abc1' })
+  await click('Approve and save draft')
+  expect(api.stub.approveAction).toHaveBeenCalledExactlyOnceWith(11)
+  expect(document.querySelector<HTMLAnchorElement>('[role="dialog"] a')?.href)
+    .toBe('https://mail.google.com/mail/?authuser=owner%40example.org#drafts?compose=abc1')
+  expect(api.dispose).toHaveBeenCalledTimes(8)
 })
 
 it('offers only my messages for memory, shows the exact fact and waits for confirmation', async () => {
