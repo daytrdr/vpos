@@ -82,6 +82,18 @@ it('opens the main chat beside the desktop and sends a starter with the pinned p
   expect(api.stub.setOrbitSettings).toHaveBeenCalledWith(expect.objectContaining({ name: 'Juniper', modelId: api.model.id }))
 })
 
+it.each([360, 1120])('keeps both daily brief fields inside the settings dialog at %i px', async width => {
+  await render(width)
+  await click('Personalize Orbit')
+  await click('Daily brief')
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+  const time = dialog.querySelector<HTMLInputElement>('input[type="time"]')!
+  const zone = dialog.querySelector<HTMLInputElement>('input[placeholder="America/Chicago"]')!
+  expect(zone.getBoundingClientRect().right).toBeLessThanOrEqual(dialog.getBoundingClientRect().right)
+  expect(time.getBoundingClientRect().left).toBeGreaterThanOrEqual(dialog.getBoundingClientRect().left)
+  expect(dialog.scrollWidth).toBe(dialog.clientWidth)
+})
+
 it('opens chat first on a phone and blocks sending without an eligible model', async () => {
   await render(360, false)
   const desktop = host.querySelector('[aria-label="Nova’s computer"]')!

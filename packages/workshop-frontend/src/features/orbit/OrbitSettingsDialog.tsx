@@ -33,7 +33,7 @@ export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
   }
   return (
     <Dialog.Root open onOpenChange={open => { if (!open && !saving) onClose() }}>
-      <Dialog className="max-h-[90dvh] overflow-auto p-6">
+      <Dialog size="lg" className="responsive-dialog max-h-[90dvh] overflow-auto p-6">
         <div className="flex items-center justify-between">
           <Dialog.Title className="text-lg font-semibold">Personalize Orbit</Dialog.Title>
           <Button variant="ghost" shape="square" icon={X} aria-label="Close" onClick={onClose} disabled={saving} />
@@ -69,7 +69,7 @@ export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
               Orbit is closed. Each brief uses model credits. A busy chat skips that day. Three
               unanswered briefs pause delivery.
             </p>
-            {enabled && <div className="grid grid-cols-[auto_1fr] gap-3">
+            {enabled && <div className="grid gap-3 sm:grid-cols-[auto_1fr]">
               <Input label="Time" type="time" value={time} onChange={e => setTime(e.target.value)} required />
               <Input label="Time zone" value={zone} required placeholder="America/Chicago"
                 onChange={e => setZone(e.target.value)} />
