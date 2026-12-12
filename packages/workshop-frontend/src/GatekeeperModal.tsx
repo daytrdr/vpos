@@ -158,6 +158,8 @@ export interface GatekeeperModalProps {
   initialResourceUrl?: string
   /** Stable type ID for the requested resource; authoritative over legacy prefill hints. */
   initialResourceTypeId?: string
+  /** Limit the picker to the requested connection card when the caller accepts just that type. */
+  lockToInitialResource?: boolean
   initialResourceUrlPattern?: string
   /**
    * Optional pre-seed: the connected account to select for the pre-seeded connection. Ignored when
@@ -332,7 +334,7 @@ function accountSupportsConnection(account: AccountOption, connection: Connectio
 export default function GatekeeperModal({
   open, onClose, getOverseer, onCreated, editMode, spawnerEnvCandidates,
   initialVendorId, initialResourceUrl, initialResourceTypeId, initialResourceUrlPattern, initialAccountId,
-  ownsWorkspace = false,
+  ownsWorkspace = false, lockToInitialResource = false,
 }: GatekeeperModalProps) {
   const effectiveInitialVendorId = editMode
     ? (editMode.kind === 'gatekeeper'
@@ -465,7 +467,9 @@ export default function GatekeeperModal({
   const allConnections = useMemo(() => [
     ...platformConnectionTypes(siteName, offersAdmin, feedbackReports),
     ...vendors.flatMap(connectionsForVendor),
-  ], [siteName, offersAdmin, feedbackReports, vendors])
+  ].filter(connection => !lockToInitialResource || (connection.vendorId === initialVendorId &&
+    connection.resourceTypeId === initialResourceTypeId)),
+  [siteName, offersAdmin, feedbackReports, vendors, lockToInitialResource, initialVendorId, initialResourceTypeId])
 
   const selectedConnection = useMemo(
     () => allConnections.find(connection => connection.id === selectedConnectionId) ?? null,
@@ -1416,8 +1420,8 @@ export default function GatekeeperModal({
           <div ref={footerRef} className="shrink-0 flex items-center justify-between gap-3 border-t border-kumo-line px-5 py-3">
             <div />
             <div className="flex shrink-0 items-center gap-2">
-              <WorkshopButton onClick={editMode ? onClose : () => setSelectedConnectionId(null)} disabled={creating} className="!h-9">
-                {editMode ? 'Cancel' : 'Back'}
+              <WorkshopButton onClick={editMode || lockToInitialResource ? onClose : () => setSelectedConnectionId(null)} disabled={creating} className="!h-9">
+                {editMode || lockToInitialResource ? 'Cancel' : 'Back'}
               </WorkshopButton>
               <WorkshopButton
                 tone="primary"

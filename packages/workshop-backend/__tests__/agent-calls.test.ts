@@ -982,6 +982,74 @@ describe("Orbit private memory", () => {
     }));
 });
 
+describe("Orbit meeting preparation", () => {
+  it("checks legacy Google types on a resumed brief without restricting a later owner turn", () =>
+    freshImpl(async impl => {
+      const chatId = dueOrbitBrief(impl);
+      impl.startAgent = () => {};
+      const supportedResources = [
+        {id: "calendar", urlPattern: "https://calendar.google.com/calendar/:calendarId/*"},
+        {id: "gmail", urlPattern: "https://mail.google.com/*"},
+        {id: "group", urlPattern: "https://groups.google.com/a/:domain/g/:name"},
+        {id: "document", urlPattern: "https://docs.google.com/document/d/:docId/*"},
+      ];
+      const get = impl.users.get;
+      impl.users.get = () => ({...get(), listGatekeeperVendors: async () => [{id: "google", supportedResources}]});
+      const connect = (id: number, typeUrlPattern: string, resourceTypeId?: string) =>
+        impl.storage.gatekeepers.put({id, class: {}, creatorUserId: OWNER_USER_ID, createdAccountId: 1,
+          creationSpec: {type: "gatekeeper", vendorId: "google", typeUrlPattern, resourceTypeId}});
+      const open = (id: number) => impl.openGatekeeperSession(id, {startSession: async () => "opened"},
+        {from: "agent", chatId});
+      await impl.runAlarmTasks();
+      impl.addChatMessages(chatId, MODEL, [{type: "message", message: "Preparing your brief."}]);
+      for (const [i, resource] of supportedResources.entries()) {
+        connect(i, resource.urlPattern);
+        if (resource.id === "document") {
+          await expect(open(i)).resolves.toBe("opened");
+          continue;
+        }
+        await expect(open(i)).rejects.toThrow("daily brief");
+        connect(i + 10, "old-pattern", resource.id);
+        await expect(open(i + 10)).rejects.toThrow("daily brief");
+      }
+      connect(20, supportedResources[0]!.urlPattern, "document");
+      await expect(open(20)).resolves.toBe("opened");
+      connect(21, "https://mail.google.com/old-pattern/*");
+      await expect(open(21)).rejects.toThrow("daily brief");
+      impl.addChatMessages(chatId, OWNER, [{type: "message", message: "Check the calendar."}]);
+      for (const id of [0, 1, 2, 10, 11, 12]) await expect(open(id)).resolves.toBe("opened");
+    }));
+
+  it("requires a read-only owner connection and records only the current brief pointer", () =>
+    freshImpl(async impl => {
+      expect(() => impl.setOrbitCalendar(2)).toThrow("Not an Orbit");
+      const chatId = dueOrbitBrief(impl);
+      impl.startAgent = () => {};
+      const connect = (id: number, resourceTypeId: string, creatorUserId = OWNER_USER_ID) =>
+        impl.storage.gatekeepers.put({id, creatorUserId, createdAccountId: 1, resourceTitle: "Team", class: {},
+          creationSpec: {type: "gatekeeper", vendorId: "google", resourceTypeId}});
+      connect(1, "calendar");
+      connect(2, "meeting-prep", "someone else");
+      connect(3, "meeting-prep");
+      connect(4, "gmail");
+      for (const id of [1, 2, 4, 5]) expect(() => impl.setOrbitCalendar(id)).toThrow("read-only");
+      impl.setOrbitCalendar(3);
+      const current = () => impl.storage.orbit.get();
+      expect(current().meetingPrep).toEqual({id: 3, title: "Team"});
+      await impl.runAlarmTasks();
+      const brief = messages(impl).find(m => m.type === "agentNudge")!;
+      expect(current().meetingPrep).toEqual({id: 3, title: "Team", briefSequence: brief.sequence});
+      expect(JSON.stringify(brief)).not.toContain("Team");
+      for (const id of [1, 3, 4]) {
+        await expect(impl.openGatekeeperSession(id, {}, {from: "agent", chatId})).rejects.toThrow("daily brief");
+      }
+      await impl.setOrbitSettings({...current().settings, dailyBrief: undefined});
+      expect(current().meetingPrep).toEqual({id: 3, title: "Team"});
+      impl.setOrbitCalendar(null);
+      expect(current().meetingPrep).toBeUndefined();
+    }));
+});
+
 describe("Orbit watchlist delivery", () => {
   const topic = "Cape Lookout trail closures";
 

@@ -4,7 +4,8 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { Toasty, TooltipProvider } from '@cloudflare/kumo'
-import type { AiChatMessage, OrbitFollowUp, OrbitMemory, Overseer } from '@gadgets/workshop-shared/api'
+import type { AiChatMessage, OrbitFollowUp, OrbitMemory, OrbitState, Overseer } from '@gadgets/workshop-shared/api'
+import type { GoogleMeetingSession } from '../../../../gatekeeper-google/src/meeting-types'
 import '../../styles.css'
 import { OrbitWorkspace } from './OrbitWorkspace'
 
@@ -17,7 +18,14 @@ const api = vi.hoisted(() => {
   const history: AiChatMessage[] = []
   const followUps: OrbitFollowUp[] = []
   const memories: OrbitMemory[] = []
+  const nextMeeting = vi.fn<GoogleMeetingSession['nextMeeting']>(async () => null)
+  const dispose = vi.fn<() => void>()
+  const meetingConnection = (_id: number) => ({
+    [Symbol.dispose]: dispose, openSession: () => ({ [Symbol.dispose]: dispose, nextMeeting }),
+  })
   const stub = {
+    getGatekeeperById: vi.fn<typeof meetingConnection>(meetingConnection),
+    setOrbitCalendar: vi.fn<Overseer['setOrbitCalendar']>(async () => {}),
     subscribeToChat: lease, viewChat: lease, onRpcBroken: () => {},
     subscribeToWorkpieces: async () => lease(), subscribeToActions: async () => lease(),
     listActions: async () => ({ entries: [] }), listPreApprovableActions: async () => [],
@@ -30,8 +38,11 @@ const api = vi.hoisted(() => {
     sendChatMessage: vi.fn<Overseer['sendChatMessage']>(async () => {}),
     setOrbitSettings: vi.fn<Overseer['setOrbitSettings']>(async () => {}),
   }
-  const auth = { whoami: async () => user, getPreferredModel: async () => null }
-  return { auth, user, model, stub, history, followUps, memories, name: 'Nova', overseer: { stub } }
+  const auth = { whoami: async () => user, getPreferredModel: async () => null,
+    listGatekeeperVendors: async () => [{ id: 'google', description: { displayName: 'Google' },
+      supportedResources: [{ id: 'meeting-prep', title: 'Meeting prep', urlPattern: 'https://calendar.google.com/agenda/:calendarId/*' }] }] }
+  return { auth, user, model, stub, history, followUps, memories, name: 'Nova', overseer: { stub },
+    calendar: undefined as OrbitState['meetingPrep'], nextMeeting, dispose }
 })
 vi.mock('../../AuthContext', () => ({
   useAuthenticatedApi: () => ({ authenticatedApi: api.auth, currentUser: api.user, isCurrentUserConfirmed: true }),
@@ -44,7 +55,8 @@ vi.mock('@tanstack/react-router', async original => ({
 vi.mock('../../useWorkspaceOpen', () => ({
   useWorkspaceOpen: () => ({
     overseer: api.overseer, metadata: { id: 'abc', orbit: { mainChatId: 0, unanswered: 0, followUps: api.followUps,
-      memories: api.memories, settings: { name: api.name, instructions: '', modelId: api.model.id } } },
+      memories: api.memories, meetingPrep: api.calendar, settings: { name: api.name, instructions: '', modelId: api.model.id,
+        dailyBrief: api.calendar ? { time: '08:00', timeZone: 'America/Chicago' } : undefined } } },
   }),
 }))
 
@@ -58,6 +70,11 @@ afterEach(async () => {
   api.followUps.length = 0
   api.memories.length = 0
   api.name = 'Nova'
+  api.calendar = undefined
+  api.nextMeeting.mockReset()
+  api.dispose.mockClear()
+  api.stub.setOrbitCalendar.mockClear()
+  api.stub.getGatekeeperById.mockClear()
   api.stub.updateOrbitMemory.mockClear()
   api.stub.updateOrbitFollowUp.mockClear()
   localStorage.removeItem('orbit-dismiss-abc-0-1')
@@ -281,6 +298,58 @@ it('previews only the approved public queries, limits the count and supports rem
   expect(api.stub.setOrbitSettings).toHaveBeenLastCalledWith(expect.objectContaining({
     watchlist: ['Trail 1', 'Trail 3'],
   }))
+})
+
+const seedBriefs = () => {
+  for (const sequence of [0, 1]) {
+    api.history.push({ type: 'agentNudge', chatId: 0, sequence, timestamp: new Date(),
+      author: { type: 'gadget', name: 'Nova', id: 'example' }, orbitBrief: true })
+  }
+  api.calendar = { id: 12, title: 'Work', briefSequence: 1 }
+}
+
+it('shows one current meeting in brief time, clears stale details on revocation and omits a cancelled meeting', async () => {
+  seedBriefs()
+  const start = new Date('2099-01-08T15:30:00Z')
+  api.nextMeeting.mockResolvedValueOnce({ title: 'Launch review', start, end: new Date(start.getTime() + 3600000),
+    url: 'https://calendar.google.com/calendar/event?eid=launch', agenda: ['<b>Pilot</b>', 'Who signs off?'],
+    materials: [{ title: 'Roadmap', url: 'https://drive.google.com/open?id=plan' }] })
+  await render(360)
+  expect(api.stub.getGatekeeperById).toHaveBeenCalledExactlyOnceWith(12)
+  expect(api.dispose).toHaveBeenCalledTimes(2)
+  const card = host.querySelector<HTMLElement>('[aria-label="Next meeting"]')!
+  expect(card.textContent).toContain('9:30')
+  expect(card.textContent).toContain('Who signs off?')
+  expect(card.textContent).toContain('<b>Pilot</b>')
+  expect(card.querySelectorAll('a')).toHaveLength(2)
+  expect(card.scrollWidth).toBe(card.clientWidth)
+  api.nextMeeting.mockRejectedValueOnce(new Error('Provider details must not leak'))
+  await click('Refresh meeting')
+  expect(host.textContent).not.toContain('Launch review')
+  expect(host.textContent).not.toContain('Provider details')
+  expect(host.textContent).toContain('Couldn’t check Google Calendar · Work')
+  await click('Retry')
+  expect(host.textContent).not.toContain('Couldn’t check')
+  expect(host.textContent).toContain('Daily brief')
+  expect(host.querySelector('[aria-label="Next meeting"]')).toBeNull()
+})
+
+it('can preview or turn off meeting prep in Tasks without a new automatic brief', async () => {
+  api.calendar = { id: 12, title: 'Work' }
+  await render(1120)
+  await click('Tasks')
+  expect(api.nextMeeting).not.toHaveBeenCalled()
+  await click('Preview meeting')
+  expect(host.textContent).toContain('No upcoming meetings')
+  await click('Turn off')
+  expect(api.stub.setOrbitCalendar).toHaveBeenCalledExactlyOnceWith(null)
+})
+
+it('does not look up the calendar in an expired brief', async () => {
+  seedBriefs()
+  api.history[1].timestamp = new Date(Date.now() - 86400001)
+  await render(1120)
+  expect(api.nextMeeting).not.toHaveBeenCalled()
 })
 
 it('renders plain source text, dated external links and failures beside a daily brief', async () => {

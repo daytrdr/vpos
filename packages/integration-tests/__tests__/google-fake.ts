@@ -323,8 +323,8 @@ export class FakeGoogle {
   };
 
   /** Connect `api`'s user to the Google account of OAuth code `code`, through the gatekeeper's own flow. */
-  async connect(harness: Harness, api: RpcStub<AuthenticatedApi>, code: string) {
-    await this.#consent(harness, api, await api.connectAccount(GOOGLE_VENDOR_ID), code);
+  async connect(harness: Harness, api: RpcStub<AuthenticatedApi>, code: string, resourceTypeIds?: string[]) {
+    await this.#consent(harness, api, await api.connectAccount(GOOGLE_VENDOR_ID, resourceTypeIds), code);
     return await waitFor("the connected Google account", async () =>
       (await listConnectedAccounts(api)).find(account => account.vendorId === GOOGLE_VENDOR_ID) ?? null);
   }

@@ -9,7 +9,7 @@ export type CalendarConfiguratorValues = {
 }
 
 export interface CalendarConfiguratorRpc {
-  /** List writable calendars matching the search query. */
+  /** List matching calendars the connection permits. Meeting prep also includes readers. */
   listCalendars(query: string): Promise<ConfiguratorOption[]>;
 
   /** Return whether the connected account can write the exact calendar. */

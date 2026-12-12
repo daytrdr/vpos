@@ -29,7 +29,7 @@ import { applyCodeChange, changedGadgets, codeChangeSerializedSize, composeCodeC
   MAX_CODE_CHANGE_SIZE, transformCodeChange, validateCodeChangeContent, validateCodeChangeSchema,
   isGitlinkRef, requireTextFiles, submoduleMessage, type BytesRef, type FileContent,
   type CodeContent, type CodeChange } from "@gadgets/workshop-shared/code-change";
-import { type AgentCatalog, type ApplyActionsResult, type BranchId, type BranchView, Gatekeeper, GatekeeperUserVerifier, HookInitiator, ResourceDescription, ApprovalQueue, ActionDescription, ObservationAuthorizer, ObservationDescription, VendorDescription, SupportedResource, resolveRequestedResource, matchesResourceUrlPattern, HookController, HookDescription, ActionKind, GitCache, GitPullHints, type GitPullTransfer, type GitShallowInfo, getResourceTypeId, MAX_BUFFERED_BLOB_SIZE } from "@gadgets/workshop-shared/gatekeeper";
+import { type AgentCatalog, type ApplyActionsResult, type BranchId, type BranchView, Gatekeeper, GatekeeperUserVerifier, HookInitiator, ResourceDescription, ApprovalQueue, ActionDescription, ObservationAuthorizer, ObservationDescription, VendorDescription, SupportedResource, resolveRequestedResource, matchesResourceUrlPattern, HookController, HookDescription, ActionKind, GitCache, GitPullHints, type GitPullTransfer, type GitShallowInfo, getResourceTypeId, findResourceType, MAX_BUFFERED_BLOB_SIZE } from "@gadgets/workshop-shared/gatekeeper";
 import {
   DurableObject, WorkerEntrypoint, RpcStub as NativeRpcStub,
   RpcTarget as NativeRpcTarget, restore, tracing,
@@ -1654,6 +1654,7 @@ class OverseerImpl implements AgentHooks {
       mode: "review", chatToken: crypto.randomUUID()});
     const previous = this.storage.orbit.get();
     this.storage.orbit.put({settings, mainChatId: id, unanswered: 0,
+      meetingPrep: previous?.meetingPrep && {...previous.meetingPrep, briefSequence: undefined},
       followUps: previous?.followUps, watch: previous?.watch, memories: previous?.memories});
     this.#orbitScheduleChanged();
   }
@@ -1691,7 +1692,8 @@ class OverseerImpl implements AgentHooks {
     }
     const settings: OrbitSettings = {name, instructions, modelId, ...reminderPreferences(input)};
     const next: OrbitState = {settings, mainChatId: current.mainChatId, unanswered: 0,
-      followUps: current.followUps, memories: current.memories};
+      followUps: current.followUps, memories: current.memories, meetingPrep: current.meetingPrep};
+    if (!dailyBrief && next.meetingPrep) next.meetingPrep = {...next.meetingPrep, briefSequence: undefined};
     if (topics.length) {
       settings.watchlist = topics;
       if (current.watch) {
@@ -1705,6 +1707,22 @@ class OverseerImpl implements AgentHooks {
     }
     this.storage.orbit.put(next);
     this.#orbitScheduleChanged();
+  }
+
+  setOrbitCalendar(id: WorkpieceId | null): void {
+    const state = this.storage.orbit.get();
+    if (!state || !this.ownerId) throw new Error("Not an Orbit workspace.");
+    if (id === null) {
+      this.storage.orbit.put({...state, meetingPrep: undefined});
+      return;
+    }
+    const record = this.storage.gatekeepers.get(id);
+    const spec = record?.creationSpec;
+    if (!record || record.creatorUserId !== this.ownerId || record.createdAccountId === undefined ||
+        spec?.type !== "gatekeeper" || spec.vendorId !== "google" || spec.resourceTypeId !== "meeting-prep") {
+      throw new Error("Choose a read-only Google meeting prep connection.");
+    }
+    this.storage.orbit.put({...state, meetingPrep: {id, title: record.resourceTitle || "Google Calendar"}});
   }
 
   #requireOrbitSource({chatId, sequence}: OrbitSource, profileId: string): void {
@@ -1823,7 +1841,10 @@ class OverseerImpl implements AgentHooks {
       return;
     }
     const unanswered = state.unanswered + 1;
-    this.storage.orbit.put({...state, unanswered, ...(unanswered >= 3
+    // Keep only a pointer. The owner reads current details through the selected connection
+    // when viewing the brief. No invitation text enters durable history or the model prompt.
+    const meetingPrep = state.meetingPrep && {...state.meetingPrep, briefSequence: sequence};
+    this.storage.orbit.put({...state, meetingPrep, unanswered, ...(unanswered >= 3
         ? {paused: "unanswered" as const, nextBriefAt: undefined} : {nextBriefAt})});
     this.enrollChatParticipant(id, context.profile.id);
     const commitments = briefCommitments(state.followUps);
@@ -10149,14 +10170,28 @@ class OverseerImpl implements AgentHooks {
       id: number, facet: Fetcher<Gatekeeper<Session>>, caller: GatekeeperCaller,
       executionId?: string, holder?: SessionHolder): Promise<RpcStub<Session>> {
     this.assertGatekeeperUsable(id);
-    if (caller.from === "agent" && this.storage.orbit.get()?.mainChatId === caller.chatId &&
-        this.#webSearchBinding()?.id === id) {
-      // The automatic turn cannot send free-form queries, including on a resumed execution.
-      for (const row of this.storage.chats.list({prefix: chatKeyPrefix(caller.chatId), reverse: true})) {
-        if (row.type === "agentNudge" && row.orbitBrief) {
-          throw new Error("Only the owner's approved watchlist can search during a daily brief.");
+    if (caller.from === "agent" && this.storage.orbit.get()?.mainChatId === caller.chatId) {
+      const spec = this.storage.gatekeepers.get(id)?.creationSpec;
+      const google = spec?.type === "gatekeeper" && spec.vendorId === "google";
+      // The automatic turn cannot initiate additional lookups, including after a resume.
+      if (google || (spec?.type === "ambient" && spec.vendorId === "websearch")) {
+        for (const row of this.storage.chats.list({prefix: chatKeyPrefix(caller.chatId), reverse: true})) {
+          if (row.type === "agentNudge" && row.orbitBrief) {
+            if (!google) throw new Error("Only the owner's approved watchlist can search during a daily brief.");
+            let type = spec.resourceTypeId;
+            if (type === undefined) {
+              // Older connections carry only the original pattern. Never guess from a URL.
+              const vendor = (await this.#listGatekeeperVendorsCached()).find(v => v.id === spec.vendorId);
+              type = findResourceType(vendor?.supportedResources ?? [], undefined, spec.typeUrlPattern)?.id;
+              if (!type) throw new Error("The daily brief cannot identify this Google connection.");
+            }
+            if (["calendar", "meeting-prep", "gmail", "group"].includes(type)) {
+              throw new Error("The daily brief cannot access Google Calendar or mail.");
+            }
+            break;
+          }
+          if (isTurnPrompt(row) || row.type === "agentCallback" || row.type === "slashCommand") break;
         }
-        if (isTurnPrompt(row) || row.type === "agentCallback" || row.type === "slashCommand") break;
       }
     }
     await this.settleMoves(id, facet as unknown as ApplyingGatekeeperFacet);
@@ -16395,6 +16430,11 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     this.impl.updateOrbitMemory(change, this.clientProfileId);
   }
 
+  async setOrbitCalendar(id: WorkpieceId | null): Promise<void> {
+    if (!this.isOwner) throw new Error("Unauthorized");
+    this.impl.setOrbitCalendar(id);
+  }
+
   async setTitle(title: string): Promise<void> {
     let ownerId = this.impl.ownerId;
     if (!ownerId) throw new Error("Workspace has been deleted.");
@@ -18218,6 +18258,7 @@ class UseOverseerInterface extends RpcTarget implements Overseer {
   async setOrbitSettings(_settings: OrbitSettings): Promise<void> { this.#deny(); }
   async updateOrbitFollowUp(_change: OrbitFollowUpChange): Promise<void> { this.#deny(); }
   async updateOrbitMemory(_change: OrbitMemoryChange): Promise<void> { this.#deny(); }
+  async setOrbitCalendar(_id: WorkpieceId | null): Promise<void> { this.#deny(); }
   async setTitle(_title: string): Promise<void> { this.#deny(); }
   async deleteSelf(): Promise<void> { this.#deny(); }
   async getAdminGrant(): Promise<AdminAccessGrant | null> { this.#deny(); }

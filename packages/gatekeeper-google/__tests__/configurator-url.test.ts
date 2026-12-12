@@ -26,6 +26,7 @@ vi.mock("@gadgets/configurator-ui", () => ({
 import bigQueryConfigurator from "../src/configurator/bigquery-configurator-ui";
 import driveConfigurator from "../src/configurator/drive-configurator-ui";
 import calendarConfigurator from "../src/configurator/calendar-configurator-ui";
+import meetingConfigurator from "../src/configurator/meeting-configurator-ui";
 import type { CalendarConfiguratorRpc } from "../src/configurator/calendar-configurator-types";
 import gmailConfigurator from "../src/configurator/gmail-configurator-ui";
 import googleGroupConfigurator from "../src/configurator/google-group-configurator-ui";
@@ -159,6 +160,20 @@ describe("Google Group configurator URLs", () => {
 });
 
 describe("Calendar configurator URLs", () => {
+  it("prefills a known calendar without opting in to file links from a suggested URL", async () => {
+    const ui: CalendarConfiguratorRpc = {
+      listCalendars: async () => [{value: "team@example.com", title: "Team"}],
+      getPrimaryCalendarId: vi.fn(), canWriteCalendar: vi.fn(),
+    };
+    const values = await meetingConfigurator.initialValuesFromResourceUrl({
+      resourceUrl: "https://calendar.google.com/agenda/team%40example.com/?materials=links", ui,
+      resourceUrlPattern: "https://calendar.google.com/agenda/:calendarId/*",
+    });
+    expect(values).toEqual({calendarId: "team@example.com", materials: "off"});
+    expect(parseResourceUrl(meetingConfigurator.resourceUrl({values: {...values, materials: "links"}, ui})))
+      .toEqual({kind: "meeting", calendarId: "team@example.com", materials: true});
+  });
+
   it("resolves an account-relative primary prefill to a stable calendar ID", async () => {
     const ui = {
       getPrimaryCalendarId: vi.fn(async () => "person@example.com"),

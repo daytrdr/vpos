@@ -13,6 +13,9 @@ This package provides Google OAuth integration for Gadgets. It serves two purpos
 
 A single Google OAuth client is used for both. Set it up as follows.
 
+For a limited Orbit pilot, follow the [Google connection guide](../../docs/orbit-google.md).
+It covers the independent read-only meeting grant and the checks to run before rollout.
+
 ## Setting Up Google OAuth Credentials
 
 If you're running this project locally and want to use Google API integrations, you'll need to create your own Google OAuth credentials. This guide walks you through the process step-by-step.

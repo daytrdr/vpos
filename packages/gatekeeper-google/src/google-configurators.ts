@@ -309,8 +309,10 @@ export class GoogleGroupConfiguratorUI extends RpcTarget implements GoogleGroupC
 // RPC interface exposed by Gatekeeper to the resource selection/configuration iframe.
 @validateRpc()
 export class CalendarConfiguratorUI extends RpcTarget implements CalendarConfiguratorRpc {
-  constructor(getToken: () => Promise<GoogleAccessToken>) {
+  #includeReaders: boolean;
+  constructor(getToken: () => Promise<GoogleAccessToken>, includeReaders = false) {
     super();
+    this.#includeReaders = includeReaders;
     googleTokenGetters.set(this, getToken);
   }
 
@@ -332,7 +334,7 @@ export class CalendarConfiguratorUI extends RpcTarget implements CalendarConfigu
     if (!options) {
       options = (async () => {
         let api = await calendarApi(this);
-        let calendars = await api.listCalendars({ maxResults: 250 });
+        let calendars = await api.listCalendars({ maxResults: 250, includeReaders: this.#includeReaders });
         return calendars.map(calendar => ({
           value: calendar.id,
           title: calendar.summary,

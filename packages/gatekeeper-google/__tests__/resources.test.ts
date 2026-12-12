@@ -40,6 +40,7 @@ describe("resource declarations", () => {
       "https://docs.google.com/spreadsheets/d/:spreadsheetId/*",
       "https://docs.google.com/presentation/d/:presentationId/*",
       "https://calendar.google.com/calendar/:calendarId/*",
+      "https://calendar.google.com/agenda/:calendarId/*",
       "https://drive.google.com/drive/my-drive",
       "https://drive.google.com/drive/folders/:folderId",
       "https://drive.google.com/file/d/:fileId/view",

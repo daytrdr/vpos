@@ -7,6 +7,7 @@ import { unreadCountOf, useUnreadState } from '../notifications/UnreadStateBridg
 import { OrbitWatchHistory } from './OrbitWatchHistory'
 import { OrbitCommitments } from './OrbitCommitments'
 import { OrbitRoutines } from './OrbitRoutines'
+import { OrbitCalendar } from './OrbitCalendar'
 
 const status = (chat: AiChatMetadata) => {
   if (chat.awaitingDecision) return 'Needs you'
@@ -64,6 +65,7 @@ export const OrbitTasks = ({ workspaceId, state, chats, chatId, overseer, onOpen
         </div>
         <Button size="sm" onClick={onPersonalize}>{brief ? 'Manage' : 'Set up'}</Button>
       </div>
+      <OrbitCalendar overseer={overseer} state={state} />
       <OrbitWatchHistory state={state} workspaceId={workspaceId} />
       <OrbitRoutines overseer={overseer} />
       <div className="flex flex-wrap gap-5 border-t border-kumo-line pt-5 text-xs font-medium text-kumo-link">

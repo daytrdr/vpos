@@ -11,6 +11,8 @@ import type {
   PersonAvailability,
 } from "./calendar-types";
 import { AccessTokenProvider, fetchWithAuthRetry } from "./auth-retry";
+import { upcomingMeeting, type Invitation } from "./meeting";
+import type { GoogleMeeting } from "./meeting-types";
 
 const CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3";
 
@@ -21,6 +23,7 @@ export const MAX_FREE_BUSY_CALENDARS = 50;
 
 export type GoogleCalendarListOptions = {
   maxResults?: number;
+  includeReaders?: boolean;
 };
 
 // Google's calendar roles split "can edit the calendar" from "can see private event details":
@@ -260,9 +263,8 @@ export class GoogleCalendarApi {
     do {
       let params = new URLSearchParams({
         maxResults: "250",
-        // Only surface calendars the user can edit. Google filters on its role ordering, so a
-        // limited writer's calendars are included but a reader's are not.
-        minAccessRole: CALENDAR_PICKER_MIN_ACCESS_ROLE,
+        // The separate meeting picker also permits read-only calendars.
+        minAccessRole: opts.includeReaders ? "reader" : CALENDAR_PICKER_MIN_ACCESS_ROLE,
         fields: "items(id,summary,description,timeZone,accessRole,primary),nextPageToken",
       });
       if (pageToken) params.set("pageToken", pageToken);
@@ -306,6 +308,31 @@ export class GoogleCalendarApi {
       if (error instanceof GoogleCalendarApiError && error.status === 404) return false;
       throw error;
     }
+  }
+
+  /** Read live instances in start order, including exceptions moved into the window. */
+  async nextMeeting(calendarId: string, materials: boolean, now = Date.now()): Promise<GoogleMeeting | null> {
+    const params = new URLSearchParams({
+      timeMin: new Date(now).toISOString(), timeMax: new Date(now + 86400000).toISOString(),
+      singleEvents: "true", showDeleted: "false", eventTypes: "default", orderBy: "startTime",
+      maxResults: "100", timeZone: "UTC",
+      fields: "nextPageToken,accessRole,items(summary,status,visibility,eventType,start,end,htmlLink," +
+        "description,attendees(self,responseStatus)" + (materials ? ",attachments(title,fileUrl)" : "") + ")",
+    });
+    for (let i = 0; i < MAX_LIST_EVENTS; i += 100) {
+      const page = await this.#fetch<{items?: Invitation[], nextPageToken?: string, accessRole?: string}>(
+        `/calendars/${encodeCalendarId(calendarId)}/events?${params}`);
+      if (!["reader", "writer", "writerWithoutPrivateAccess", "owner"].includes(page.accessRole ?? "")) {
+        throw new Error("Google Calendar event access is unavailable.");
+      }
+      for (const event of page.items ?? []) {
+        const meeting = upcomingMeeting(event, now, materials);
+        if (meeting) return meeting;
+      }
+      if (!page.nextPageToken) return null;
+      params.set("pageToken", page.nextPageToken);
+    }
+    throw new Error("Too many Google Calendar event pages.");
   }
 
   /** Lists all events in the window, paginating fully. */
