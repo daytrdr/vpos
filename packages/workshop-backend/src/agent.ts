@@ -3269,6 +3269,10 @@ async function runAgentPass(
         break;
       }
 
+      case "orbitReminder":
+        // A notification for the owner. It is never an instruction to the agent.
+        break;
+
       case "agentNudge":
         // A decision resume's durable handoff, without impersonating a new user prompt. A nudge
         // without text only marks a recovery boundary.

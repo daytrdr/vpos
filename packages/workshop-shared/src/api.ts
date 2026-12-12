@@ -5819,7 +5819,29 @@ export type OrbitSettings = {
   modelId: string | null;
   /** Opt in to one daily check-in at HH:mm in the selected IANA time zone. */
   dailyBrief?: {time: string, timeZone: string};
+  /** Home IANA zone for follow-up suggestions, independent of the daily brief. */
+  timeZone?: string;
+  /** Hold reminders during this local interval, which may span midnight. */
+  quietHours?: {start: string, end: string};
 };
+
+/** A durable link to a message in the assistant's private workspace. */
+export type OrbitSource = {chatId: number, sequence: number};
+
+/** One owner-confirmed commitment per source. A revision identifies a single actionable version. */
+export type OrbitFollowUp = {
+  source: OrbitSource;
+  title: string;
+  dueAt: number;
+  timeZone: string;
+  revision: string;
+  status: "pending" | "reminded" | "done" | "cancelled";
+};
+
+/** Saving without a revision creates a new item. All later actions require the version on screen. */
+export type OrbitFollowUpChange =
+  | {action: "save", source: OrbitSource, revision?: string, title: string, dueAt: number, timeZone: string}
+  | {action: "done" | "cancel" | "snooze", revision: string};
 
 /** Live state of the owner's personal assistant, delivered with open workspace metadata. */
 export type OrbitState = {
@@ -5833,6 +5855,8 @@ export type OrbitState = {
   unanswered: number;
   /** Why the server stopped automatic check-ins, if it did. */
   paused?: "unanswered" | "model";
+  /** Open commitments and a bounded history of completed or cancelled ones. */
+  followUps?: OrbitFollowUp[];
 };
 
 /**
@@ -6590,6 +6614,8 @@ export interface Overseer extends RpcTarget {
 
   /** Update the owner's Orbit preferences and schedule. Refused in ordinary workspaces. */
   setOrbitSettings(settings: OrbitSettings): Promise<void>;
+  /** Confirm, edit or resolve a personal follow-up. Only the Orbit owner can do this. */
+  updateOrbitFollowUp(change: OrbitFollowUpChange): Promise<void>;
 
   /**
    * Get metadata describing this workspace and subscribe to changes.
@@ -8579,12 +8605,19 @@ export type AiChatMessageBody = {
   type: "agentNudge";
   /** An automatic daily brief, attributed to Orbit rather than a message from the owner. */
   orbitBrief?: true;
+  /** Source messages for the commitments included in this brief. */
+  orbitSources?: {title: string, source: OrbitSource}[];
   /**
    * The note the model reads, as a user message. Absent when the record only marks the segment
    * boundary, as for Stop and for a Retry with nothing to tell the agent, which then reruns on
    * the same history.
    */
   text?: string;
+} | {
+  /** A batched in-app notification. It neither invokes a model nor ends a pending decision. */
+  type: "orbitReminder";
+  /** Snapshot the displayed titles and fence actions to the delivered revisions. */
+  items: {revision: string, title: string}[];
 } | {
   /**
    * A user denied a pending gatekeeper action on the chat's branch whose gatekeeper reported that

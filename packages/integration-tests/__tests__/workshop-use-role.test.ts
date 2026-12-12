@@ -86,6 +86,7 @@ const DENIED_OVERSEER: Record<Exclude<keyof Overseer, keyof RpcTarget | UseSurfa
     (ws: RpcStub<Overseer>) => unknown> = {
   setTitle: ws => ws.setTitle("Title"),
   setOrbitSettings: ws => ws.setOrbitSettings({ name: "Nova", instructions: "", modelId: null }),
+  updateOrbitFollowUp: ws => ws.updateOrbitFollowUp({ action: "done", revision: "item" }),
   deleteSelf: ws => ws.deleteSelf(),
   getAdminGrant: ws => ws.getAdminGrant(),
   grantAdminAccess: ws => ws.grantAdminAccess(),

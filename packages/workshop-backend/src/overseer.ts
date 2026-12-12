@@ -1,3 +1,4 @@
+import { briefCommitments, changeFollowUps, nextReminder, reminderPreferences } from "./orbit-follow-ups";
 import { BRIEF_PROMPT, nextOrbitBrief, orbitInstructions } from "./orbit";
 import { RpcCompatible, RpcStub, RpcTarget } from "capnweb";
 import type { ChatTimelineHead, GadgetSnapshotClient } from "@gadgets/workshop-shared/api";
@@ -9,7 +10,7 @@ import {
   MAX_ADMIN_AUDIT_ARG_LENGTH, SNAPSHOT_SHARING_ERROR_CODES,
   createAccessConfirmationError, createAdminAccessError, createAdminGrantError,
   createFeedbackReportError, createSnapshotSharingError, getAccessConfirmationErrorCode,
-  type AccessConfirmationErrorCode, type OrbitSettings, type OrbitState, isAgentRun,
+  type AccessConfirmationErrorCode, type OrbitSettings, type OrbitState, type OrbitFollowUpChange, isAgentRun,
   type AdminAccessExposure, type AdminAccessGrant, type AdminAccessRecord,
   type AdminAutoApproval, type AdminChatState, type AdminFileContent,
   type AdminGatekeeperInfo, type AdminObserver, type AdminPendingChange,
@@ -187,14 +188,15 @@ import {
 const logger = createWorkshopLogger("workshop.overseer");
 
 function isCountableChatMessage(message: StoredChatMessage): boolean {
-  return message.type === "message" && message.generatedBySlashCommandSequence === undefined &&
-    (!!message.message.trim() || !!message.attachments?.length);
+  return message.type === "orbitReminder" ||
+    (message.type === "message" && message.generatedBySlashCommandSequence === undefined &&
+      (!!message.message.trim() || !!message.attachments?.length));
 }
 
 function headForMessage(meta: AiChatMetadata, message?: StoredChatMessage): ChatTimelineHead {
   return message && isCountableChatMessage(message) ? {chatTitle: meta.title, latestSequence: message.sequence,
     latestActivityAt: message.timestamp, latestMessagePreview: message.type === "message"
-      ? message.message.trim().split(/[\r\n]/, 1)[0].slice(0, 240) || "Attachment" : "",
+      ? message.message.trim().split(/[\r\n]/, 1)[0].slice(0, 240) || "Attachment" : "Follow-up reminder",
     latestAuthor: {type: message.author.type, id: message.author.id, name: message.author.name}}
     : {chatTitle: meta.title, latestSequence: -1, latestMessagePreview: ""};
 }
@@ -1532,8 +1534,8 @@ class OverseerImpl implements AgentHooks {
     }
 
     let times: number[] = [];
-    const brief = this.storage.orbit.get()?.nextBriefAt;
-    if (brief !== undefined) times.push(brief);
+    const deadline = this.#orbitDeadline();
+    if (deadline !== undefined) times.push(deadline);
     if (this.#userUpdatesQueued()) {
       times.push(this.#userUpdatesRetryAt || Date.now() + 1_000);
     }
@@ -1615,14 +1617,17 @@ class OverseerImpl implements AgentHooks {
       }
       do {
         this.#resumeInterruptedAgents();
-        let results = await Promise.allSettled([
+        const work = Promise.allSettled([
           this.waitForAllAgentsToComplete(),
-          this.#runOrbitBrief(),
           this.drainAllPendingAgentCalls(),
           this.deliverDirtyChats(),
           this.deliverUserUpdates(),
         ]);
-        for (let result of results) {
+        if (this.storage.orbit.get()) {
+          // Even a failed schedule lookup must keep the other work alive until it settles.
+          await this.#watchOrbitSchedule(work).finally(() => work);
+        }
+        for (let result of await work) {
           if (result.status === "rejected") throw result.reason;
         }
         if (this.#resumeErrors.size > 0) throw this.#resumeErrors.values().next().value;
@@ -1643,8 +1648,8 @@ class OverseerImpl implements AgentHooks {
     const id = this.nextChatId(), now = this.getChatTimestamp();
     this.storage.chatMeta.put({id, title: "Main conversation", started: now, lastActive: now,
       mode: "review", chatToken: crypto.randomUUID()});
-    this.storage.orbit.put({settings, mainChatId: id, unanswered: 0});
-    this.#updateAlarm();
+    this.storage.orbit.put({settings, mainChatId: id, unanswered: 0, followUps: this.storage.orbit.get()?.followUps});
+    this.#orbitScheduleChanged();
   }
 
   getOrbitInstructions(): string | undefined {
@@ -1667,15 +1672,99 @@ class OverseerImpl implements AgentHooks {
     if (!this.ownerId || !latest || JSON.stringify(latest) !== JSON.stringify(current)) {
       throw new Error("Orbit changed while saving. Please try again.");
     }
-    const settings: OrbitSettings = {name, instructions, modelId};
-    const next: OrbitState = {settings, mainChatId: current.mainChatId, unanswered: 0};
+    const settings: OrbitSettings = {name, instructions, modelId, ...reminderPreferences(input)};
+    const next: OrbitState = {settings, mainChatId: current.mainChatId, unanswered: 0, followUps: current.followUps};
     if (dailyBrief) {
       settings.dailyBrief = {time: dailyBrief.time, timeZone: dailyBrief.timeZone};
       next.nextBriefAt = nextOrbitBrief(dailyBrief, Date.now());
       if (current.nextBriefAt !== undefined) next.unanswered = current.unanswered;
     }
     this.storage.orbit.put(next);
+    this.#orbitScheduleChanged();
+  }
+
+  updateOrbitFollowUp(change: OrbitFollowUpChange, profileId: string): void {
+    const state = this.storage.orbit.get();
+    if (!state || !this.ownerId) throw new Error("Not an Orbit workspace.");
+    if (change.action === "save") {
+      const {chatId, sequence} = change.source;
+      if (![chatId, sequence].every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error("Invalid source.");
+      const msg = this.storage.chats.get(chatKey(chatId, sequence));
+      const meta = this.storage.chatMeta.get(chatId);
+      if (!meta || isAgentRun(meta) || msg?.type !== "message" || !isChatParticipation(msg) ||
+          msg.author.id !== profileId || !msg.message.trim()) throw new Error("Original message is unavailable.");
+    }
+    const followUps = changeFollowUps(state.followUps ?? [], change, Date.now());
+    this.storage.orbit.put({...state, followUps});
+    this.#orbitScheduleChanged();
+  }
+
+  #orbitDeadline(): number | undefined {
+    const state = this.storage.orbit.get();
+    if (!state) return;
+    const reminder = nextReminder(state, Date.now());
+    return reminder === undefined ? state.nextBriefAt : Math.min(reminder, state.nextBriefAt ?? Infinity);
+  }
+
+  #wakeOrbit?: () => void;
+
+  #orbitScheduleChanged(): void {
+    this.#wakeOrbit?.();
     this.#updateAlarm();
+  }
+
+  // A live alarm can span many turns and re-armed invocations. While it owns the DO, wake
+  // this same run at the next deadline, on an edit, or when the rest of the pass finishes.
+  async #watchOrbitSchedule(work: Promise<unknown>): Promise<void> {
+    let finished = false;
+    void work.then(() => {
+      finished = true;
+      this.#wakeOrbit?.();
+    });
+    for (;;) {
+      await this.#runOrbitSchedule();
+      if (finished || !this.ownerId || this.storage.deleting.get()) return;
+      const next = this.#orbitDeadline();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await new Promise<void>(resolve => {
+        this.#wakeOrbit = resolve;
+        if (next !== undefined) {
+          timer = setTimeout(resolve, Math.max(0, Math.min(next - Date.now(), ALARM_HANDLER_BUDGET_MS)));
+        }
+      });
+      clearTimeout(timer);
+      this.#wakeOrbit = undefined;
+      if (finished) return;
+    }
+  }
+
+  async #runOrbitSchedule(): Promise<void> {
+    const orbit = this.storage.orbit.get();
+    if (!orbit) return;
+    if ((nextReminder(orbit, Date.now()) ?? Infinity) <= Date.now()) {
+      const profileId = await this.getOwnerProfileId();
+      // Re-read after the profile lookup. A concurrent edit, opt-out or workspace deletion wins.
+      const state = this.storage.orbit.get();
+      const now = Date.now();
+      if (this.ownerId && state?.followUps && (nextReminder(state, now) ?? Infinity) <= now) {
+        const id = state.mainChatId;
+        const meta = this.getChatMetaOrThrow(id);
+        const items: {revision: string, title: string}[] = [];
+        const followUps = state.followUps.map(item => {
+          if (item.status !== "pending" || item.dueAt > now) return item;
+          items.push({revision: item.revision, title: item.title});
+          return {...item, status: "reminded" as const};
+        });
+        this.ctx.storage.transactionSync(() => {
+          this.enrollChatParticipant(id, profileId);
+          this.addChatMessages(id, {type: "gadget", name: state.settings.name, id: profileId},
+              [{type: "orbitReminder", items}]);
+          this.storage.chatMeta.put({...meta, lastActive: this.getChatTimestamp()});
+          this.storage.orbit.put({...state, followUps});
+        });
+      }
+    }
+    await this.#runOrbitBrief();
   }
 
   async #runOrbitBrief(): Promise<void> {
@@ -1705,9 +1794,10 @@ class OverseerImpl implements AgentHooks {
     this.storage.orbit.put({...state, unanswered, ...(unanswered >= 3
         ? {paused: "unanswered" as const, nextBriefAt: undefined} : {nextBriefAt})});
     this.enrollChatParticipant(id, context.profile.id);
+    const commitments = briefCommitments(state.followUps);
     this.addChatMessages(id, this.gadgetAuthorFor(context.profile), [{
-      type: "agentNudge", orbitBrief: true,
-      text: BRIEF_PROMPT + " Local time zone: " + state.settings.dailyBrief.timeZone,
+      type: "agentNudge", orbitBrief: true, orbitSources: commitments.sources,
+      text: BRIEF_PROMPT + " Local time zone: " + state.settings.dailyBrief.timeZone + commitments.prompt,
     }]);
     meta.activeAgent = context.aiModel.profile;
     meta.lastActive = this.getChatTimestamp();
@@ -16199,6 +16289,11 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     await this.impl.setOrbitSettings(settings);
   }
 
+  async updateOrbitFollowUp(change: OrbitFollowUpChange): Promise<void> {
+    if (!this.isOwner) throw new Error("Unauthorized");
+    this.impl.updateOrbitFollowUp(change, this.clientProfileId);
+  }
+
   async setTitle(title: string): Promise<void> {
     let ownerId = this.impl.ownerId;
     if (!ownerId) throw new Error("Workspace has been deleted.");
@@ -18020,6 +18115,7 @@ class UseOverseerInterface extends RpcTarget implements Overseer {
   // --- Denied methods (build-only) ---
 
   async setOrbitSettings(_settings: OrbitSettings): Promise<void> { this.#deny(); }
+  async updateOrbitFollowUp(_change: OrbitFollowUpChange): Promise<void> { this.#deny(); }
   async setTitle(_title: string): Promise<void> { this.#deny(); }
   async deleteSelf(): Promise<void> { this.#deny(); }
   async getAdminGrant(): Promise<AdminAccessGrant | null> { this.#deny(); }

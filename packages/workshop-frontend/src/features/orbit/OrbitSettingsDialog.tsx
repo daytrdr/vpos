@@ -16,7 +16,10 @@ export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
   const [instructions, setInstructions] = useState(settings.instructions)
   const [enabled, setEnabled] = useState(state.nextBriefAt !== undefined)
   const [time, setTime] = useState(settings.dailyBrief?.time ?? '08:00')
-  const [zone, setZone] = useState(settings.dailyBrief?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
+  const [zone, setZone] = useState(settings.timeZone ?? settings.dailyBrief?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
+  const [quiet, setQuiet] = useState(!!settings.quietHours)
+  const [start, setStart] = useState(settings.quietHours?.start ?? '22:00')
+  const [end, setEnd] = useState(settings.quietHours?.end ?? '07:00')
   const [modelId, setModelId] = useState(models.find(m => m.id === settings.modelId)?.id
     ?? (models.length === 1 ? models[0].id : null))
   const [saving, setSaving] = useState(false)
@@ -24,7 +27,9 @@ export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
   const save = async () => {
     setSaving(true)
     try {
-      await onSave({ name, instructions, modelId, dailyBrief: enabled ? { time, timeZone: zone.trim() } : undefined })
+      const timeZone = zone.trim()
+      await onSave({ name, instructions, modelId, timeZone, quietHours: quiet ? { start, end } : undefined,
+        dailyBrief: enabled ? { time, timeZone } : undefined })
       onClose()
     } catch (err) {
       setError(rpcFailureDescription(err) ?? 'Please try again.')
@@ -58,6 +63,20 @@ export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
               Anthropic, Bedrock Mantle or Azure Foundry, or ask your admin to enable high effort.
             </p>
           )}
+          <Input label="Time zone" value={zone} required placeholder="America/Chicago" onChange={e => setZone(e.target.value)} />
+          <div className="space-y-3 rounded-xl border border-kumo-line p-4">
+            <div className="flex items-center gap-2">
+              <span className="flex-1 text-sm font-medium">Quiet hours</span>
+              <Switch aria-label="Quiet hours" checked={quiet} onCheckedChange={setQuiet} />
+            </div>
+            <p className="text-xs leading-5 text-kumo-subtle">
+              Hold follow-up reminders until quiet hours end. Your daily brief keeps its own schedule.
+            </p>
+            {quiet && <div className="grid gap-3 sm:grid-cols-2">
+              <Input label="From" type="time" value={start} onChange={e => setStart(e.target.value)} required />
+              <Input label="Until" type="time" value={end} onChange={e => setEnd(e.target.value)} required />
+            </div>}
+          </div>
           <div className="space-y-3 rounded-xl border border-kumo-line bg-kumo-elevated p-4">
             <div className="flex items-center gap-2">
               <BellRinging size={17} />
@@ -69,11 +88,7 @@ export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
               Orbit is closed. Each brief uses model credits. A busy chat skips that day. Three
               unanswered briefs pause delivery.
             </p>
-            {enabled && <div className="grid gap-3 sm:grid-cols-[auto_1fr]">
-              <Input label="Time" type="time" value={time} onChange={e => setTime(e.target.value)} required />
-              <Input label="Time zone" value={zone} required placeholder="America/Chicago"
-                onChange={e => setZone(e.target.value)} />
-            </div>}
+            {enabled && <Input label="Time" type="time" value={time} onChange={e => setTime(e.target.value)} required />}
           </div>
           {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
           <Button type="submit" variant="primary" loading={saving}
