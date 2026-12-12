@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Pair one Orbit browser tab with an explicitly shared Orbit Computer via SSH."""
+import http.server
+import json
+import os
+import secrets
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+ORIGIN = "https://ai.brandondement.net"
+HOST = "127.0.0.1"
+PORT = 6081
+WIDTH, HEIGHT = 1440, 900
+KEYS = {"Enter": 0xff0d, "Escape": 0xff1b, "Tab": 0xff09, "Backspace": 0xff08,
+        "Up": 0xff52, "Down": 0xff54, "Left": 0xff51, "Right": 0xff53,
+        "Ctrl+a": 97, "Ctrl+l": 108, "Ctrl+s": 115}
+
+
+def packet(action):
+    """Encode exactly one visible, bounded operation. No scripts or shell transport."""
+    if not isinstance(action, dict):
+        raise ValueError()
+    kind = action.get("action")
+    if kind in ("click", "doubleClick", "scrollUp", "scrollDown"):
+        x, y = action.get("x"), action.get("y")
+        if type(x) is not int or type(y) is not int or not (0 <= x < WIDTH and 0 <= y < HEIGHT):
+            raise ValueError()
+        mask = {"scrollUp": 8, "scrollDown": 16}.get(kind, 1)
+        return b"".join(struct.pack(">BBHH", 5, m, x, y) for m in (0, mask, 0)) * (
+            2 if kind == "doubleClick" else 1)
+
+    def key(code, down):
+        return struct.pack(">BBHI", 4, down, 0, code)
+
+    def press(code):
+        return key(code, 1) + key(code, 0)
+
+    if kind == "key" and isinstance(action.get("key"), str) and action["key"] in KEYS:
+        name = action["key"]
+        stroke = press(KEYS[name])
+        return key(0xffe3, 1) + stroke + key(0xffe3, 0) if name.startswith("Ctrl+") else stroke
+    text = action.get("text")
+    if kind == "type" and isinstance(text, str) and 0 < len(text) <= 500 and text.isprintable():
+        return b"".join(press(ord(c) if ord(c) <= 255 else ord(c) | 0x01000000) for c in text)
+    raise ValueError()
+
+
+def png(rgb):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\0" + rgb[i:i + WIDTH * 3] for i in range(0, len(rgb), WIDTH * 3))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", WIDTH, HEIGHT, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 2)) + chunk(b"IEND", b""))
+
+
+class Desktop:
+    """One shared RFB 3.8 client. Only the VM can grant or extend access."""
+    def __init__(self, command):
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.frame = self.version = None
+        try:
+            self.deadline = time.monotonic() + 10
+            if self.read(12) != b"RFB 003.008\n":
+                raise ValueError()
+            self.write(b"RFB 003.008\n")
+            if self.read(2) != b"\x01\x01":
+                raise ValueError()
+            self.write(b"\x01")
+            if self.read(4) != bytes(4):
+                raise ValueError()
+            self.write(b"\x01")  # Always share the display with its owner.
+            info = self.read(24)
+            if struct.unpack(">HH", info[:4]) != (WIDTH, HEIGHT):
+                raise ValueError()
+            self.read(int.from_bytes(info[20:], "big"))
+            # Raw RGBX rectangles only. No file, clipboard, resize or extension negotiation.
+            self.write(struct.pack(">B3xBBBBHHHBBB3x", 0, 32, 24, 0, 1, 255, 255, 255, 0, 8, 16)
+                       + struct.pack(">BBHi", 2, 0, 1, 0))
+        except BaseException:
+            self.close()
+            raise
+
+    def read(self, count):
+        if count > WIDTH * HEIGHT * 4:
+            raise ValueError()
+        data = bytearray()
+        while len(data) < count:
+            stream = self.process.stdout
+            if not select.select([stream], [], [], max(0, self.deadline - time.monotonic()))[0]:
+                raise TimeoutError()
+            block = os.read(stream.fileno(), min(262144, count - len(data)))
+            if not block:
+                raise EOFError()
+            data.extend(block)
+        return data
+
+    def write(self, data):
+        self.process.stdin.write(data)
+        self.process.stdin.flush()
+
+    def capture(self):
+        self.deadline = time.monotonic() + 12
+        self.write(struct.pack(">BBHHHH", 3, 0, 0, 0, WIDTH, HEIGHT))
+        header = self.read(4)
+        if header[0] != 0:
+            raise ValueError()
+        rgb = bytearray(WIDTH * HEIGHT * 3)
+        pixels = 0
+        for _ in range(int.from_bytes(header[2:], "big")):
+            x, y, w, h, encoding = struct.unpack(">HHHHi", self.read(12))
+            pixels += w * h
+            if encoding or x + w > WIDTH or y + h > HEIGHT or pixels > WIDTH * HEIGHT:
+                raise ValueError()
+            raw = self.read(w * h * 4)
+            for row in range(h):
+                start = ((y + row) * WIDTH + x) * 3
+                for channel in range(3):
+                    rgb[start+channel:start+w*3:3] = raw[row*w*4+channel:(row+1)*w*4:4]
+        if pixels != WIDTH * HEIGHT:
+            raise ValueError()
+        return rgb
+
+    def approve(self, version, action):
+        if not self.version or version != self.version:
+            return False
+        self.version = None  # Consume before doing I/O, even on a failed write.
+        data = packet(action)
+        # A blinking caret may hide the exact reviewed frame. Sample once more
+        # half a blink later. Never accept a different app, dialog or input target.
+        for attempt in range(2):
+            if attempt:
+                time.sleep(.55)
+            current = self.capture()
+            for row in range(40):
+                start = (row * WIDTH + 1130) * 3
+                current[start:start+930] = self.frame[start:start+930]
+            if current == self.frame:
+                break
+        else:
+            return False
+        self.write(data)
+        return True
+
+    def close(self):
+        self.process.stdin.close()
+        try:
+            self.process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.process.stdout.close()
+
+
+class Link(http.server.HTTPServer):
+    # Serializing requests also makes the one-time pairing and frame checks atomic.
+    timeout = 1
+    desktop = None
+    session = None
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        sock.settimeout(4)
+        return sock, addr
+
+    def unpair(self):
+        if self.desktop:
+            self.desktop.close()
+        self.session = self.desktop = None
+        self.code = secrets.token_urlsafe(18)
+        print("In Orbit → Computer → Connect, enter this single-use code:", self.code, flush=True)
+
+    def handle_error(self, request, client_address):
+        # Never put HTTP headers, action data or codes into error logs.
+        self.unpair()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def permitted(self):
+        return self.headers.get("Host") == f"{HOST}:{PORT}" and self.headers.get("Origin") == ORIGIN
+
+    def reply(self, code, body=b"", version=None):
+        self.send_response(code)
+        if self.permitted():
+            self.send_header("Access-Control-Allow-Origin", ORIGIN)
+            self.send_header("Access-Control-Allow-Methods", "POST")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Access-Control-Expose-Headers", "X-Orbit-Frame")
+        if version:
+            self.send_header("X-Orbit-Frame", version)
+        self.send_header("Content-Type", "image/png" if version else "text/plain")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.reply(204 if self.permitted() else 403)
+
+    def do_POST(self):
+        link = self.server
+        pairing = self.path == "/pair"
+        key = link.code if pairing else link.session
+        if not self.permitted() or not key or not secrets.compare_digest(
+                self.headers.get("Authorization", "").encode(), ("Bearer " + key).encode()):
+            return self.reply(403)
+        size = int(self.headers.get("Content-Length", "0"))
+        if not 0 <= size <= 8192 or self.headers.get("Content-Type") != "application/json":
+            return self.reply(400)
+        body = self.rfile.read(size)
+        link.last = time.monotonic()
+        if pairing:
+            try:
+                link.desktop = Desktop(link.command)
+            except (OSError, EOFError, ValueError):
+                return self.reply(409)
+            link.code = None
+            link.session = secrets.token_urlsafe(32)
+            return self.reply(200, link.session.encode())
+        desktop = link.desktop
+        try:
+            if self.path == "/frame":
+                desktop.frame = desktop.capture()
+                desktop.version = secrets.token_urlsafe(16)
+                return self.reply(200, png(desktop.frame), desktop.version)
+            if self.path == "/apply":
+                data = json.loads(body)
+                if not isinstance(data, dict) or not desktop.approve(data.get("frame"), data.get("step")):
+                    return self.reply(409)
+            elif self.path == "/close":
+                link.unpair()
+            elif self.path != "/status":
+                return self.reply(404)
+            return self.reply(204)
+        except (OSError, EOFError, ValueError):
+            link.unpair()
+            self.reply(410)
+
+
+def run(host, options):
+    if host.startswith("-") or "@" in host:
+        raise SystemExit("Supply an IP address or SSH alias.")
+    with Link((HOST, PORT), Handler) as link, tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        base = ["ssh", "-T", "-a", "-x", "-S", tmp + "/ssh", "-o", "ControlPersist=no",
+                "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]
+        target = "debian@" + host
+        tunnel = subprocess.Popen(base + ["-M", "-N", "-C", "-o", "ExitOnForwardFailure=yes",
+            "-L", "127.0.0.1:6080:127.0.0.1:6080", *options, target])
+        try:
+            while not os.path.exists(tmp + "/ssh"):
+                if tunnel.poll() is not None:
+                    raise SystemExit("Could not open SSH. Close other desktop tunnels and check your key.")
+                time.sleep(.1)
+            link.command = base + ["-o", "BatchMode=yes", "-o", "ProxyCommand=false", *options,
+                target, "sudo -n -u orbit-bridge /usr/bin/socat STDIO UNIX-CONNECT:/run/orbit-bridge/assistant.sock"]
+            print("Open http://127.0.0.1:6080/ and choose Share control, then visit " + ORIGIN + "/orbit")
+            link.unpair()
+            while tunnel.poll() is None:
+                link.handle_request()
+                if link.desktop and (link.desktop.process.poll() is not None or time.monotonic() - link.last > 20):
+                    link.unpair()
+        finally:
+            if link.desktop:
+                link.desktop.close()
+            tunnel.terminate()
+            tunnel.wait()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        raise SystemExit("Usage: ./connect-orbit SERVER_IP [-i path/to/key]")
+    try:
+        run(sys.argv[1], sys.argv[2:])
+    except KeyboardInterrupt:
+        pass
