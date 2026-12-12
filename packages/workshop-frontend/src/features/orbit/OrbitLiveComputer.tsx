@@ -47,11 +47,19 @@ export const OrbitLiveComputer = ({ name, control, onBack }: {
     setNotice(message)
   }
   const lost = () => disconnect('Sharing ended. Check the viewer and use the new code from your terminal to pair again.')
+  const stillSharing = async (session: ComputerLink) => {
+    try {
+      await session.active()
+      return link.current === session
+    } catch {
+      if (link.current === session) lost()
+      return false
+    }
+  }
 
   useEffect(() => {
     const check = () => {
-      const active = link.current
-      if (active) void active.active().catch(() => { if (active === link.current) lost() })
+      if (link.current) void stillSharing(link.current)
     }
     const timer = window.setInterval(check, 2500)
     window.addEventListener('pagehide', lost)
@@ -103,13 +111,11 @@ export const OrbitLiveComputer = ({ name, control, onBack }: {
     setBusy('Reviewing this screen…')
     setNotice('')
     try {
-      await session.active()
-      if (link.current !== session) return
+      if (!await stillSharing(session)) return
       const step = await control.suggest({
         modelId: control.modelId, task: task.trim(), completed: history, screenshot: frame.jpeg,
       })
-      await session.active()
-      if (link.current === session) setProposal(step)
+      if (await stillSharing(session)) setProposal(step)
     } catch {
       if (link.current === session) setNotice('No step available. Check your model and sharing, then try again.')
     } finally {

@@ -52,7 +52,11 @@ it("only the Orbit owner can submit a frame to the selected high-effort model wi
           {type: "image", source: {data: request.screenshot, media_type: "image/jpeg"}},
         ]}, {role: "system", output_config: {effort: "high"}}]});
       expect(sent[0]).not.toHaveProperty("tools");
+      reply = {action: "type", text: "Hello\u00a0there", reason: "Greeting"};
+      expect(await ws.suggestOrbitComputerStep(request)).toEqual(reply);
       for (reply of [{...step, x: 1440}, {...step, action: "exec"}, {...step, extra: true},
+        {action: "type", text: "hidden\u200bformat", reason: "invalid"},
+        {action: "type", text: "line\u2028separator", reason: "invalid"},
         {action: "type", text: "two\nlines", reason: "invalid"}, {action: "key", key: "Ctrl+Alt+t", reason: "invalid"}]) {
         await expect(Promise.resolve(ws.suggestOrbitComputerStep(request))).rejects.toThrow("No usable computer step");
       }

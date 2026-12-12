@@ -41,13 +41,13 @@ const connect = async () => {
   vi.stubGlobal('createImageBitmap', async () => frames.shift())
   const session = 's'.repeat(43)
   const actions: unknown[] = []
-  let revoked = false
+  let revoked = 0
   const fetch = vi.fn<(path: string, init: RequestInit) => Promise<Response>>(async (path, init) => {
     expect(path).toMatch(/^http:\/\/127\.0\.0\.1:6081\//)
     const pair = path.endsWith('/pair')
     expect(init.headers).toMatchObject({ Authorization: 'Bearer ' + (pair ? 'test-pairing-code' : session) })
     if (pair) return new Response(session)
-    if (revoked) return new Response(null, { status: 403 })
+    if (revoked) return new Response(null, { status: revoked })
     if (path.endsWith('/frame')) return new Response(image, { headers: { 'X-Orbit-Frame': 'frame-1' } })
     if (path.endsWith('/apply')) {
       actions.push(JSON.parse(String(init.body)))
@@ -65,7 +65,7 @@ const connect = async () => {
   await click('Pair computer')
   await expect.element(page.getByLabelText('Computer task', { exact: true })).toBeVisible()
   await fill('Computer task', 'Open Notes')
-  return { suggest, actions, fetch, revoke: () => { revoked = true } }
+  return { suggest, actions, fetch, revoke: (status = 403) => { revoked = status } }
 }
 
 it('shares just the reviewed JPEG and a task on request, and refuses a stale target', async () => {
@@ -83,6 +83,16 @@ it('shares just the reviewed JPEG and a task on request, and refuses a stale tar
   expect(actions).toEqual([{ frame: 'frame-1', step: target }])
   expect(host.textContent).toContain('Nothing was applied')
   expect(host.textContent).not.toContain('Apply once')
+})
+
+it('clears the frame immediately and skips inference if takeover precedes submission', async () => {
+  const { revoke, suggest, actions } = await connect()
+  revoke(410)
+  await click('Send screen for next step')
+  expect(suggest).not.toHaveBeenCalled()
+  expect(actions).toEqual([])
+  expect(host.querySelector('img')).toBeNull()
+  expect(host.textContent).toContain('Sharing ended')
 })
 
 it('drops a late proposal after disconnect and clears the local screen', async () => {

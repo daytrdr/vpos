@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import zlib
 
 ORIGIN = "https://ai.brandondement.net"
@@ -45,7 +46,10 @@ def packet(action):
         stroke = press(KEYS[name])
         return key(0xffe3, 1) + stroke + key(0xffe3, 0) if name.startswith("Ctrl+") else stroke
     text = action.get("text")
-    if kind == "type" and isinstance(text, str) and 0 < len(text) <= 500 and text.isprintable():
+    # Match the model schema: at most 500 UTF-16 units, including spacing
+    # characters (Zs), excluding controls, formats and line/paragraph breaks.
+    if (kind == "type" and isinstance(text, str) and 0 < len(text.encode("utf-16-le")) <= 1000
+            and all(unicodedata.category(c)[0] in "LMNPS" or unicodedata.category(c) == "Zs" for c in text)):
         return b"".join(press(ord(c) if ord(c) <= 255 else ord(c) | 0x01000000) for c in text)
     raise ValueError()
 
@@ -103,25 +107,25 @@ class Desktop:
         self.process.stdin.write(data)
         self.process.stdin.flush()
 
-    def capture(self):
+    def capture(self, width=WIDTH, height=HEIGHT):
         self.deadline = time.monotonic() + 12
-        self.write(struct.pack(">BBHHHH", 3, 0, 0, 0, WIDTH, HEIGHT))
+        self.write(struct.pack(">BBHHHH", 3, 0, 0, 0, width, height))
         header = self.read(4)
         if header[0] != 0:
             raise ValueError()
-        rgb = bytearray(WIDTH * HEIGHT * 3)
+        rgb = bytearray(width * height * 3)
         pixels = 0
         for _ in range(int.from_bytes(header[2:], "big")):
             x, y, w, h, encoding = struct.unpack(">HHHHi", self.read(12))
             pixels += w * h
-            if encoding or x + w > WIDTH or y + h > HEIGHT or pixels > WIDTH * HEIGHT:
+            if encoding or x + w > width or y + h > height or pixels > width * height:
                 raise ValueError()
             raw = self.read(w * h * 4)
             for row in range(h):
-                start = ((y + row) * WIDTH + x) * 3
+                start = ((y + row) * width + x) * 3
                 for channel in range(3):
                     rgb[start+channel:start+w*3:3] = raw[row*w*4+channel:(row+1)*w*4:4]
-        if pixels != WIDTH * HEIGHT:
+        if pixels != width * height:
             raise ValueError()
         return rgb
 
@@ -129,17 +133,16 @@ class Desktop:
         if not self.version or version != self.version:
             return False
         self.version = None  # Consume before doing I/O, even on a failed write.
-        data = packet(action)
+        try:
+            data = packet(action)
+        except ValueError:
+            return False  # Unsupported input has not touched the guest.
         # A blinking caret may hide the exact reviewed frame. Sample once more
         # half a blink later. Never accept a different app, dialog or input target.
         for attempt in range(2):
             if attempt:
                 time.sleep(.55)
-            current = self.capture()
-            for row in range(40):
-                start = (row * WIDTH + 1130) * 3
-                current[start:start+930] = self.frame[start:start+930]
-            if current == self.frame:
+            if self.capture() == self.frame:
                 break
         else:
             return False
@@ -147,7 +150,10 @@ class Desktop:
         return True
 
     def close(self):
-        self.process.stdin.close()
+        try:
+            self.process.stdin.close()
+        except BrokenPipeError:
+            pass
         try:
             self.process.wait(timeout=1)
         except subprocess.TimeoutExpired:
@@ -166,6 +172,9 @@ class Link(http.server.HTTPServer):
         sock, addr = super().get_request()
         sock.settimeout(4)
         return sock, addr
+
+    def expired(self):
+        return self.desktop.process.poll() is not None or time.monotonic() - self.last >= 20
 
     def unpair(self):
         if self.desktop:
@@ -216,7 +225,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not 0 <= size <= 8192 or self.headers.get("Content-Type") != "application/json":
             return self.reply(400)
         body = self.rfile.read(size)
-        link.last = time.monotonic()
         if pairing:
             try:
                 link.desktop = Desktop(link.command)
@@ -224,9 +232,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.reply(409)
             link.code = None
             link.session = secrets.token_urlsafe(32)
+            link.last = time.monotonic()
             return self.reply(200, link.session.encode())
         desktop = link.desktop
         try:
+            if link.expired():
+                raise EOFError()
+            if self.path == "/status":
+                # SSH may still be winding down after Take control. Require a
+                # fresh reply from the guest without replacing the review frame.
+                desktop.capture(1, 1)
+                if link.expired():
+                    raise EOFError()
+            link.last = time.monotonic()
             if self.path == "/frame":
                 desktop.frame = desktop.capture()
                 desktop.version = secrets.token_urlsafe(16)
@@ -265,7 +283,7 @@ def run(host, options):
             link.unpair()
             while tunnel.poll() is None:
                 link.handle_request()
-                if link.desktop and (link.desktop.process.poll() is not None or time.monotonic() - link.last > 20):
+                if link.desktop and link.expired():
                     link.unpair()
         finally:
             if link.desktop:

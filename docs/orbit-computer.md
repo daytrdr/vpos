@@ -21,7 +21,7 @@ Orbit can suggest one step at a time on the real 1440 × 900 desktop. The local 
 - **Take control** in the viewer revokes the VM's assistant grant. **Disconnect** in Orbit closes the client. Close the SSH tunnel with Ctrl+C in the terminal. Ending sharing will leave already-started work and applications running.
 - The viewer and pairing service listen only on laptop loopback ports 6080 and 6081. Other local users and processes on this laptop are part of the trust boundary. Never publish, reverse proxy or forward these ports to other machines.
 - If a grant expires, the viewer closes or the client heartbeat stops, pair again with a new code. Switching away from the Computer panel or changing profiles also closes the client. An inference already sent may finish and be billed. Its response cannot operate the guest by itself.
-- If the screen changes between review and application, refresh and ask again. A changing video or animation may prevent application. If a connection fails during input, check the live viewer before repeating it.
+- If the screen changes between review and application, refresh and ask again. Every pixel is checked, so even a minute change on the clock can require a new review. Pause videos and animations before requesting a step. If a connection fails during input, check the live viewer before repeating it.
 - Keep the SSH key on the laptop. The launcher opens an owner tunnel and one restricted RFB stream via the existing SSH connection. The browser talks only to that local launcher. The hosted workspace receives no connection details from this flow. Chat, scheduled briefs, desktop tasks and saved memory stay separate.
 
 ## Verification
