@@ -2123,12 +2123,16 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * DO NOT MAKE PUBLIC -- returns API keys. Pure read: call sites replay it across DO resets
    * via retryOnDoReset, so it must stay free of writes and side effects.
    */
-  async getChatContext(modelId: string | null, harness?: AgentHarness, orbit = false): Promise<UserChatContext> {
+  async getChatContext(modelId: string | null, harness?: AgentHarness,
+                       orbit?: "turn" | "brief"): Promise<UserChatContext> {
     let models = await getGatewayModels(this.env);
     let result: UserChatContext = {
       profile: this.storage.profile.get()
     };
     if (orbit && (this.#isBlocked() || !modelId || !this.#orbitModel(modelId, models))) {
+      // Only a confirmed refusal returns a model-less context to a scheduled brief.
+      // Lookup failures must still reach the workspace alarm for retry.
+      if (orbit === "brief") return result;
       throw new Error("Choose an available Claude Opus 5.5 profile with high effort in Orbit.");
     }
     if (modelId) {

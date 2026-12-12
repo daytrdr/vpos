@@ -1661,7 +1661,7 @@ class OverseerImpl implements AgentHooks {
     }
     const {modelId, dailyBrief} = input;
     if (dailyBrief || (modelId !== null && modelId !== current.settings.modelId)) {
-      await this.ownerUserDo().getChatContext(modelId, undefined, true);
+      await this.ownerUserDo().getChatContext(modelId, undefined, "turn");
     }
     const latest = this.storage.orbit.get();
     if (!this.ownerId || !latest || JSON.stringify(latest) !== JSON.stringify(current)) {
@@ -1684,18 +1684,13 @@ class OverseerImpl implements AgentHooks {
         state.nextBriefAt > Date.now() || !this.ownerId) return;
     const id = state.mainChatId;
     const sequence = this.nextChatSequencePeek(id);
-    let context: UserChatContext | undefined;
-    try {
-      context = await retryOnDoReset(() => this.ownerUserDo().getChatContext(
-          state.settings.modelId, undefined, true), this.logger);
-    } catch (error) {
-      this.logger.warn("Orbit brief model unavailable", {event: "orbit.brief.unavailable", error});
-    }
+    const context = await retryOnDoReset(() => this.ownerUserDo().getChatContext(
+        state.settings.modelId, undefined, "brief"), this.logger);
     // A pause, deletion, turn or decision during model lookup wins. Advance the slot
     // and record any resulting turn without an intervening await, including on alarm retry.
     if (!this.ownerId || JSON.stringify(this.storage.orbit.get()) !== JSON.stringify(state)) return;
     const meta = this.storage.chatMeta.get(id);
-    if (!context?.aiModel || !meta) {
+    if (!context.aiModel || !meta) {
       this.storage.orbit.put({...state, nextBriefAt: undefined, paused: "model"});
       return;
     }
@@ -2723,7 +2718,7 @@ class OverseerImpl implements AgentHooks {
     try {
       let userMeta = await retryOnDoReset(() => this.users.get(
           this.users.idFromString(record.initiatorUserId)).getChatContext(record.modelId, undefined,
-              !!this.storage.orbit.get() && !isAgentRun(this.getChatMetaOrThrow(record.chatId))),
+              this.storage.orbit.get() && !isAgentRun(this.getChatMetaOrThrow(record.chatId)) ? "turn" : undefined),
           this.logger);
       // A turn ends in the harness it started in, even one the deployment has stopped offering.
       aiModel = userMeta.aiModel && record.harness
@@ -11340,7 +11335,7 @@ class OverseerImpl implements AgentHooks {
       let modelError: unknown;
       try {
         userMeta = await user.getChatContext(first.initiatorModelId, undefined,
-            !!this.storage.orbit.get() && !isAgentRun(this.getChatMetaOrThrow(chatId)));
+            this.storage.orbit.get() && !isAgentRun(this.getChatMetaOrThrow(chatId)) ? "turn" : undefined);
       } catch (err) {
         if (first.initiatorModelId === null) throw err;  // nothing model-related to fall back from
         modelError = err;
@@ -17370,7 +17365,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
   #turnContext(modelId: string | null, options?: Pick<ChatMessageOptions, "harness">) {
     const orbit = this.impl.storage.orbit.get();
     return retryOnDoReset(() => orbit
-        ? this.#clientUser.getChatContext(orbit.settings.modelId, undefined, true)
+        ? this.#clientUser.getChatContext(orbit.settings.modelId, undefined, "turn")
         : this.#clientUser.getChatContext(modelId, options?.harness), this.impl.logger);
   }
 

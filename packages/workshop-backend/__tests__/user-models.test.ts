@@ -47,13 +47,13 @@ describe("UserDurableObject model editing", () => {
     await inDo(async user => {
       const first = await user.getOrbitWorkspace();
       expect(first.models).toEqual([]);
-      await expect(user.getChatContext(PROFILE.id, undefined, true)).rejects.toThrow("Opus");
+      await expect(user.getChatContext(PROFILE.id, undefined, "turn")).rejects.toThrow("Opus");
       const profile = {...PROFILE, id: "azure-opus"};
       const config = {provider: "anthropic" as const, model: "claude-opus-5-5", apiToken: "test",
         apiUrl: "https://example.services.ai.azure.com/anthropic"};
       await user.addModel(profile, config);
       expect(await user.getOrbitWorkspace()).toEqual({id: first.id, models: [profile]});
-      expect((await user.getChatContext(profile.id, undefined, true)).aiModel?.config.reasoning).toBe("high");
+      expect((await user.getChatContext(profile.id, undefined, "turn")).aiModel?.config.reasoning).toBe("high");
       expect((await user.getChatContext(profile.id)).aiModel?.config.reasoning).toBeUndefined();
       await user.deleteWorkspace(first.id);
       expect((await user.getOrbitWorkspace()).id).not.toBe(first.id);
@@ -231,7 +231,9 @@ describe("UserDurableObject gateway model modes", () => {
   it("pins Orbit to high without overriding explicit gateway restrictions", async () => {
     await inGatewayUser(async user => {
       expect((await user.getOrbitWorkspace()).models.map(m => m.id)).toEqual([ENABLED_ID]);
-      expect((await user.getChatContext(ENABLED_ID, undefined, true)).aiModel?.config.reasoning)
+      expect((await user.getChatContext(ENABLED_ID, undefined, "turn")).aiModel?.config.reasoning)
+          .toBe("high");
+      expect((await user.getChatContext(ENABLED_ID, undefined, "brief")).aiModel?.config.reasoning)
           .toBe("high");
       expect((await user.getChatContext(ENABLED_ID)).aiModel?.config.reasoning).toBe("medium");
     }, {defaultReasoning: "medium"});
@@ -243,7 +245,8 @@ describe("UserDurableObject gateway model modes", () => {
     for (const config of restricted) {
       await inGatewayUser(async user => {
         expect((await user.getOrbitWorkspace()).models).toEqual([]);
-        await expect(user.getChatContext(ENABLED_ID, undefined, true)).rejects.toThrow("Opus");
+        await expect(user.getChatContext(ENABLED_ID, undefined, "turn")).rejects.toThrow("Opus");
+        expect((await user.getChatContext(ENABLED_ID, undefined, "brief")).aiModel).toBeUndefined();
       }, config);
     }
   });

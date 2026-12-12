@@ -819,11 +819,31 @@ describe("Orbit daily brief", () => {
       expect(impl.storage.orbit.get().unanswered).toBe(0);
     }));
 
+  it.each(["overload", "configuration read"])("retries a failed %s without consuming the due slot", reason =>
+    freshImpl(async impl => {
+      dueOrbitBrief(impl, 1);
+      const before = impl.storage.orbit.get();
+      const get = impl.users.get;
+      const failure = new Error(reason);
+      if (reason === "overload") Object.assign(failure, {retryable: true, overloaded: true});
+      impl.users.get = () => ({...get(), id: OWNER_USER_ID, getChatContext: async () => { throw failure; }});
+      await expect(impl.runAlarmTasks()).rejects.toBe(failure);
+      expect(impl.storage.orbit.get()).toEqual(before);
+      expect(messages(impl)).toEqual([]);
+
+      impl.users.get = get;
+      await impl.runAlarmTasks(1);
+      await impl.runAlarmTasks(2);
+      expect(messages(impl).filter(m => m.type === "agentNudge" && m.orbitBrief)).toHaveLength(1);
+      expect(impl.storage.orbit.get().unanswered).toBe(2);
+      expect(impl.storage.orbit.get().nextBriefAt).toBeGreaterThan(Date.now());
+    }));
+
   it("pauses a brief when the configured profile is unavailable", () =>
     freshImpl(async impl => {
       dueOrbitBrief(impl);
       const get = impl.users.get;
-      impl.users.get = () => ({...get(), getChatContext: async () => { throw new Error("disabled"); }});
+      impl.users.get = () => ({...get(), getChatContext: async () => ({profile: OWNER})});
       await impl.runAlarmTasks();
       expect(messages(impl)).toEqual([]);
       expect(impl.storage.orbit.get().paused).toBe("model");
