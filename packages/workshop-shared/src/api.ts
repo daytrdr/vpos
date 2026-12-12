@@ -5819,11 +5819,29 @@ export type OrbitSettings = {
   modelId: string | null;
   /** Opt in to one daily check-in at HH:mm in the selected IANA time zone. */
   dailyBrief?: {time: string, timeZone: string};
+  /** Public queries explicitly approved for one search each per daily brief, at most three. */
+  watchlist?: string[];
   /** Home IANA zone for follow-up suggestions, independent of the daily brief. */
   timeZone?: string;
   /** Hold reminders during this local interval, which may span midnight. */
   quietHours?: {start: string, end: string};
 };
+
+/** A public source from an Orbit watchlist search. Text is untrusted and rendered as plain text. */
+export type OrbitWatchLink = {
+  url: string;
+  title: string;
+  excerpt?: string;
+  modifiedAt?: number;
+};
+
+/** Most recent successful results for a topic, retained through a failed check. */
+export type OrbitWatchSnapshot = {topic: string, checkedAt: number, links: OrbitWatchLink[]};
+
+/** A daily update. Unchanged topics are omitted. */
+export type OrbitWatchCheck =
+  | {topic: string, status: "changed", links: OrbitWatchLink[]}
+  | {topic: string, status: "checking" | "unavailable" | "failed"};
 
 /** A durable link to a message in the assistant's private workspace. */
 export type OrbitSource = {chatId: number, sequence: number};
@@ -5857,6 +5875,8 @@ export type OrbitState = {
   paused?: "unanswered" | "model";
   /** Open commitments and a bounded history of completed or cancelled ones. */
   followUps?: OrbitFollowUp[];
+  /** Latest public results and aggregate search usage for this assistant. */
+  watch?: {snapshots: OrbitWatchSnapshot[], searches: number, repeats: number, updates: number};
 };
 
 /**
@@ -8605,6 +8625,8 @@ export type AiChatMessageBody = {
   type: "agentNudge";
   /** An automatic daily brief, attributed to Orbit rather than a message from the owner. */
   orbitBrief?: true;
+  /** Display-only watchlist. Provider content is never part of the model prompt. */
+  orbitWatch?: OrbitWatchCheck[];
   /** Source messages for the commitments included in this brief. */
   orbitSources?: {title: string, source: OrbitSource}[];
   /**
