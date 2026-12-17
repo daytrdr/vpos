@@ -103,6 +103,14 @@ def same_scroll_context(before, after, x, y):
         return False
     if before == after:
         return True
+    # Never allow a new control beneath the pointer to hide inside the grid's
+    # tolerance. Compare every pixel around the actual target, even at the edges.
+    left, right = max(0, x - 48), min(WIDTH, x + 49)
+    for row in range(max(0, y - 24), min(HEIGHT, y + 25)):
+        start, end = (row * WIDTH + left) * 3, (row * WIDTH + right) * 3
+        if before[start:end] != after[start:end]:
+            return False
+
     # Compare the application chrome and a grid of small patches around the pointer.
     # A video, ticker or clock elsewhere should not freeze scrolling. Never use this
     # comparison for a click, keyboard operation, or a manually reviewed wheel event.

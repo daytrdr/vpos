@@ -93,6 +93,25 @@ class TestLink(TestCase):
             self.assertFalse(guest.approve("new", wheel, True))
         guest.write.assert_called_once()
 
+    @patch("time.sleep")
+    def test_guided_scroll_requires_unchanged_target_even_with_a_stable_surrounding_page(self, _sleep):
+        guest = object.__new__(relay["Desktop"])
+        guest.frame = bytes(1440 * 900 * 3)
+        guest.write = Mock()
+        for x, y, width, height in [(640, 520, 96, 24), (640, 520, 1, 1), (0, 0, 1, 1), (1439, 899, 1, 1)]:
+            with self.subTest(x=x, y=y, width=width):
+                changed = bytearray(guest.frame)
+                for row in range(y - height // 2, y - height // 2 + height):
+                    start = (row * 1440 + x - width // 2) * 3
+                    changed[start:start + width * 3] = b"\xff" * (width * 3)
+                guest.capture = Mock(return_value=changed)
+                guest.version = "shown"
+                wheel = dict(action="scrollDown", x=x, y=y)
+                self.assertFalse(guest.approve("shown", wheel, True))
+                guest.capture.return_value = guest.frame
+                self.assertFalse(guest.approve("shown", wheel, True))
+        guest.write.assert_not_called()
+
     def test_inputs_are_bounded(self):
         encode = relay["packet"]
         for action in ({"action": "key", "key": "Ctrl+Alt+t"}, {"action": "type", "text": "x\n"},
