@@ -65,6 +65,36 @@ it("only the Orbit owner can submit a frame to the selected high-effort model wi
         {action: "type", text: "two\nlines", reason: "invalid"}, {action: "key", key: "Ctrl+Alt+t", reason: "invalid"}]) {
         await expect(Promise.resolve(ws.suggestOrbitComputerStep(request))).rejects.toThrow("No usable computer step");
       }
+      const native = {...request, workspaceActions: true};
+      const research = {...native, publicResearch: true, task: "Look up Example Corp on Yahoo Finance"};
+      const lookup = {action: "lookup", source: "Yahoo Finance", query: "Example Corp", reason: "Find the listing"};
+      reply = lookup;
+      for (const unsupported of [native, {...request, publicResearch: true}]) {
+        await expect(Promise.resolve(ws.suggestOrbitComputerStep(unsupported))).rejects.toThrow("No usable");
+      }
+      expect(await ws.suggestOrbitComputerStep(research)).toEqual(lookup);
+      for (reply of [{...lookup, query: "a\nb"}, {...lookup, query: "x".repeat(81)},
+        {...lookup, source: "https://example.com"}, {...lookup, url: "https://example.com"}]) {
+        await expect(Promise.resolve(ws.suggestOrbitComputerStep(research))).rejects.toThrow("No usable");
+      }
+      for (reply of [
+        {action: "note", text: "Ideas\n- A\n- B", reason: "Create a note"},
+        {action: "visit", url: "https://example.com/path", reason: "Open page"},
+        {action: "open", app: "Notes", reason: "Focus Notes"},
+      ]) {
+        await expect(Promise.resolve(ws.suggestOrbitComputerStep(request))).rejects.toThrow("No usable");
+        expect(await ws.suggestOrbitComputerStep(native)).toEqual(reply);
+      }
+      for (reply of [
+        {action: "note", text: "unsafe\u0000", reason: "Invalid"},
+        {action: "note", text: "x".repeat(4001), reason: "Too long"},
+        {action: "visit", url: "file:///etc/passwd", reason: "Local"},
+        {action: "visit", url: "https://user@example.org", reason: "User info"},
+        {action: "open", app: "Terminal", reason: "Unsupported"},
+        {action: "open", app: "Notes", script: "a", reason: "Unsupported"},
+      ]) {
+        await expect(Promise.resolve(ws.suggestOrbitComputerStep(native))).rejects.toThrow("No usable");
+      }
       expect(await ws.listChats()).toEqual(before);
       expect(network.getUnmockedCalls()).toEqual([]);
     } finally {
