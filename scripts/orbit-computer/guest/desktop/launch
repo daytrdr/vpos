@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+openbox --config-file /usr/local/lib/orbit/desktop/rc.xml &
+wm=$!
+for i in {1..100}; do
+    if wmctrl -m >/dev/null 2>&1; then break; fi
+    sleep 0.1
+done
+python3 -B /usr/local/lib/orbit/desktop/actions.py &
+python3 -B /usr/local/lib/orbit/desktop/shell.py &
+panel=$!
+wait -n "$wm" "$panel"
