@@ -57,28 +57,33 @@ const researchSources = {
 const normalize = (text: string) => text.toLowerCase().replace(/\s+/g, ' ').trim()
 
 /** Only terms the owner supplied may be sent to a search provider without review. */
-export function publicNavigation(step: Step, task: string) {
+export function publicNavigation(step: Step, ...ownerMessages: string[]) {
+  const authorized = (source: RegExp) => ownerMessages.some(message => source.test(message))
   const requested = (text: string) => {
     const term = normalize(text)
-    const input = normalize(task)
     if (!term) return false
-    for (let i = input.indexOf(term); i >= 0; i = input.indexOf(term, i + 1)) {
-      if (!/[a-z0-9]/.test(input[i - 1] ?? '') && !/[a-z0-9]/.test(input[i + term.length] ?? '')) return true
-    }
-    return false
+    // The source and search term can come from different owner messages,
+    // but a term must occur intact in one message.
+    return ownerMessages.some(message => {
+      const input = normalize(message)
+      for (let i = input.indexOf(term); i >= 0; i = input.indexOf(term, i + 1)) {
+        if (!/[a-z0-9]/.test(input[i - 1] ?? '') && !/[a-z0-9]/.test(input[i + term.length] ?? '')) return true
+      }
+      return false
+    })
   }
   if (step.action === 'lookup') {
-    return researchSources[step.source].test(task) && requested(step.query)
+    return authorized(researchSources[step.source]) && requested(step.query)
   }
   if (step.action !== 'visit') return false
   // No broad origin grant. Only fixed public reference paths, with no fragments,
   // credentials, free-form parameters, or possible account operations.
   const quote = step.url.match(/^https:\/\/finance\.yahoo\.com\/quote\/([a-zA-Z0-9.-]{1,15})\/?$/)
-  if (researchSources['Yahoo Finance'].test(task) && quote && /^[a-z0-9]/i.test(quote[1]!)) {
+  if (authorized(researchSources['Yahoo Finance']) && quote && /^[a-z0-9]/i.test(quote[1]!)) {
     return requested(quote[1]!)
   }
   const article = step.url.match(/^https:\/\/en\.wikipedia\.org\/wiki\/([A-Za-z0-9_()-]{1,80})$/)
-  if (article && requested(article[1]!.replaceAll('_', ' '))) return researchSources.Wikipedia.test(task)
+  if (article && requested(article[1]!.replaceAll('_', ' '))) return authorized(researchSources.Wikipedia)
   return false
 }
 
@@ -336,7 +341,8 @@ export class ComputerTask {
           continue
         }
         const research = this.link.publicResearch && !this.reviewLinks && !this.state.reviewAll
-        const navigation = research && publicNavigation(step, this.state.task)
+        const replies = this.state.activity.filter(item => item.action === 'owner').map(item => item.reason)
+        const navigation = research && publicNavigation(step, this.state.task, ...replies)
         if (step.action !== 'wait' && (this.state.reviewAll || !(canRun(step, this.link.workspaceActions) || navigation))) {
           // A page already showing search results can tempt the model to click
           // an untrusted link. Let it choose a scoped lookup before interrupting.

@@ -30,7 +30,7 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
-const connect = async () => {
+const connect = async (research = false) => {
   host = document.body.appendChild(document.createElement('div'))
   host.style.cssText = 'height:620px;width:360px'
   root = createRoot(host)
@@ -47,11 +47,12 @@ const connect = async () => {
     expect(path).toMatch(/^http:\/\/127\.0\.0\.1:6081\//)
     const pair = path.endsWith('/pair')
     expect(init.headers).toMatchObject({ Authorization: 'Bearer ' + (pair ? 'test-pairing-code' : session) })
-    if (pair) return new Response(session)
+    if (pair) return new Response(session, { headers: research ? { 'X-Orbit-Workspace': '1', 'X-Orbit-Research': '1' } : {} })
     if (revoked) return new Response(null, { status: revoked })
     if (path.endsWith('/frame')) return new Response(image, { headers: { 'X-Orbit-Frame': 'frame-1' } })
     if (path.endsWith('/apply')) {
       actions.push(JSON.parse(String(init.body)))
+      if (research) return new Response('Opened https://finance.yahoo.com/quote/MSFT/')
       return new Response(null, { status: 409 })
     }
     return new Response(null, { status: 204 })
@@ -68,6 +69,20 @@ const connect = async () => {
   await fill('Computer task', 'Open Notes')
   return { suggest, actions, fetch, revoke: (status = 403) => { revoked = status } }
 }
+
+it('runs the answered public lookup directly after Reply & resume', async () => {
+  const { suggest, actions } = await connect(true)
+  const step: OrbitComputerStep = { action: 'lookup', source: 'Yahoo Finance', query: 'Microsoft', reason: 'Find the listing' }
+  suggest.mockResolvedValueOnce({ action: 'ask', reason: 'Which company?' }).mockResolvedValueOnce(step)
+  await fill('Computer task', 'Find a company quote on Yahoo Finance')
+  await click('Run task')
+  expect(actions).toEqual([])
+  await fill('Reply or redirect', 'Microsoft')
+  await click('Reply & resume')
+  expect(actions).toEqual([{ frame: 'frame-1', step }])
+  expect(host.textContent).not.toContain('Approve & continue')
+  await click('Stop')
+})
 
 it('shares just the reviewed JPEG and a task on request, and refuses a stale target', async () => {
   const { suggest, actions } = await connect()
