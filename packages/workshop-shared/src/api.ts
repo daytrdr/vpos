@@ -5809,7 +5809,7 @@ export function modelKind(provider: string, model: string): ModelKind {
   return SUGGESTED_MODELS[provider as AiModelProvider]?.[model]?.kind ?? "language";
 }
 
-/** One owner-selected desktop frame for a single, tool-free Orbit inference. */
+/** One frame from an owner-started computer task for a single, tool-free inference. */
 export type OrbitComputerRequest = {
   /** The selected Orbit profile, checked again before sending the frame. */
   modelId: string;
@@ -5817,17 +5817,25 @@ export type OrbitComputerRequest = {
   task: string;
   /** Base64 JPEG of the guest display only, excluding the viewer and control bar. */
   screenshot: string;
-  /** Recent approved input descriptions, local to this task. */
+  /** The paired guest can focus applications, open a web address and create fresh notes. */
+  workspaceActions?: boolean;
+  /** The paired launcher supports public lookups scoped to the owner’s request. */
+  publicResearch?: boolean;
+  /** Recent actions, observations and guest receipts local to this task. */
   completed: string[];
 };
 
-/** One suggested input. Only the owner can apply it to the locally paired display. */
+/** One suggestion. The local client enforces the owner’s task scope before execution. */
 export type OrbitComputerStep =
   | {action: "click" | "doubleClick" | "scrollUp" | "scrollDown", x: number, y: number, reason: string}
   | {action: "key", key: "Enter" | "Escape" | "Tab" | "Backspace" | "Up" | "Down" | "Left" |
       "Right" | "Ctrl+a" | "Ctrl+l" | "Ctrl+s", reason: string}
   | {action: "type", text: string, reason: string}
-  | {action: "done" | "ask", reason: string};
+  | {action: "open", app: "Browser" | "Notes" | "Files", reason: string}
+  | {action: "note", text: string, reason: string}
+  | {action: "visit", url: string, reason: string}
+  | {action: "lookup", source: "Yahoo Finance" | "Wikipedia" | "Web", query: string, reason: string}
+  | {action: "wait" | "done" | "ask", reason: string};
 
 /** Owner preferences shared by the conversations in one personal assistant workspace. */
 export type OrbitSettings = {

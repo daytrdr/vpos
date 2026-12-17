@@ -32,8 +32,10 @@ const encode = async (blob: Blob) => {
   }
 }
 
-export const pairComputer = async (code: string) => {
-  const response = await local('pair', code.trim())
+export const pairComputer = async (code: string) => acceptComputerPairing(await local('pair', code.trim()))
+
+/** Adopt a successful loopback pairing. A local viewer can complete the handshake on the owner's behalf. */
+export const acceptComputerPairing = async (response: Response) => {
   if (!response.ok) return null
   const token = await response.text()
   if (!/^[\w-]{43}$/.test(token)) return null
@@ -41,25 +43,30 @@ export const pairComputer = async (code: string) => {
   const check = async (path: string, body?: object) => {
     if (closed) throw new Error('Disconnected')
     const reply = await local(path, token, body)
-    if (closed || (!reply.ok && !(path === 'apply' && reply.status === 409))) throw new Error('Disconnected')
+    if (closed || (!reply.ok && !(path === 'apply' && [409, 422].includes(reply.status)))) throw new Error('Disconnected')
     return reply
   }
+  const workspaceActions = response.headers.get('X-Orbit-Workspace') === '1'
   return {
-    close() {
+    workspaceActions,
+    publicResearch: workspaceActions && response.headers.get('X-Orbit-Research') === '1',
+    async close() {
       if (closed) return
       closed = true
-      void local('close', token).catch(() => {})
+      await local('close', token).catch(() => {})
     },
-    active: () => check('status'),
+    active: async () => { await check('status') },
+    preview: response.headers.has('X-Orbit-Preview') ? async () => encode(await (await check('preview')).blob()) : undefined,
     async capture(): Promise<ComputerFrame> {
       const result = await check('frame')
       const id = result.headers.get('X-Orbit-Frame')
       if (!id || result.headers.get('Content-Type') !== 'image/png') throw new Error('Invalid frame')
       return { id, jpeg: await encode(await result.blob()) }
     },
-    async apply(frame: string, step: OrbitComputerStep) {
-      const result = await check('apply', { frame, step })
-      return result.ok
+    async apply(frame: string, step: OrbitComputerStep, guided = false) {
+      const result = await check('apply', { frame, step, ...(guided && { guided: true }) })
+      if (result.status === 422) return { declined: await result.text() }
+      return result.ok ? { receipt: await result.text() } : null
     },
   }
 }

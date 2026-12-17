@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Pair one Orbit browser tab with an explicitly shared Orbit Computer via SSH."""
+import http.client
 import http.server
 import json
 import os
+import re
+import urllib.parse
+import urllib.request
 import secrets
 import select
 import struct
@@ -22,7 +26,107 @@ KEYS = {"Enter": 0xff0d, "Escape": 0xff1b, "Tab": 0xff09, "Backspace": 0xff08,
         "Ctrl+a": 97, "Ctrl+l": 108, "Ctrl+s": 115}
 
 
-def packet(action):
+def company_name(value):
+    if not isinstance(value, str):
+        return ""
+    words = re.findall(r"[a-z0-9]+", value.casefold())
+    if words[:1] == ["the"]:
+        words.pop(0)
+    while words and words[-1] in {"inc", "pbc", "ltd", "plc", "corp", "co", "company", "corporation", "limited", "the"}:
+        words.pop()
+    if words[-1:] == ["com"] and ".com" in value.casefold():
+        words.pop()
+    return " ".join(words)
+
+
+def equity_symbol(query, quotes):
+    """Prefer an exact company match. Never choose a leveraged product by substring."""
+    symbols = set()
+    companies = set()
+    us_listings = set()
+    target = company_name(query)
+    for item in quotes:
+        if not isinstance(item, dict) or item.get("quoteType") != "EQUITY":
+            continue
+        symbol = item.get("symbol")
+        if not isinstance(symbol, str) or not re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,14}", symbol):
+            continue
+        if symbol == query.strip().upper():
+            symbols.add(symbol)
+        if target and target in [company_name(item.get(field, "")) for field in ("shortname", "longname")]:
+            companies.add(symbol)
+            if item.get("exchange") in ("NMS", "NGM", "NCM", "NYQ", "ASE"):
+                us_listings.add(symbol)
+    # Honor a literal symbol. For company names use the US site's US listing
+    # when it is unique. Multiple share classes stay in the lookup view.
+    matches = symbols or us_listings or companies
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def public_lookup(action):
+    """Send the term to the specified public search service. Never return a price or a trade action."""
+    query = action.get("query")
+    if not isinstance(query, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 .&'-]{0,79}", query):
+        raise ValueError()
+    term = urllib.parse.quote_plus(query.strip())
+    source = action.get("source")
+    if source == "Web":
+        return "https://duckduckgo.com/?q=" + term
+    if source == "Wikipedia":
+        return "https://en.wikipedia.org/wiki/Special:Search?search=" + term
+    if source != "Yahoo Finance":
+        raise ValueError()
+    endpoint = "https://query1.finance.yahoo.com/v1/finance/search?quotesCount=8&newsCount=0&q=" + term
+    try:
+        client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        request = urllib.request.Request(endpoint, headers={"User-Agent": "Orbit Computer research preview"})
+        with client.open(request, timeout=4) as response:
+            result = json.loads(response.read(262144))
+        if isinstance(result, dict) and isinstance(result.get("quotes"), list):
+            symbol = equity_symbol(query, result["quotes"])
+            if symbol:
+                return "https://finance.yahoo.com/quote/" + symbol + "/"
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        pass
+    # A network problem or ambiguous result still leaves the actual lookup visible.
+    return "https://finance.yahoo.com/lookup/?s=" + term
+
+
+def same_scroll_context(before, after, x, y):
+    """Wheel movement is relative. Preserve its surroundings while allowing independent animation."""
+    if len(before) != WIDTH * HEIGHT * 3 or len(after) != len(before):
+        return False
+    if before == after:
+        return True
+    # Never allow a new control beneath the pointer to hide inside the grid's
+    # tolerance. Compare every pixel around the actual target, even at the edges.
+    left, right = max(0, x - 48), min(WIDTH, x + 49)
+    for row in range(max(0, y - 24), min(HEIGHT, y + 25)):
+        start, end = (row * WIDTH + left) * 3, (row * WIDTH + right) * 3
+        if before[start:end] != after[start:end]:
+            return False
+
+    # Compare the application chrome and a grid of small patches around the pointer.
+    # A video, ticker or clock elsewhere should not freeze scrolling. Never use this
+    # comparison for a click, keyboard operation, or a manually reviewed wheel event.
+    def unchanged(cx, cy):
+        start = ((cy - 3) * WIDTH + cx - 4) * 3
+        return all(before[i:i+24] == after[i:i+24] for i in range(start, start + WIDTH * 18, WIDTH * 3))
+
+    def matches(points, fraction):
+        available = [(cx, cy) for cx, cy in points if 4 <= cx < WIDTH - 4 and 3 <= cy < HEIGHT - 3]
+        return bool(available) and sum(unchanged(cx, cy) for cx, cy in available) >= len(available) * fraction
+
+    return (matches(((x + dx, y + dy) for dx in range(-144, 145, 24) for dy in range(-96, 97, 24)), .8)
+            and matches(((cx, cy) for cx in range(16, WIDTH, 48) for cy in range(16, HEIGHT, 48)), .8))
+
+
+def packet(action, *, short_scroll=False):
     """Encode exactly one visible, bounded operation. No scripts or shell transport."""
     if not isinstance(action, dict):
         raise ValueError()
@@ -32,8 +136,11 @@ def packet(action):
         if type(x) is not int or type(y) is not int or not (0 <= x < WIDTH and 0 <= y < HEIGHT):
             raise ValueError()
         mask = {"scrollUp": 8, "scrollDown": 16}.get(kind, 1)
-        return b"".join(struct.pack(">BBHH", 5, m, x, y) for m in (0, mask, 0)) * (
-            2 if kind == "doubleClick" else 1)
+        # One scroll traverses a useful part of the page while leaving context in view.
+        count = 2 if kind == "doubleClick" else 1
+        if kind in ("scrollUp", "scrollDown"):
+            count = 2 if short_scroll else 4
+        return b"".join(struct.pack(">BBHH", 5, m, x, y) for m in (0, mask, 0)) * count
 
     def key(code, down):
         return struct.pack(">BBHI", 4, down, 0, code)
@@ -62,9 +169,53 @@ def png(rgb):
             + chunk(b"IDAT", zlib.compress(rows, 2)) + chunk(b"IEND", b""))
 
 
+class Workspace:
+    """Optional second stream. The guest ties it to the lifetime of its active RFB peer."""
+    def __init__(self, command):
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, bufsize=0)
+        try:
+            if self.receive() != "Orbit/1":
+                raise ValueError()
+        except BaseException:
+            self.close()
+            raise
+
+    def receive(self):
+        line = bytearray()
+        expires = time.monotonic() + 8
+        stream = self.process.stdout
+        while len(line) < 512 and select.select([stream], [], [], max(0, expires - time.monotonic()))[0]:
+            data = os.read(stream.fileno(), 512)
+            if not data:
+                break
+            line.extend(data)
+            if line.endswith(b"\n"):
+                return line[:-1].decode("ascii")
+        raise EOFError()
+
+    def apply(self, action):
+        data = memoryview(json.dumps(action).encode() + b"\n")
+        while data:
+            data = data[os.write(self.process.stdin.fileno(), data):]
+        return self.receive()
+
+    def close(self):
+        self.process.stdin.close()
+        try:
+            self.process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.process.stdout.close()
+
+
 class Desktop:
     """One shared RFB 3.8 client. Only the VM can grant or extend access."""
-    def __init__(self, command):
+    workspace = None
+    first_scroll = False
+
+    def __init__(self, command, operations=None):
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.frame = self.version = None
         try:
@@ -85,6 +236,11 @@ class Desktop:
             # Raw RGBX rectangles only. No file, clipboard, resize or extension negotiation.
             self.write(struct.pack(">B3xBBBBHHHBBB3x", 0, 32, 24, 0, 1, 255, 255, 255, 0, 8, 16)
                        + struct.pack(">BBHi", 2, 0, 1, 0))
+            if operations:
+                try:
+                    self.workspace = Workspace(operations)
+                except (ValueError, EOFError, OSError):
+                    pass  # Earlier Debian images only support reviewed RFB inputs.
         except BaseException:
             self.close()
             raise
@@ -129,27 +285,55 @@ class Desktop:
             raise ValueError()
         return rgb
 
-    def approve(self, version, action):
+    def approve(self, version, action, guided=False):
         if not self.version or version != self.version:
             return False
         self.version = None  # Consume before doing I/O, even on a failed write.
+        if self.workspace and isinstance(action, dict) and action.get("action") == "lookup":
+            self.capture(1, 1)
+            try:
+                url = public_lookup(action)
+            except ValueError:
+                return "REJECTED"
+            self.capture(1, 1)
+            receipt = self.workspace.apply({"action": "visit", "url": url})
+            if receipt in ("CHECK_FILES", "REJECTED"):
+                return receipt
+            self.first_scroll = True
+            return "Opened " + url
+        if self.workspace and isinstance(action, dict) and action.get("action") in ("open", "note", "visit"):
+            # These address a fixed application or a fresh file, never a pixel or a focused field.
+            self.capture(1, 1)
+            return self.workspace.apply(action)
         try:
-            data = packet(action)
+            # Preserve context around the top result on a newly opened page.
+            data = packet(action, short_scroll=guided is True and self.first_scroll)
         except ValueError:
             return False  # Unsupported input has not touched the guest.
-        # A blinking caret may hide the exact reviewed frame. Sample once more
-        # half a blink later. Never accept a different app, dialog or input target.
-        for attempt in range(2):
-            if attempt:
-                time.sleep(.55)
-            if self.capture() == self.frame:
+        # A fixed interval plus transport latency can sample the same phase of a
+        # blinking caret repeatedly. Vary the cadence, require a full exact match
+        # every time, and give up quickly if the reviewed image does not return.
+        until = time.monotonic() + 3
+        for delay in (0, .15, .22, .29, .36):
+            if delay:
+                if time.monotonic() + delay >= until:
+                    return False
+                time.sleep(delay)
+            latest = self.capture()
+            if latest == self.frame:
+                break
+            if (guided is True and action["action"] in ("scrollUp", "scrollDown")
+                    and same_scroll_context(self.frame, latest, action["x"], action["y"])):
                 break
         else:
             return False
         self.write(data)
+        self.first_scroll = False
         return True
 
     def close(self):
+        if self.workspace:
+            self.workspace.close()
         try:
             self.process.stdin.close()
         except BrokenPipeError:
@@ -202,7 +386,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Methods", "POST")
             self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
             self.send_header("Access-Control-Allow-Private-Network", "true")
-            self.send_header("Access-Control-Expose-Headers", "X-Orbit-Frame")
+            self.send_header("Access-Control-Expose-Headers", "X-Orbit-Frame, X-Orbit-Workspace, X-Orbit-Preview, X-Orbit-Research")
+            self.send_header("X-Orbit-Preview", "1")
+            if self.server.desktop and self.server.desktop.workspace:
+                self.send_header("X-Orbit-Workspace", "1")
+                self.send_header("X-Orbit-Research", "1")
         if version:
             self.send_header("X-Orbit-Frame", version)
         self.send_header("Content-Type", "image/png" if version else "text/plain")
@@ -222,12 +410,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.headers.get("Authorization", "").encode(), ("Bearer " + key).encode()):
             return self.reply(403)
         size = int(self.headers.get("Content-Length", "0"))
-        if not 0 <= size <= 8192 or self.headers.get("Content-Type") != "application/json":
+        if not 0 <= size <= 32768 or self.headers.get("Content-Type") != "application/json":
             return self.reply(400)
         body = self.rfile.read(size)
         if pairing:
             try:
-                link.desktop = Desktop(link.command)
+                link.desktop = Desktop(link.command, link.operations)
             except (OSError, EOFError, ValueError):
                 return self.reply(409)
             link.code = None
@@ -245,14 +433,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if link.expired():
                     raise EOFError()
             link.last = time.monotonic()
+            if self.path == "/preview":
+                return self.reply(200, png(desktop.capture()), "preview")
             if self.path == "/frame":
                 desktop.frame = desktop.capture()
                 desktop.version = secrets.token_urlsafe(16)
                 return self.reply(200, png(desktop.frame), desktop.version)
             if self.path == "/apply":
                 data = json.loads(body)
-                if not isinstance(data, dict) or not desktop.approve(data.get("frame"), data.get("step")):
+                receipt = isinstance(data, dict) and desktop.approve(data.get("frame"), data.get("step"), data.get("guided"))
+                if not receipt:
                     return self.reply(409)
+                if receipt in ("REJECTED", "CHECK_FILES"):
+                    return self.reply(422, receipt.encode())
+                if isinstance(receipt, str):
+                    return self.reply(200, receipt.encode())
             elif self.path == "/close":
                 link.unpair()
             elif self.path != "/status":
@@ -279,6 +474,7 @@ def run(host, options):
                 time.sleep(.1)
             link.command = base + ["-o", "BatchMode=yes", "-o", "ProxyCommand=false", *options,
                 target, "sudo -n -u orbit-bridge /usr/bin/socat STDIO UNIX-CONNECT:/run/orbit-bridge/assistant.sock"]
+            link.operations = link.command[:-1] + [link.command[-1].replace("assistant.sock", "tasks.sock")]
             print("Open http://127.0.0.1:6080/ and choose Share control, then visit " + ORIGIN + "/orbit")
             link.unpair()
             while tunnel.poll() is None:
