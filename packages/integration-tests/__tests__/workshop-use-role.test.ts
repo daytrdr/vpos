@@ -93,6 +93,7 @@ const DENIED_OVERSEER: Record<Exclude<keyof Overseer, keyof RpcTarget | UseSurfa
   suggestOrbitComputerStep: ws => ws.suggestOrbitComputerStep({
     modelId: "test", task: "Open Notes", screenshot: "", completed: [],
   }),
+  setLook: ws => ws.setLook({ shape: "rocket" }),
   deleteSelf: ws => ws.deleteSelf(),
   getAdminGrant: ws => ws.getAdminGrant(),
   grantAdminAccess: ws => ws.grantAdminAccess(),
@@ -115,6 +116,7 @@ const DENIED_OVERSEER: Record<Exclude<keyof Overseer, keyof RpcTarget | UseSurfa
     ws.updateAgentSpawner(1, { displayName: "Spawner", modelId: null, env: {} }),
   newAdminGatekeeper: ws => ws.newAdminGatekeeper(),
   listAgentSpawners: ws => ws.listAgentSpawners(),
+  renderActionCard: ws => ws.renderActionCard(0),
   approveAction: ws => ws.approveAction(0),
   rejectAction: ws => ws.rejectAction(0),
   acceptStagedActions: ws => ws.acceptStagedActions(),
@@ -168,6 +170,8 @@ const DENIED_OVERSEER: Record<Exclude<keyof Overseer, keyof RpcTarget | UseSurfa
   retryBlueprintPublish: ws => ws.retryBlueprintPublish("blueprint"),
   listObserverRequirements: ws => ws.listObserverRequirements("workspace"),
   listCollaborators: ws => ws.listCollaborators(),
+  preflightShare: ws => ws.preflightShare(["alice@example.com"], "workspace"),
+  preflightConnect: ws => ws.preflightConnect({ assumeOwnerOnly: true }),
   addCollaborator: ws => ws.addCollaborator("someone", "workspace"),
   removeCollaborator: ws => ws.removeCollaborator("someone", []),
   previewRemoveCollaborator: ws => ws.previewRemoveCollaborator("someone"),
@@ -184,6 +188,7 @@ const deniedGadget = (chatId: number): Record<
     Exclude<keyof GadgetClient, keyof RpcTarget | "getId" | "getTitle">,
     (gadget: RpcStub<GadgetClient>) => unknown> => ({
   setTitle: g => g.setTitle("Title"),
+  setLook: g => g.setLook({ icon: "wallet" }),
   remove: g => g.remove(),
   getUiBundle: g => g.getUiBundle(chatId),
   connectToGadget: g => g.connectToGadget(chatId),

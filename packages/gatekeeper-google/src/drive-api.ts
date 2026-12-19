@@ -460,7 +460,8 @@ async function beginTimed(fetch: (signal: AbortSignal) => Promise<Response>): Pr
 /** A 206's `Content-Range`: where its bytes start and end, and the whole file's size unless `*`. */
 const CONTENT_RANGE = /^bytes (\d+)-(\d+)\/(\d+|\*)$/;
 
-function googleErrorReasonFromText(text: string): string | undefined {
+/** The `reason` constant of Google's error body, never its prose, which can quote request data. */
+export function googleErrorReasonFromText(text: string): string | undefined {
   try {
     return googleErrorReason(JSON.parse(text));
   } catch {
@@ -1216,7 +1217,12 @@ export type DrivePermissionRecord = {
 };
 
 /** One page of a file's permissions. Those that belong to a view of the file are not among them. */
-export type DrivePermissionList = { permissions: DrivePermissionRecord[]; nextPageToken?: string };
+export type DrivePermissionList = {
+  permissions: DrivePermissionRecord[];
+  nextPageToken?: string;
+  /** A filtered grant may let someone see a folder's metadata but not list its contents. */
+  hasMetadataView?: true;
+};
 
 /** Access for {@link DriveApi.createPermission} to give: to whom, and at which role. */
 export type DrivePermissionGrant = {
@@ -2106,9 +2112,12 @@ export class DriveApi {
     if (options.pageToken) params.set("pageToken", options.pageToken);
     let page = parseListPage(
       await this.#getUnknown(`/files/${encodeURIComponent(fileId)}/permissions`, params),
-      "permissions", parsePermission);
+      "permissions", value => value);
+    let hasMetadataView = page.permissions.some(value =>
+      isRecord(value) && value.view === "metadata" && value.deleted !== true);
     return {
-      permissions: page.permissions.filter(permission => permission !== undefined),
+      permissions: page.permissions.map(parsePermission).filter(permission => permission !== undefined),
+      ...(hasMetadataView ? { hasMetadataView: true } : {}),
       ...(page.nextPageToken ? { nextPageToken: page.nextPageToken } : {}),
     };
   }

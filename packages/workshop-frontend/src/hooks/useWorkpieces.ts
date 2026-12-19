@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useEffectEvent, useState } from 'react'
 import { RpcTarget, type RpcStub } from 'capnweb'
 import type { Overseer, WorkpieceId, WorkpieceSummary, WorkpiecesSubscriber } from '@gadgets/workshop-shared/api'
 
@@ -53,7 +53,10 @@ class WorkpiecesSubscriberImpl extends RpcTarget implements WorkpiecesSubscriber
   }
 }
 
-export const useWorkpieces = (id: string | undefined, overseer?: RpcStub<Overseer>) => {
+export const useWorkpieces = (
+  id: string | undefined, overseer?: RpcStub<Overseer>, onReady?: (listedBy: RpcStub<Overseer>) => void,
+) => {
+  const ready = useEffectEvent((listedBy: RpcStub<Overseer>) => onReady?.(listedBy))
   const [workspace, setWorkspace] = useState(id)
   const [workpieces, setWorkpieces] = useState<Map<WorkpieceId, WorkpieceSummary>>(new Map())
   const [workpiecesReady, setWorkpiecesReady] = useState(false)
@@ -71,6 +74,7 @@ export const useWorkpieces = (id: string | undefined, overseer?: RpcStub<Oversee
       initial => {
         setWorkpieces(initial)
         setWorkpiecesReady(true)
+        ready(overseer)
       },
     )
     overseer

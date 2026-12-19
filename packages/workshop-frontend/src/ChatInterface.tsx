@@ -122,7 +122,9 @@ import { FormatMiniature } from "./components/format/FormatVisuals";
 import { HookToggle, hookToggleFailureToast } from "./components/HookToggle";
 import { IncompleteDescriptionNotice, isDescriptionIncomplete } from "./components/IncompleteDescriptionNotice";
 import { ActionFields, entryFields } from "./components/ActionFields";
-import DeleteConfirmationDialog from "./components/DeleteConfirmationDialog";
+import { ActionCardPreview, renderActionCardFor } from "./features/approvals/ActionCardPreview";
+import { DeleteChatDialog } from "./features/chat-deletion/DeleteChatDialog";
+import { readChatDeletion } from "./features/chat-deletion/chatDeletion";
 import AutoApproveConfirmDialog from "./components/AutoApproveConfirmDialog";
 import { AlwaysApproveButton, ResolveButton } from "./components/ResolveButton";
 import { RestrictedApprovalNotice } from "./components/RestrictedApprovalNotice";
@@ -159,6 +161,7 @@ import { safeExternalUrl } from "./utils/safeExternalUrl";
 import { useAuthenticatedApi } from "./AuthContext";
 import { useVendorBranding } from "./useVendorBranding";
 import { useGatekeeperVendors } from "./useGatekeeperVendors";
+import { useOverseerConnectWarning } from "./features/sharing/connectAccessWarning";
 import { findResourceType, type ActionKind } from "@gadgets/workshop-shared/gatekeeper";
 import OutOfCreditsModal from "./components/billing/OutOfCreditsModal";
 import { formatFullTimestamp } from "./utils/formatTimestamp";
@@ -2830,10 +2833,14 @@ function ChatInterface({
   const [renamingChatId, setRenamingChatId] = useState<number | null>(null);
   const renamingChatIdRef = useRef<number | null>(null);
   const [renamingInput, setRenamingInput] = useState("");
-  const [deleteTarget, setDeleteTarget] = useState<{
-    id: number;
-    title: string;
-  } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: number; title: string } | null>(null);
+  // What deleting it takes with it, read as the confirmation opens (see DeleteChatDialog) and
+  // again over the new connection if the workspace reconnects.
+  const deleteTargetId = deleteTarget?.id;
+  const loadDeletionLosses = useCallback(
+    () => readChatDeletion(overseer, deleteTargetId!),
+    [overseer, deleteTargetId],
+  );
   const [isDeleting, setIsDeleting] = useState(false);
   const [discardChangesTarget, setDiscardChangesTarget] = useState<{
     chatId: number;
@@ -4427,7 +4434,8 @@ function ChatInterface({
   // chat list (with explicit chatId/title).
   const handleDeleteChat = (chatId?: number, chatTitle?: string) => {
     const id = chatId ?? selectedChatId;
-    const title = chatTitle ?? currentChatMetadata?.title ?? "this chat";
+    // The dialog names an untitled one itself.
+    const title = chatTitle ?? currentChatMetadata?.title ?? "";
     if (id === null || id === undefined) return;
     setDeleteTarget({ id, title });
   };
@@ -4851,6 +4859,25 @@ function ChatInterface({
 
   // What each resource this chat created is, from the call that created it, for its card.
   const vendors = useGatekeeperVendors(authenticatedApi);
+  const isOwnerOnlyConnectionRequest = useCallback(
+    (msg: AiChatMessage & { type: "connectionRequest" }) => {
+      const vendor = vendors.find((candidate) => candidate.id === msg.vendorId);
+      return vendor
+        ? findResourceType(vendor.supportedResources, msg.resourceTypeId, msg.resourceUrlPattern)?.ownerOnly === true
+        : false;
+    },
+    [vendors],
+  );
+  const pendingOwnerOnlyRequest = currentMessages.find(
+    (msg): msg is AiChatMessage & { type: "connectionRequest" } =>
+      msg.type === "connectionRequest" && msg.state === "pending" && isOwnerOnlyConnectionRequest(msg),
+  );
+  const ownerOnlyConnectionWarning = useOverseerConnectWarning({
+    overseer,
+    viewerId: isCurrentUserConfirmed ? currentUser?.id : undefined,
+    enabled: pendingOwnerOnlyRequest !== undefined,
+    ownerOnly: pendingOwnerOnlyRequest !== undefined,
+  });
   const createdResourceKinds = useMemo(() => {
     const kinds = new Map<WorkpieceId, CreatedResourceKind>();
     for (const msg of currentMessages) {
@@ -4910,6 +4937,10 @@ function ChatInterface({
       const workpiece = workpieceOf(workpieceId);
       return workpiece ? [{ workpieceId, title: workpiece.title, type: workpiece.type }] : [];
     });
+  const loadActionCard = useCallback(
+    (actionId: number) => renderActionCardFor(overseer, actionId),
+    [overseer],
+  );
   const workspaceTray = trayGroups.length === 0 && trayCodeChanges.length === 0 ? null : (
     <PendingChangesTray
       groups={trayGroups}
@@ -4918,6 +4949,7 @@ function ChatInterface({
       vendorIdByGatekeeper={vendorIdByGatekeeper}
       vendorBranding={vendorBranding}
       actions={trayActions}
+      loadActionCard={loadActionCard}
       // Of the oldest request, which is the one approved first.
       previewFor={group => {
         const key = previewKey(previewOf(group.gatekeeperId, group.entries[0]));
@@ -5692,10 +5724,23 @@ function ChatInterface({
       </div>
     ) : null;
 
+    const canPreviewCard = !restricted && isPending && log.creation === undefined;
     // A blocking (awaitDecision) action suspends the agent turn, so present it as a prominent
     // callout laid out like the connection-request card: a permissions icon, title + resource +
     // details, and the approve/deny actions.
     if (isBlocking) {
+      const blockingExactRequest = (
+        <>
+          <div id={requestId} className={`chat-panel mt-1 pr-1 text-[13px] leading-[18px] text-kumo-subtle ${restricted ? "" : "max-h-[200px] overflow-y-auto"} ${styles.markdownContent}`}>
+            <MarkdownMessage message={log.description.description} />
+          </div>
+          {hasFields && (
+            <div id={fieldsId} className={`chat-panel mt-2 pr-1 ${restricted ? "" : "max-h-[360px] overflow-y-auto"}`}>
+              <ActionFields fields={entryFields(log)} uncapped={restricted} />
+            </div>
+          )}
+        </>
+      );
       return (
         <div className="group/work max-w-[860px] text-[14px] leading-5 tracking-[-0.25px] text-kumo-subtle">
           <div className="rounded-2xl border border-kumo-brand/40 bg-kumo-brand/10 px-4 py-3">
@@ -5711,14 +5756,16 @@ function ChatInterface({
                   {resourceMeta}
                 </div>
                 {restricted && <RestrictedApprovalNotice id={noticeId} className="mt-2" />}
-                <div id={requestId} className={`chat-panel mt-1 pr-1 text-[13px] leading-[18px] text-kumo-subtle ${restricted ? "" : "max-h-[200px] overflow-y-auto"} ${styles.markdownContent}`}>
-                  <MarkdownMessage message={log.description.description} />
-                </div>
-                {hasFields && (
-                  <div id={fieldsId} className={`chat-panel mt-2 pr-1 ${restricted ? "" : "max-h-[360px] overflow-y-auto"}`}>
-                    <ActionFields fields={entryFields(log)} uncapped={restricted} />
-                  </div>
-                )}
+                {canPreviewCard ? (
+                  <ActionCardPreview
+                    actionId={msg.actionId}
+                    title={log.description.title}
+                    active={true}
+                    loadActionCard={loadActionCard}
+                    exactRequest={blockingExactRequest}
+                    className="mt-2"
+                  />
+                ) : blockingExactRequest}
                 {incomplete && <IncompleteDescriptionNotice id={incompleteId} className="mt-2" />}
                 {failure && (
                   <p role="alert" className="m-0 mt-2 text-[12px] leading-4 break-words text-kumo-danger">
@@ -5785,13 +5832,36 @@ function ChatInterface({
         {showDescription && (
           <div className="themed-surface-inset ml-8 mt-1 space-y-1.5 rounded-2xl border border-kumo-line/70 bg-kumo-elevated/45 p-3 text-[13px] leading-[19px] tracking-[-0.25px] text-kumo-subtle">
             {restrictedReview && <RestrictedApprovalNotice id={noticeId} />}
-            <div id={requestId} className={`chat-panel pr-1 ${restrictedReview ? "" : "max-h-[200px] overflow-y-auto"} ${styles.markdownContent}`}>
-              <MarkdownMessage message={log.description.description} />
-            </div>
-            {hasFields && (
-              <div id={fieldsId} className={`chat-panel pr-1 ${restrictedReview ? "" : "max-h-[360px] overflow-y-auto"}`}>
-                <ActionFields fields={entryFields(log)} uncapped={restrictedReview} />
-              </div>
+            {canPreviewCard ? (
+              <ActionCardPreview
+                actionId={msg.actionId}
+                title={log.description.title}
+                active={true}
+                loadActionCard={loadActionCard}
+                exactRequest={(
+                  <>
+                    <div id={requestId} className={`chat-panel pr-1 max-h-[200px] overflow-y-auto ${styles.markdownContent}`}>
+                      <MarkdownMessage message={log.description.description} />
+                    </div>
+                    {hasFields && (
+                      <div id={fieldsId} className="chat-panel mt-1.5 pr-1 max-h-[360px] overflow-y-auto">
+                        <ActionFields fields={entryFields(log)} uncapped={false} />
+                      </div>
+                    )}
+                  </>
+                )}
+              />
+            ) : (
+              <>
+                <div id={requestId} className={`chat-panel pr-1 ${restrictedReview ? "" : "max-h-[200px] overflow-y-auto"} ${styles.markdownContent}`}>
+                  <MarkdownMessage message={log.description.description} />
+                </div>
+                {hasFields && (
+                  <div id={fieldsId} className={`chat-panel pr-1 ${restrictedReview ? "" : "max-h-[360px] overflow-y-auto"}`}>
+                    <ActionFields fields={entryFields(log)} uncapped={restrictedReview} />
+                  </div>
+                )}
+              </>
             )}
             {incomplete && <IncompleteDescriptionNotice id={incompleteId} />}
             {resourceMeta}
@@ -6061,6 +6131,7 @@ function ChatInterface({
           {/* Attachments and pending resource operations belong to this workspace's composer. */}
           <ChatComposer
             key={workspaceId}
+            overseer={overseer}
             ownsWorkspace={ownsWorkspace}
             createCapsuleGatekeeper={(accountId, url) =>
               newCapsuleGatekeeper(overseer, accountId, url)
@@ -6824,6 +6895,7 @@ function ChatInterface({
                           <ConnectionRequestCard
                             request={msg}
                             processing={processingConnections.has(msg.requestId)}
+                            warning={ownerOnlyConnectionWarning && isOwnerOnlyConnectionRequest(msg) ? ownerOnlyConnectionWarning : undefined}
                             onSetUp={() => handleAcceptConnection(msg)}
                             onDeny={() => handleDenyConnection(msg.requestId)}
                           />
@@ -7196,6 +7268,7 @@ function ChatInterface({
                   {/* Remount all transient composer state when the conversation changes. */}
                   <ChatComposer
                     key={`${workspaceId}:${selectedChatId}`}
+                    overseer={overseer}
                     ownsWorkspace={ownsWorkspace}
                     chatKey={selectedChatId}
                     createCapsuleGatekeeper={(accountId, url) =>
@@ -7357,16 +7430,21 @@ function ChatInterface({
         />
       )}
 
-      <DeleteConfirmationDialog
-        open={deleteTarget !== null}
-        title="Delete conversation?"
-        description={<>This removes <span className="font-medium text-kumo-default">{deleteTarget?.title}</span>. You can&apos;t undo this.</>}
-        isDeleting={isDeleting}
-        onOpenChange={(open) => {
-          if (!open) setDeleteTarget(null);
-        }}
-        onConfirm={handleDeleteConfirm}
-      />
+      {deleteTarget && (
+        <DeleteChatDialog
+          title={deleteTarget.title}
+          loadLosses={loadDeletionLosses}
+          isDeleting={isDeleting}
+          onOpenChange={(open) => {
+            if (!open) setDeleteTarget(null);
+          }}
+          onConfirm={handleDeleteConfirm}
+          onOpenChat={() => {
+            onNavigateToChat(deleteTarget.id);
+            setDeleteTarget(null);
+          }}
+        />
+      )}
 
       {/* The workspace latched: the affordance is gone and confirming could only error. */}
       {!restricted && autoApproveConfirm && (
@@ -7397,6 +7475,7 @@ function ChatInterface({
         open={connectionAccept !== null}
         onClose={() => closeConnectionAccept(connectionAccept?.requestId)}
         getOverseer={getOverseer}
+        overseer={overseer}
         onCreated={(gk, id) => handleConnectionCreated(connectionAccept, gk, id)}
         initialVendorId={connectionAccept?.vendorId}
         initialResourceUrl={connectionAccept?.resourceUrl}

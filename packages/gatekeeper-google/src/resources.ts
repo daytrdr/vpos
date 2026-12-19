@@ -33,9 +33,16 @@ export const GMAIL_DRAFTS_RESOURCE: SupportedResource = {
   id: "gmail-drafts",
   urlPattern: "https://gmail.googleapis.com/gmail/v1/users/me/drafts",
   title: "Gmail drafts",
+  ownerOnly: true,
   description: "Create plain-text drafts for review in Gmail. No inbox access or sending.",
   grantable: true,
 };
+
+/** Simple stand-in SVG icon (not Google's own mark), matching `fileIcon` below. */
+const shapeIcon = (color: string, path: string): AvatarImage => ({
+  url: `data:image/svg+xml,${encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="${color}" fill-rule="evenodd" d="${path}"/></svg>`)}`,
+});
 
 /** A whole Gmail mailbox, optionally narrowed to one search or label. */
 export const GMAIL_RESOURCE: SupportedResource = {
@@ -44,6 +51,8 @@ export const GMAIL_RESOURCE: SupportedResource = {
   title: "Gmail Mailbox",
   description: "Read email and, after approval, send or manage messages, drafts, and labels.",
   grantable: true,
+  ownerOnly: true,
+  icon: shapeIcon("#EA4335", "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zm0 2v.4l8 5.2 8-5.2V7l-8 5-8-5z"),
 };
 
 /**
@@ -57,6 +66,7 @@ export const GMAIL_RESOURCE: SupportedResource = {
  */
 export const GOOGLE_GROUP_RESOURCE: SupportedResource = {
   id: "group",
+  hasAccessDescription: true,
   urlPattern: "https://groups.google.com/a/:domain/g/:name",
   title: "Google Group",
   description:
@@ -91,6 +101,7 @@ const fileIcon = (color: string, mark: string): AvatarImage => ({
  */
 export const GOOGLE_DOC_RESOURCE: SupportedResource = {
   id: "document",
+  hasAccessDescription: true,
   urlPattern: "https://docs.google.com/document/d/:docId/*",
   title: "Google Doc",
   icon: fileIcon("#4285f4", "M8 11h8v1.5H8zm0 3h8v1.5H8zm0 3h5v1.5H8z"),
@@ -109,6 +120,7 @@ export const GOOGLE_DOC_RESOURCE: SupportedResource = {
  */
 export const GOOGLE_SHEETS_RESOURCE: SupportedResource = {
   id: "spreadsheet",
+  hasAccessDescription: true,
   urlPattern: "https://docs.google.com/spreadsheets/d/:spreadsheetId/*",
   title: "Google Spreadsheet",
   icon: fileIcon("#0f9d58", "M8 11h3.25v2.5H8zm4.75 0H16v2.5h-3.25zM8 15h3.25v2.5H8zm4.75 0H16v2.5h-3.25z"),
@@ -126,6 +138,7 @@ export const GOOGLE_SHEETS_RESOURCE: SupportedResource = {
 /** A single Google Slides presentation. */
 export const GOOGLE_SLIDES_RESOURCE: SupportedResource = {
   id: "presentation",
+  hasAccessDescription: true,
   urlPattern: "https://docs.google.com/presentation/d/:presentationId/*",
   title: "Google Slides Presentation",
   icon: fileIcon("#f4b400", "M8 11.5h8V17H8z"),
@@ -146,6 +159,7 @@ export const GOOGLE_MEETING_RESOURCE: SupportedResource = {
   id: "meeting-prep",
   urlPattern: "https://calendar.google.com/agenda/:calendarId/*",
   title: "Meeting prep",
+  ownerOnly: true,
   description: "Read the next confirmed meeting on one Google calendar. No edits, invitations or email.",
   grantable: true,
 };
@@ -156,10 +170,15 @@ export const GOOGLE_CALENDAR_RESOURCE: SupportedResource = {
   urlPattern: "https://calendar.google.com/calendar/:calendarId/*",
   title: "Google Calendar",
   description:
-      "Read and manage one selected calendar. For scheduling across people, request one connection " +
-      "using https://calendar.google.com/calendar/primary/?availability=allVisible, then call " +
-      "checkAvailability once with up to 50 attendee email addresses. Do not request each " +
-      "attendee's calendar.",
+      "Read one selected calendar, a colleague's included, and manage it where your account can " +
+      "edit it; add access=read to the URL's query for a connection that only reads. For a colleague's " +
+      "calendar, request their URL-encoded email as calendarId, not primary, e.g. " +
+      "https://calendar.google.com/calendar/alex%40example.com/?access=read. Ask for their " +
+      "email if unclear. Omit access=read for delegated editing. To find times " +
+      "across people, request one connection using " +
+      "https://calendar.google.com/calendar/primary/?availability=allVisible&access=read (leave " +
+      "out access=read if you will also create the event), then call checkAvailability once with " +
+      "up to 50 attendee email addresses. Do not request each attendee's calendar.",
   grantable: true,
 };
 
@@ -180,6 +199,8 @@ export const GOOGLE_CHAT_RESOURCE: SupportedResource = {
       "or group chats with them. Covers direct messages as well as spaces, so it cannot be " +
       "shared with collaborators — connect a single conversation for that.",
   grantable: true,
+  ownerOnly: true,
+  icon: shapeIcon("#00AC47", "M4 4h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H8l-4 3V6a2 2 0 0 1 2-2zm3 6v2h10v-2H7zm0 4v2h7v-2H7z"),
 };
 
 /**
@@ -256,6 +277,7 @@ export const BIGQUERY_RESOURCE: SupportedResource = {
  */
 export const GOOGLE_DRIVE_RESOURCE: SupportedResource = {
   id: "drive",
+  hasAccessDescription: true,
   urlPattern: DRIVE_CARD,
   title: "Google Drive",
   description:
@@ -279,6 +301,7 @@ export const GOOGLE_DRIVE_RESOURCE: SupportedResource = {
  */
 export const GOOGLE_DRIVE_FOLDER_RESOURCE: SupportedResource = {
   id: "drive-folder",
+  hasAccessDescription: true,
   urlPattern: "https://drive.google.com/drive/folders/:folderId",
   title: "Google Drive Folder",
   description:
@@ -302,6 +325,7 @@ export const GOOGLE_DRIVE_FOLDER_RESOURCE: SupportedResource = {
  */
 export const GOOGLE_DRIVE_FILE_RESOURCE: SupportedResource = {
   id: "drive-file",
+  hasAccessDescription: true,
   urlPattern: "https://drive.google.com/file/d/:fileId/view",
   title: "Google Drive File",
   description:
@@ -820,7 +844,7 @@ export type ResourceTarget =
   | { kind: "doc"; documentId: string }
   | { kind: "sheets"; spreadsheetId: string }
   | { kind: "slides"; presentationId: string }
-  | { kind: "calendar"; calendarId: string; availabilityMode: CalendarAvailabilityMode }
+  | { kind: "calendar"; calendarId: string; availabilityMode: CalendarAvailabilityMode; readOnly: boolean }
   | { kind: "meeting"; calendarId: string; materials: boolean }
   | {
       kind: "bigquery"; projectId: string; datasetId?: string; tableId?: string;
@@ -1062,7 +1086,15 @@ function parseCalendarUrl(parsed: URL): ResourceTarget {
   // Least privilege unless the URL explicitly opts into all calendars.
   let availabilityMode: CalendarAvailabilityMode =
       parsed.searchParams.get("availability") === "allVisible" ? "allVisible" : "thisCalendar";
-  return { kind: "calendar", calendarId, availabilityMode };
+  // A connection changes events where the account can edit them unless the URL keeps it to reading,
+  // as every Calendar URL did before connections could be read-only. Any other access is refused,
+  // as either guess could give the wrong one.
+  let access = parsed.searchParams.getAll("access");
+  if (access.length > 1 || access.length === 1 && access[0] !== "read" && access[0] !== "write") {
+    throw new Error('A Google Calendar URL\'s access must be "read" or "write", given at most once.');
+  }
+  let readOnly = access[0] === "read";
+  return { kind: "calendar", calendarId, availabilityMode, readOnly };
 }
 
 /**

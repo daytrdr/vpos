@@ -163,7 +163,7 @@ describe("Calendar configurator URLs", () => {
   it("prefills a known calendar without opting in to file links from a suggested URL", async () => {
     const ui: CalendarConfiguratorRpc = {
       listCalendars: async () => [{value: "team@example.com", title: "Team"}],
-      getPrimaryCalendarId: vi.fn(), canWriteCalendar: vi.fn(),
+      getPrimaryCalendarId: vi.fn(), getCalendarAccess: vi.fn(),
     };
     const values = await meetingConfigurator.initialValuesFromResourceUrl({
       resourceUrl: "https://calendar.google.com/agenda/team%40example.com/?materials=links", ui,
@@ -196,13 +196,80 @@ describe("Calendar configurator URLs", () => {
       kind: "calendar",
       calendarId: "person@example.com",
       availabilityMode: "allVisible",
+      readOnly: false,
     });
   });
 
-  it("leaves a suggested calendar unselected when the recipient cannot write it", async () => {
+  // A URL asked for before connections could be read-only lets the connection change events.
+  it("keeps a requested connection's access through the form", async () => {
     const ui = {
       getPrimaryCalendarId: vi.fn(),
-      canWriteCalendar: vi.fn(async () => false),
+      getCalendarAccess: vi.fn(async () => "write" as const),
+      listCalendars: vi.fn(),
+    } as unknown as CalendarConfiguratorRpc;
+    const roundTrip = async (resourceUrl: string) => parseResourceUrl(calendarConfigurator.resourceUrl!({
+      values: await calendarConfigurator.initialValuesFromResourceUrl!({
+        resourceUrl, resourceUrlPattern: GOOGLE_CALENDAR_RESOURCE.urlPattern, ui,
+      }),
+      ui,
+    }));
+
+    await expect(roundTrip("https://calendar.google.com/calendar/c1/?availability=thisCalendar"))
+      .resolves.toMatchObject({ readOnly: false });
+    await expect(roundTrip("https://calendar.google.com/calendar/c1/?availability=thisCalendar&access=read"))
+      .resolves.toMatchObject({ readOnly: true });
+  });
+
+  it("leaves the access to the user when a request's can't be read for certain", async () => {
+    const ui = {
+      getCalendarAccess: vi.fn(async () => "write" as const),
+    } as unknown as CalendarConfiguratorRpc;
+    for (const query of ["access=readonly", "access=write&access=read"]) {
+      const values = await calendarConfigurator.initialValuesFromResourceUrl!({
+        resourceUrl: `https://calendar.google.com/calendar/c1/?${query}`,
+        resourceUrlPattern: GOOGLE_CALENDAR_RESOURCE.urlPattern, ui,
+      });
+      expect(values).toEqual({ calendarId: "c1", availabilityMode: "thisCalendar" });
+      expect(calendarConfigurator.isReady!({ values })).toBe(false);
+    }
+  });
+
+  it("preselects the primary calendar but waits for the user to choose access", async () => {
+    const ui = { getPrimaryCalendarId: async () => "person@example.com" } as CalendarConfiguratorRpc;
+    const defaults = await calendarConfigurator.initialValuesWithoutResourceUrl({ ui });
+    const values = { ...calendarConfigurator.initial, ...defaults };
+    expect(calendarConfigurator.isReady!({ values })).toBe(false);
+    for (const [access, readOnly] of [["read", true], ["write", false]] as const) {
+      expect(calendarConfigurator.isReady!({ values: { ...values, access } })).toBe(true);
+      expect(parseResourceUrl(calendarConfigurator.resourceUrl!({ values: { ...values, access }, ui })))
+        .toMatchObject({ calendarId: "person@example.com", readOnly });
+    }
+  });
+
+  it("leaves a suggested calendar unselected when the recipient cannot read it", async () => {
+    const ui = {
+      getPrimaryCalendarId: vi.fn(),
+      getCalendarAccess: vi.fn(async () => "none" as const),
+      listCalendars: vi.fn(),
+    } as unknown as CalendarConfiguratorRpc;
+
+    const values = await calendarConfigurator.initialValuesFromResourceUrl!({
+      resourceUrl:
+        "https://calendar.google.com/calendar/creator%40example.com/?availability=thisCalendar&access=read",
+      resourceUrlPattern: GOOGLE_CALENDAR_RESOURCE.urlPattern,
+      ui,
+    });
+
+    expect(values).toEqual({ availabilityMode: "thisCalendar", access: "read" });
+    expect(calendarConfigurator.isReady!({ values })).toBe(false);
+    expect(ui.getCalendarAccess).toHaveBeenCalledExactlyOnceWith("creator@example.com");
+  });
+
+  // Every change the connection was asked for would fail on it.
+  it("leaves a suggested calendar unselected on a request for changes when the recipient can only read it", async () => {
+    const ui = {
+      getPrimaryCalendarId: vi.fn(),
+      getCalendarAccess: vi.fn(async () => "read" as const),
       listCalendars: vi.fn(),
     } as unknown as CalendarConfiguratorRpc;
 
@@ -213,9 +280,9 @@ describe("Calendar configurator URLs", () => {
       ui,
     });
 
-    expect(values).toEqual({ availabilityMode: "thisCalendar" });
+    expect(values).toEqual({ availabilityMode: "thisCalendar", access: "write" });
     expect(calendarConfigurator.isReady!({ values })).toBe(false);
-    expect(ui.canWriteCalendar).toHaveBeenCalledExactlyOnceWith("creator@example.com");
+    expect(ui.getCalendarAccess).toHaveBeenCalledExactlyOnceWith("creator@example.com");
   });
 
   // The runtime discards every seeded value when the initializer throws, which silently turned a
@@ -223,7 +290,7 @@ describe("Calendar configurator URLs", () => {
   it("keeps the requested availability mode when the calendar lookup fails", async () => {
     const ui = {
       getPrimaryCalendarId: vi.fn(),
-      canWriteCalendar: vi.fn(async () => { throw new Error("[http=503]"); }),
+      getCalendarAccess: vi.fn(async () => { throw new Error("[http=503]"); }),
       listCalendars: vi.fn(),
     } as unknown as CalendarConfiguratorRpc;
 
@@ -234,14 +301,14 @@ describe("Calendar configurator URLs", () => {
       ui,
     });
 
-    expect(values).toEqual({ availabilityMode: "allVisible" });
+    expect(values).toEqual({ availabilityMode: "allVisible", access: "write" });
     expect(calendarConfigurator.isReady!({ values })).toBe(false);
   });
 
-  it("keeps a suggested calendar when the recipient can write it", async () => {
+  it("keeps a suggested calendar when the recipient can change it", async () => {
     const ui = {
       getPrimaryCalendarId: vi.fn(),
-      canWriteCalendar: vi.fn(async () => true),
+      getCalendarAccess: vi.fn(async () => "write" as const),
       listCalendars: vi.fn(),
     } as unknown as CalendarConfiguratorRpc;
 
@@ -255,9 +322,10 @@ describe("Calendar configurator URLs", () => {
     expect(values).toEqual({
       calendarId: "shared@example.com",
       availabilityMode: "allVisible",
+      access: "write",
     });
     expect(calendarConfigurator.isReady!({ values })).toBe(true);
-    expect(ui.canWriteCalendar).toHaveBeenCalledExactlyOnceWith("shared@example.com");
+    expect(ui.getCalendarAccess).toHaveBeenCalledExactlyOnceWith("shared@example.com");
   });
 });
 

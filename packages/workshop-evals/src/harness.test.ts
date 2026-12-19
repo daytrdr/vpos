@@ -11,7 +11,7 @@ import type { EvalTask } from "./task.js";
 const fakes = vi.hoisted(() => {
   let phaseDelayMs = 0;
   const outcome: AgentTurnOutcome = { status: "completed" };
-  const workpieces: WorkpieceSummary[] = [{ id: 1, type: "gadget", title: "Gadget" }];
+  const workpieces: WorkpieceSummary[] = [{ id: 1, urlId: "url-1", type: "gadget", title: "Gadget" }];
   const history: AiChatMessage[] = [{
     chatId: 1,
     sequence: 1,
@@ -67,7 +67,7 @@ const ACCESS: LocalModelAccess = {
   apiToken: "token",
 };
 const IDENTITY = { gitCommit: "a".repeat(40), taskVersion: "v1" };
-const MODEL = "@cf/zai-org/glm-5.2";
+const MODEL = "@cf/zai-org/glm-5.3";
 
 afterEach(() => {
   vi.useRealTimers();

@@ -11,6 +11,7 @@ import { useDevMode } from '@/hooks/useDevMode'
 import { useApi } from '@/rpc/ApiContext'
 import { useConnectionNotice } from '@/rpc/ConnectionNoticeContext'
 import { accessNameProblem, agentAccessChoices, agentEnv, type ConnectionGadget } from './agentAccess'
+import { useWorkspaceConnectWarning, type ConnectNotice } from './connectAccessWarning'
 import { openConnectWindow } from './connectHandoff'
 import { accountLabel, groupedKinds, isGranted, newAccountOf } from './connectionList'
 import { ResourceConfiguratorFrame } from './ResourceConfiguratorFrame'
@@ -190,6 +191,7 @@ const SetUpService = ({ workspaceId, request, open, onOpenChange }: SetUpConnect
     <ConnectResource
       open={open}
       onOpenChange={onOpenChange}
+      workspaceId={workspaceId}
       vendorId={request.vendorId}
       name={request.vendorName}
       logoUrl={request.logoUrl}
@@ -274,8 +276,12 @@ export type ConnectResourceProps = Making & {
   title?: string
   /** Primary button label override (defaults to "Connect" / "Connecting…"). */
   accept?: { label: string; pending: string }
+  /** Workspace being connected to; used to warn when adding an `ownerOnly` resource to a shared workspace. */
+  workspaceId?: string
+  /** Gadget being bound to, if any (also checks live gadget users for `ownerOnly` warnings). */
+  gadgetId?: number
   /** Optional warning banner shown above the configurator (e.g. existing hooks that editing won't update). */
-  notice?: string
+  notice?: string | ConnectNotice
   /** Restrict grouped configurators to this binding's exact resource type (e.g. when editing). */
   lockResourceType?: boolean
   /** Why the agent asked for it. */
@@ -293,7 +299,7 @@ export type ConnectResourceProps = Making & {
  * account, then where, in that form opened for saving.
  */
 export const ConnectResource = ({
-  open, onOpenChange, vendorId, name, logoUrl, resourceTypeId, resourceUrlPattern: pattern, resourceUrl, initialAccountId, resource, title, accept, notice, lockResourceType = false, reason, onBack, onConnect, create, save,
+  open, onOpenChange, workspaceId, gadgetId, vendorId, name, logoUrl, resourceTypeId, resourceUrlPattern: pattern, resourceUrl, initialAccountId, resource, title, accept, notice, lockResourceType = false, reason, onBack, onConnect, create, save,
 }: ConnectResourceProps) => {
   const { api, reconnecting } = useApi()
   const connection = useConnectionNotice()
@@ -350,6 +356,30 @@ export const ConnectResource = ({
   const [frame, setFrame] = useState<{ accountId: number; frame: Frame } | { accountId: number; problem: string }>()
   const [collect, setCollect] = useState<{ collect: () => Promise<string> }>()
   const [ready, setReady] = useState(false)
+  const [readyTick, setReadyTick] = useState(0)
+  const [previewUrl, setPreviewUrl] = useState<string>()
+  useEffect(() => {
+    if (!open || create || save || lockResourceType || !ready || !collect) {
+      setPreviewUrl(undefined)
+      return
+    }
+    let current = true
+    collect.collect().then(
+      (url) => { if (current) setPreviewUrl(url) },
+      () => { if (current) setPreviewUrl(undefined) },
+    )
+    return () => { current = false }
+  }, [open, create, save, lockResourceType, ready, readyTick, collect])
+  const candidateUrl = previewUrl ?? resourceUrl
+  const ownerOnlyNotice = useWorkspaceConnectWarning({
+    workspaceId,
+    enabled: open && !create && !save && !lockResourceType && Boolean(vendorId),
+    ownerOnly: kind?.ownerOnly === true,
+    resource: usable && candidateUrl ? { accountId: usable.id, resourceUrl: candidateUrl } : undefined,
+    gadgetId,
+    serviceName: name,
+    resourceKind: resource ?? kind?.title,
+  })
   // A creation of a kind without a form needs nothing more than the account.
   const formless = create !== undefined && kind !== undefined && !kind.creationConfigurator
   // When editing a saved binding, the deployment admin may have disabled this resource type (or
@@ -400,7 +430,7 @@ export const ConnectResource = ({
       noAccount={save ? `Connect your ${name} account first. It’s saved there.` : create && `Connect your ${name} account first. It’s created there.`}
       resource={resource ?? kind?.title}
       reason={reason}
-      notice={notice}
+      notice={notice ?? ownerOnlyNotice}
       unavailable={unavailable ? 'This connection type is no longer available.' : undefined}
       onBack={onBack}
       accounts={accounts?.map((account) => ({
@@ -445,7 +475,10 @@ export const ConnectResource = ({
             if (flow) openConnectWindow(flow)
             return true
           }}
-          onReady={setReady}
+          onReady={(next) => {
+            setReady(next)
+            if (next) setReadyTick((tick) => tick + 1)
+          }}
           onCollect={(next) => setCollect(next && { collect: next })}
         />
       )}

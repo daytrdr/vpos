@@ -17,7 +17,7 @@ const render = async (width: number) => {
   root = createRoot(host)
   const open = vi.fn<(id: number) => void>()
   const rename = (name: string) => act(async () => root.render(
-    <TooltipProvider><OrbitComputer name={name} workpieces={[{ type: 'gadget', id: 0, title: 'My trip' }]} onOpen={open} /></TooltipProvider>,
+    <TooltipProvider><OrbitComputer name={name} workpieces={[{ type: 'gadget', id: 0, urlId: 'url-0', title: 'My trip' }]} onOpen={open} /></TooltipProvider>,
   ))
   await rename('Nova')
   return { open, rename }

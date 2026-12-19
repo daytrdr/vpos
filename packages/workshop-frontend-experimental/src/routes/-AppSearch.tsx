@@ -13,6 +13,7 @@ import { connectionEntries } from '@/connections/connectionEntries'
 import type { Connection } from '@/connections/connectionList'
 import { useGatekeeperApps } from '@/gatekeeperApps/GatekeeperAppsContext'
 import { libraryEntries } from '@/library/libraryEntries'
+import { useGadgetLooks } from '@/library/useGadgetLooks'
 import { useLibrary } from '@/library/OutputsFeedContext'
 import { formatEntries, templateEntries } from '@/library/templateSearchEntries'
 import { useOutputFormats } from '@/library/useOutputFormats'
@@ -54,9 +55,10 @@ export const AppSearch = ({ open, onOpenChange, connections, context }: {
   const { user } = useApi()
   const workspaces = useWorkspaces()
   const looks = useWorkspaceLooks()
-  // The gatekeepers' apps, as the sidebar lists them.
+  // The gatekeepers' apps, as the settings list them.
   const apps = useGatekeeperApps()
-  const inSettings = useRouterState({ select: ({ location }) => location.pathname.startsWith('/settings') })
+  // A tool's app is one of the settings.
+  const inSettings = useRouterState({ select: ({ location }) => location.pathname.startsWith('/settings') || location.pathname.startsWith('/apps/') })
   // Where a chat is started already, home, in a workspace or not, so that another is not offered there.
   const startsChat = useRouterState({ select: ({ location }) => location.pathname === '/' })
   // As the sidebar's own parts do: in place where the settings are open already, so that going back leaves them.
@@ -66,10 +68,20 @@ export const AppSearch = ({ open, onOpenChange, connections, context }: {
     atSettingsStart(router.history, router.state.location.state,
         () => void navigate({ to: '/settings', search: { section }, replace: true, state: true }))
   }
+  const openSettings = () => {
+    if (!inSettings) return void navigate({ to: '/settings', state: { settingsOpenedHere: true } })
+    atSettingsStart(router.history, router.state.location.state, () => void navigate({ to: '/settings', replace: true, state: true }))
+  }
+  const openApp = (appId: string) => {
+    if (!inSettings) return void navigate({ to: '/apps/$appId', params: { appId }, state: { settingsOpenedHere: true } })
+    atSettingsStart(router.history, router.state.location.state,
+        () => void navigate({ to: '/apps/$appId', params: { appId }, replace: true, state: true }))
+  }
   const settings = useSettingsSearchEntries(open, openSection)
   // Everything the user has made, found by typing, from the library the app keeps live.
   const library = useLibrary()
-  const made = libraryEntries(library.status === 'ready' ? library.outputs : [], (output) => void navigate(outputPage(output)))
+  const gadgetLook = useGadgetLooks()
+  const made = libraryEntries(library.status === 'ready' ? library.outputs : [], (output) => void navigate(outputPage(output)), gadgetLook)
   // Something new as one of the deployment's formats, and the templates by name, both found by
   // typing, and read while search is open. A format is asked for by the first message of a new
   // chat, as the library's New menu starts one: where one is being started already, in place, so
@@ -100,25 +112,27 @@ export const AppSearch = ({ open, onOpenChange, connections, context }: {
   // Those gone to most, which are offered before anything is typed.
   const mainPages: SearchEntry[] = [
     { key: 'workspaces', group: 'Go to', title: 'Workspaces', icon: <Folder02Icon />, onSelect: () => void navigate({ to: '/workspaces' }) },
-    { key: 'library', group: 'Go to', title: 'Library', keywords: ['apps', 'gadgets', 'files'], icon: <LibrariesIcon />, onSelect: () => void navigate({ to: '/library' }) },
-    { key: 'automations', group: 'Go to', title: 'Automations', keywords: ['scheduled tasks', 'schedules', 'triggers', 'hooks'], icon: <FlashIcon />, onSelect: () => void navigate({ to: '/automations' }) },
-    // Under Automations, as the sidebar has them.
-    ...apps.map(({ id, title, icon }): SearchEntry => ({
-      key: `app:${id}`,
-      group: 'Go to',
-      title,
-      icon: icon ? <MaskIcon src={icon.url} /> : <AppWindowIcon />,
-      onSelect: () => void navigate({ to: '/apps/$appId', params: { appId: id } }),
-    })),
+    { key: 'library', group: 'Go to', title: 'Library', keywords: ['apps', 'gadgets', 'files', 'automations'], icon: <LibrariesIcon />, onSelect: () => void navigate({ to: '/library', state: { resetLibrarySearch: Date.now() } }) },
   ]
   // The first of what is offered before anything is typed, where there is nothing nearer to start one in.
   const newChatPage: SearchEntry = { key: 'new-chat', group: 'Go to', title: 'New chat', keywords: ['home', 'start'], icon: <PencilEdit02Icon />, onSelect: () => void navigate({ to: '/' }) }
   // Offered with the settings that are reached for, as the way to the rest of them.
-  const settingsPage: SearchEntry = { key: 'settings', group: 'Go to', title: 'Settings', keywords: ['profile', 'models', 'preferences'], icon: <Settings01Icon />, onSelect: () => void navigate({ to: '/settings' }) }
+  const settingsPage: SearchEntry = { key: 'settings', group: 'Go to', title: 'Settings', keywords: ['profile', 'models', 'preferences'], icon: <Settings01Icon />, onSelect: openSettings }
   // Found by typing.
   const morePages: SearchEntry[] = [
-    { key: 'templates', group: 'Go to', title: 'Templates', keywords: ['store', 'discover', 'blueprints'], icon: <Store02Icon />, onSelect: () => void navigate({ to: '/library/templates' }) },
+    { key: 'automations', group: 'Go to', title: 'Automations', detail: 'Library', keywords: ['scheduled tasks', 'schedules', 'triggers', 'hooks'], icon: <FlashIcon />, onSelect: () => void navigate({ to: '/library', search: { tab: 'automations' }, state: { resetLibrarySearch: Date.now() } }) },
+    { key: 'templates', group: 'Go to', title: 'Blueprints', keywords: ['store', 'discover', 'templates'], icon: <Store02Icon />, onSelect: () => void navigate({ to: '/library/templates' }) },
     { key: 'connections', group: 'Go to', title: 'Connections', keywords: ['accounts', 'services'], icon: <PuzzleIcon />, onSelect: () => void navigate({ to: '/connections' }) },
+    // In the settings, as they list them.
+    ...apps.map(({ id, title, icon }): SearchEntry => ({
+      key: `app:${id}`,
+      group: 'Go to',
+      title,
+      detail: 'Settings',
+      keywords: ['settings'],
+      icon: icon ? <MaskIcon src={icon.url} fallback={<AppWindowIcon />} /> : <AppWindowIcon />,
+      onSelect: () => openApp(id),
+    })),
   ]
   // Most recently active first, as the provider keeps them: those the user is in, as the sidebar lists them.
   const listed: SearchEntry[] = workspaces.status === 'ready'
@@ -164,7 +178,7 @@ export const AppSearch = ({ open, onOpenChange, connections, context }: {
         context: here,
       })}
       reading={open && (library.status === 'loading' || templates.state.status === 'loading')}
-      placeholder="Search workspaces, library, templates, pages and settings"
+      placeholder="Search workspaces, library, blueprints, pages and settings"
     />
   )
 }

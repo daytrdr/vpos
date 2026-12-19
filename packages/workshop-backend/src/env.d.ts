@@ -9,6 +9,11 @@ declare global {
       // Deployment-wide admin usernames: a JSON binding, or the same array as a JSON string
       // (which is what a secret binding, can carry).
       ADMINS?: string[] | string;
+      // The super admins, in ADMINS's format: those of ADMINS who may approve a request to read a
+      // workspace's content without its owner (isSuperAdmin() in auth/config.ts). An environment
+      // variable, not an admin setting, so that a compromised admin session cannot promote
+      // itself. Unset, empty or malformed, there are none, and no such request can be approved.
+      SUPER_ADMINS?: string[] | string;
 
       // The Models tab's admin settings a deployment has until an admin changes one: a JSON object
       // of the AdminConfig fields ADMIN_CONFIG_SEED_FIELDS lists, or the same object as a JSON
@@ -71,6 +76,9 @@ declare global {
       // User avatar storage.
       AVATARS: KVNamespace;                // Workers KV for user avatar images
 
+      // Url id lookup.
+      URL_IDS: KVNamespace;                // Workers KV for where each url id leads
+
       // Note: gatekeeper service bindings (GATEKEEPER_*) are intentionally NOT declared here. Core
       // discovers them generically by scanning env for the GATEKEEPER_ prefix (buildGatekeeperVendorMap)
       // and never references a specific gatekeeper by name, so naming one here would be wrong.
@@ -109,7 +117,7 @@ declare global {
 
       // Cloudflare Access configuration. When CF_ACCESS_AUD is set, the deployment authenticates via
       // Cloudflare Access (SSO). (Also referenced via a local Env extension in server.ts.)
-      CF_ACCESS_AUD?: string;   // audience
+      CF_ACCESS_AUD?: string;   // audience; a comma-separated list accepts tokens for any of them
       CF_ACCESS_ISS?: string;   // team URL, e.g. https://<team>.cloudflareaccess.com
 
       // Comma-separated allowlist of gatekeeper vendor ids permitted to drive sign-in (e.g.

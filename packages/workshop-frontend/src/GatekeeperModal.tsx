@@ -8,8 +8,10 @@ import {
   Database,
   MagnifyingGlass,
   Robot,
+  ShareNetwork,
   ShieldCheck,
   Sparkle,
+  ShieldWarning,
   Warning,
   X,
 } from '@phosphor-icons/react'
@@ -26,7 +28,7 @@ import {
   WorkpieceId,
   validateBindingName,
 } from '@gadgets/workshop-shared/api'
-import { SupportedResource, VendorDescription, matchesResourceUrlPattern, getResourceTypeId, findResourceType, getGrantedResourceTypeIds } from '@gadgets/workshop-shared/gatekeeper'
+import { SupportedResource, VendorDescription, matchesResourceUrlPattern, resolveRequestedResource, getResourceTypeId, findResourceType, getGrantedResourceTypeIds } from '@gadgets/workshop-shared/gatekeeper'
 import { ResourceConfiguratorFrame } from '@gadgets/workshop-shared/gatekeeper'
 import { useAuthenticatedApi } from './AuthContext'
 import { useRefreshServerConfig, useServerConfig } from './ServerConfigContext'
@@ -52,6 +54,7 @@ import { useDialogSelectPortalContainer } from './useDialogSelectPortalContainer
 import { openConnectWindow } from './connectHandoff'
 import { getStoredSelectedModel } from './modelSelection'
 import { AuthPopupCancelledError } from './features/native-app/authPopup'
+import { useOverseerConnectWarning } from './features/sharing/connectAccessWarning'
 
 /** Edit-mode payload for GatekeeperModal when editing an existing binding in place. */
 export type GatekeeperModalEditMode = {
@@ -171,6 +174,10 @@ export interface GatekeeperModalProps {
    * admin is offered the admin connection, which reads the Admin API as them.
    */
   ownsWorkspace?: boolean
+  /** Live overseer when connecting inside an existing workspace, used for `ownerOnly` collaborator warnings. */
+  overseer?: RpcStub<Overseer>
+  /** Gadget ID when binding directly to a gadget, so live gadget users are included in `ownerOnly` warnings. */
+  gadgetId?: number
 }
 
 type ConnectionTypeId =
@@ -334,7 +341,7 @@ function accountSupportsConnection(account: AccountOption, connection: Connectio
 export default function GatekeeperModal({
   open, onClose, getOverseer, onCreated, editMode, spawnerEnvCandidates,
   initialVendorId, initialResourceUrl, initialResourceTypeId, initialResourceUrlPattern, initialAccountId,
-  ownsWorkspace = false, lockToInitialResource = false,
+  ownsWorkspace = false, lockToInitialResource = false, overseer, gadgetId,
 }: GatekeeperModalProps) {
   const effectiveInitialVendorId = editMode
     ? (editMode.kind === 'gatekeeper'
@@ -402,6 +409,11 @@ export default function GatekeeperModal({
   const [configuratorLoading, setConfiguratorLoading] = useState(false)
   const [configuratorError, setConfiguratorError] = useState<string | null>(null)
   const [configuratorSelectionReady, setConfiguratorSelectionReady] = useState<boolean | null>(null)
+  const [configuratorReadyTick, setConfiguratorReadyTick] = useState(0)
+  const handleConfiguratorSelectionReadyChange = useCallback((next: boolean | null) => {
+    setConfiguratorSelectionReady(next)
+    if (next) setConfiguratorReadyTick(tick => tick + 1)
+  }, [])
   const [dialogMinHeight, setDialogMinHeight] = useState(0)
   const headerRef = useRef<HTMLDivElement>(null)
   const footerRef = useRef<HTMLDivElement>(null)
@@ -475,6 +487,39 @@ export default function GatekeeperModal({
     () => allConnections.find(connection => connection.id === selectedConnectionId) ?? null,
     [allConnections, selectedConnectionId],
   )
+  const [previewResourceUrl, setPreviewResourceUrl] = useState<string | undefined>(undefined)
+  useEffect(() => {
+    const collect = configuratorCollectResourceUrlRef.current
+    if (!open || editMode || configuratorSelectionReady !== true || !collect) {
+      setPreviewResourceUrl(undefined)
+      return
+    }
+    let current = true
+    collect().then(
+      (url) => { if (current) setPreviewResourceUrl(url) },
+      () => { if (current) setPreviewResourceUrl(undefined) },
+    )
+    return () => { current = false }
+  }, [open, editMode, configuratorSelectionReady, configuratorReadyTick, configuratorFrameState])
+  const candidateResourceUrl = previewResourceUrl ?? effectiveInitialResourceUrl
+  const matchedResource = candidateResourceUrl && selectedConnection?.resources
+    ? (() => {
+        const resolved = resolveRequestedResource(selectedConnection.resources, candidateResourceUrl)
+        return resolved.ok ? resolved.resource : undefined
+      })()
+    : undefined
+  const ownerOnlyNotice = useOverseerConnectWarning({
+    overseer,
+    viewerId: userId,
+    enabled: open && !editMode && Boolean(selectedConnection?.vendorId),
+    ownerOnly: matchedResource ? matchedResource.ownerOnly === true : selectedConnection?.resources?.some(resource => resource.ownerOnly) === true,
+    resource: selectedAccountId !== null && candidateResourceUrl
+      ? { accountId: selectedAccountId, resourceUrl: candidateResourceUrl }
+      : undefined,
+    gadgetId,
+    serviceName: selectedConnection?.vendor,
+    resourceKind: matchedResource?.title ?? selectedConnection?.resources?.[0]?.title,
+  })
 
   // Pre-seed the selection for the agent requestConnection accept flow. Runs once per open after
   // vendors load and nothing is selected yet.
@@ -1268,6 +1313,27 @@ export default function GatekeeperModal({
                 </div>
               )}
 
+              {ownerOnlyNotice && (
+                <div role="alert" className="mb-4 flex items-start gap-2.5 rounded-2xl bg-kumo-warning-tint px-3 py-2.5 text-[12px] leading-[18px] text-kumo-default">
+                  <ShieldWarning size={18} weight="duotone" className="mt-0.5 shrink-0 text-kumo-warning" />
+                  <div className="min-w-0 flex-1">
+                    <p className="font-medium wrap-anywhere">{ownerOnlyNotice.title}</p>
+                    {ownerOnlyNotice.description && <p className="wrap-anywhere">{ownerOnlyNotice.description}</p>}
+                  </div>
+                  {ownerOnlyNotice.action && (
+                    <a
+                      href={ownerOnlyNotice.action.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-kumo-warning/20 px-3 text-[12px] font-medium text-kumo-default hover:bg-kumo-warning/30"
+                    >
+                      <ShareNetwork size={12} aria-hidden="true" className="shrink-0" />
+                      {ownerOnlyNotice.action.label}
+                    </a>
+                  )}
+                </div>
+              )}
+
               <div className="space-y-4">
                 {bindingNameField}
 
@@ -1302,7 +1368,7 @@ export default function GatekeeperModal({
                     error={configuratorError}
                     disabled={needsAccount && !selectedAccount}
                     onCollectResourceUrlChange={handleConfiguratorCollectResourceUrlChange}
-                    onSelectionReadyChange={setConfiguratorSelectionReady}
+                    onSelectionReadyChange={handleConfiguratorSelectionReadyChange}
                     onEnsureResources={configuratorFrameState
                       ? patterns => requestAccountResources(
                         authenticatedApi, toasts, configuratorFrameState.accountId, patterns)

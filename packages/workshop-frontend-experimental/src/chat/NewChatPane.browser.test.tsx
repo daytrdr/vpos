@@ -22,7 +22,10 @@ import '@/styles.css'
 let container: HTMLDivElement
 let root: Root
 
-beforeEach(() => {
+beforeEach(async () => {
+  // Reset Playwright's pointer from any earlier browser test so mounting the composer under a
+  // leftover cursor position never fires `onPointerEnter` before the test interacts with it.
+  await userEvent.unhover(document.body)
   container = document.body.appendChild(document.createElement('div'))
   root = createRoot(container)
 })
@@ -203,4 +206,31 @@ it('keeps a file given under a first message that is still going out of the draf
   await userEvent.upload(input(), file('f'))
   await expect.poll(() => sendButton()?.disabled, SOON).toBe(false)
   expect(container.textContent).not.toContain(TOO_MANY_FILES)
+})
+
+it('holds how the chat keeps its changes once the first message is on its way, which took the one chosen', async () => {
+  // Never answered: the message stays on its way.
+  const start = vi.fn<Start>(() => new Promise(() => {}))
+  render({ start, startIn: MOCK_WORKSPACE_ID })
+  await expect.poll(field, SOON).not.toBeNull()
+  const choices = async () => {
+    // Clicked as the page has them: the test's own frame is smaller than the page it draws.
+    container.querySelector<HTMLElement>('button[aria-label^="Chat settings"]')!.click()
+    ;(await vi.waitUntil(() => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) => item.textContent?.includes('Changes')))).click()
+    const radios = await vi.waitUntil(() => {
+      const found = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]
+      return found.length ? found : undefined
+    })
+    const held = radios.map((radio) => [radio.textContent?.match(/Review|Auto/)?.[0], radio.hasAttribute('data-disabled') || radio.getAttribute('aria-disabled') === 'true'])
+    await userEvent.keyboard('{Escape}{Escape}')
+    return held
+  }
+  expect(await choices()).toEqual([['Review', false], ['Auto', false]])
+
+  field()!.focus()
+  await userEvent.keyboard('Hello')
+  sendButton()!.click()
+  await expect.poll(() => start.mock.calls.length, SOON).toBe(1)
+  expect(start.mock.calls[0].at(-1)).toBe('review')
+  expect(await choices()).toEqual([['Review', false], ['Auto', true]])
 })
