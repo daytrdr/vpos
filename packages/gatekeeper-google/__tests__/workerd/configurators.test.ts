@@ -15,7 +15,8 @@ import {
 import type { GoogleAccessToken } from "../../src/google-api";
 import { FOLDER_MIME_TYPE as FOLDER, SHORTCUT_MIME_TYPE as SHORTCUT } from "../../src/drive-api";
 import {
-  CREATED_FILES_GRANT, DRIVE_WRITES_GRANT, GOOGLE_DOC_RESOURCE, GOOGLE_DRIVE_FILE_RESOURCE, GOOGLE_DRIVE_FOLDER_RESOURCE,
+  CREATED_FILES_GRANT, DRIVE_WRITES_GRANT, GOOGLE_CALENDAR_RESOURCE, GOOGLE_DOC_RESOURCE,
+  GOOGLE_DRIVE_FILE_RESOURCE, GOOGLE_DRIVE_FOLDER_RESOURCE,
   GOOGLE_DRIVE_RESOURCE, GOOGLE_SHEETS_RESOURCE, GOOGLE_SLIDES_RESOURCE,
   OFFICE_IMPORT_GRANT, SUPPORTED_RESOURCES,
   SHARED_DRIVES_GRANT, resourceUrlPatternsToOAuthScopes,
@@ -663,7 +664,10 @@ describe("Google resource configurators", () => {
       let role = listed && roles[decodeURIComponent(listed[1])];
       return role ? colleagueListing(url, role) : new Response("Not Found", { status: 404 });
     }));
-    const account = { getAccessToken: async () => token("access-token") };
+    const account = {
+      getAccessToken: async () => token("access-token"),
+      getGrantedResourceUrlPatterns: async () => [GOOGLE_CALENDAR_RESOURCE.urlPattern],
+    };
     const ctx = {
       props: { userObjectId: "account-id" },
       exports: {
