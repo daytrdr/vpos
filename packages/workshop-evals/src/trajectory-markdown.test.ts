@@ -164,7 +164,7 @@ it("numbers each harness's trials apart, naming any harness but Pi", () => {
   pi.testResults[0].assertionResults.push(opencode);
 
   expect(headings(renderTrajectories(JSON.stringify(pi)))).toEqual([
-    "## project-doc · @cf/zai-org/glm-5.3-flash · trial 1 — failed (1.5 min)",
-    "## project-doc · @cf/zai-org/glm-5.3-flash · opencode · trial 1 — failed (1.5 min)",
+    "## project-doc · @cf/zai-org/glm-5.3 · trial 1 — failed (1.5 min)",
+    "## project-doc · @cf/zai-org/glm-5.3 · opencode · trial 1 — failed (1.5 min)",
   ]);
 });
