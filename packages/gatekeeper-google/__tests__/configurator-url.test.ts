@@ -160,10 +160,11 @@ describe("Google Group configurator URLs", () => {
 });
 
 describe("Calendar configurator URLs", () => {
-  it("prefills a known calendar without opting in to file links from a suggested URL", async () => {
+  it("prefills a readable unlisted calendar for meeting prep without opting in to file links", async () => {
     const ui: CalendarConfiguratorRpc = {
-      listCalendars: async () => [{value: "team@example.com", title: "Team"}],
-      getPrimaryCalendarId: vi.fn(), getCalendarAccess: vi.fn(),
+      listCalendars: async () => [],
+      getPrimaryCalendarId: vi.fn(),
+      getCalendarAccess: async id => id === "team@example.com" ? "read" : "none",
     };
     const values = await meetingConfigurator.initialValuesFromResourceUrl({
       resourceUrl: "https://calendar.google.com/agenda/team%40example.com/?materials=links", ui,

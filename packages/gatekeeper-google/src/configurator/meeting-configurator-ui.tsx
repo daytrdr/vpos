@@ -11,9 +11,10 @@ export default {
   async initialValuesFromResourceUrl({ resourceUrl, ui }) {
     const url = new URL(resourceUrl);
     const id = decodeURIComponent(url.pathname.split("/")[2] ?? "");
-    const calendars = await ui.listCalendars("").catch(() => []);
+    const access = id && id.toLowerCase() !== "primary"
+      ? await ui.getCalendarAccess(id).catch(() => "none") : "none";
     // A suggested URL cannot opt anyone into sharing attachment links.
-    return { calendarId: calendars.find(item => item.value === id)?.value, materials: "off" };
+    return { calendarId: access === "none" ? undefined : id, materials: "off" };
   },
   resourceUrl({ values }) {
     return `https://calendar.google.com/agenda/${encodeURIComponent(values.calendarId ?? "")}/` +
