@@ -27,15 +27,26 @@ import {
   resourceTypeUrlPattern,
 } from "@gadgets/workshop-shared/gatekeeper";
 import {
+  cardExcerpt, itemCard, type CardTone, type ItemCardAttribute,
+} from "@gadgets/gatekeeper-kit/action-card";
+import {
   ActionDescriptionBuilder, buildDescription, codeSpan, sanitizeTitle, type RenderedDescription,
 } from "@gadgets/gatekeeper-kit/action-description";
 import { KvTtlCache } from "@gadgets/gatekeeper-kit/cache";
+import {
+  advanceToOAuth, claimOAuth, isCurrentConnectAttempt, putInitiation,
+} from "@gadgets/gatekeeper-kit/connect-handshake";
+import { CONNECT_TIMEOUT_MS, NONCE_BYTES, generateNonce } from "@gadgets/gatekeeper-kit/connect-nonce";
 import { connectHandoffPageHtml, htmlResponse } from "@gadgets/gatekeeper-kit/connect-pages";
 import {
   clearCredentialExpiryLatch, notifyCredentialsExpiredOnce,
 } from "@gadgets/gatekeeper-kit/credential-expiry";
 import { commitStagedCredentials, stageCredentials } from "@gadgets/gatekeeper-kit/credential-stage";
-import { CredentialCoordinator, type RejectionVerdict } from "@gadgets/gatekeeper-kit/credentials";
+import {
+  CredentialCoordinator,
+  isConnectionSuperseded,
+  type RejectionVerdict,
+} from "@gadgets/gatekeeper-kit/credentials";
 import {
   CREDENTIALS_EXPIRED_MESSAGE,
   GitHubApi,
@@ -228,16 +239,14 @@ const logger = obsContext.createLogger({
   component: "gatekeeper.github", vendorId: VENDOR_ID,
 });
 
-type StoredNonce = {
-  value: string;
-  expiresAt: number;
-  stage: "initiation" | "oauth";
+type ConnectAttempt = {
   /**
    * Set when this flow reconnects an existing account, so its grant is staged rather than made
    * live. The mode travels with the flow instead of living on the account: committing one
    * reconnect while another is in flight must not change how that other flow lands.
    */
   reconnect?: true;
+  startedUnder?: string;
 };
 
 type ResourceKind = "repo" | "issue" | "pull";
@@ -465,6 +474,162 @@ function remainingLabels(action: RemoveLabelsAction): string[] {
     label => !action.labels.some(removed => removed.toLowerCase() === label.toLowerCase()));
 }
 
+const GITHUB_ISSUE_ICON =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%231F883D'/%3E%3Ccircle cx='8' cy='8' r='4' fill='none' stroke='%23fff' stroke-width='1.5'/%3E%3Ccircle cx='8' cy='8' r='1.3' fill='%23fff'/%3E%3C/svg%3E";
+
+const GITHUB_PR_ICON =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%238250DF'/%3E%3Ccircle cx='5.2' cy='4.8' r='1.4' fill='%23fff'/%3E%3Ccircle cx='5.2' cy='11.2' r='1.4' fill='%23fff'/%3E%3Ccircle cx='10.8' cy='11.2' r='1.4' fill='%23fff'/%3E%3Cpath d='M5.2 6.2v3.6M10.8 9.8V7.2c0-1.3-1-2.4-2.4-2.4H7.2' fill='none' stroke='%23fff' stroke-width='1.4' stroke-linecap='round'/%3E%3C/svg%3E";
+
+const GITHUB_COMMENT_ICON =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2357606A'/%3E%3Cpath d='M4 5.2h8v4.8H7.2L5 11.8V10H4z' fill='%23fff'/%3E%3C/svg%3E";
+
+const REVIEW_DECISION_TONE: Record<string, CardTone> = {
+  approve: "success",
+  requestChanges: "danger",
+  comment: "neutral",
+};
+
+// On-demand approval preview rendered from the gatekeeper's pending `GitHubAction` record.
+// Returns `null` for actions without a dedicated card (such as `gitPush`).
+function renderGitHubActionCard(action: GitHubAction, description: ActionDescription) {
+  const repo = `${action.owner}/${action.repo}`;
+  switch (action.type) {
+    case "createIssue": {
+      const { options } = action;
+      const attrs: ItemCardAttribute[] = [];
+      if (options.labels?.length) attrs.push({ label: "Labels", value: { kind: "tags", items: options.labels } });
+      if (options.assignees?.length) attrs.push({ label: "Assignees", value: { kind: "tags", items: options.assignees } });
+      return itemCard({
+        iconUrl: GITHUB_ISSUE_ICON,
+        key: `${repo} / new issue`,
+        status: { label: "Open", tone: "success" },
+        title: options.title,
+        ...(options.bodyMarkdown ? { body: options.bodyMarkdown } : {}),
+        ...(attrs.length ? { attributes: attrs } : {}),
+      });
+    }
+    case "createPullRequest": {
+      const { options } = action;
+      return itemCard({
+        iconUrl: GITHUB_PR_ICON,
+        key: `${repo} / new PR`,
+        status: options.draft ? { label: "Draft", tone: "neutral" } : { label: "Open", tone: "success" },
+        title: options.title,
+        ...(options.bodyMarkdown ? { body: options.bodyMarkdown } : {}),
+        attributes: [
+          { label: "Head branch", value: options.head },
+          { label: "Base branch", value: options.base },
+        ],
+      });
+    }
+    case "setTitle":
+      return itemCard({
+        iconUrl: action.targetKind === "pull" ? GITHUB_PR_ICON : GITHUB_ISSUE_ICON,
+        key: `${repo}#${action.targetId}`,
+        title: action.title,
+        attributes: [{ label: "Title", before: action.previousTitle, value: action.title }],
+      });
+    case "setBody":
+      return itemCard({
+        iconUrl: action.targetKind === "pull" ? GITHUB_PR_ICON : GITHUB_ISSUE_ICON,
+        key: `${repo}#${action.targetId}`,
+        body: action.bodyMarkdown,
+      });
+    case "addLabels":
+      return itemCard({
+        iconUrl: action.targetKind === "pull" ? GITHUB_PR_ICON : GITHUB_ISSUE_ICON,
+        key: `${repo}#${action.targetId}`,
+        attributes: [{ label: "Add labels", value: { kind: "tags", items: action.labels } }],
+      });
+    case "removeLabels": {
+      const remaining = remainingLabels(action);
+      return itemCard({
+        iconUrl: action.targetKind === "pull" ? GITHUB_PR_ICON : GITHUB_ISSUE_ICON,
+        key: `${repo}#${action.targetId}`,
+        body: "Replaces the full label set from a submission-time snapshot; concurrent label changes may be overwritten.",
+        attributes: [
+          { label: "Remove", value: { kind: "tags", items: action.labels } },
+          {
+            label: "Replace all labels with",
+            value: remaining.length ? { kind: "tags", items: remaining } : "(none)",
+          },
+        ],
+      });
+    }
+    case "changeState": {
+      const iconUrl = action.targetKind === "pull" ? GITHUB_PR_ICON : GITHUB_ISSUE_ICON;
+      if (action.state !== "closed") {
+        return itemCard({ iconUrl, key: `${repo}#${action.targetId}`, status: { label: "Reopen", tone: "success" } });
+      }
+      return itemCard({
+        iconUrl,
+        key: `${repo}#${action.targetId}`,
+        status: { label: "Close", tone: "danger" },
+        ...(action.reason ? { attributes: [{ label: "Reason", value: action.reason }] } : {}),
+      });
+    }
+    case "postComment":
+      return itemCard({
+        iconUrl: GITHUB_COMMENT_ICON,
+        key: `${repo}#${action.targetId}`,
+        body: action.bodyMarkdown,
+      });
+    case "postReview": {
+      const { review } = action;
+      const MAX_REVIEW_COMMENT_ROWS = 8;
+      const comments = review.diffComments ?? [];
+      const attrs: ItemCardAttribute[] = [
+        { label: "Reviewed head", value: review.revision.headSha },
+        ...comments.slice(0, MAX_REVIEW_COMMENT_ROWS).map(({ target, bodyMarkdown }) => {
+          const where = target.subjectType === "file"
+            ? `${target.path} (whole file)`
+            : `${target.path}:${target.startLine !== undefined
+              ? `${target.startLine}${target.startSide ? ` (${target.startSide})` : ""}-`
+              : ""}${target.line} (${target.side})`;
+          return { label: where, value: cardExcerpt(bodyMarkdown, 180) };
+        }),
+      ];
+      if (comments.length > MAX_REVIEW_COMMENT_ROWS) {
+        const extra = comments.length - MAX_REVIEW_COMMENT_ROWS;
+        const remainderNote = description.descriptionIsComplete
+          ? "see Exact request below."
+          : "additional comments are not fully shown.";
+        attrs.push({
+          label: "More comments",
+          value: `+${extra} more diff ${extra === 1 ? "comment" : "comments"}; ${remainderNote}`,
+        });
+      }
+      return itemCard({
+        iconUrl: GITHUB_PR_ICON,
+        key: `${repo}#${action.pullId}`,
+        status: { label: review.decision, tone: REVIEW_DECISION_TONE[review.decision] ?? "neutral" },
+        ...(review.bodyMarkdown ? { body: review.bodyMarkdown } : {}),
+        attributes: attrs,
+      });
+    }
+    case "replyToDiffComment":
+      return itemCard({
+        iconUrl: GITHUB_COMMENT_ICON,
+        key: `${repo}#${action.pullId}`,
+        body: action.bodyMarkdown,
+        attributes: [{ label: "Thread", value: action.commentId }],
+      });
+    case "mergePullRequest": {
+      const options = action.options ?? {};
+      return itemCard({
+        iconUrl: GITHUB_PR_ICON,
+        key: `${repo}#${action.pullId}`,
+        status: { label: options.method ?? "merge", tone: "info" },
+        ...(options.commitTitle ? { title: options.commitTitle } : {}),
+        ...(options.commitMessage ? { body: options.commitMessage } : {}),
+        ...(action.expectedHeadSha ? { attributes: [{ label: "Head commit", value: action.expectedHeadSha }] } : {}),
+      });
+    }
+    default:
+      return null;
+  }
+}
+
 /**
  * The approver-facing text for a staged action, rendered from the payload that will be applied so
  * every body, title, label and commit message the agent wrote is there to read in full. A push is
@@ -566,9 +731,7 @@ function describeGitHubAction(action: GitHubAction): RenderedDescription {
         .inline("Head commit", action.expectedHeadSha);
       if (options.method !== undefined) builder.inline("Method", options.method);
       if (options.commitTitle !== undefined) builder.verbatim("Commit title", options.commitTitle);
-      if (options.commitMessage !== undefined) {
-        builder.verbatim("Commit message", options.commitMessage);
-      }
+      if (options.commitMessage !== undefined) builder.verbatim("Commit message", options.commitMessage);
       return builder.finish();
     }
     case "push": {
@@ -679,9 +842,6 @@ type SimulatedPullComparison = {
   pendingCommitIds: GitOid[];
 };
 
-const NONCE_BYTES = 32;
-const INITIATION_NONCE_LIFETIME_MS = 10 * 60 * 1000;
-const OAUTH_NONCE_LIFETIME_MS = 10 * 60 * 1000;
 const ENTITY_CACHE_TTL_MS = 30 * 1000;
 /**
  * How long a workflow run held `pending` by its concurrency group keeps its commit's CI `active`:
@@ -785,22 +945,6 @@ function bytesToStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
       controller.close();
     },
   });
-}
-
-function hexEncode(bytes: Uint8Array): string {
-  return [...bytes].map(byte => byte.toString(16).padStart(2, "0")).join("");
-}
-
-function generateNonce(): string {
-  return hexEncode(crypto.getRandomValues(new Uint8Array(NONCE_BYTES)));
-}
-
-function constantTimeEqual(a: string, b: string): boolean {
-  const encoder = new TextEncoder();
-  const bufA = encoder.encode(a);
-  const bufB = encoder.encode(b);
-  if (bufA.byteLength !== bufB.byteLength) return false;
-  return crypto.subtle.timingSafeEqual(bufA, bufB);
 }
 
 function ensureConfigured(env: Env): void {
@@ -1734,12 +1878,12 @@ export class UserAccount extends DurableObject<Env> {
   // confirmed dead, serves no answer but throws: its access can no longer be determined.
   readonly #access = new KvTtlCache(this.ctx.storage.kv,
     async () => (await this.#creds.snapshot(this.#recovery.refresh, this.#recovery)).generation,
-    { name: "access" });
+    { name: "access", onAuthorityChange: "throw" });
 
   async setCallback(callback: Fetcher<GatekeeperConnectCallback>, initiationNonce: string,
                     requestedScopes?: string[], ephemeral?: boolean): Promise<void> {
     if (!this.#creds.stored()) {
-      await this.ctx.storage.setAlarm(Date.now() + 3600 * 1000);
+      await this.ctx.storage.setAlarm(Date.now() + CONNECT_TIMEOUT_MS);
     }
 
     this.ctx.storage.kv.put("callback", callback);
@@ -1747,35 +1891,18 @@ export class UserAccount extends DurableObject<Env> {
     if (requestedScopes) this.ctx.storage.kv.put<string[]>("requestedScopes", requestedScopes);
     // Auth-only sign-in grants are transient: dropped shortly after the email is read.
     this.ctx.storage.kv.put<boolean>("ephemeral", ephemeral ?? false);
-    this.ctx.storage.kv.put<StoredNonce>("nonce", {
-      value: initiationNonce,
-      expiresAt: Date.now() + INITIATION_NONCE_LIFETIME_MS,
-      stage: "initiation",
-    });
+    putInitiation(this.ctx.storage.kv, initiationNonce, Date.now());
   }
 
   async prepareReconnect(initiationNonce: string): Promise<void> {
-    this.ctx.storage.kv.put<StoredNonce>("nonce", {
-      value: initiationNonce,
-      expiresAt: Date.now() + INITIATION_NONCE_LIFETIME_MS,
-      stage: "initiation",
-      reconnect: true,
-    });
+    putInitiation<Pick<ConnectAttempt, "reconnect">>(this.ctx.storage.kv, initiationNonce, Date.now(),
+      { reconnect: true });
   }
 
   async beginOAuthFlow(initiationNonce: string): Promise<{ oauthNonce: string; scopes: string[] } | null> {
-    const stored = this.ctx.storage.kv.get<StoredNonce>("nonce");
-    if (!stored || stored.stage !== "initiation" || Date.now() >= stored.expiresAt || !constantTimeEqual(stored.value, initiationNonce)) {
-      return null;
-    }
-
-    const oauthNonce = generateNonce();
-    this.ctx.storage.kv.put<StoredNonce>("nonce", {
-      value: oauthNonce,
-      expiresAt: Date.now() + OAUTH_NONCE_LIFETIME_MS,
-      stage: "oauth",
-      reconnect: stored.reconnect,
-    });
+    const oauthNonce = advanceToOAuth<ConnectAttempt>(this.ctx.storage.kv, initiationNonce, Date.now(),
+      () => ({ startedUnder: this.#creds.connectionGeneration() }));
+    if (oauthNonce === null) return null;
     const scopes = this.ctx.storage.kv.get<string[]>("requestedScopes") ?? OAUTH_SCOPES;
     return { oauthNonce, scopes };
   }
@@ -1785,11 +1912,9 @@ export class UserAccount extends DurableObject<Env> {
    * null when the callback's nonce doesn't match.
    */
   async acceptAuthCode(code: string, oauthNonce: string): Promise<ConnectHandoff | null> {
-    const stored = this.ctx.storage.kv.get<StoredNonce>("nonce");
-    if (!stored || stored.stage !== "oauth" || Date.now() >= stored.expiresAt || !constantTimeEqual(stored.value, oauthNonce)) {
-      return null;
-    }
-    this.ctx.storage.kv.delete("nonce");
+    const kv = this.ctx.storage.kv;
+    const attempt = claimOAuth<ConnectAttempt>(kv, oauthNonce, Date.now());
+    if (attempt === null) return null;
 
     ensureConfigured(this.env);
     const clientId = this.env.CLIENT_ID;
@@ -1798,23 +1923,43 @@ export class UserAccount extends DurableObject<Env> {
       throw new Error("GitHub OAuth is not configured.");
     }
 
-    const callback = this.ctx.storage.kv.get<Fetcher<GatekeeperConnectCallback>>("callback");
+    const callback = kv.get<Fetcher<GatekeeperConnectCallback>>("callback");
     if (!callback) {
       throw new Error("Took too long to complete authorization. Please try again.");
     }
 
+    // An attempt begun before `startedUnder` was recorded is fenced from here on instead.
+    const startedUnder = attempt.startedUnder ?? this.#creds.connectionGeneration();
+
     const grant = await exchangeAuthCode(code, clientId, clientSecret, `${getBaseUrl(this.env)}/oauth`);
 
+    if (kv.get("callback") === undefined) {
+      await this.#revokeToken(grant.accessToken);
+      throw new Error("The GitHub account was disconnected while it was being authorized. Please connect it again.");
+    }
+
     let handoff: ConnectHandoff;
-    if (stored.reconnect) {
+    if (attempt.reconnect) {
+      if (!isCurrentConnectAttempt(kv, oauthNonce)
+        || !this.#creds.isCurrentConnection(startedUnder)) {
+        await this.#revokeToken(grant.accessToken);
+        throw new Error("This GitHub account was reconnected again while this reconnect was finishing, so this one was discarded.");
+      }
       // The reconnect URL is a bearer capability, so the new grant is only staged until the Workshop
       // has confirmed the browser that finished the flow is the owner's (see commitReconnect). Bound
       // gadgets keep reading the current token meanwhile. The stage id ties the Workshop's ticket to
       // this grant, so an overlapping reconnect cannot be committed by it.
-      const stageId = stageCredentials(this.ctx.storage.kv, grant, Date.now());
+      const stageId = stageCredentials(kv, grant, Date.now());
       handoff = await callback.reconnectComplete(stageId);
     } else {
-      this.#creds.connect(grant);
+      try {
+        this.#creds.connect(grant, { ifGeneration: startedUnder });
+      } catch (error) {
+        if (!isConnectionSuperseded(error)) throw error;
+        await this.#revokeToken(grant.accessToken);
+        throw new Error("The GitHub account was disconnected while it was being authorized. Please connect it again.",
+          { cause: error });
+      }
       try {
         const props = { userObjectId: this.ctx.id.toString() };
         handoff = await callback.complete(this.ctx.exports.GatekeeperUserImpl({ props }));
@@ -1825,7 +1970,7 @@ export class UserAccount extends DurableObject<Env> {
       // Auth-only sign-in grants are transient: the caller read the email via complete(), so
       // schedule a prompt self-destruct. Only the local copy is dropped, with no provider revoke
       // call: the token grants nothing worth revoking, and this is the sign-in path.
-      if (this.ctx.storage.kv.get<boolean>("ephemeral")) {
+      if (kv.get<boolean>("ephemeral")) {
         await this.ctx.storage.setAlarm(Date.now() + 2 * 60 * 1000);
         return handoff;
       }
@@ -1862,7 +2007,7 @@ export class UserAccount extends DurableObject<Env> {
   async getAccessToken(connectionGeneration?: string): Promise<string | null> {
     if (connectionGeneration !== undefined) {
       // Checked first too, so a caller acting for a replaced connection never refreshes its successor.
-      if (this.#creds.connectionGeneration() !== connectionGeneration) return null;
+      if (!this.#creds.isCurrentConnection(connectionGeneration)) return null;
       const pause = this.#optionalRefreshPause;
       if (pause?.connectionGeneration === connectionGeneration && Date.now() < pause.until) return null;
     }
@@ -1899,13 +2044,15 @@ export class UserAccount extends DurableObject<Env> {
     // GitHub answers for one repository per request, so each is cached on its own, and a later
     // failure keeps what earlier requests learned. One at a time, though a binding's reads all
     // report the same one repository.
-    const answers: boolean[] = [];
-    for (const [index, subresource] of subresources.entries()) {
-      answers.push(await this.#access.cached(subresource,
-        allowed => allowed ? REPO_ACCESS_ALLOWED_TTL_MS : REPO_ACCESS_DENIED_TTL_MS,
-        () => withAccountApi(this, api => hasRepoIdAccess(api, repoIds[index]), { replayable: true })));
-    }
-    return answers;
+    return await this.#access.fenced(async access => {
+      const answers: boolean[] = [];
+      for (const [index, subresource] of subresources.entries()) {
+        answers.push(await access.cached(subresource,
+          allowed => allowed ? REPO_ACCESS_ALLOWED_TTL_MS : REPO_ACCESS_DENIED_TTL_MS,
+          () => withAccountApi(this, api => hasRepoIdAccess(api, repoIds[index]), { replayable: true })));
+      }
+      return answers;
+    });
   }
 
   /**
@@ -4498,6 +4645,7 @@ export class GitHubGatekeeperImpl extends DurableObject<Env, GitHubGatekeeperImp
           suggestedBindingName: "GITHUB_REPO",
           tsType: "GitHubRepo",
           hookTsType: "GitHubEventHook",
+          hasActionCard: true,
         };
       }
       case "issue": {
@@ -4509,6 +4657,7 @@ export class GitHubGatekeeperImpl extends DurableObject<Env, GitHubGatekeeperImp
           suggestedBindingName: "GITHUB_ISSUE",
           tsType: "GitHubIssue",
           hookTsType: "GitHubEventHook",
+          hasActionCard: true,
         };
       }
       case "pull": {
@@ -4520,9 +4669,18 @@ export class GitHubGatekeeperImpl extends DurableObject<Env, GitHubGatekeeperImp
           suggestedBindingName: "GITHUB_PULL_REQUEST",
           tsType: "GitHubPullRequest",
           hookTsType: "GitHubEventHook",
+          hasActionCard: true,
         };
       }
     }
+  }
+
+  async renderActionCard(actionId: number, description: ActionDescription): Promise<string | null> {
+    const record = this.#getActionRecord(actionId);
+    // Overseer publishes the pending action before the submitAction() reply flips GitHub's own
+    // record from `staged` to `pending`, so accept either without mutating record state.
+    if (!record || (record.state !== "pending" && record.state !== "staged")) return null;
+    return renderGitHubActionCard(record.action, description)?.toHtml() ?? null;
   }
 
   async getTypeScriptTypes(): Promise<string> {

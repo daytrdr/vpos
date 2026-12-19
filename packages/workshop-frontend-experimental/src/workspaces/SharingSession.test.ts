@@ -1,11 +1,19 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { AiChatAuthorInfo, CollaboratorInfo, Overseer, WorkspaceMetadata } from '@gadgets/workshop-shared/api'
-import { SharingSession, type SharingOverseer, type SharingSource } from './SharingSession'
+import type { AiChatAuthorInfo, CollaboratorInfo, Overseer, WorkpiecesSubscriber, WorkspaceMetadata } from '@gadgets/workshop-shared/api'
+import { SharingSession, type SharingGatekeeper, type SharingOverseer, type SharingSource } from './SharingSession'
 import type { ShareTarget } from './sharingRules'
 
 const ada: AiChatAuthorInfo = { type: 'user', id: 'ada', name: 'Ada' }
 const grace: CollaboratorInfo = { profile: { type: 'user', id: 'grace', name: 'Grace' }, addedBy: [], access: { role: 'use', gadgetIds: [3] } }
 const lost = [{ profile: grace.profile, addedBy: [], oldAccess: grace.access, newAccess: null }]
+
+const fakeGatekeeper = (id: number, overrides: Partial<SharingGatekeeper> = {}): SharingGatekeeper => ({
+  getId: async () => id,
+  listChatsUsing: async () => [],
+  remove: async () => {},
+  [Symbol.dispose]: () => {},
+  ...overrides,
+})
 
 const fakeOverseer = ({ collaborators = [] as CollaboratorInfo[], own = undefined as string | undefined, metadata = {} as Partial<WorkspaceMetadata> } = {}) => {
   let people = collaborators
@@ -14,6 +22,8 @@ const fakeOverseer = ({ collaborators = [] as CollaboratorInfo[], own = undefine
     getMetadata: vi.fn<Overseer['getMetadata']>(async () => ({ id: 'ws', title: 'Engineering', ...metadata })),
     listCollaborators: vi.fn<Overseer['listCollaborators']>(async () => people),
     listObserverRequirements: vi.fn<Overseer['listObserverRequirements']>(async () => []),
+    preflightShare: vi.fn<Overseer['preflightShare']>(async () => ({ connections: [] })),
+    getGatekeeperById: vi.fn<SharingOverseer['getGatekeeperById']>((id) => fakeGatekeeper(id)),
     addCollaborator: vi.fn<Overseer['addCollaborator']>(async (username) => {
       if (username !== 'grace') return null
       people = [...people, grace]
@@ -37,6 +47,13 @@ const fakeOverseer = ({ collaborators = [] as CollaboratorInfo[], own = undefine
     revokeShareLink: vi.fn<Overseer['revokeShareLink']>(async () => []),
     previewRevokeShareLink: vi.fn<Overseer['previewRevokeShareLink']>(async () => lost),
     changeDefaultShareLink: vi.fn<Overseer['changeDefaultShareLink']>(async () => ({ key: 'swapped', linkId: 'new', affected: [] })),
+    // Lists the budget, with its url id.
+    subscribeToWorkpieces: vi.fn<SharingOverseer['subscribeToWorkpieces']>(async (subscriber) => {
+      const listener = subscriber as unknown as WorkpiecesSubscriber
+      listener.entry({ type: 'gadget', id: 3, urlId: URL_ID, title: 'Budget', commitId: 'c' })
+      listener.ready()
+      return { [Symbol.dispose]: () => {} }
+    }),
     onRpcBroken: (callback: (error: unknown) => void) => { broken = callback },
     [Symbol.dispose]: vi.fn<() => void>(),
   } satisfies SharingOverseer
@@ -44,11 +61,12 @@ const fakeOverseer = ({ collaborators = [] as CollaboratorInfo[], own = undefine
 }
 
 const PAGE = 'https://os.example/workspace/ws'
+const URL_ID = '0123456789abcdefABCDEF'
 const WHOLE: ShareTarget = { kind: 'workspace' }
 const BUDGET: ShareTarget = { kind: 'gadget', gadgetId: 3, title: 'Budget' }
 const sharing = (overseer: SharingOverseer, target: ShareTarget = WHOLE): SharingSource => ({
   open: () => overseer,
-  sharing: { target, page: PAGE, viewerId: 'ada', vendors: async () => [] },
+  sharing: { target, viewerId: 'ada', vendors: async () => [] },
 })
 
 const ready = async (session: SharingSession) => {
@@ -84,6 +102,21 @@ describe('SharingSession', () => {
     session.start()
     await vi.waitFor(() => expect(session.getSnapshot()).toMatchObject({ requirements: [], vendors: [] }))
     expect(overseer.listObserverRequirements).toHaveBeenCalledExactlyOnceWith({ gadgetId: 3 })
+  })
+
+  it('keeps cached requirements visible but unsettled until the reopened workspace answers', async () => {
+    const { overseer } = fakeOverseer()
+    const session = new SharingSession(sharing(overseer))
+    session.start()
+    await vi.waitFor(() => expect(session.getSnapshot()).toMatchObject({ requirementsSettled: true }))
+    const refresh = Promise.withResolvers<never>()
+    overseer.listObserverRequirements.mockReturnValueOnce(refresh.promise)
+    session.start()
+    await vi.waitFor(() => expect(overseer.listObserverRequirements).toHaveBeenCalledTimes(2))
+    expect(session.getSnapshot()).toMatchObject({ requirements: [], requirementsSettled: false })
+    refresh.reject(new Error('unavailable'))
+    await vi.waitFor(() => expect(session.getSnapshot()).toMatchObject({ requirements: [], requirementsSettled: true }))
+    session.stop()
   })
 
   it('lists whoever was invited before saying so', async () => {
@@ -165,7 +198,7 @@ describe('SharingSession', () => {
     await vi.waitFor(() => expect(session.getSnapshot()).toMatchObject({ link: { status: 'on', linkId: 'own' } }))
     expect(overseer.listShareLinks).toHaveBeenCalledOnce()
     expect(overseer.newShareLinkKey).not.toHaveBeenCalled()
-    expect(await session.linkToCopy()).toBe(`${PAGE}#share=again`)
+    expect(await session.linkToCopy(PAGE)).toBe(`${PAGE}#share=again`)
     expect(overseer.newShareLinkKey).toHaveBeenCalledExactlyOnceWith('own')
   })
 
@@ -174,7 +207,7 @@ describe('SharingSession', () => {
     const session = new SharingSession(sharing(overseer))
     session.start()
     await vi.waitFor(() => expect(session.getSnapshot()).toMatchObject({ link: { status: 'off' } }))
-    expect(await session.linkToCopy()).toBe(PAGE)
+    expect(await session.linkToCopy(PAGE)).toBe(PAGE)
     expect(overseer.newShareLinkKey).not.toHaveBeenCalled()
   })
 
@@ -188,8 +221,8 @@ describe('SharingSession', () => {
     expect(session.getSnapshot()).toMatchObject({ link: { status: 'off' } })
     await session.setLink('use')
     expect(overseer.createShareLink).toHaveBeenCalledWith({ gadgetId: 3 }, undefined, { default: true })
-    expect(session.getSnapshot()).toMatchObject({ link: { status: 'on', linkId: 'new', url: `${PAGE}#share=fresh` } })
-    expect(await session.linkToCopy()).toBe(`${PAGE}#share=fresh`)
+    expect(session.getSnapshot()).toMatchObject({ link: { status: 'on', linkId: 'new', key: 'fresh' } })
+    expect(await session.linkToCopy(PAGE)).toBe(`${PAGE}#share=fresh`)
     expect(overseer.newShareLinkKey).not.toHaveBeenCalled()
   })
 
@@ -202,7 +235,55 @@ describe('SharingSession', () => {
     expect(overseer.changeDefaultShareLink).toHaveBeenCalledWith('old', { gadgetId: 3, mode: 'view' }, ['grace'])
     expect(overseer.createShareLink).not.toHaveBeenCalled()
     expect(overseer.revokeShareLink).not.toHaveBeenCalled()
-    expect(session.getSnapshot()).toMatchObject({ link: { status: 'on', linkId: 'new', access: 'view', url: `${PAGE}#share=swapped` } })
+    expect(session.getSnapshot()).toMatchObject({ link: { status: 'on', linkId: 'new', access: 'view', key: 'swapped' } })
+  })
+
+  it('shares, and sets the link, while the page is unknown, and copies the link once it is known', async () => {
+    const { overseer } = fakeOverseer({ own: 'old' })
+    const session = new SharingSession(sharing(overseer, BUDGET))
+    session.start()
+    await vi.waitFor(() => expect(session.getSnapshot()).toMatchObject({ link: { status: 'on', linkId: 'old' } }))
+    await session.invite('grace')
+    expect(overseer.addCollaborator).toHaveBeenCalledWith('grace', { gadgetId: 3 })
+    await session.setLink('view')
+    await expect(session.linkToCopy(undefined)).rejects.toThrow('not known yet')
+    expect(await session.linkToCopy(PAGE)).toBe(`${PAGE}#share=swapped`)
+  })
+
+  it('reads a shared gadget’s url id over the workspace it already has open', async () => {
+    const { overseer } = fakeOverseer()
+    const open = vi.fn<() => SharingOverseer>(() => overseer)
+    const session = new SharingSession({ ...sharing(overseer, BUDGET), open })
+    session.start()
+    await vi.waitFor(() => expect(session.getSnapshot()).toMatchObject({ urlId: { status: 'ready', urlId: URL_ID } }))
+    expect(open).toHaveBeenCalledOnce()
+  })
+
+  it('reads no url id of a workspace', async () => {
+    const { overseer } = fakeOverseer()
+    const session = new SharingSession(sharing(overseer, WHOLE))
+    session.start()
+    await vi.waitFor(() => expect(session.getSnapshot()).toMatchObject({ link: { status: 'off' } }))
+    expect(overseer.subscribeToWorkpieces).not.toHaveBeenCalled()
+  })
+
+  it('says a gadget’s url id could not be read, and reads it again on retry over the same session', async () => {
+    const { overseer } = fakeOverseer()
+    overseer.subscribeToWorkpieces.mockRejectedValueOnce(new Error('No listing'))
+    const open = vi.fn<() => SharingOverseer>(() => overseer)
+    const session = new SharingSession({ ...sharing(overseer, BUDGET), open })
+    session.start()
+    await vi.waitFor(() => expect(session.getSnapshot()).toMatchObject({ urlId: { status: 'failed', message: 'No listing' } }))
+    session.retryUrlId()
+    await vi.waitFor(() => expect(session.getSnapshot()).toMatchObject({ urlId: { status: 'ready', urlId: URL_ID } }))
+    expect(open).toHaveBeenCalledOnce()
+  })
+
+  it('says a gadget no longer listed has no link to copy', async () => {
+    const { overseer } = fakeOverseer()
+    const session = new SharingSession(sharing(overseer, { kind: 'gadget', gadgetId: 9, title: 'Gone' }))
+    session.start()
+    await vi.waitFor(() => expect(session.getSnapshot()).toMatchObject({ urlId: { status: 'failed' } }))
   })
 
   it('leaves the old link as it was when the change is refused', async () => {
@@ -242,5 +323,56 @@ describe('SharingSession', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('deduplicates chats using a resource across connections and disposes each stub', async () => {
+    const { overseer } = fakeOverseer()
+    const disposed: number[] = []
+    overseer.getGatekeeperById.mockImplementation((id) => fakeGatekeeper(id, {
+      listChatsUsing: async () => (id === 10
+        ? [{ id: 1, title: 'Shared chat', created: new Date(0), updated: new Date(0) }, { id: 2, title: 'Only 10', created: new Date(0), updated: new Date(0) }]
+        : [{ id: 1, title: 'Shared chat', created: new Date(0), updated: new Date(0) }, { id: 3, title: 'Only 11', created: new Date(0), updated: new Date(0) }]),
+      [Symbol.dispose]: () => { disposed.push(id) },
+    }))
+    const session = new SharingSession(sharing(overseer))
+    session.start()
+    await ready(session)
+    expect(await session.chatsUsingResource([10, 11])).toEqual([
+      { id: 1, title: 'Shared chat' },
+      { id: 2, title: 'Only 10' },
+      { id: 3, title: 'Only 11' },
+    ])
+    expect(disposed).toEqual([10, 11])
+  })
+
+  it('removes connections without deleting chats and refreshes requirements', async () => {
+    const { overseer } = fakeOverseer()
+    const calls: string[] = []
+    let remaining = [{ gatekeeperId: 10, vendorId: 'google', resourceTitle: 'Inbox' }]
+    overseer.listObserverRequirements.mockImplementation(async () => remaining)
+    overseer.getGatekeeperById.mockImplementation((id) => fakeGatekeeper(id, {
+      getId: async () => { calls.push(`id:${id}`); return id },
+      remove: async () => { calls.push(`remove:${id}`); remaining = [] },
+    }))
+    const session = new SharingSession(sharing(overseer))
+    session.start()
+    await vi.waitFor(() => expect(session.getSnapshot()).toMatchObject({ requirements: remaining }))
+    await session.removeResource([10])
+    expect(calls).toEqual(['id:10', 'remove:10'])
+    expect(session.getSnapshot()).toMatchObject({ requirements: [], requirementsSettled: true })
+  })
+
+  it('removes none of the connections when one can’t be found', async () => {
+    const { overseer } = fakeOverseer()
+    const remove = vi.fn<SharingGatekeeper['remove']>(async () => {})
+    overseer.getGatekeeperById.mockImplementation((id) => fakeGatekeeper(id, {
+      getId: async () => { if (id === 11) throw new Error('gone'); return id },
+      remove,
+    }))
+    const session = new SharingSession(sharing(overseer))
+    session.start()
+    await ready(session)
+    await expect(session.removeResource([10, 11])).rejects.toThrow('gone')
+    expect(remove).not.toHaveBeenCalled()
   })
 })

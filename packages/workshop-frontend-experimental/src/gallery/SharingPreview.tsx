@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useCallback, useRef, useState, type ReactNode } from 'react'
 import type {
   AffectedCollaborator,
   AiChatAuthorInfo,
@@ -9,6 +9,7 @@ import type {
   ObserverBindingPathStep,
   ShareLinkInfo,
   UserDirectoryRecord,
+  WorkpiecesSubscriber,
   WorkspaceMetadata,
 } from '@gadgets/workshop-shared/api'
 import { ADMIN_CONNECTION_ID } from '@gadgets/workshop-shared/api'
@@ -18,6 +19,7 @@ import { ConfirmAccessForm, type ConfirmAccessIssue, type ConfirmAccessRow } fro
 import { InviteField } from '@/blocks/InviteField'
 import { ProtectedResourceList, type ProtectedResourceEntry } from '@/blocks/ProtectedResourceList'
 import { RemovalDialog, type RemovalDialogProps } from '@/blocks/RemovalDialog'
+import { RemoveResourceDialog, type AffectedChat } from '@/blocks/RemoveResourceDialog'
 import { ApiContext, type ApiSession } from '@/rpc/ApiContext'
 import type { SharingOverseer } from '@/workspaces/SharingSession'
 import { ShareWorkspaceDialog } from '@/workspaces/ShareWorkspaceDialog'
@@ -54,9 +56,10 @@ const CHECKLIST = { id: 7, title: 'Launch checklist' }
 
 // What the workspace reads that whoever it is shared with is asked about.
 const REQUIREMENTS: ObserverBindingNeed[] = [
-  { gatekeeperId: 3, vendorId: 'google', resourceTitle: 'Q3 budget' },
+  { gatekeeperId: 2, vendorId: 'google', resourceTypeId: 'gmail', resourceTitle: 'Gmail — ada@example.com', resourceUrl: 'https://mail.google.com/' },
+  { gatekeeperId: 3, vendorId: 'google', resourceTypeId: 'drive-folder', resourceTitle: 'Q3 budget', resourceUrl: 'https://drive.google.com/drive/folders/q3-budget' },
   { gatekeeperId: 4, vendorId: 'gitlab', resourceTitle: 'All repositories', resourceUrl: 'https://gitlab.com' },
-  { gatekeeperId: 6, vendorId: 'google', resourceTitle: 'Hiring plan' },
+  { gatekeeperId: 6, vendorId: 'google', resourceTypeId: 'document', resourceTitle: 'Hiring plan', resourceUrl: 'https://docs.google.com/document/d/hiring-plan/edit' },
   { gatekeeperId: 5, vendorId: ADMIN_CONNECTION_ID, resourceTitle: 'Deployment admin' },
 ]
 const DIGEST: ObserverBindingPathStep = { type: 'agentSpawner', id: 20, title: 'Weekly digest' }
@@ -84,6 +87,7 @@ const fakeSession = ({ viewer = ADA, metadata, failing }: Setup): ApiSession => 
     { profile: GRACE, addedBy: [by('ada')], access: BUILD },
     { profile: ALAN, addedBy: [by('grace')], access: { role: 'use', gadgetIds: [CHECKLIST.id] } },
   ]
+  let requirements = [...REQUIREMENTS]
   let own: ShareLinkInfo | undefined
   const meta: WorkspaceMetadata = {
     id: 'notes',
@@ -95,16 +99,25 @@ const fakeSession = ({ viewer = ADA, metadata, failing }: Setup): ApiSession => 
     people
       .filter(({ profile, addedBy }) => profile.id === id || (addedBy.length > 0 && addedBy.every((edge) => edge.type === 'user' && edge.sharer === id)))
       .map(({ profile, addedBy, access }) => ({ profile, addedBy, oldAccess: access, newAccess: null }))
+  // The chat in the way of removing Gmail, until it is deleted from there.
+  let triage = true
   const linkFor = (grant: CollaboratorGrant): ShareLinkInfo =>
     ({ linkId: 'link', created: new Date(), createdBy: viewer, default: true, ...(grant === 'workspace' ? {} : { role: 'use' as const, gadgetId: grant.gadgetId, mode: grant.mode }) })
-  const overseer = {
+  const sharing = {
     getMetadata: () => later(() => {
       if (failing) throw new Error('The workspace couldn’t be reached.')
       return meta
     }),
     listCollaborators: () => later(() => structuredClone(people)),
     // A gadget's say how each is reached, as the server's do for one shared to use.
-    listObserverRequirements: (grant: CollaboratorGrant) => later(() => (grant === 'workspace' ? REQUIREMENTS : REQUIREMENTS.map((need) => ({ ...need, paths: REACHED[need.gatekeeperId] ?? [[]] })))),
+    listObserverRequirements: (grant: CollaboratorGrant) => later(() => (grant === 'workspace' ? requirements : requirements.map((need) => ({ ...need, paths: REACHED[need.gatekeeperId] ?? [[]] })))),
+    preflightShare: () => later(() => ({ connections: [] })),
+    getGatekeeperById: (id: number) => ({
+      getId: () => later(() => id),
+      listChatsUsing: () => later(() => (id === 2 && triage ? [{ id: 101, title: 'Weekly inbox triage', created: new Date(0), updated: new Date(0) }] : [])),
+      remove: () => later(() => { requirements = requirements.filter((need) => need.gatekeeperId !== id) }),
+      [Symbol.dispose]: () => {},
+    }),
     addCollaborator: (username: string, grant: CollaboratorGrant) => later(() => {
       const found = DIRECTORY.find(({ id }) => id === username.trim().toLowerCase())
       if (!found) return null
@@ -134,12 +147,43 @@ const fakeSession = ({ viewer = ADA, metadata, failing }: Setup): ApiSession => 
       own = linkFor(grant)
       return { key: 'preview-key', linkId: 'link', affected: [] }
     }),
+    // Lists the checklist, whose link id its link names it by.
+    subscribeToWorkpieces: (subscriber: WorkpiecesSubscriber) => later(() => {
+      void subscriber.entry({ ...CHECKLIST, urlId: '7c0ffee07C0FFEE07c0ffe', type: 'gadget' })
+      void subscriber.ready()
+      return { [Symbol.dispose]: () => {} }
+    }),
     onRpcBroken: () => {},
     [Symbol.dispose]: () => {},
   } satisfies SharingOverseer
+  const overseer = {
+    ...sharing,
+    // What deleting that chat takes with it (`readChatDeletion`): a change nobody kept.
+    getChatMetadata: (id: number) => later(() => (id === 101 && triage
+      ? { id, title: 'Weekly inbox triage', started: new Date(0), lastActive: new Date(0), mode: 'review', proposedChangeWorkpieces: [7] }
+      : null)),
+    subscribeToWorkpieces: (subscriber: { entry(summary: object): void; ready(): void }) => later(() => {
+      subscriber.entry({ id: 7, type: 'gadget', title: 'Inbox digest' })
+      subscriber.ready()
+      return { [Symbol.dispose]: () => {}, onRpcBroken: () => {} }
+    }),
+    listAgentSpawners: () => later(() => []),
+    deleteChat: () => later(() => { triage = false }),
+  }
   const api = {
     openWorkspace: () => overseer,
-    listGatekeeperVendors: () => later(() => [{ id: 'google', description: { displayName: 'Google Drive', color: '#1a73e8' }, supportedResources: [] }, { id: 'gitlab', description: { displayName: 'GitLab', color: '#fc6d26' }, supportedResources: [] }]),
+    listGatekeeperVendors: () => later(() => [
+      {
+        id: 'google',
+        description: { displayName: 'Google', color: '#1a73e8' },
+        supportedResources: [
+          { id: 'gmail', urlPattern: 'https://mail.google.com/*', title: 'Gmail Mailbox', description: '', ownerOnly: true },
+          { id: 'drive-folder', urlPattern: 'https://drive.google.com/drive/folders/:folderId', title: 'Google Drive Folder', description: '' },
+          { id: 'document', urlPattern: 'https://docs.google.com/document/d/:docId/*', title: 'Google Doc', description: '' },
+        ],
+      },
+      { id: 'gitlab', description: { displayName: 'GitLab', color: '#fc6d26' }, supportedResources: [] },
+    ]),
     searchUsers: (query: string, exclude: string[]) => later(() =>
       DIRECTORY.filter(({ id, name }) => !exclude.includes(id) && name.toLowerCase().includes(query.toLowerCase()))),
   }
@@ -311,6 +355,65 @@ const RemovalPreview = () => {
   )
 }
 
+const RESOURCE_REMOVALS: Record<string, { label: string; chats?: AffectedChat[]; unknown?: boolean; failing?: boolean }> = {
+  none: { label: 'No chat read from it', chats: [] },
+  one: { label: 'One chat read from it', chats: [{ id: 1, title: 'Adding Cloudflare-OS GitHub Repository' }] },
+  several: {
+    label: 'Several chats read from it',
+    chats: [
+      { id: 1, title: 'Adding Cloudflare-OS GitHub Repository' },
+      { id: 2, title: 'Triage open issues for the release' },
+      { id: 3, title: '' },
+    ],
+  },
+  unknown: { label: 'Couldn’t check', unknown: true },
+  failing: { label: 'Removing fails', chats: [], failing: true },
+}
+
+const ResourceRemovalPreview = () => {
+  const { report, say } = useReport()
+  const [shown, setShown] = useState<string>()
+  const props = shown ? RESOURCE_REMOVALS[shown] : undefined
+  // The chats deleted from the dialog, which the check again leaves out.
+  const deleted = useRef(new Set<number>())
+  // Stable while one is shown: the dialog checks the chats again whenever this changes.
+  const loadChats = useCallback(() => later(() => {
+    if (props?.unknown) throw new Error('The workspace couldn’t be reached.')
+    return (props?.chats ?? []).filter(({ id }) => !deleted.current.has(id))
+  }), [props])
+  const loadChatLosses = useCallback((chat: AffectedChat) => later(() => (
+    chat.id === 1
+      ? { newGadgets: [], unkept: ['Release notes'], workingCopies: ['cloudflare-os'], pendingActions: 0, agentWorking: false }
+      : { newGadgets: [], unkept: [], workingCopies: [], pendingActions: 0, agentWorking: false }
+  )), [])
+  return (
+    <Section title="RemoveResourceDialog (removes a protected resource only once no chat has read from it; where some have, lists them to be deleted first, each asked about in its place, and turns to the removal once none is left, as chats are never deleted along with it)">
+      {Object.entries(RESOURCE_REMOVALS).map(([key, { label }]) => (
+        <Button key={key} onClick={() => { deleted.current.clear(); setShown(key) }}>{label}</Button>
+      ))}
+      <p role="status" className="w-full text-sm text-kumo-subtle">{report}</p>
+      {props && (
+        <RemoveResourceDialog
+          open
+          onOpenChange={(open) => { if (!open) setShown(undefined) }}
+          title="cloudflare/cloudflare-os"
+          loadChats={loadChats}
+          loadChatLosses={loadChatLosses}
+          onDeleteChat={(chat) => later(() => {
+            deleted.current.add(chat.id)
+            say(`deleted chat ${chat.id}`)
+          })}
+          onConfirm={() => later(() => {
+            if (props.failing) throw new Error('The connection is busy: try again.')
+            say('removed cloudflare/cloudflare-os')
+            setShown(undefined)
+          })}
+        />
+      )}
+    </Section>
+  )
+}
+
 const GOOGLE = { id: 'google', name: 'Google', color: '#e8f0fe' }
 const GITLAB = { id: 'gitlab', name: 'GitLab', color: '#fc6d26' }
 const SLACK = { id: 'slack', name: 'Slack', color: '#4a154b' }
@@ -418,13 +521,28 @@ const RESOURCE_LISTS: { label: string; entries: ProtectedResourceEntry[] }[] = [
   },
 ]
 
+const PRIVATE_GMAIL = resource('gmail', 'Gmail — ada@example.com', GOOGLE, { url: 'https://mail.google.com/' })
+
 /** Sharing a workspace: the dialog over fake workspaces, and each of the blocks it is made of. */
 export const SharingPreview = () => (
   <>
     <Section title="ShareWorkspaceDialog (invite by username, grace or katherine, say, to edit everything in it; a name that changes nothing says why without asking; what its connections ask of whoever joins; remove from a person's menu, which asks first and lists who they let in; your own link, on or off, and Copy link follows it; from a gadget, people added use that gadget alone, under one line for everyone who can edit, and its protected resources say what puts each in scope; restricted data and owner-only cautions; someone who can only use it is told they can't share; one that can't be read says so with Try again)">
       {Object.keys(SETUPS).map((setup) => <DialogDemo key={setup} setup={setup} />)}
     </Section>
-    <Section title="ProtectedResourceList (what whoever it is shared with must see for themselves, each under its service’s logo, linked where it has an address; a gadget’s under what puts each in scope: what it reads itself first, then its agents, the gadgets they use, its automations, and what it only read in the past, one reached more than one way under each)">
+    <Section title="ProtectedResourceList (what whoever it is shared with must see for themselves, each under its service’s logo, linked where it has an address; Private resources sorted into their own subsection above everything else)">
+      <figure className="flex w-full max-w-md flex-col gap-2 self-start">
+        <figcaption className="text-sm text-kumo-subtle">With a private connection (Private · Other protected resources)</figcaption>
+        <div className="flex flex-col gap-5">
+          <ProtectedResourceList
+            heading={{ title: 'Private', count: 1, description: 'These resources prevent other people from opening this workspace.' }}
+            entries={[PRIVATE_GMAIL]}
+          />
+          <ProtectedResourceList
+            heading={{ title: 'Other protected resources', count: 3 }}
+            entries={[BUDGET, REPOS, ADMIN]}
+          />
+        </div>
+      </figure>
       {RESOURCE_LISTS.map(({ label, entries }) => (
         <figure key={label} className="flex w-full max-w-md flex-col gap-2 self-start">
           <figcaption className="text-sm text-kumo-subtle">{label}</figcaption>
@@ -438,5 +556,6 @@ export const SharingPreview = () => (
     <RowsPreview />
     <InvitePreview />
     <RemovalPreview />
+    <ResourceRemovalPreview />
   </>
 )

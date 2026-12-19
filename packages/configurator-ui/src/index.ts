@@ -60,6 +60,9 @@ export type ConfiguratorUISpec<
   /** Initial form values shown before the user makes any changes. */
   initial: TValues;
 
+  /** Account-specific defaults applied over initial only when no resource URL was supplied. */
+  initialValuesWithoutResourceUrl?(context: ConfiguratorUIHostContext & { ui: TUI }): Promise<Partial<TValues>>;
+
   /**
    * Optional: derive initial form values from a concrete resource URL, so the form opens
    * pre-filled and editable. This is used when something (e.g. an AI agent's connection request)
@@ -118,8 +121,9 @@ export type TextInputProps = {
 
 /** Props of {@link RadioCards}. */
 export type RadioCardsProps = {
+  /** Selected option value; callers should pass `null` or an enabled option. */
   value?: string | null;
-  options: Array<{ value: string; title: string; description: string }>;
+  options: Array<{ value: string; title: string; description: string; disabled?: boolean }>;
   onChange(value: string): void;
   /**
    * One bordered list of single-line rows, each its radio, its title and then its description, for

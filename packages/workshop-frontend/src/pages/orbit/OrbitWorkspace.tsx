@@ -26,7 +26,7 @@ export const OrbitWorkspace = ({ id, models }: OrbitWorkspaceProps) => {
   const { authenticatedApi } = useAuthenticatedApi()
   const navigate = useNavigate()
   const { overseer, metadata, error, retry } = useWorkspaceOpen({
-    id, authenticatedApi, onMetadata: () => {}, onShareKeyConsumed: () => {}, onInvalidShareKey: () => {},
+    target: { workspace: id }, authenticatedApi, onMetadata: () => {}, onShareKeyConsumed: () => {}, onInvalidShareKey: () => {},
   })
   const { workpieces } = useWorkpieces(id, overseer?.stub)
   const [settingsOpen, setSettingsOpen] = useState(false)

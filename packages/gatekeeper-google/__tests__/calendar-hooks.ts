@@ -106,7 +106,8 @@ export class CalendarTestHooks extends DurableObject<Env> {
       await body(session);
       return { actionId: queue.actionId, action: queue.action };
     } catch (error) {
-      return { error: error instanceof Error ? error.message : String(error) };
+      // With anything submitted before the failure, which a caller's toEqual then catches.
+      return { error: error instanceof Error ? error.message : String(error), action: queue.action };
     }
   }
 
@@ -130,6 +131,16 @@ export class CalendarTestHooks extends DurableObject<Env> {
   async updateEventLosingReply(facetName: string, eventId: string, patch: CalendarEventPatch): Promise<CalendarCall> {
     return this.#call(facetName, session => session.updateEvent(eventId, patch),
       new ApplyThenLoseReplyQueue(id => this.#gatekeeper(facetName).applyAction(id)));
+  }
+
+  /** Render the on-demand approval card for a pending Calendar action. */
+  async renderActionCard(facetName: string, actionId: number, description: ActionDescription): Promise<string | null> {
+    return this.#gatekeeper(facetName).renderActionCard(actionId, description);
+  }
+
+  /** Reject a pending action on the facet. */
+  async rejectAction(facetName: string, actionId: number): Promise<void> {
+    await this.#gatekeeper(facetName).rejectAction(actionId);
   }
 
   /** Apply an action, returning the error it threw, if any. */

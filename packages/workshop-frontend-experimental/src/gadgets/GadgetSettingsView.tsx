@@ -16,8 +16,11 @@ import { ModelBindingDialog, type ModelChoice } from '@/blocks/ModelBindingDialo
 import { PaneNotice } from '@/blocks/PaneNotice'
 import { PaneStatus, type PaneStatusProps } from '@/blocks/PaneStatus'
 import { WorkspaceCrumb } from '@/blocks/WorkspaceCrumb'
-import { FormatIcon, type FormatIconName } from '@/components/FormatIcon'
-import type { WorkspaceLook } from '@/prefs/preferenceFields'
+import { GADGET_TILE, GadgetIconPicker } from '@/blocks/GadgetIconPicker'
+import type { FormatIconName } from '@/components/FormatIcon'
+import { GadgetIcon } from '@/components/GadgetIcon'
+import { gadgetLookOf } from '@/components/gadgetLook'
+import type { GadgetLook, WorkspaceLook } from '@/prefs/preferenceFields'
 import { agentEnvProblem, bindingNameProblem, buildAgentEnvRows, freeBindingName, groupBindings, MODEL_BINDING_NAMES, type GadgetBinding, type Listed } from './GadgetSettings'
 import type { BindingService } from './useGadgetSettings'
 
@@ -53,6 +56,12 @@ export type GadgetSettingsViewProps = {
   title?: string
   /** What it is drawn as, from what it was made as. */
   icon?: FormatIconName
+  /** How its icon is drawn, where the gadget says, over what `icon` gives it. */
+  look?: GadgetLook
+  /** Has its icon drawn another way, for everyone: left out, it is only shown. */
+  onLookChange?: (look: GadgetLook) => void
+  /** What its icon can be drawn as starts open, for a page opened to change it, and opens again as this changes. */
+  pickingIcon?: number
   /** What its template says it is for. */
   description?: string
   /**
@@ -158,7 +167,7 @@ export type GadgetSettingsViewProps = {
  * gets here: anyone it was shared with to use is told that its settings are not theirs.
  */
 export const GadgetSettingsView = ({
-  state, gadgetId, title, icon, description, templateUpdate, templateSwitch, template, exports, status: exported, workspace, tab, onTabChange, onRename, problem, bindings, services, onConnect, onAdd, onUnbind, onRenameBinding, models, onChangeModel, onEditService, onUpdateAgent, onDelete, onBack, onOpenWorkspace, onOpenAgent, agentHref, agentAttention, ids = [], showsCodeNames = false,
+  state, gadgetId, title, icon, look, onLookChange, pickingIcon, description, templateUpdate, templateSwitch, template, exports, status: exported, workspace, tab, onTabChange, onRename, problem, bindings, services, onConnect, onAdd, onUnbind, onRenameBinding, models, onChangeModel, onEditService, onUpdateAgent, onDelete, onBack, onOpenWorkspace, onOpenAgent, agentHref, agentAttention, ids = [], showsCodeNames = false,
 }: GadgetSettingsViewProps) => {
   const made = template?.made ?? []
   const offersCreate = template !== undefined && made.length === 0
@@ -171,7 +180,7 @@ export const GadgetSettingsView = ({
     <nav aria-label="Breadcrumb" className="flex items-center gap-1.5">
       {workspace && onOpenWorkspace && <WorkspaceCrumb id={workspace.id} title={workspace.title} label={workspace.label} look={workspace.look} onOpen={onOpenWorkspace} />}
       <HeaderBubble>
-        <Button icon={ArrowLeft01Icon} onClick={onBack}>Back to app</Button>
+        <Button icon={ArrowLeft01Icon} onClick={onBack}>Back to gadget</Button>
       </HeaderBubble>
     </nav>
   )
@@ -197,7 +206,7 @@ export const GadgetSettingsView = ({
               icon={Share08Icon}
               title={`${title || 'This gadget'} was shared with you`}
               description="Its settings are for whoever builds in its workspace."
-              action={{ label: 'Back to app', onClick: onBack }}
+              action={{ label: 'Back to gadget', onClick: onBack }}
             />
           )}
         </div>
@@ -252,9 +261,11 @@ export const GadgetSettingsView = ({
     <>
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-8 pb-8">
         <div className="flex flex-col items-center gap-1 pt-8 text-center">
-          {/* What it is, as it is drawn wherever it is listed. */}
-          <span className="mb-1 grid size-11 place-items-center rounded-2xl bg-kumo-tint text-kumo-default">
-            <FormatIcon name={icon} className="size-5.5" />
+          {/* Its icon, as it is drawn wherever it is listed, which opens what it can be drawn as. It is the gadget's, for everyone, so whoever may rename it may choose. */}
+          <span className="mb-2 flex">
+            {onLookChange
+              ? <GadgetIconPicker key={pickingIcon} look={gadgetLookOf(look, icon)} onLookChange={onLookChange} startsOpen={pickingIcon !== undefined} />
+              : <span className={GADGET_TILE}><GadgetIcon {...gadgetLookOf(look, icon)} className="size-5.5" /></span>}
           </span>
           {/* Its own heading, which can be renamed once the gadget is there to rename. */}
           <h1 className="flex max-w-full justify-center text-xl font-medium text-kumo-default">
@@ -341,10 +352,10 @@ export const GadgetSettingsView = ({
                   <SettingRow
                     title="Updates"
                     description={templateUpdate.status === 'available'
-                      ? 'There’s a newer version of its template. The update opens in a new chat, where you can try it before accepting it.'
+                      ? 'There’s a newer version of its blueprint. The update opens in a new chat, where you can try it before accepting it.'
                       : templateUpdate.status === 'upToDate'
-                        ? 'It has the latest version of its template.'
-                        : 'Its template may have a newer version. The update opens in a new chat, where you can try it before accepting it.'}
+                        ? 'It has the latest version of its blueprint.'
+                        : 'Its blueprint may have a newer version. The update opens in a new chat, where you can try it before accepting it.'}
                   >
                     {templateUpdate.status === 'upToDate'
                       ? <span className="shrink-0 text-kumo-subtle">Up to date</span>
@@ -353,20 +364,20 @@ export const GadgetSettingsView = ({
                 )}
                 {templateSwitch && (
                   <SettingRow
-                    title={templateSwitch.follows ? 'Switch template' : 'Update from a template'}
+                    title={templateSwitch.follows ? 'Switch blueprint' : 'Update from a blueprint'}
                     description={templateSwitch.follows
-                      ? 'Update it from a different template, given its link or ID. Once you accept the update, it follows that one.'
-                      : 'Merge a template’s latest version into it, given the template’s link or ID. Once you accept the update, it follows that template.'}
+                      ? 'Update it from a different blueprint, given its link or ID. Once you accept the update, it follows that one.'
+                      : 'Merge a blueprint’s latest version into it, given the blueprint’s link or ID. Once you accept the update, it follows that blueprint.'}
                   >
                     <Button onClick={templateSwitch.onSwitch}>{templateSwitch.follows ? 'Switch…' : 'Update…'}</Button>
                   </SettingRow>
                 )}
                 {template && offersCreate && (
                   <SettingRow
-                    title="Create template"
-                    description="Let others copy your app. They get their own separate copy to start from, connected to their own accounts."
+                    title="Create blueprint"
+                    description="Let others copy your gadget. They get their own separate copy to start from, connected to their own accounts."
                   >
-                    <Button onClick={template.onCreate}>Create template…</Button>
+                    <Button onClick={template.onCreate}>Create blueprint…</Button>
                   </SettingRow>
                 )}
                 {exports && (
@@ -395,7 +406,7 @@ export const GadgetSettingsView = ({
                     <MadeTemplateSettings
                       key={each.id}
                       template={each}
-                      title={made.length === 1 ? 'Template' : 'Templates'}
+                      title={made.length === 1 ? 'Blueprint' : 'Blueprints'}
                       busy={template.busy !== undefined}
                       onOpen={() => template.onOpen(each.id)}
                       onEdit={(edits) => template.onEdit(each.id, edits)}

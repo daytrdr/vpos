@@ -1,10 +1,13 @@
-import { useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createFileRoute, Outlet, useLocation, useMatch, useNavigate, useParams, useRouter } from '@tanstack/react-router'
+import { isUrlId } from '@gadgets/workshop-shared/api'
 import { asideItemFor, carriedOpen, formatAsideRef, itemPage as itemPageTo, itemPageId, keptVersion, outputPage, pageOf, parseAsideRef, parseItemPageId, type AsideItem, type AsideOutput } from '@/aside/asideItems'
+import { GadgetLinkPane } from '@/aside/GadgetLinkPane'
 import { asideItemIcon } from '@/aside/asideItemIcon'
 import { AsidePane } from '@/aside/AsidePane'
 import { rememberShown } from '@/aside/lastShown'
 import { carryAside, useAsideNavigation, useSpotAddress, type BesideRef } from '@/aside/useAsideNavigation'
+import { ChatLibraryContext, chatLibraryKey } from '@/aside/ChatLibraryContext'
 import { useChatLibrary } from '@/aside/useChatLibrary'
 import { waitingCountsOf, waitingWords } from '@/workspaces/waitingWords'
 import { ConnectionIsland, type ConnectionIslandState } from '@/blocks/ConnectionIsland'
@@ -20,6 +23,7 @@ import { OutputsFeedProvider } from '@/library/OutputsFeedProvider'
 import { useLibrarySnapshot } from '@/library/OutputsFeedContext'
 import { outputTitle } from '@/library/libraryList'
 import { setAppPinned } from '@/library/pinnedApps'
+import { useGadgetLooks } from '@/library/useGadgetLooks'
 import { appOfPinKey, appPinKey, workspacePinKey } from '@/prefs/pinKeys'
 import { keepPinOrder, withPinAt } from '@/workspaces/pinOrder'
 import { formatActivity, useNarrowScreen } from '@gadgets/ui'
@@ -47,7 +51,7 @@ import { SiteFrame } from '@/rpc/SiteFrame'
 import { siteLogoUrl } from '@/rpc/siteLook'
 import { BillingAccountPrompt } from '@/settings/BillingAccountPrompt'
 import { OnboardingGate } from '@/settings/OnboardingGate'
-import { FIRST_SECTION, isSettingsSection, settingsNavGroups } from '@/settings/settingsSections'
+import { appNavId, appOfNavId, FIRST_SECTION, isSettingsSection, settingsNavGroups } from '@/settings/settingsSections'
 import { useOwnAvatar } from '@/settings/useOwnAvatar'
 import { ShareLinkGate } from '@/workspaces/ShareLinkGate'
 import { useSetWorkspaceMuted, useSetWorkspacePinned, useWorkspaces } from '@/workspaces/WorkspacesContext'
@@ -59,6 +63,9 @@ import { useGhostChats, type GhostChat } from '@/workspaces/useGhostChats'
 import { isWorkspaceMuted } from '@/workspaces/workspaceMute'
 import { RecentChatsProvider } from '@/workspaces/RecentChatsProvider'
 import { useLiveWorkspace } from '@/workspaces/useLiveWorkspace'
+import { useRecordVisit } from '@/workspaces/useFrequentVisits'
+import { useWorkspaceAddress } from '@/workspaces/useWorkspaceAddress'
+import { WorkspaceUrlIdPage } from '@/workspaces/WorkspaceUrlIdPage'
 import { useWorkspaceLooks } from '@/workspaces/useWorkspaceLooks'
 import { workspaceLabel } from '@/workspaces/workspaceLabel'
 import { chatTitle } from '@/workspaces/chatList'
@@ -135,7 +142,8 @@ const absolute = (href: string) => new URL(href, window.location.origin).href
 /**
  * The frame, laid out for the page the URL names (see `AppShell`): beside a chat or a workspace's
  * page, what it names there (`?open=`); as an item's own page (an app's, or one in the library), the item alone. Both are the same card, so going from
- * one to the other keeps what is in it running.
+ * one to the other keeps what is in it running. A link to one gadget (`/gadget/<urlId>`)
+ * is laid out as an app's page, the gadget opened by its link alone (`GadgetLinkPane`).
  *
  * On a narrow screen there is room for one thing at a time (see `NarrowShell`): the sidebar is
  * beneath the page, and what is beside a chat comes over it.
@@ -158,7 +166,16 @@ const AppFrame = () => {
   const spot = useSpotAddress()
   // Asked first where the reload to the classic design would lose something unsent.
   const [askingClassic, setAskingClassic] = useState(false)
-  const { workspaceId: pathWorkspaceId } = useParams({ strict: false })
+  const { workspaceId: addressedWorkspace } = useParams({ strict: false })
+  // A workspace's pages read their address as its id, whichever it names it by, but for a url id
+  // this browser is yet to learn (`workspaceUrlIds`), as a link followed for the first time has:
+  // that is no workspace the frame knows, so nothing of its pages is laid out, and nothing is read
+  // or kept by it, until what is shown in the page's place has found which it is and come back
+  // by its id (`WorkspaceUrlIdPage`).
+  const unresolved = addressedWorkspace !== undefined && isUrlId(addressedWorkspace) ? addressedWorkspace : undefined
+  const pathWorkspaceId = unresolved === undefined ? addressedWorkspace : undefined
+  // Its address names it by its url id from as soon as that is known.
+  useWorkspaceAddress(pathWorkspaceId)
   const [prefs] = useState(readLayoutPrefs)
   const narrow = useNarrowScreen()
   // Whether the deployment's own settings are listed after the user's.
@@ -173,8 +190,10 @@ const AppFrame = () => {
   const reportFeedback = useReportFeedback()
 
   const homePage = useMatch({ from: '/_app/', shouldThrow: false })
-  const workspacePage = useMatch({ from: '/_app/workspace/$workspaceId/', shouldThrow: false })
-  const chatPage = useMatch({ from: '/_app/workspace/$workspaceId/chat/$chatId', shouldThrow: false })
+  const workspaceMatch = useMatch({ from: '/_app/workspace/$workspaceId/', shouldThrow: false })
+  const chatMatch = useMatch({ from: '/_app/workspace/$workspaceId/chat/$chatId', shouldThrow: false })
+  const workspacePage = unresolved === undefined ? workspaceMatch : undefined
+  const chatPage = unresolved === undefined ? chatMatch : undefined
   // A new chat in a workspace is home, with the workspace chosen.
   const newChatIn = homePage?.search.workspace
   const workspaceId = pathWorkspaceId ?? newChatIn
@@ -185,16 +204,29 @@ const AppFrame = () => {
   const templatesPage = useMatch({ from: '/_app/library/templates/', shouldThrow: false })
   const templatePage = useMatch({ from: '/_app/library/templates/$templateId', shouldThrow: false })
   const workspacesPage = useMatch({ from: '/_app/workspaces', shouldThrow: false })
-  const automationsPage = useMatch({ from: '/_app/automations', shouldThrow: false })
   const gatekeeperAppPage = useMatch({ from: '/_app/apps/$appId', shouldThrow: false })
   const connectionsPage = useMatch({ from: '/_app/connections', shouldThrow: false })
   const settingsPage = useMatch({ from: '/_app/settings', shouldThrow: false })
   const feedbackPage = useMatch({ from: '/_app/feedback', shouldThrow: false })
-  const inSettings = settingsPage !== undefined
+  // A tool's app is one of the settings, listed with their parts.
+  const inSettings = settingsPage !== undefined || gatekeeperAppPage !== undefined
   const itemPage = appPage ?? libraryItemPage
   const pageItem = itemPage && parseItemPageId(itemPage.params.itemId)
-  // The workspace that is open, whose title and the viewer's role in it are kept live.
+  // A link to one gadget (`/gadget/<urlId>`), which opens it alone, and nothing else of its
+  // workspace (`GadgetLinkPane`), which the link does not say: the route takes only url ids.
+  const linkPage = useMatch({ from: '/_app/gadget/$urlId', shouldThrow: false })
+  // The page is an item, or a linked gadget, on its own.
+  const ownPage = pageItem !== undefined || linkPage !== undefined
+  // The workspace that is open, whose title and the viewer's role in it are kept live. Not a
+  // linked gadget's, which the link page leaves unopened.
   useLiveWorkspace(workspaceId ?? pageItem?.workspaceId)
+  useRecordVisit(
+    pageItem?.ref.kind === 'output'
+      ? { kind: 'output', workspaceId: pageItem.workspaceId, workpieceId: pageItem.ref.workpieceId }
+      : workspaceId !== undefined
+        ? { kind: 'workspace', workspaceId }
+        : undefined,
+  )
 
   // Beside a chat, a chat that is still to be made, or a workspace's own page: which is named.
   const besideOf: { workspaceId: string; open: string | undefined } | undefined = chatPage
@@ -212,8 +244,19 @@ const AppFrame = () => {
   const pageChatId = itemPage?.search.chat
   const shownFrom = besideRef ?? (pageItem && pageChatId !== undefined ? { workspaceId: pageItem.workspaceId, chatId: pageChatId } : undefined)
   const named = besideOf && parseAsideRef(besideOf.open)
+  // Record outputs opened beside a chat or workspace (`?open=`) too so apps, docs, sheets, and
+  // slides build visit frecency alongside workspaces rather than only on standalone `/app/<id>`.
+  useRecordVisit(
+    besideOf && named?.kind === 'output'
+      ? { kind: 'output', workspaceId: besideOf.workspaceId, workpieceId: named.workpieceId }
+      : undefined,
+  )
   const library = useChatLibrary(shownFrom)
   const { items, known } = library
+  const sharedLibrary = useMemo(
+    () => (shownFrom?.chatId !== undefined ? { key: chatLibraryKey(shownFrom.workspaceId, shownFrom.chatId), library } : null),
+    [shownFrom?.workspaceId, shownFrom?.chatId, library],
+  )
 
   // Full screen belongs to the page it was asked for on, so it is left behind with it, and with
   // what it filled the window with: an item's page, or what is shown beside a chat or a workspace.
@@ -221,7 +264,7 @@ const AppFrame = () => {
   const [setFullScreen] = useState(() => (on: boolean) => setFullScreenAt(on ? router.state.location.pathname : undefined))
   const pathname = useLocation({ select: (location) => location.pathname })
   // A narrow screen is filled already.
-  const fillable = !narrow && (pageItem !== undefined || (besideOf !== undefined && named !== undefined))
+  const fillable = !narrow && (ownPage || (besideOf !== undefined && named !== undefined))
   if (fullScreenAt !== undefined && (fullScreenAt !== pathname || !fillable)) setFullScreenAt(undefined)
   const fullScreen = fillable && fullScreenAt === pathname
   // What is shown beside a chat or a workspace taking all of the page's room, from the divider
@@ -243,30 +286,47 @@ const AppFrame = () => {
   const up = () => {
     if (!pageItem) return
     if (pageChatId !== undefined) return void navigate({ to: '/workspace/$workspaceId/chat/$chatId', params: { workspaceId: pageItem.workspaceId, chatId: pageChatId } })
-    if (router.state.location.state.fromLibrary) return void navigate({ to: '/library' })
+    if (router.state.location.state.fromLibrary) {
+      const fromTab = router.state.location.state.fromLibraryTab
+      const fromQuery = router.state.location.state.fromLibraryQuery
+      const search = fromTab || fromQuery
+        ? { ...(fromTab ? { tab: fromTab } : {}), ...(fromQuery ? { q: fromQuery } : {}) }
+        : undefined
+      return void navigate({ to: '/library', search })
+    }
     void navigate({ to: '/workspace/$workspaceId', params: { workspaceId: pageItem.workspaceId }, search: { tab: 'library' } })
   }
 
   // Its own page, as everyone sees it: a file names the chat it was sent in, which its bytes are
   // fetched through, and an output names none, as a chat's changes are only beside that chat.
   // A gadget names the spot it is shown at, so that whoever follows the link sees what was looked at.
-  const linkTo = (inWorkspace: string, item: AsideItem, fromChat: number | undefined) =>
-    absolute(router.buildLocation({
-      ...pageOf(inWorkspace, item),
+  // A connection has no page here: it is linked to at its service.
+  const linkTo = (inWorkspace: string, item: AsideItem, fromChat: number | undefined) => {
+    const page = pageOf(inWorkspace, item)
+    if (!page) return item.kind === 'connection' ? item.connection.url : undefined
+    return absolute(router.buildLocation({
+      ...page,
       search: { chat: item.kind === 'file' ? fromChat : undefined, at: item.kind === 'output' && item.output.type === 'gadget' ? spot.anchor : undefined },
     }).href)
+  }
 
   // A gadget's own settings, which the way back from comes back to. Only for whoever may build in
   // its workspace, which they are about; the server checks again.
   const builds = (inWorkspace: string) =>
     workspacesState.status === 'ready' && workspacesState.workspaces.some(({ id, role }) => id === inWorkspace && role !== 'use')
-  const openSettings = (output: AsideOutput, title: string) =>
-    navigate({
-      to: '/app/$itemId/settings',
-      params: { itemId: itemPageId(output.workspaceId, { kind: 'output', workpieceId: output.workpieceId }) },
-      search: {},
-      state: { fromItem: true, gadgetTitle: title },
-    })
+  const openSettings = (output: AsideOutput, title: string, pickingIcon = false) => {
+    const page = { to: '/app/$itemId/settings', params: { itemId: itemPageId(output.workspaceId, { kind: 'output', workpieceId: output.workpieceId }) } } as const
+    const asked = pickingIcon ? Date.now() : undefined
+    // Asked for where they are already shown, as to change its icon again, it is the same step of
+    // the history: where it was come to from, and its tab, stay as they are.
+    if (router.state.location.pathname === router.buildLocation(page).pathname) {
+      return navigate({ to: '.', search: (search: Record<string, unknown>) => search, state: (state) => ({ ...state, pickingIcon: asked }), replace: true })
+    }
+    // To change its icon is asked from the sidebar, wherever the user is, so the way back from
+    // there is to the gadget, not a step back, unless the gadget is where they are.
+    const onItem = itemPage?.params.itemId === page.params.itemId
+    return navigate({ ...page, search: {}, state: { fromItem: !pickingIcon || onItem, gadgetTitle: title, pickingIcon: asked } })
+  }
   // The chat an update from a gadget's template was proposed in, with the gadget beside it, showing it.
   const openUpdate = (output: AsideOutput, chatId: number) =>
     navigate({
@@ -317,9 +377,26 @@ const AppFrame = () => {
         onNewChat={(gadgetTitle) => newChatWith(pageWorkspaceId, open, gadgetTitle)}
       />
     )
+  } else if (linkPage) {
+    const { urlId } = linkPage.params
+    asideElement = (
+      <GadgetLinkPane
+        // Keyed, so that one link's gadget is never shown as another's.
+        key={urlId}
+        urlId={urlId}
+        // Its own address, which the old UI opens too, at the spot it is at.
+        address={absolute(router.buildLocation({ to: '/gadget/$urlId', params: { urlId }, search: { at: spot.anchor } }).href)}
+        spot={spot}
+        fullScreen={fullScreen}
+        onFullScreenChange={setFullScreen}
+        narrow={narrow}
+        onBack={narrow ? () => void navigate({ to: '/' }) : undefined}
+      />
+    )
   } else if (besideOf && named) {
     const item = asideItemFor(besideOf.workspaceId, named, chatId, known)
     const { workspaceId: besideWorkspaceId } = besideOf
+    const page = pageOf(besideWorkspaceId, item)
     expandAside = () => setExpanded(true)
     asideElement = (
       <AsidePane
@@ -341,7 +418,7 @@ const AppFrame = () => {
         // A chat, or one about to be: a workspace's own page is not.
         besideChat={workspacePage === undefined}
         // Its page names the chat, which it goes back to, and a file is fetched through.
-        onOpenPage={() => navigate({ ...pageOf(besideWorkspaceId, item), search: { chat: chatId }, state: { fromChat: true } })}
+        onOpenPage={page && (() => navigate({ ...page, search: { chat: chatId }, state: { fromChat: true } }))}
       />
     )
   }
@@ -431,6 +508,8 @@ const AppFrame = () => {
   const pinnedWorkspaces = joined.filter(({ pinned }) => pinned).map(sidebarWorkspaceOf)
   // The apps pinned, as the library has them, or as they were pinned until it has read them; one
   // it no longer has is not shown. Only what was made as a format has an icon: an app has none.
+  // Each is drawn as the gadget has it, or until the library says, as it was pinned.
+  const gadgetLook = useGadgetLooks()
   const { library: outputs, catchingUp: libraryCatchingUp } = useLibrarySnapshot()
   const readOutputs = outputs.status === 'ready' ? outputs.outputs : undefined
   const listedOutputs = !libraryCatchingUp ? readOutputs : undefined
@@ -438,7 +517,7 @@ const AppFrame = () => {
     const found = readOutputs?.find((output) => output.workspaceId === ref.workspaceId && output.workpieceId === ref.workpieceId)
     if (readOutputs && !found) return []
     const page = found ? outputPage(found) : itemPageTo(ref.workspaceId, { kind: 'output', workpieceId: ref.workpieceId }, ref.icon === undefined)
-    const app: PinnedApp = { id: appPinKey(ref), title: found ? outputTitle(found) : ref.title || 'Untitled', icon: found ? found.output?.icon : ref.icon, href: router.buildLocation(page).href }
+    const app: PinnedApp = { id: appPinKey(ref), title: found ? outputTitle(found) : ref.title || 'Untitled', icon: found ? found.output?.icon : ref.icon, look: gadgetLook(ref) ?? ref.look, href: router.buildLocation(page).href }
     return [{ app, page }]
   })
   // Everything pinned, workspaces and apps among each other, in the user's order: what it does not
@@ -533,11 +612,19 @@ const AppFrame = () => {
       const recent = recentOf(chat)
       if (recent) recentChats.hide(recent)
     },
-    onPinApp: ({ id, title, icon }, pinned, at = 0) => {
+    onPinApp: ({ id, title, icon, look }, pinned, at = 0) => {
       const ref = appOfPinKey(id)
       if (!ref) return
-      if (setAppPinned(preferences, { ...ref, title, icon }, pinned, listedOutputs)) {
+      if (setAppPinned(preferences, { ...ref, title, icon, look }, pinned, listedOutputs)) {
         keepPinOrder(preferences, withPinAt(pinKeys, id, pinned, at))
+      }
+    },
+    changeAppIcon: ({ id, title }) => {
+      const ref = appOfPinKey(id)
+      if (!ref || !builds(ref.workspaceId)) return undefined
+      return () => {
+        leaveSidebar()
+        void openSettings({ ...ref, type: 'gadget' }, title, true)
       }
     },
   }
@@ -567,14 +654,21 @@ const AppFrame = () => {
   // sidebar is beneath the page and the parts are the page itself.
   const settingsSidebar = (collapsed: boolean) => (
     <SettingsSidebar
-      groups={settingsNavGroups((section) => router.buildLocation({ to: '/settings', search: { section } }).href, admin, feedbackShown)}
-      current={settingsPage?.search.section ?? FIRST_SECTION}
+      groups={settingsNavGroups(
+        (section) => router.buildLocation({ to: '/settings', search: { section } }).href,
+        admin,
+        feedbackShown,
+        gatekeeperApps.map(({ id, title, icon }) => ({ id, title, iconUrl: icon?.url, href: router.buildLocation({ to: '/apps/$appId', params: { appId: id } }).href })),
+      )}
+      current={gatekeeperAppPage ? appNavId(gatekeeperAppPage.params.appId) : (settingsPage?.search.section ?? FIRST_SECTION)}
       // In place, so that going back leaves the settings rather than going through their parts.
-      onSelect={(section) => {
+      onSelect={(id) => {
+        const appId = appOfNavId(id)
         // The ids are the parts' own, which the block knows only as strings.
-        if (!isSettingsSection(section)) return
-        atSettingsStart(router.history, router.state.location.state,
-            () => void navigate({ to: '/settings', search: { section }, replace: true, state: true }))
+        if (appId === undefined && !isSettingsSection(id)) return
+        atSettingsStart(router.history, router.state.location.state, () => void navigate(appId === undefined
+          ? { to: '/settings', search: { section: id }, replace: true, state: true }
+          : { to: '/apps/$appId', params: { appId }, replace: true, state: true }))
       }}
       onClose={toggleSettings}
       collapsed={collapsed}
@@ -620,7 +714,7 @@ const AppFrame = () => {
         waiting: totalGadgetAsks(summaries),
         onOpen: () => {
           leaveSidebar()
-          void navigate({ to: '/library' })
+          void navigate({ to: '/library', state: { resetLibrarySearch: Date.now() } })
         },
       }}
       workspacesPage={{
@@ -630,23 +724,6 @@ const AppFrame = () => {
           void navigate({ to: '/workspaces' })
         },
       }}
-      automationsPage={{
-        current: automationsPage !== undefined,
-        onOpen: () => {
-          leaveSidebar()
-          void navigate({ to: '/automations' })
-        },
-      }}
-      apps={gatekeeperApps.map(({ id, title, icon }) => ({
-        id,
-        title,
-        iconUrl: icon?.url,
-        current: gatekeeperAppPage?.params.appId === id,
-        onOpen: () => {
-          leaveSidebar()
-          void navigate({ to: '/apps/$appId', params: { appId: id } })
-        },
-      }))}
       connectionsPage={{
         current: connectionsPage !== undefined,
         expired: expiredAccounts.map((a) => a.vendor.displayName || a.vendorId),
@@ -728,7 +805,7 @@ const AppFrame = () => {
   // picking one shows it.
   const asideChoices = besideRef && !named
     ? {
-        items: items.map((item) => ({ key: item.key, title: item.title, icon: asideItemIcon(item) })),
+        items: items.map((item) => ({ key: item.key, title: item.title, icon: asideItemIcon(item, gadgetLook) })),
         onSelect: (key: string) => aside.show(key, besideRef),
       }
     : undefined
@@ -748,6 +825,9 @@ const AppFrame = () => {
       </>
     )
   }
+  // In the page's place: the page, or, where the address is yet to say which workspace it is of,
+  // what finds out.
+  const page = unresolved === undefined ? <Outlet /> : <WorkspaceUrlIdPage key={unresolved} urlId={unresolved} />
 
   // What search can do where the user is, in a workspace's chat or on its page: a new chat in the
   // workspace as the page's own button starts one, keeping what is shown beside it, and inviting
@@ -790,12 +870,14 @@ const AppFrame = () => {
           // On the pages the sidebar goes to. Those further in have their way up already, such as
           // a chat's workspace crumb, or an item's own back button.
           // The settings' list of parts is one of them; a part has its way back to the list.
-          button: [homePage, workspacePage, libraryPage, workspacesPage, automationsPage, gatekeeperAppPage, connectionsPage, feedbackPage?.search.report === undefined ? feedbackPage : undefined, settingsPage?.search.section === undefined ? settingsPage : undefined].some((match) => match !== undefined),
+          button: [homePage, workspacePage, unresolved, libraryPage, workspacesPage, connectionsPage, feedbackPage?.search.report === undefined ? feedbackPage : undefined, settingsPage?.search.section === undefined ? settingsPage : undefined].some((match) => match !== undefined),
         }}
         status={status}
-        aside={pageItem ? undefined : asideElement}
+        aside={ownPage ? undefined : asideElement}
       >
-        {asked(pageItem ? asideElement : <Outlet />, true)}
+        <ChatLibraryContext value={sharedLibrary}>
+          {asked(ownPage ? asideElement : page, true)}
+        </ChatLibraryContext>
       </NarrowShell>
       {search}
       </>
@@ -811,14 +893,16 @@ const AppFrame = () => {
       onSidebarChange={(size) => writeLayoutPrefs({ sidebar: size })}
       initialAsideShare={prefs.asideShare}
       onAsideShareChange={(asideShare) => writeLayoutPrefs({ asideShare })}
-      aside={asideElement === null ? null : asked(asideElement, pageItem !== undefined)}
-      asideAlone={pageItem !== undefined || expanded}
+      aside={asideElement === null ? null : asked(asideElement, ownPage)}
+      asideAlone={ownPage || expanded}
       asideFullScreen={fullScreen}
       onCloseAside={closeAside}
       onExpandAside={expandAside}
       asideChoices={asideChoices}
     >
-      {asked(<Outlet />, pageItem === undefined)}
+      <ChatLibraryContext value={sharedLibrary}>
+        {asked(page, !ownPage)}
+      </ChatLibraryContext>
     </AppShell>
     {search}
     </>

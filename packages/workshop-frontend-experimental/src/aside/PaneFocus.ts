@@ -1,4 +1,5 @@
 import type { GadgetFocus, MessageFocus } from '@gadgets/workshop-shared/api'
+import type { GadgetLook } from '@/prefs/preferenceFields'
 
 /** A gadget the pane beside the page shows, as a message's focus names it. */
 export type ShownGadget = {
@@ -12,9 +13,11 @@ export type ShownGadget = {
   title?: string
   /** The chat it is still to be kept in, where it is one a chat made that nobody has kept yet. */
   pendingChatId?: number
+  /** How the pane draws its icon: as an app's, without one. */
+  look?: GadgetLook
 }
 
-/** A message's focus with the title of its gadget, as its pill draws it. */
+/** A message's focus with the title of its gadget, as it is drawn. */
 export type TitledFocus = MessageFocus & { gadgetTitle: string }
 
 /** What the pane shows, offered to the next message as what it is about. */
@@ -22,7 +25,7 @@ export type FocusOffer = {
   /**
    * Counts up with each new sign of where the user is (the gadget shown, even again; a spot
    * other than the last reported; the user going into its page; a sent message's focus opened),
-   * so that taking its pill off a draft, or sending a message, turns down only this one. The same
+   * so that taking it off a draft, or sending a message, turns down only this one. The same
    * spot reported again, or a new page sent back to it, is the same offer.
    */
   id: number
@@ -31,6 +34,8 @@ export type FocusOffer = {
   focus: TitledFocus
   /** The chat the gadget is still to be kept in, which is the only one that can say it meanwhile. */
   pendingChatId?: number
+  /** How the gadget's icon is drawn, for the offer to be drawn as the pane draws it. */
+  look?: GadgetLook
 }
 
 const keyOf = ({ workspaceId, gadgetId }: Pick<ShownGadget, 'workspaceId' | 'gadgetId'>) => `${workspaceId}/${gadgetId}`
@@ -39,7 +44,7 @@ const sameSpot = (a: GadgetFocus | undefined, b: GadgetFocus | undefined) =>
   a?.anchor === b?.anchor && a?.label === b?.label && a?.context === b?.context
 
 const sameOffer = (a: FocusOffer | undefined, b: FocusOffer | undefined) =>
-  a === b || (a !== undefined && b !== undefined && a.id === b.id && a.workspaceId === b.workspaceId && a.pendingChatId === b.pendingChatId &&
+  a === b || (a !== undefined && b !== undefined && a.id === b.id && a.workspaceId === b.workspaceId && a.pendingChatId === b.pendingChatId && a.look?.icon === b.look?.icon && a.look?.color === b.look?.color &&
     a.focus.gadgetId === b.focus.gadgetId && a.focus.gadgetTitle === b.focus.gadgetTitle && sameSpot(a.focus.spot, b.focus.spot))
 
 /**
@@ -187,6 +192,7 @@ export class PaneFocus {
           workspaceId: shown.workspaceId,
           focus: { gadgetId: shown.gadgetId, gadgetTitle: title, ...(spot && { spot }) },
           ...(shown.pendingChatId !== undefined && { pendingChatId: shown.pendingChatId }),
+          ...(shown.look && { look: shown.look }),
         }
       : undefined
     if (sameOffer(this.#snapshot, next)) return
