@@ -49,7 +49,7 @@ it("builds a gadget in a draft, and changes it again once the user has accepted 
   const { id: workspace_id } = JSON.parse(await call("create_workspace", { title: "From MCP" }));
   const { chat_id } = JSON.parse(await call("start_chat", { workspace_id, message: "Build a page" }));
   const { workpiece_id } = JSON.parse(await call("create_gadget", { workspace_id, chat_id, title: "Page" }));
-  const page = { workspace_id, workpiece_id, path: "index.html" };
+  const page = { workspace_id, workpiece_id, path: "client.js" };
 
   using publicApi = connect(harness.url);
   using api = await publicApi.authenticate(token);
@@ -63,7 +63,7 @@ it("builds a gadget in a draft, and changes it again once the user has accepted 
   expect(await call("read_file", { ...page, chat_id })).toBe("1 2\n");
   expect(await call("read_file", page)).toBe(`Error: Page exists only in chat ${chat_id}: pass it as chat_id.`);
   expect(await call("edit_file", { ...page, chat_id, old_text: "one", new_text: "1" }))
-      .toBe("Error: old_text does not occur in index.html.");
+      .toBe("Error: old_text does not occur in client.js.");
 
   expect(await workspace.mergeChanges(chat_id)).toEqual({ outcome: "merged" });
   const { chat_id: second } = JSON.parse(await call("start_chat", { workspace_id, message: "Change it" }));

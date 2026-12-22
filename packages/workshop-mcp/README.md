@@ -31,9 +31,10 @@ behind Cloudflare Access needs no token: run `cloudflared access login <origin>`
 | `start_chat`, `create_gadget`, `write_file`, `edit_file`, `delete_file` | Propose changes in a chat's draft |
 | `send_message`, `wait_for_agent`, `read_chat` | Work with the Workshop's own agent, which uses your models |
 
-Every change waits in a chat's draft until you accept it in the Workshop. There is no tool to accept
-one, because that also applies the chat's pending actions, such as sending an email. The server starts
-chats in Review mode and refuses to add to one in Auto. A Workshop agent it starts still follows the
-auto-approval rules you have set.
+Every change to a gadget waits in a chat's draft until you accept it in the Workshop. There is no tool
+to accept one, because that also applies the chat's pending actions, such as sending an email. The
+server starts chats in Review mode and refuses to add to one in Auto. Review still lets two things
+through when a Workshop agent's turn ends: actions covered by the auto-approval rules you have set, and
+changes to a worktree, a repository checkout private to its chat.
 
 Whatever a tool reads goes to your MCP client and its model.

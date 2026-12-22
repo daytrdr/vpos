@@ -41,13 +41,7 @@ export async function listWorkpieces(workspace: RpcStub<Overseer>): Promise<Work
 /** The files of a workpiece: as chat `chatId`'s draft has them, or, without one, as committed. */
 export async function openFiles(
     workspace: RpcStub<Overseer>, workpieceId: number, chatId?: number): Promise<Files> {
-  const workpiece = (await listWorkpieces(workspace)).find(({ id }) => id === workpieceId);
-  if (workpiece === undefined) throw new Error(`No gadget or worktree ${workpieceId} in this workspace.`);
-  if (workpiece.chatId !== undefined && workpiece.chatId !== chatId) {
-    throw new Error(`${workpiece.title} exists only in chat ${workpiece.chatId}: pass it as chat_id.`);
-  }
-  const head = workpiece.type === "gadget" ? workpiece.commitId : workpiece.pinBase;
-  if (chatId === undefined) return { workpieceId, base: head, changes: [] };
+  if (chatId === undefined) return { workpieceId, base: await headOf(workspace, workpieceId), changes: [] };
 
   // Subscribed before anything is read, so a change is in the history, among these, or both.
   const unrecorded: { generation: number; revision: number; change: CodeChange }[] = [];
@@ -64,6 +58,8 @@ export async function openFiles(
   using _subscription = await workspace.subscribeToChat(stubFor(new Recorder()));
   const before = await workspace.getChatMetadata(chatId);
   if (before === undefined) throw new Error(`No chat ${chatId} in this workspace.`);
+  // Between the two reads of the generation, as accepting the draft moves the head with it.
+  const head = await headOf(workspace, workpieceId, chatId);
   const recorded = await epochChanges(workspace, chatId, before.codeBase?.epoch);
   const codeBase = (await workspace.getChatMetadata(chatId))?.codeBase;
   const generation = codeBase?.generation ?? 0;
@@ -89,12 +85,23 @@ export async function openFiles(
   };
 }
 
+/** The commit a workpiece's accepted files are at: none for a gadget still pending in chat `chatId`. */
+async function headOf(workspace: RpcStub<Overseer>, workpieceId: number, chatId?: number): Promise<string | undefined> {
+  const workpiece = (await listWorkpieces(workspace)).find(({ id }) => id === workpieceId);
+  if (workpiece === undefined) throw new Error(`No gadget or worktree ${workpieceId} in this workspace.`);
+  if (workpiece.chatId !== undefined && workpiece.chatId !== chatId) {
+    throw new Error(`${workpiece.title} exists only in chat ${workpiece.chatId}: pass it as chat_id.`);
+  }
+  return workpiece.type === "gadget" ? workpiece.commitId : workpiece.pinBase;
+}
+
 /** The `changes` messages of the chat's current epoch that no later revert discarded, oldest first. */
 async function epochChanges(workspace: RpcStub<Overseer>, chatId: number, epoch = 0) {
-  let page = await workspace.getChatHistory(chatId);
+  // With a limit, a page also stops short of the RPC message size.
+  let page = await workspace.getChatHistory(chatId, undefined, 200);
   const messages = page.messages;
-  while (page.compacted !== undefined && page.compacted.to > epoch) {
-    page = await workspace.getChatHistory(chatId, page.compacted.to);
+  while (page.nextBeforeSequence !== undefined && page.nextBeforeSequence > epoch) {
+    page = await workspace.getChatHistory(chatId, page.nextBeforeSequence, 200);
     messages.unshift(...page.messages);
   }
   let changes: Extract<AiChatMessage, { type: "changes" }>[] = [];
