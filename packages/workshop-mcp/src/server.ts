@@ -32,7 +32,7 @@ const chatId = z.number().int().describe("From get_workspace, or start_chat.");
 const readChatId = chatId.optional().describe("Read the files as this chat's draft has them. Without it, as last accepted.");
 const path = z.string().min(1).describe("The file's path, such as src/index.js.");
 const modelId = z.string().optional()
-    .describe("A model id from get_workspace, for a Workshop agent to answer. Without it, none is started.");
+    .describe("A model id from get_workspace, for a Workshop agent to answer. Without it, an idle chat stays idle.");
 
 /** The server for the instance at `target`, signed in as `auth` chooses. */
 export function createServer(target: ApiTarget, auth: AuthChoice): McpServer {
@@ -168,8 +168,8 @@ export function createServer(target: ApiTarget, auth: AuthChoice): McpServer {
   }));
 
   server.registerTool("send_message", {
-    description: "Send a message to a chat. With model_id a Workshop agent answers it. An agent already working in the " +
-      "chat reads it either way, on the model it started with.",
+    description: "Send a message to a chat. With model_id a Workshop agent answers it. If one is already working in " +
+      "the chat, it reads the message either way, and may go on to another turn, on the model it started with.",
     inputSchema: z.object({
       workspace_id: workspaceId, chat_id: chatId, message: z.string().min(1), model_id: modelId,
     }),

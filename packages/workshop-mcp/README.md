@@ -33,7 +33,7 @@ behind Cloudflare Access needs no token: run `cloudflared access login <origin>`
 
 Every change to a gadget waits in a chat's draft until you accept it in the Workshop. There is no tool
 to accept one, because that also applies the chat's pending actions, such as sending an email. The
-server starts chats in Review mode and refuses to add to one in Auto. Review still lets two things
+server starts chats in Review mode and refuses to add to one it finds in Auto. Review still lets two things
 through when a Workshop agent's turn ends: actions covered by the auto-approval rules you have set, and
 changes to a worktree, a repository checkout private to its chat.
 
