@@ -27,7 +27,7 @@
     "@cloudflare/workers-types": "catalog:",
     "@gadgets/scripts": "workspace:*",
     "@gadgets/workshop-mcp": "workspace:*",
-    "@modelcontextprotocol/client": "2.3.0",
+    "@modelcontextprotocol/client": "2.4.0",
     "@types/node": "^26.1.0",
     "capnweb-validate": "catalog:",
     "fast-check": "catalog:",
