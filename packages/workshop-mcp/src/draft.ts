@@ -97,11 +97,11 @@ async function headOf(workspace: RpcStub<Overseer>, workpieceId: number, chatId?
 
 /** The `changes` messages of the chat's current epoch that no later revert discarded, oldest first. */
 async function epochChanges(workspace: RpcStub<Overseer>, chatId: number, epoch = 0) {
-  // With a limit, a page also stops short of the RPC message size.
-  let page = await workspace.getChatHistory(chatId, undefined, 200);
+  // Small pages, as a message holds its tools' output too, and one page is one RPC message.
+  let page = await workspace.getChatHistory(chatId, undefined, 50);
   const messages = page.messages;
   while (page.nextBeforeSequence !== undefined && page.nextBeforeSequence > epoch) {
-    page = await workspace.getChatHistory(chatId, page.nextBeforeSequence, 200);
+    page = await workspace.getChatHistory(chatId, page.nextBeforeSequence, 50);
     messages.unshift(...page.messages);
   }
   let changes: Extract<AiChatMessage, { type: "changes" }>[] = [];
