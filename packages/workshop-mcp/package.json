@@ -1,0 +1,21 @@
+{
+  "name": "@gadgets/workshop-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc"
+  },
+  "dependencies": {
+    "@gadgets/api-cli": "workspace:*",
+    "@gadgets/workshop-shared": "workspace:*",
+    "@modelcontextprotocol/server": "2.4.0",
+    "capnweb": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "catalog:",
+    "@types/node": "26.1.0",
+    "typescript": "catalog:"
+  }
+}
