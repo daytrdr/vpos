@@ -1317,9 +1317,6 @@ importers:
       '@gadgets/scripts':
         specifier: workspace:*
         version: link:../../scripts
-      '@gadgets/workshop-mcp':
-        specifier: workspace:*
-        version: link:../workshop-mcp
       '@modelcontextprotocol/client':
         specifier: 2.4.0
         version: 2.4.0
@@ -1568,6 +1565,9 @@ importers:
       '@gadgets/typed-storage':
         specifier: workspace:*
         version: link:../typed-storage
+      '@gadgets/workshop-mcp':
+        specifier: workspace:*
+        version: link:../workshop-mcp
       '@gadgets/workshop-shared':
         specifier: workspace:*
         version: link:../workshop-shared
@@ -1974,9 +1974,6 @@ importers:
 
   packages/workshop-mcp:
     dependencies:
-      '@gadgets/api-cli':
-        specifier: workspace:*
-        version: link:../api-cli
       '@gadgets/workshop-shared':
         specifier: workspace:*
         version: link:../workshop-shared
@@ -1993,9 +1990,6 @@ importers:
       '@cloudflare/workers-types':
         specifier: 'catalog:'
         version: 5.20261124.1
-      '@types/node':
-        specifier: 26.1.0
-        version: 26.1.0
       typescript:
         specifier: 'catalog:'
         version: 7.0.2
