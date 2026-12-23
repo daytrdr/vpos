@@ -1,16 +1,35 @@
-// The Workshop's MCP server (packages/workshop-mcp), the real program, driven by an MCP client over
-// stdio against the Workshop: what it writes stays in a chat's draft until the user accepts it.
-
-import { resolve } from "node:path";
-import { Client } from "@modelcontextprotocol/client";
-import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+// The SDK handles discovery, registration and PKCE. Only the consent click uses Workshop RPC.
+import {
+  Client, StreamableHTTPClientTransport, UnauthorizedError, type OAuthClientProvider,
+  type OAuthDiscoveryState, type StoredOAuthClientInformation, type StoredOAuthTokens,
+} from "@modelcontextprotocol/client";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { startTestGatekeeperHarness, type Harness } from "../src/harness.js";
+import { ADMIN_USERNAME, startHarness, type Harness } from "../src/harness.js";
 import { scriptedModelRouter, SCRIPTED_MODEL_ID } from "../src/mock-model.js";
 import { NetworkInterceptor } from "../src/network-interceptor.js";
-import { connect, nextUsernames } from "../src/rpc-client.js";
+import { connect, nextUsernames, signUp } from "../src/rpc-client.js";
 
-const SERVER = resolve(import.meta.dirname, "../../workshop-mcp/src/main.ts");
+const redirectUrl = "http://127.0.0.1:37481/callback";
+let registration: StoredOAuthClientInformation | undefined;
+let discovery: OAuthDiscoveryState | undefined;
+let credentials: StoredOAuthTokens | undefined;
+let authorization: URL;
+let verifier: string;
+let callback: URL;
+const provider: OAuthClientProvider = {
+  redirectUrl,
+  clientMetadata: { client_name: "Integration test", redirect_uris: [redirectUrl], token_endpoint_auth_method: "none" },
+  clientInformation: () => registration,
+  saveClientInformation: info => { registration = info; },
+  discoveryState: () => discovery,
+  saveDiscoveryState: state => { discovery = state; },
+  tokens: () => credentials,
+  saveTokens: tokens => { credentials = tokens; },
+  redirectToAuthorization: url => { authorization = url; },
+  saveCodeVerifier: value => { verifier = value; },
+  codeVerifier: () => verifier,
+  state: () => "test-state",
+};
 
 const models = scriptedModelRouter();
 const network = new NetworkInterceptor({ handlers: [models.handler] });
@@ -20,12 +39,23 @@ const client = new Client({ name: "test", version: "1.0.0" });
 
 beforeAll(async () => {
   network.install();
-  harness = await startTestGatekeeperHarness();
+  harness = await startHarness({ gatekeepers: [] });
+  await harness.redeployWorkshop(config => {
+    config.vars = { ...config.vars, PUBLIC_BASE_URL: harness.url.origin };
+    delete config.vars.WORKSHOP_ENVIRONMENT;
+  });
   using api = connect(harness.url);
   token = (await api.createAccount(nextUsernames("mcp")[0]!, "MCP", new Uint8Array(32)))!;
-  await client.connect(new StdioClientTransport({
-    command: process.execPath, args: [SERVER, "--url", harness.url.origin], env: { CFOS_API_TOKEN: token },
-  }));
+  const transport = () => new StreamableHTTPClientTransport(new URL("/mcp", harness.url), { authProvider: provider });
+  const first = transport();
+  await expect(client.connect(first)).rejects.toBeInstanceOf(UnauthorizedError);
+  expect(authorization.pathname).toBe("/oauth/authorize");
+  using browser = await api.authenticate(token);
+  callback = new URL(await browser.authorizeMcp(authorization.search, true));
+  expect(callback.searchParams.get("state")).toBe("test-state");
+  expect(callback.searchParams.get("iss")).toBe(harness.url.origin);
+  await first.finishAuth(callback.searchParams);
+  await client.connect(transport());
 });
 
 afterAll(async () => {
@@ -95,4 +125,53 @@ it("runs a Workshop agent's turn, and refuses to add to a chat in Auto", async (
   using workspace = await api.openWorkspace(workspace_id);
   await workspace.setChatMode(chat_id, "auto");
   expect(await call("send_message", { workspace_id, chat_id, message: "More" })).toMatch(/^Error: .*Auto mode/);
+});
+
+it("binds each single-use code to its client, callback, resource and PKCE verifier", async () => {
+  using api = connect(harness.url);
+  using browser = await api.authenticate(token);
+  const exchange = async (url: URL, overrides: Record<string, string>) => {
+    const response = await fetch(new URL("/oauth/token", harness.url), {
+      method: "POST",
+      body: new URLSearchParams({
+        grant_type: "authorization_code", client_id: registration!.client_id,
+        code: url.searchParams.get("code")!, redirect_uri: redirectUrl, code_verifier: verifier, ...overrides,
+      }),
+    });
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.status).toBe(400);
+  };
+  await exchange(callback, {});
+  const changes: Record<string, string>[] = [
+    { code_verifier: "b".repeat(43) }, { redirect_uri: "http://127.0.0.1:1234/callback" },
+    { client_id: "someone-else" }, { resource: "https://elsewhere.example/mcp" },
+  ];
+  for (const change of changes) {
+    await exchange(new URL(await browser.authorizeMcp(authorization.search, true)), change);
+  }
+  const denied = new URL(await browser.authorizeMcp(authorization.search, false));
+  expect(denied.searchParams.get("error")).toBe("access_denied");
+  expect(denied.searchParams.get("iss")).toBe(harness.url.origin);
+  expect(denied.searchParams.has("code")).toBe(false);
+  await expect(browser.authorizeMcp(authorization.search + "&redirect_uri=javascript:alert(1)", true)).rejects.toThrow();
+});
+
+it("separates credentials even when re-encoded and ends MCP access on admin sign-out", async () => {
+  const bearer = credentials!.access_token;
+  const endpoint = new URL("/mcp", harness.url);
+  const refused = async (value: string) => {
+    const response = await fetch(endpoint, { method: "POST", headers: { Authorization: "Bearer " + value } });
+    expect(response.status).toBe(401);
+    expect(response.headers.get("WWW-Authenticate")).toContain('error="invalid_token"');
+  };
+  await refused(token);
+  await refused(Buffer.from(token).toString("base64url"));
+  using api = connect(harness.url);
+  await expect(api.authenticate(bearer)).rejects.toThrow();
+  await expect(api.authenticate(Buffer.from(bearer, "base64url").toString())).rejects.toThrow();
+  expect((await client.listTools()).tools).toHaveLength(13);
+  using account = await signUp(api, ADMIN_USERNAME);
+  using admin = (await account.getAdminApi())!;
+  await admin.signOutUser(token.split(":")[0]!, "Revoke all sessions");
+  await refused(bearer);
 });
