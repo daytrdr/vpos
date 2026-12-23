@@ -22,6 +22,7 @@ VPOS is a fork of [Cloudflare OS](https://github.com/cloudflare/cloudflare-os), 
 
 * **Collaborate in real time.** Share a gadget like a doc and see collaborators' edits live. Every gadget also exposes an agent-friendly API, so you can ask AI to work *inside* the app with you.
 * **Connect your services safely.** Gatekeepers connect agents and gadgets to GitHub, Google, Microsoft 365, Slack and more. An agent gets only the specific resources you introduce it to. Every action is logged, and actions with side effects wait for your approval, in bulk and at your convenience, without blocking the agent.
+* **Work from your own MCP client.** Point Claude Code or Codex at `https://<workshop>/mcp` with one command and a browser sign-in to read workspaces and propose gadget changes as drafts you review in the Workshop.
 
 ## What VPOS adds
 
@@ -39,9 +40,14 @@ These are the features on the `brandon-ai` branch beyond upstream Cloudflare OS:
 * **Workflows** (`format.workflow`). A canvas you can pan, zoom and pinch, where you drag and connect steps. A side panel edits each step's settings with live-checked `{{ expressions }}`. Runs survive restarts, wait for approvals or agents, can be cancelled, and can be retried from the step that changed. Approval steps can show the reviewer images.
 * **Workspace Board** (`format.board`). Custom states with WIP limits, labels, assignees and due dates. Cards move by drag, keyboard or menu, with live presence and conflict-aware editing. Reports show shipped work, lead and cycle time with medians and 85th percentiles, a cumulative flow diagram, aging WIP and time in each state. Boards export to CSV and PDF, and agents get a full RPC API.
 
-### Local MCP server
+### Hosted MCP server
 
-* **Workshop MCP** (`packages/workshop-mcp`). Runs on your own machine over stdio, not as a hosted endpoint or deployed Worker, so an MCP client such as Claude Code can list, create and read workspaces, read gadget files, and create gadgets or edit their code using the client's own model (or ask the Workshop's own agent, which uses the Workshop's models). Every change to a gadget waits in a chat's draft until you accept it in the Workshop, and the server has no tool to accept changes or approve actions. This is the reverse of [`packages/gatekeeper-mcp`](packages/gatekeeper-mcp/README.md), which connects other MCP servers to the Workshop. On a deployment, only its admins may use it; see [packages/workshop-mcp/README.md](packages/workshop-mcp/README.md) for setup.
+* **Workshop MCP** (`packages/workshop-mcp`). Hosted by the Workshop itself at `https://<workshop>/mcp`, with nothing to download or install and no token to copy. Any user can connect as themselves with one command and a browser sign-in (choose **Allow**). The client can list, create and read workspaces, read gadget files, and create gadgets or edit their code using its own model, or ask the Workshop's own agent (which uses the Workshop's models). Every change to a gadget waits in a chat's draft until you accept it in the Workshop. The client cannot accept changes or approve actions, and its access works only for the MCP server. Access ends when the sign-in that granted it does, after which you connect again. Not available on deployments behind Cloudflare Access. This is the reverse of [`packages/gatekeeper-mcp`](packages/gatekeeper-mcp/README.md), which connects other MCP servers to the Workshop. See [packages/workshop-mcp/README.md](packages/workshop-mcp/README.md) for the rest.
+
+  ```sh
+  claude mcp add --transport http brandonai https://<workshop>/mcp
+  codex mcp add brandonai --url https://<workshop>/mcp
+  ```
 
 ### Sign-in
 
@@ -146,7 +152,7 @@ Then visit http://localhost:3000.
 * `pnpm lint` before pushing. It includes type checks, generated-config checks and the workspace build.
 * `pnpm --filter <package> test:run` while iterating, and `pnpm test` for the whole workspace.
 * `pnpm cf-os api` drives a running instance from the command line (see [packages/api-cli](packages/api-cli/README.md)).
-* `packages/workshop-mcp` connects a local MCP client to a running instance (see [packages/workshop-mcp](packages/workshop-mcp/README.md)).
+* `packages/workshop-mcp` implements the hosted MCP server served at `/mcp` (see [packages/workshop-mcp](packages/workshop-mcp/README.md)).
 * `pnpm evals` runs agent evals across models and harnesses.
 
 [AGENTS.md](AGENTS.md) and the per-package `AGENTS.md` guides hold the conventions for agents (and people) working in this repo.
