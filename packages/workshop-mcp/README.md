@@ -1,26 +1,36 @@
-# `@gadgets/workshop-mcp`: the Workshop as an MCP server
+# Brandon AI, the Workshop MCP server
 
-Lets an MCP client on your machine, such as Claude Code, read and change your workspaces. It runs
-locally over stdio and signs in as you to the instance you name. It is the reverse of
-[`gatekeeper-mcp`](../gatekeeper-mcp/README.md), which connects other MCP servers to the Workshop.
+Connect your MCP client to `https://<workshop>/mcp` using your Workshop’s public hostname.
+Anyone with a Workshop account can connect as themselves. The server runs in the Workshop backend.
+There is nothing to install or copy from the browser. Deployments behind Cloudflare Access do
+not serve MCP.
 
-## Setting up
+## Connect
 
-It needs Node 24.19 or later and this checkout's `pnpm install`.
+Replace `os.example.com` with your Workshop host. In Claude Code, run
 
-1. Get a session token. Sign in to the Workshop in a browser, open the developer console, and run
-   `copy(localStorage.authToken)`. It lasts as long as that sign-in, and signing out ends it.
-2. Put it in `CFOS_API_TOKEN` in the environment you start your MCP client from. **It has all of your
-   account's access**: don't write it into a config file or a chat.
-3. Add the server to your client. For Claude Code:
+```sh
+claude mcp add --transport http brandonai https://os.example.com/mcp
+```
 
-   ```sh
-   claude mcp add workshop -- node <checkout>/packages/workshop-mcp/src/main.ts --url https://os.example.com
-   ```
+In Codex, run
 
-Without `--url` it uses `CFOS_API_URL`, else the dev server at `http://localhost:8787`. An instance
-behind Cloudflare Access needs no token: run `cloudflared access login <origin>` instead. As with
-[`cf-os api`](../api-cli/README.md#deployment-admins-only), on a deployment only its admins may use it.
+```sh
+codex mcp add brandonai --url https://os.example.com/mcp
+```
+
+In claude.ai, add a custom connector named **Brandon AI** with the same URL.
+
+Start authentication in the client and sign in to the Workshop as usual. Check the account and
+return destination before choosing **Allow**. The app supplies its own name, so only continue
+if you started the connection. **Cancel** returns to the app without granting access.
+
+Access ends after at most 30 days or when the authorizing sign-in ends, including when you sign
+out in that browser. Authenticate in the client again to reconnect. See
+[how MCP sign-in works](../../docs/oauth-signin.md#hosted-mcp-access).
+
+If you used the former local server, remove its stdio entry and the copied `CFOS_API_TOKEN`
+from the client environment. Sign out of the session you copied to invalidate that credential.
 
 ## What it can do
 
@@ -33,8 +43,12 @@ behind Cloudflare Access needs no token: run `cloudflared access login <origin>`
 
 Every change to a gadget waits in a chat's draft until you accept it in the Workshop. There is no tool
 to accept one, because that also applies the chat's pending actions, such as sending an email. The
-server starts chats in Review mode and refuses to add to one it finds in Auto. Review still lets two things
-through when a Workshop agent's turn ends: actions covered by the auto-approval rules you have set, and
-changes to a worktree, a repository checkout private to its chat.
+server starts chats in Review mode and refuses to add to one it finds in Auto. Use the Workshop itself for Orbit.
+Your existing auto-approval rules still apply when an agent finishes a turn. Changes to a
+worktree, a repository checkout private to its chat, also take effect at the end of a turn.
 
-Whatever a tool reads goes to your MCP client and its model.
+Whatever a tool reads goes to your MCP client and its model. Workshop agent runs use your
+configured models and can incur costs.
+
+To give the Workshop access to an external MCP server, see
+[`gatekeeper-mcp`](../gatekeeper-mcp/README.md).
