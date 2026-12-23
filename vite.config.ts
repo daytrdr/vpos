@@ -303,8 +303,8 @@ export default defineConfig({
       },
       {
         // Node programs: the repo's scripts, and the `cf-os api` CLI (packages/api-cli), which Node
-        // runs from its TypeScript sources.
-        files: ['scripts/**/*.ts', 'packages/api-cli/**/*.ts'],
+        // runs from its TypeScript sources, as it does the MCP server (packages/workshop-mcp).
+        files: ['scripts/**/*.ts', 'packages/api-cli/**/*.ts', 'packages/workshop-mcp/**/*.ts'],
         env: {
           node: true,
           es2024: true,

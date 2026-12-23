@@ -41,6 +41,7 @@ Reviewing a pull request: follow `REVIEW.md` as well.
 * packages/ui: Shared runtime React UI used across the Workshop and gatekeeper management apps.
 * packages/gatekeeper-*: Gatekeeper workers for external service integrations. Scheduled Tasks (`gatekeeper-scheduler`) and GitLab (`gatekeeper-gitlab`, design record `plans/gitlab-gatekeeper.md`) are described in their READMEs.
 * packages/mcp-shared: The library behind the two MCP gatekeepers, `gatekeeper-mcp` and `gatekeeper-mcp-portal`.
+* packages/workshop-mcp: A local MCP server (stdio) through which an MCP client reads workspaces and proposes changes in a chat's draft, signed in as `cf-os api` is. It never accepts changes or approves actions.
 * packages/opencode-harness: The Worker the OpenCode agent harness runs in: one `OpenCodeHarness` Durable Object per chat, which the backend binds as `OPENCODE_HARNESS` and reaches over RPC (see `packages/workshop-backend/AGENTS.md`, Agent harnesses). Its own Worker so that OpenCode is in none of the backend's isolates; deployed before the backend.
 * packages/office-content: Dependency-free readers for Word, PowerPoint and Excel files (ZIP, XML, Markdown conversion, cell values) that run in a Worker or a browser. The Microsoft gatekeeper reads files for agents with it, and the Workshop previews chat attachments with it.
 * packages/observability, packages/error-reporting: Server logging/issue reporting/metrics, and the opt-in frontend error-reporting contract.

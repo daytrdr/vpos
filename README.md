@@ -142,6 +142,7 @@ Then visit http://localhost:3000.
 * `pnpm lint` before pushing. It includes type checks, generated-config checks and the workspace build.
 * `pnpm --filter <package> test:run` while iterating, and `pnpm test` for the whole workspace.
 * `pnpm cf-os api` drives a running instance from the command line (see [packages/api-cli](packages/api-cli/README.md)).
+* `packages/workshop-mcp` lets Claude Code and other MCP clients work in your workspaces (see [its README](packages/workshop-mcp/README.md)).
 * `pnpm evals` runs agent evals across models and harnesses.
 
 [AGENTS.md](AGENTS.md) and the per-package `AGENTS.md` guides hold the conventions for agents (and people) working in this repo.
