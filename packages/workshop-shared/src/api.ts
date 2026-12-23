@@ -131,7 +131,7 @@ export interface PublicApi extends RpcTarget {
   /**
    * Signs out: ends the session `token` authenticates, so the token authenticates nobody again,
    * wherever else it is held. A connection already authenticated with it is left open, but can no
-   * longer enroll a device (beginDeviceSessionHandoff() is refused). Resolves whether or not the
+   * longer enroll a device or authorize an MCP client. Its MCP tokens also end. Resolves whether or not the
    * token still named a session. Forgetting the token is the client's own job; a deployment behind
    * Cloudflare Access has no such token, and signs out through Access.
    */
@@ -1101,6 +1101,10 @@ export type DeviceSessionHandoffStart = {
  * workspaces and the gadgets in them.
  */
 export interface AuthenticatedApi extends RpcTarget {
+  /** Confirm or deny an MCP client's authorization query after consent. Returns the validated
+   * callback URL with a single-use code or access_denied. An invalid query never redirects. */
+  authorizeMcp(search: string, allow: boolean): Promise<string>;
+
   /** Get profile info for the user who is logged in. */
   whoami(): Promise<AiChatAuthorInfo>;
 
@@ -5010,9 +5014,11 @@ export type AdminUserModels = {
 /** One sign-in session of a user, as AdminUserView.listSessions() lists it. Never its token, nor
  * the token's hash. */
 export type AdminUserSession = {
-  /** When it was created: a sign-in, or the staging of a device session. */
+  /** True for a session usable only by the hosted MCP tools. */
+  mcpOnly?: boolean;
+  /** When the sign-in, device staging or MCP token exchange took place. */
   created: Date;
-  /** When it stops working at the latest. Only a device session has one. Any session also ends
+  /** When it stops working at the latest. Device and MCP sessions have one. Any session also ends
    * once the deployment's session lifetime has passed since its sign-in, when one is set
    * (SESSION_LIFETIME_HOURS), which this does not show; without one, a session a password or
    * provider sign-in made, the CLI's included, does not expire. */

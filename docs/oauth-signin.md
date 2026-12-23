@@ -226,6 +226,34 @@ is not asked again while that token works. Three things end it:
 The first two do not apply to a session Cloudflare Access owns, which is every sign-in made behind
 Access. A session token from before Access was turned on is still accepted there, and follows both.
 
+## Hosted MCP access
+
+[Brandon AI](../packages/workshop-mcp/README.md) serves the Workshop’s tools at
+`${PUBLIC_BASE_URL}/mcp`. The Workshop acts as the authorization server for this connection.
+Password and gatekeeper sign-in both work, with no extra OAuth app, storage binding or secret
+to configure. With `CF_ACCESS_AUD` set, the backend returns 404 for MCP and its OAuth endpoints.
+
+1. The client discovers the protected resource and authorization server under `/.well-known/`.
+   It registers at `/oauth/register` as a public client. Its id encodes the self-reported name
+   and allowed callbacks. The Workshop revalidates these and never fetches client metadata.
+2. The browser opens `/oauth/authorize`. After normal sign-in the user checks the account,
+   unverified app name and destination. Only explicit consent issues a code. Cancel returns
+   `access_denied`. Both responses carry the issuer and echo any supplied state. An invalid
+   request never redirects. Callbacks must match registration exactly, except that HTTP
+   loopback callbacks may change port. HTTPS and the Cursor app’s `cursor:` scheme are also
+   accepted. Credentials and fragments are forbidden.
+3. The client redeems the code once within 60 seconds at `/oauth/token`, with the same client id,
+   exact callback and the verifier for its S256 PKCE challenge. The only resource is this
+   Workshop’s `/mcp`. The user’s Durable Object stores only hashes of codes and bearer secrets.
+4. The bearer token works only on `POST /mcp`. It grants access to the Workshop tools, which
+   can propose changes and run chat agents but cannot accept changes or approve actions.
+   A regular session token cannot call this endpoint. An MCP token cannot sign in through
+   `/api`, enroll a device or reach the admin API.
+
+The token lasts at most 30 days. It ends with the session that granted it, including on browser
+logout, admin sign-out everywhere or blocking. `SESSION_LIFETIME_HOURS` counts from the original
+sign-in. There is no refresh token. The user signs in and consents again.
+
 ## Storage / bindings
 
 - `PendingLogin` (DO) — short-lived bridge between a gatekeeper login flow and the browser that

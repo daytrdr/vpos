@@ -95,6 +95,11 @@ describe("serveWorkshopPage", () => {
     }
   });
 
+  it("serves the consent page even with the new UI selected", async () => {
+    const { body } = await serve("/oauth/authorize?state=abc", { accept: HTML, cookie: NEXT_COOKIE });
+    expect(body).toBe("/oauth/authorize");
+  });
+
   it("passes a request that is not for HTML through untouched", async () => {
     let { body, response } = await serve("/workspace/abc", { accept: "*/*", cookie: NEXT_COOKIE });
     expect(body).toBe("/workspace/abc");

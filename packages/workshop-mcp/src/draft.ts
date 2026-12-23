@@ -5,7 +5,6 @@
 // has recorded yet (see ChatCodeBase in workshop-shared/src/api.ts). The composition itself is
 // workshop-shared's code-change module.
 
-import { randomUUID } from "node:crypto";
 import { RpcStub, RpcTarget } from "capnweb";
 import type {
   AiChatMessage, AiChatSubscriber, Overseer, TreeNode, WorkpieceSummary, WorkpiecesSubscriber,
@@ -155,7 +154,7 @@ export async function changeFile(
   if (position === undefined) throw new Error("Files are changed in a chat's draft only.");
   const { chatId, generation, revision, pinned } = position;
   await workspace.submitCodeChange(chatId, {
-    generation, revision, clientId: randomUUID(), seq: 1,
+    generation, revision, clientId: crypto.randomUUID(), seq: 1,
     ...pinned || base === undefined ? {} : { pins: [{ gadgetId, baseCommit: base }] },
     change: { [gadgetId]: [[path, change]] },
   });

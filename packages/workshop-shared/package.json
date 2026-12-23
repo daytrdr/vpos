@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "type": "module",
   "exports": {
+    "./mcp-oauth": "./src/mcp-oauth.ts",
     "./orbit-time": {
       "types": "./src/orbit-time.ts",
       "import": "./src/orbit-time.ts"

@@ -1,3 +1,4 @@
+import { parseMcpAuthorization } from "@gadgets/workshop-shared/mcp-oauth";
 import { supportsOrbit } from "./orbit.js";
 import { RpcStub } from "capnweb";
 import type { BoundHookInfo, ChatReadState, ChatTimelineHead, FrequentVisit, OutputsSubscriber, OwnBlueprintsSubscriber, UnreadStateScope, UnreadStateSubscriber, UserPreferences, UserPreferencesSubscriber, UserPreferencesUpdate, UserUnreadState, UnreadThread, UserUnreadSummary, VisitTarget, WorkpieceId, WorkspaceHooks, WorkspaceHooksSubscriber, WorkspaceSummary, WorkspaceSummarySubscriber, WorkspaceUnreadSummary, WorkspacesSubscriber } from "@gadgets/workshop-shared/api";
@@ -556,8 +557,8 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * @returns When the session ends, in milliseconds since the epoch, or undefined if it lasts until
    * it is signed out.
    */
-  async authenticate(token: string): Promise<number | undefined> {
-    let { expiresAt } = await this.#liveSession(token);
+  async authenticate(token: string, mcpResource?: string): Promise<number | undefined> {
+    let { expiresAt } = await this.#liveSession(token, mcpResource);
     this.#syncDirectory(true);
     return expiresAt;
   }
@@ -570,9 +571,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    * since it authenticated is refused rather than left open and unregistered.
    * @returns The registration, which the caller disposes when the connection closes.
    */
-  async trackConnection(close: RpcStub<() => void>, token?: string): Promise<WatchHandle> {
+  async trackConnection(close: RpcStub<() => void>, token?: string, mcpResource?: string): Promise<WatchHandle> {
     if (token !== undefined) {
-      await this.#liveSession(token);
+      await this.#liveSession(token, mcpResource);
     } else if (this.#isBlocked()) {
       throw createAuthError(AUTH_ERROR_CODES.accountBlocked);
     }
@@ -584,7 +585,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     });
   }
 
-  // When `session` ends: at its own expiry (a device session has one) and SESSION_LIFETIME_HOURS
+  // When `session` ends: at its own expiry (device and MCP sessions) and SESSION_LIFETIME_HOURS
   // after the sign-in it descends from, when that is set, whichever is first. Infinity when neither.
   #sessionEnd(session: LoginSessionRecord): number {
     const lifetime = getSessionLifetimeMs(this.env);
@@ -596,11 +597,14 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
   // The session `token` names and when it ends, or an auth error when it names none that still
   // authenticates.
-  async #liveSession(token: string): Promise<{ session: LoginSessionRecord; expiresAt?: number }> {
+  async #liveSession(token: string, mcpResource?: string): Promise<{ session: LoginSessionRecord; expiresAt?: number }> {
     let tokenId = await sessionTokenId(token);
+    // Disjoint keys keep even an older Worker from accepting an MCP secret as a login.
+    if (tokenId && mcpResource) tokenId = "mcp:" + tokenId;
     let session = tokenId === undefined ? undefined : this.storage.sessions.get(tokenId);
     // Blocking ends every session; this is for one that some path made since all the same.
-    if (!session || this.#isBlocked()) {
+    if (!session || session.mcp?.resource !== mcpResource || this.#isBlocked() ||
+        (session.mcp && !this.storage.sessions.get(session.mcp.sourceId))) {
       throw createAuthError(AUTH_ERROR_CODES.invalidSessionToken);
     }
     const now = Date.now();
@@ -618,7 +622,61 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   /** Ends the session `token` names, if it names one: the token authenticates nothing afterwards. */
   async endSession(token: string): Promise<void> {
     let tokenId = await sessionTokenId(token);
-    if (tokenId !== undefined) this.storage.sessions.delete(tokenId);
+    if (!tokenId || !this.storage.sessions.get(tokenId)) return;
+    this.storage.sessions.delete(tokenId);
+    for (const session of Array.from(this.storage.sessions.list())) {
+      if (session.mcp?.sourceId === tokenId) this.storage.sessions.delete(session.tokenId);
+    }
+  }
+
+  /** Bind the consent to this live sign-in. The browser receives only a short-lived code. */
+  async authorizeMcp(search: string, allow: boolean, token: string): Promise<string> {
+    const origin = handoffTargetOrigin(this.env);
+    const request = parseMcpAuthorization(search, origin);
+    if (!request) throw new Error("Invalid MCP authorization request.");
+    const { grant, state } = request;
+    const redirect = new URL(grant.redirectUri);
+    // A callback may already have a query. Do not forward an app-supplied result on cancellation.
+    for (const key of ["code", "error", "state"]) redirect.searchParams.delete(key);
+    redirect.searchParams.set("iss", origin);
+    if (state !== null) redirect.searchParams.set("state", state);
+    if (allow) {
+      const { secret, hash } = await newSecretToken();
+      const { session } = await this.#liveSession(token);
+      this.storage.mcpCodes.put({
+        ...grant, codeHash: hash, sourceId: session.tokenId, expiresAt: new Date(Date.now() + 60_000),
+      });
+      await this.#armExpirySweep();
+      redirect.searchParams.set("code", this.ctx.id.toString() + "." + secret.toHex());
+    } else {
+      redirect.searchParams.set("error", "access_denied");
+    }
+    return redirect.href;
+  }
+
+  /** Check and consume the code and issue an MCP-only session without yielding between them. */
+  async exchangeMcpCode(codeHash: string, clientId: string, redirectUri: string,
+      challenge: string, resource: string) {
+    const { secret, hash } = await newSecretToken();
+    const code = this.storage.mcpCodes.get(codeHash);
+    const now = Date.now();
+    if (!code || code.expiresAt.getTime() <= now || code.clientId !== clientId ||
+        code.redirectUri !== redirectUri || code.challenge !== challenge || code.resource !== resource) return null;
+    this.storage.mcpCodes.delete(codeHash);
+    const source = this.storage.sessions.get(code.sourceId);
+    if (!source || source.mcp || source.pendingUntil || this.#isBlocked()) return null;
+    const end = Math.min(now + DEVICE_SESSION_LIFETIME_MS, this.#sessionEnd(source));
+    if (end <= now) return null;
+    this.storage.sessions.put({
+      tokenId: "mcp:" + hash, mcp: { resource, sourceId: source.tokenId },
+      created: new Date(now), signedIn: source.signedIn ?? source.created, expiresAt: new Date(end),
+    });
+    await this.#armExpirySweep();
+    const token = this.storage.profile.get().id + ":" + secret.toBase64();
+    return {
+      access_token: new TextEncoder().encode(token).toBase64({ alphabet: "base64url", omitPadding: true }),
+      token_type: "Bearer", expires_in: Math.floor((end - now) / 1000),
+    };
   }
 
   /**
@@ -1599,6 +1657,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       event: "admin.user.control", operation: record.method,
     });
     if (blocked !== false) {
+      for (const code of Array.from(this.storage.mcpCodes.list())) this.storage.mcpCodes.delete(code.codeHash);
       for (const session of Array.from(this.storage.sessions.list())) {
         this.storage.sessions.delete(session.tokenId);
       }
@@ -3766,7 +3825,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     if (pending.sessionTokenId) this.storage.sessions.delete(pending.sessionTokenId);
   }
 
-  // Arm the alarm for the soonest pending expiry, including device sessions and picker selections.
+  // Arm the alarm for the soonest pending expiry, including device and MCP sessions.
   async #armExpirySweep(): Promise<void> {
     let scheduled = await this.ctx.storage.getAlarm();
     let next: number | undefined;
@@ -3781,6 +3840,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     for (let pending of this.storage.pendingDeviceHandoffs.list()) {
       consider(pending.expiresAt.getTime());
     }
+    for (const code of this.storage.mcpCodes.list()) consider(code.expiresAt.getTime());
     for (let session of this.storage.sessions.list()) {
       if (session.expiresAt) consider(session.expiresAt.getTime());
     }
@@ -3840,6 +3900,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     }
     for (let pending of Array.from(this.storage.pendingDeviceHandoffs.list())) {
       if (pending.expiresAt.getTime() <= now) this.#dropPendingDeviceHandoff(pending);
+    }
+    for (const code of Array.from(this.storage.mcpCodes.list())) {
+      if (code.expiresAt.getTime() <= now) this.storage.mcpCodes.delete(code.codeHash);
     }
     for (let session of Array.from(this.storage.sessions.list())) {
       if ((session.expiresAt?.getTime() ?? Infinity) <= now) {

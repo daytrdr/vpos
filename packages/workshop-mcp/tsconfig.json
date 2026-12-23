@@ -1,12 +1,7 @@
-// Type-checks the package as the Node program it is: `node` runs these modules directly, stripping
-// the types, which `erasableSyntaxOnly` keeps possible.
 {
   "extends": "../../tsconfig.json",
   "compilerOptions": {
-    "allowImportingTsExtensions": true,
-    // Workers types because the shared RPC API's types reference Workers globals.
-    "types": ["node", "@cloudflare/workers-types"],
-    "erasableSyntaxOnly": true
+    "types": ["@cloudflare/workers-types"]
   },
   "include": ["src/**/*.ts"]
 }

@@ -5,14 +5,12 @@
 // in the Workshop. For the same reason the tools start chats in Review mode and refuse to add to one
 // in Auto, whose changes and actions would be accepted with nobody looking.
 
-import { setTimeout as delay } from "node:timers/promises";
 import type { RpcStub } from "capnweb";
-import { McpServer, type CallToolResult } from "@modelcontextprotocol/server";
+import { McpServer, WebStandardStreamableHTTPServerTransport, type CallToolResult } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AiChatMessage, AuthenticatedApi, Overseer } from "@gadgets/workshop-shared/api";
 import { replaceSpanChange } from "@gadgets/workshop-shared/code-change";
-import { connect, defaultSessionDeps, type ApiTarget, type AuthChoice } from "@gadgets/api-cli/src/session.ts";
-import { changeFile, listPaths, listWorkpieces, openFiles, readText } from "./draft.ts";
+import { changeFile, listPaths, listWorkpieces, openFiles, readText } from "./draft.js";
 
 const INSTRUCTIONS = `Read and change the user's Workshop workspaces. A workspace holds gadgets (small \
 apps, each a tree of files) and chats. Files change only in a chat's draft: start one with start_chat, \
@@ -34,22 +32,27 @@ const path = z.string().min(1).describe("The file's path, such as src/index.js."
 const modelId = z.string().optional()
     .describe("A model id from get_workspace, for a Workshop agent to answer. Without it, an idle chat stays idle.");
 
-/** The server for the instance at `target`, signed in as `auth` chooses. */
-export function createServer(target: ApiTarget, auth: AuthChoice): McpServer {
-  const server = new McpServer({ name: "workshop", version: "1.0.0" }, { instructions: INSTRUCTIONS });
-
-  /** Runs `use` on a new session, closed when it is done. */
-  async function withApi<T>(use: (api: RpcStub<AuthenticatedApi>) => Promise<T>): Promise<T> {
-    // No password sign-in, so the salt its hash takes is never read.
-    const session = await connect(target, auth, { serviceSalt: [], needsSignIn: true }, defaultSessionDeps());
-    try {
-      return await use((await session.authenticate()).api);
-    } catch (error) {
-      throw await session.explain(error);
-    } finally {
-      session.main[Symbol.dispose]();
-    }
+/** Handle one authenticated request, with no transport state shared across users or requests. */
+export async function serveMcp(request: Request, api: RpcStub<AuthenticatedApi>, signal: AbortSignal): Promise<Response> {
+  const transport = new WebStandardStreamableHTTPServerTransport({
+    sessionIdGenerator: undefined, enableJsonResponse: true,
+  });
+  const server = createServer((use) => use(api));
+  try {
+    await server.connect(transport);
+    signal.throwIfAborted();
+    return await Promise.race([
+      transport.handleRequest(request),
+      new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true })),
+    ]);
+  } finally {
+    await server.close();
   }
+}
+
+/** The Workshop tools, given access to the signed-in user's API for this request. */
+export function createServer(withApi: <T>(use: (api: RpcStub<AuthenticatedApi>) => Promise<T>) => Promise<T>): McpServer {
+  const server = new McpServer({ name: "brandonai", title: "Brandon AI", version: "1.0.0" }, { instructions: INSTRUCTIONS });
 
   const withWorkspace = <T>(id: string, use: (workspace: RpcStub<Overseer>) => Promise<T>): Promise<T> =>
     withApi(async (api) => {
@@ -197,19 +200,20 @@ export function createServer(target: ApiTarget, auth: AuthChoice): McpServer {
       "running when the time is up, it keeps running: wait again.",
     inputSchema: z.object({
       workspace_id: workspaceId, chat_id: chatId,
-      timeout_seconds: z.number().min(1).max(600).default(45),
+      // Under the minute after which clients and proxies give up on an HTTP request with no answer.
+      timeout_seconds: z.number().min(1).max(55).default(45),
     }),
     annotations: { readOnlyHint: true },
   }, ({ workspace_id, chat_id, timeout_seconds }) => withWorkspace(workspace_id, async (workspace) => {
-    const timer = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       const ended = workspace.waitForAgent(chat_id)
           .then((message) => ({ running: false, message: message === null ? null : describeMessage(message) }));
       return json(await Promise.race([
-        ended, delay(timeout_seconds * 1000, { running: true }, { signal: timer.signal }),
+        ended, new Promise((resolve) => { timer = setTimeout(() => resolve({ running: true }), timeout_seconds * 1000); }),
       ]));
     } finally {
-      timer.abort();
+      clearTimeout(timer);
     }
   }));
 

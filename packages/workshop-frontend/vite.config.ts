@@ -89,6 +89,10 @@ export default defineConfig(({ mode }) => {
       port: 3000,
       host: true,
       proxy: {
+        '/mcp': `http://${backendHost}`,
+        '/oauth/register': `http://${backendHost}`,
+        '/oauth/token': `http://${backendHost}`,
+        '/.well-known/oauth-': `http://${backendHost}`,
         '/api/client-errors': `http://${backendHost}`,
         '/api/device-session/callback': `http://${backendHost}`,
         '/blueprint-screenshot': `http://${backendHost}`,

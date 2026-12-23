@@ -22,6 +22,7 @@ import {
   DeviceSessionHandoff,
   hasDeviceSessionParameters,
 } from '../features/native-app/DeviceSessionHandoff'
+import { McpConsent } from '../features/mcp/McpConsent'
 import { NativeAppBridge } from '../features/native-app/NativeAppBridge'
 import { PageUpdateNotice } from '../features/stale-session/PageUpdateNotice'
 import { ReportFeedbackProvider } from '../features/feedback-reports/ReportFeedbackHost'
@@ -126,6 +127,9 @@ function RootComponent() {
   // authenticatedApi is guaranteed non-null here: isLoading, error, and
   // !isAuthenticated branches all return early above.
   if (!authenticatedApi) return null
+  if (pathname === '/oauth/authorize') {
+    return <McpConsent api={authenticatedApi} onRedirect={url => window.location.replace(url)} />
+  }
   // The native handoff is a dedicated destination: never render the Workshop home page
   // behind it while the browser is returning credentials to the app.
   if (hasDeviceSessionParameters(window.location.search)) {

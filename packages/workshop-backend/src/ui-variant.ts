@@ -19,14 +19,14 @@ const ASSET_DIRECTORIES = new Set(["assets", "next-assets", "pdfjs", "icons"]);
 /**
  * Serves a request from the Workshop's assets, where the backend serves the pages itself. A page
  * (a GET or HEAD for HTML at a path that is not an asset file) is the new UI's when the request
- * carries `UI_VARIANT_COOKIE` and is not a native sign-in handoff, and the old UI's otherwise.
+ * carries `UI_VARIANT_COOKIE` and needs neither native handoff nor MCP consent, and the old UI's otherwise.
  * Both UIs read the same API, which authorizes on its own, so a hand-set cookie only changes which
  * page is drawn.
  */
 export async function serveWorkshopPage(req: Request, assets: Fetcher): Promise<Response> {
   if (!isPageRequest(req)) return assets.fetch(req);
 
-  let response = hasNextUiCookie(req) && !isNativeHandoff(req)
+  let response = hasNextUiCookie(req) && !needsOriginalUi(req)
     ? await assets.fetch(new Request(new URL(NEXT_UI_PAGE, req.url), req))
     : await assets.fetch(req);
   response = new Response(response.body, response);
@@ -42,9 +42,9 @@ function isPageRequest(req: Request): boolean {
   return !ASSET_DIRECTORIES.has(first);
 }
 
-function isNativeHandoff(req: Request): boolean {
-  let params = new URL(req.url).searchParams;
-  return NATIVE_HANDOFF_PARAMS.some((name) => params.has(name));
+function needsOriginalUi(req: Request): boolean {
+  const { pathname, searchParams } = new URL(req.url);
+  return pathname === "/oauth/authorize" || NATIVE_HANDOFF_PARAMS.some(name => searchParams.has(name));
 }
 
 function hasNextUiCookie(req: Request): boolean {

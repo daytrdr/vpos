@@ -64,7 +64,7 @@ export default defineGadgetsWorker({
   //
   // assets: {
   //   notFoundHandling: "single-page-application",
-  //   runWorkerFirst: ["/api", "/api/*", "/blueprint-screenshot/*"],
+  //   runWorkerFirst: [/* the API, screenshot, MCP and OAuth routes in the router config */],
   // },
   // with `ASSETS: bindings.assets()` in `env` and
   // `assetsDirectory: "../workshop-frontend/dist"` in `wrangler`.

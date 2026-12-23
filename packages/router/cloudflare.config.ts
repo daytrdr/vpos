@@ -7,7 +7,7 @@ export default defineGadgetsWorker({
   entrypoint: "src/index.ts",
 
   // The router owns the public origin for customer instances, so it serves the frontend.
-  // `runWorkerFirst` keeps API and gatekeeper prefixes on the worker; everything else falls
+  // `runWorkerFirst` keeps the API, MCP discovery, OAuth and gatekeeper routes on the worker; everything else falls
   // through to static assets with SPA fallback.
   assets: {
     notFoundHandling: "single-page-application",
@@ -16,6 +16,12 @@ export default defineGadgetsWorker({
       "/api/*",
       "/blueprint-screenshot",
       "/blueprint-screenshot/*",
+      "/mcp",
+      "/oauth/register",
+      "/oauth/token",
+      "/.well-known/oauth-authorization-server",
+      "/.well-known/oauth-protected-resource",
+      "/.well-known/oauth-protected-resource/mcp",
       "/gatekeeper/*",
     ],
   },
