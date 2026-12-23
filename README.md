@@ -39,6 +39,10 @@ These are the features on the `brandon-ai` branch beyond upstream Cloudflare OS:
 * **Workflows** (`format.workflow`). A canvas you can pan, zoom and pinch, where you drag and connect steps. A side panel edits each step's settings with live-checked `{{ expressions }}`. Runs survive restarts, wait for approvals or agents, can be cancelled, and can be retried from the step that changed. Approval steps can show the reviewer images.
 * **Workspace Board** (`format.board`). Custom states with WIP limits, labels, assignees and due dates. Cards move by drag, keyboard or menu, with live presence and conflict-aware editing. Reports show shipped work, lead and cycle time with medians and 85th percentiles, a cumulative flow diagram, aging WIP and time in each state. Boards export to CSV and PDF, and agents get a full RPC API.
 
+### Local MCP server
+
+* **Workshop MCP** (`packages/workshop-mcp`). Runs on your own machine over stdio, not as a hosted endpoint or deployed Worker, so an MCP client such as Claude Code can list, create and read workspaces, read gadget files, and create gadgets or edit their code using the client's own model (or ask the Workshop's own agent, which uses the Workshop's models). Every change to a gadget waits in a chat's draft until you accept it in the Workshop, and the server has no tool to accept changes or approve actions. This is the reverse of [`packages/gatekeeper-mcp`](packages/gatekeeper-mcp/README.md), which connects other MCP servers to the Workshop. On a deployment, only its admins may use it; see [packages/workshop-mcp/README.md](packages/workshop-mcp/README.md) for setup.
+
 ### Sign-in
 
 * **Clerk authentication.** Sign-in goes through [Clerk](https://clerk.com) (`packages/gatekeeper-clerk`).
@@ -142,7 +146,7 @@ Then visit http://localhost:3000.
 * `pnpm lint` before pushing. It includes type checks, generated-config checks and the workspace build.
 * `pnpm --filter <package> test:run` while iterating, and `pnpm test` for the whole workspace.
 * `pnpm cf-os api` drives a running instance from the command line (see [packages/api-cli](packages/api-cli/README.md)).
-* `packages/workshop-mcp` lets Claude Code and other MCP clients work in your workspaces (see [its README](packages/workshop-mcp/README.md)).
+* `packages/workshop-mcp` connects a local MCP client to a running instance (see [packages/workshop-mcp](packages/workshop-mcp/README.md)).
 * `pnpm evals` runs agent evals across models and harnesses.
 
 [AGENTS.md](AGENTS.md) and the per-package `AGENTS.md` guides hold the conventions for agents (and people) working in this repo.
