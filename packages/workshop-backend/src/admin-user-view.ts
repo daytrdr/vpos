@@ -34,7 +34,7 @@ const logger = createWorkshopLogger("workshop.admin.user-view");
  */
 export type UserStoreReads = {
   readonly [K in Exclude<keyof UserStorage,
-      "connectedAccounts" | "pendingHandoffs" | "transaction" | "accountAdminGrant">]:
+      "connectedAccounts" | "mcpCodes" | "pendingHandoffs" | "transaction" | "accountAdminGrant">]:
       Pick<UserStorage[K], Extract<keyof UserStorage[K], "get" | "list">>;
 };
 
@@ -220,6 +220,7 @@ class AdminUserViewImpl extends RpcTarget implements AdminUserView {
       return {
         total: sessions.length,
         sessions: sessions.slice(0, ADMIN_LIST_MAX_LIMIT).map(session => ({
+          ...(session.mcp && { mcpOnly: true }),
           created: session.created,
           expiresAt: session.expiresAt,
           pendingUntil: session.pendingUntil,

@@ -4,6 +4,8 @@
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { registerMcpClient } from "@gadgets/workshop-shared/mcp-oauth";
+import { hashPresentedSecret } from "../src/connect-handoff";
 import { getSessionLifetimeMs } from "../src/auth/config";
 import type { UserDurableObject } from "../src/user";
 
@@ -126,6 +128,41 @@ describe("a browser sign-in", () => {
     await rewriteSessions(user, session => ({ ...session, signedIn: new Date(created - 12 * HOUR) }));
     expect(await present(user, token, "72")).toEqual({ expiresAt: created + 60 * HOUR });
     expect(await present(user, token, "60")).toEqual({ error: "invalid session token" });
+  });
+});
+
+it("counts MCP access from the original sign-in and refuses enrollment and consent after logout", async () => {
+  const { user, token } = await signedIn();
+  const created = Date.now() - 48 * HOUR;
+  await rewriteSessions(user, session => ({ ...session, created: new Date(created) }));
+  const redirect = "https://client.example/callback";
+  const resource = "https://workshop.example/mcp";
+  const challenge = "a".repeat(43);
+  const client = registerMcpClient({ redirect_uris: [redirect] })!;
+  const search = new URLSearchParams({
+    redirect_uri: redirect, client_id: client.client_id, response_type: "code",
+    code_challenge: challenge, code_challenge_method: "S256", resource,
+  }).toString();
+  await runInDurableObject(user, async (instance: UserDurableObject) => {
+    const issue = async () => {
+      const url = new URL(await instance.authorizeMcp(search, true, token));
+      return (await hashPresentedSecret(url.searchParams.get("code")!.split(".")[1]!))!;
+    };
+    const exchange = (hash: string) =>
+        instance.exchangeMcpCode(hash, client.client_id, redirect, challenge, resource);
+    const result = (await exchange(await issue()))!;
+    expect(result.expires_in).toBe(30 * 24 * 3600);
+    const raw = Uint8Array.fromBase64(result.access_token, { alphabet: "base64url" });
+    const secret = new TextDecoder().decode(raw).split(":")[1]!;
+    await expect(instance.stageDeviceSessionHandoff("", "", undefined, secret))
+        .rejects.toThrow("invalid session token");
+    const pending = await issue();
+    internals(instance).env = { ...env, SESSION_LIFETIME_HOURS: "72" };
+    expect(await instance.authenticate(secret, resource)).toBe(created + 72 * HOUR);
+    await instance.endSession(token);
+    await expect(instance.authenticate(secret, resource)).rejects.toThrow("invalid session token");
+    await expect(issue()).rejects.toThrow("invalid session token");
+    expect(await exchange(pending)).toBeNull();
   });
 });
 

@@ -1,4 +1,6 @@
 import { RpcStub, RpcTarget, newHttpBatchRpcResponse, newWebSocketRpcSession, RpcSessionOptions } from "capnweb";
+import { serveMcp } from "@gadgets/workshop-mcp";
+import { handleMcp } from "./mcp.js";
 import { validateRpc } from "capnweb-validate";
 import type { JWTPayload } from "jose";
 import { PublicApi, ROUTER_TAG_PROBE_PATH, VERSION_PATH, AuthenticatedApi, Overseer, WorkspaceMetadataWithTimestamps, AiChatAuthorInfo, RedactedAiModelConfig, AiGatewayInfo, AgentHarness, ModelKind, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, ObserverConfigCallback, BlueprintLibrarySummary, BlueprintPublicInfo, BlueprintUserSummary, BlueprintBindingAssignment, AgentSpawnerConfig, WorkpieceId, BLUEPRINT_SCREENSHOT_PATH_PREFIX, BLUEPRINT_SCREENSHOT_R2_PREFIX, blueprintScreenshotUrl, ServerConfig, CloudflareUsageInfo, CloudflareAccountOption, LoginAttempt, GatekeeperAppInfo, AdminApi, GatekeeperVendorInfo, OutputFormatOffer, ListOutputsResult, UserDirectoryRecord, createOpenWorkspaceError, getOpenWorkspaceErrorCode, OPEN_WORKSPACE_ERROR_CODES, isUrlId, AUTH_ERROR_CODES, createAuthError, ConnectFlowStart, NotificationSubscriber, NotificationMute, WebPushSubscription, type UnreadStateSubscriber, AdminVia, type AdminAccessGrant, type FeedbackReportEntry, type FeedbackReportImage, type FeedbackReportInput, type OwnFeedbackReport, type OwnFeedbackReportPage, FEEDBACK_REPORT_ERROR_CODES, createFeedbackReportError } from '@gadgets/workshop-shared/api';
@@ -193,6 +195,11 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     // Pure-read delegations retry once across a user-DO reset (see retryOnDoReset); writes never do.
     return retryOnDoReset(() => this.#user.whoami());
   }
+  async authorizeMcp(search: string, allow: boolean) {
+    if (this.env.CF_ACCESS_AUD || !this.sessionToken) throw new Error("MCP is unavailable.");
+    return this.#user.authorizeMcp(search, allow, this.sessionToken);
+  }
+
   async beginDeviceSessionHandoff(publicKey: string, state: string) {
     if (this.accessSession?.expiresAt !== undefined &&
         this.accessSession.expiresAt <= Date.now()) {
@@ -951,7 +958,9 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
       private abortSession: (reason: Error) => void,
       private accessSession: { payload: JWTPayload; jwt: string } | undefined,
       private cliAdminsOnly: boolean,
-      private via: Exclude<AdminVia, "gatekeeper">) {
+      private via: Exclude<AdminVia, "gatekeeper">,
+      // Set only by the in-process /mcp handler. No argument from an RPC client selects this.
+      private mcpResource?: string) {
     super();
     this.users = this.ctx.exports.UserDurableObject;
   }
@@ -1075,7 +1084,7 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
         this.#track(userId, held.token).catch(error => this.abortSession(error));
       },
     });
-    handle = await this.users.get(userId).trackConnection(close, token);
+    handle = await this.users.get(userId).trackConnection(close, token, this.mcpResource);
     held = this.#registrations.get(key);
     if (this.#closed || held) {
       // Closed meanwhile, or a sign-in made at the same time registered first.
@@ -1104,7 +1113,7 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
     }
 
     let userId = this.users.idFromName(split[0]);
-    let expiresAt = await this.users.get(userId).authenticate(split[1]);
+    let expiresAt = await this.users.get(userId).authenticate(split[1], this.mcpResource);
     this.#limitCli(userId);
     await this.#track(userId, split[1]);
     if (expiresAt !== undefined) this.#closeAt(expiresAt);
@@ -1305,6 +1314,22 @@ export default {
         return await ctx.exports.UserDurableObject.get(id).consumeDeviceSessionHandoff(state, ticket);
       }, expectedUserDoId);
     }
+
+    const mcp = await handleMcp(req, env, ctx, async (token, resource) => {
+      const controller = new AbortController();
+      using connection = new PublicApiImpl(ctx, env, reason => controller.abort(reason),
+          undefined, false, "api", resource);
+      const authenticated = await connection.authenticate(token).catch(() => null);
+      if (!authenticated) return null;
+      using api = new RpcStub(authenticated);
+      try {
+        return await serveMcp(req, api, controller.signal);
+      } catch (error) {
+        if (controller.signal.aborted) return null;
+        throw error;
+      }
+    });
+    if (mcp) return mcp;
 
     if (url.pathname === "/api") {
       // Make sure the bundled blueprints are installed. The AdminSettings DO doesn't wake

@@ -365,7 +365,11 @@ async function seed(user: Live): Promise<Seeded> {
     tokenId: "staged-token-id-52bb", created: past(11), expiresAt: stagedExpiresAt,
     pendingUntil: stagedPendingUntil,
   });
-  for (let n of [12, 13, 14, 15]) {
+  storage.sessions.put({
+    tokenId: "mcp:token-id", created: past(12), expiresAt: deviceExpiresAt,
+    mcp: { resource: "https://workshop.example/mcp", sourceId: await tokenIdOf(token) },
+  });
+  for (let n of [13, 14, 15]) {
     storage.sessions.put({ tokenId: `plain-token-id-${n}-63cc`, created: past(n) });
   }
 
@@ -693,7 +697,8 @@ describe("a view's answers", () => {
           created: past(11), expiresAt: seeded.stagedExpiresAt,
           pendingUntil: seeded.stagedPendingUntil,
         },
-        { created: past(12) }, { created: past(13) }, { created: past(14) },
+        { created: past(12), expiresAt: seeded.deviceExpiresAt, mcpOnly: true },
+        { created: past(13) }, { created: past(14) },
         { created: past(15) },
       ],
     });

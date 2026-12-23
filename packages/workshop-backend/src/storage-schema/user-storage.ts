@@ -76,12 +76,13 @@ export type UserAiModelRecord = {
 }
 
 export type LoginSessionRecord = {
-  tokenId: string,  // sha256 hash of token, hex-formatted
+  tokenId: string,  // SHA-256 hex, prefixed with "mcp:" for MCP-only tokens.
+  /** The only audience for an MCP token and the session whose logout also ends it. */
+  mcp?: { resource: string; sourceId: string },
   created: Date,
-  /** When the sign-in this session descends from was made, where that is not `created`: a device
-   * session's, which the session lifetime measures from the sign-in that enrolled the device. */
+  /** Device and MCP sessions count the lifetime from the original sign-in. */
   signedIn?: Date,
-  /** Device sessions expire server-side; legacy browser sessions have no expiry. */
+  /** Device and MCP sessions expire even without a deployment session lifetime. */
   expiresAt?: Date,
   /** A staged device session cannot authenticate until its handoff is consumed. */
   pendingUntil?: Date,
@@ -303,6 +304,10 @@ export function makeUserStorage(storage: DurableObjectStorage) {
       sessions: collection<LoginSessionRecord>()({
         primaryKey: "tokenId",
       }),
+      mcpCodes: collection<{
+        codeHash: string; sourceId: string; expiresAt: Date;
+        clientId: string; redirectUri: string; challenge: string; resource: string;
+      }>()({ primaryKey: "codeHash" }),
       pendingHandoffs: collection<PendingHandoffRecord>()({
         primaryKey: "ticketHash",
       }),
