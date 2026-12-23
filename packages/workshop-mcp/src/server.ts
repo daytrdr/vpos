@@ -200,7 +200,8 @@ export function createServer(withApi: <T>(use: (api: RpcStub<AuthenticatedApi>) 
       "running when the time is up, it keeps running: wait again.",
     inputSchema: z.object({
       workspace_id: workspaceId, chat_id: chatId,
-      timeout_seconds: z.number().min(1).max(600).default(45),
+      // Under the minute after which clients and proxies give up on an HTTP request with no answer.
+      timeout_seconds: z.number().min(1).max(55).default(45),
     }),
     annotations: { readOnlyHint: true },
   }, ({ workspace_id, chat_id, timeout_seconds }) => withWorkspace(workspace_id, async (workspace) => {

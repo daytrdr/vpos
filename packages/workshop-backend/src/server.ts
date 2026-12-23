@@ -3,7 +3,7 @@ import { serveMcp } from "@gadgets/workshop-mcp";
 import { handleMcp } from "./mcp.js";
 import { validateRpc } from "capnweb-validate";
 import type { JWTPayload } from "jose";
-import { PublicApi, ROUTER_TAG_PROBE_PATH, VERSION_PATH, AuthenticatedApi, Overseer, WorkspaceMetadataWithTimestamps, AiChatAuthorInfo, RedactedAiModelConfig, AiGatewayInfo, AgentHarness, ModelKind, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, ObserverConfigCallback, BlueprintLibrarySummary, BlueprintPublicInfo, BlueprintUserSummary, BlueprintBindingAssignment, AgentSpawnerConfig, WorkpieceId, BLUEPRINT_SCREENSHOT_PATH_PREFIX, BLUEPRINT_SCREENSHOT_R2_PREFIX, blueprintScreenshotUrl, ServerConfig, CloudflareUsageInfo, CloudflareAccountOption, LoginAttempt, GatekeeperAppInfo, AdminApi, GatekeeperVendorInfo, OutputFormatOffer, ListOutputsResult, UserDirectoryRecord, createOpenWorkspaceError, getOpenWorkspaceErrorCode, OPEN_WORKSPACE_ERROR_CODES, isUrlId, AUTH_ERROR_CODES, createAuthError, ConnectFlowStart, NotificationSubscriber, NotificationMute, WebPushSubscription, type UnreadStateSubscriber, AdminVia, type AdminAccessGrant, type FeedbackReportEntry, type FeedbackReportImage, type FeedbackReportInput, type OwnFeedbackReport, type OwnFeedbackReportPage, FEEDBACK_REPORT_ERROR_CODES, createFeedbackReportError } from '@gadgets/workshop-shared/api';
+import { PublicApi, ROUTER_TAG_PROBE_PATH, VERSION_PATH, AuthenticatedApi, Overseer, WorkspaceMetadataWithTimestamps, AiChatAuthorInfo, RedactedAiModelConfig, AiGatewayInfo, AgentHarness, ModelKind, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, ObserverConfigCallback, BlueprintLibrarySummary, BlueprintPublicInfo, BlueprintUserSummary, BlueprintBindingAssignment, AgentSpawnerConfig, WorkpieceId, BLUEPRINT_SCREENSHOT_PATH_PREFIX, BLUEPRINT_SCREENSHOT_R2_PREFIX, blueprintScreenshotUrl, ServerConfig, CloudflareUsageInfo, CloudflareAccountOption, LoginAttempt, GatekeeperAppInfo, AdminApi, GatekeeperVendorInfo, OutputFormatOffer, ListOutputsResult, UserDirectoryRecord, createOpenWorkspaceError, getOpenWorkspaceErrorCode, OPEN_WORKSPACE_ERROR_CODES, isUrlId, AUTH_ERROR_CODES, createAuthError, getAuthErrorCode, ConnectFlowStart, NotificationSubscriber, NotificationMute, WebPushSubscription, type UnreadStateSubscriber, AdminVia, type AdminAccessGrant, type FeedbackReportEntry, type FeedbackReportImage, type FeedbackReportInput, type OwnFeedbackReport, type OwnFeedbackReportPage, FEEDBACK_REPORT_ERROR_CODES, createFeedbackReportError } from '@gadgets/workshop-shared/api';
 import type { UiFeatureFlags } from "@gadgets/workshop-shared/feature-flags";
 import type { FrequentVisit, OutputsSubscriber, OwnBlueprintsSubscriber, UnreadStateScope, UserPreferencesUpdate, UserPreferencesSubscriber, VisitTarget, WorkspaceHooksSubscriber, WorkspaceSummarySubscriber, WorkspacesSubscriber } from "@gadgets/workshop-shared/api";
 import { backendVersion, getServerConfig } from "./deployment-config.js";
@@ -1319,7 +1319,11 @@ export default {
       const controller = new AbortController();
       using connection = new PublicApiImpl(ctx, env, reason => controller.abort(reason),
           undefined, false, "api", resource);
-      const authenticated = await connection.authenticate(token).catch(() => null);
+      const authenticated = await connection.authenticate(token).catch((error: unknown) => {
+        // Only a refusal asks the client to sign in again. Any other failure is a retryable 500.
+        if (getAuthErrorCode(error) === undefined) throw error;
+        return null;
+      });
       if (!authenticated) return null;
       using api = new RpcStub(authenticated);
       try {

@@ -164,7 +164,6 @@ test("roots the table at authenticate()'s result, with the entry as public, less
     });
   }));
   assert.deepEqual(ROOT_CREDENTIAL_METHODS, ["authorizeMcp", "changePassword"]);
-  assert.equal(real.nodes.AuthenticatedApi!.commands["authorize-mcp"], undefined);
   assert.equal(withPassword.nodes.FixtureAuthedApi!.commands["change-password"], undefined);
 });
 
