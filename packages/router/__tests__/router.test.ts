@@ -242,6 +242,18 @@ describe('wrangler.jsonc contract', () => {
     expect(first).toContain('/gatekeeper/*');
   });
 
+  it('routes MCP discovery and token requests before SPA fallback and leaves consent to the SPA', async () => {
+    const env = makeEnv({ ASSETS: stubFetcher('assets') });
+    for (const path of [
+      '/mcp', '/oauth/register', '/oauth/token', '/.well-known/oauth-authorization-server',
+      '/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp',
+    ]) {
+      expect(config.assets.run_worker_first).toContain(path);
+      expect(await route(env, path)).toBe('backend');
+    }
+    expect(await route(env, '/oauth/authorize?client_id=abc')).toBe('assets');
+  });
+
   it('serves the frontend as a single-page application', () => {
     expect(config.assets.not_found_handling).toBe('single-page-application');
     expect(config.assets.directory).toBe('../workshop-frontend/dist');

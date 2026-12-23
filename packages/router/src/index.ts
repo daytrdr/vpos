@@ -69,6 +69,16 @@ async function answerVersion(req: Request, env: Env, assets: Fetcher): Promise<R
       { headers: { "Cache-Control": "no-store" } });
 }
 
+// These paths must reach the backend before SPA fallback. /oauth/authorize is a frontend page.
+const MCP_ROUTES = new Set([
+  "/mcp",
+  "/oauth/register",
+  "/oauth/token",
+  "/.well-known/oauth-authorization-server",
+  "/.well-known/oauth-protected-resource",
+  "/.well-known/oauth-protected-resource/mcp",
+]);
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
@@ -86,7 +96,7 @@ export default {
       return answerVersion(req, env, env.ASSETS);
     }
 
-    if (url.pathname === "/api" || url.pathname.startsWith("/api/") ||
+    if (MCP_ROUTES.has(url.pathname) || url.pathname === "/api" || url.pathname.startsWith("/api/") ||
         url.pathname === "/blueprint-screenshot" ||
         url.pathname.startsWith("/blueprint-screenshot/")) {
       return forwardToBackend(req, env);

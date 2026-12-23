@@ -685,7 +685,11 @@ for (const dir of INTERNAL_WORKER_DIRS) {
     config.assets = {
       directory: "../workshop-frontend/dist",
       not_found_handling: "single-page-application",
-      run_worker_first: ["/api", "/api/*", "/blueprint-screenshot/*"],
+      run_worker_first: [
+        "/api", "/api/*", "/blueprint-screenshot/*", "/mcp", "/oauth/register", "/oauth/token",
+        "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+      ],
     };
   }
 

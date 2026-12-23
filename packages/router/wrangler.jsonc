@@ -25,6 +25,12 @@
       "/api/*",
       "/blueprint-screenshot",
       "/blueprint-screenshot/*",
+      "/mcp",
+      "/oauth/register",
+      "/oauth/token",
+      "/.well-known/oauth-authorization-server",
+      "/.well-known/oauth-protected-resource",
+      "/.well-known/oauth-protected-resource/mcp",
       "/gatekeeper/*"
     ],
     "directory": "../workshop-frontend/dist"
