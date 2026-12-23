@@ -91,11 +91,8 @@ export interface AppApi {
  */
 export const CREDENTIAL_METHODS = ["authenticate", "authenticateFromCfAccess", "createAccount", "login"];
 
-/**
- * The root's methods that take password hashes, which the CLI could only take from argv (or a file
- * written for the purpose): not commands either.
- */
-export const ROOT_CREDENTIAL_METHODS = ["changePassword"];
+/** Password hashes stay out of argv and MCP consent and its one-use code stay in the browser. */
+export const ROOT_CREDENTIAL_METHODS = ["authorizeMcp", "changePassword"];
 
 /**
  * The JSDoc tag, on an object property or a named type in api.ts, that marks its value secret:
