@@ -1735,7 +1735,7 @@ class OverseerImpl implements AgentHooks {
     if (!name || name.length > 48 || [...name].some(c => c.charCodeAt(0) < 32) || instructions.length > 2000) {
       throw new Error("Use a name of 1-48 characters and up to 2000 characters of instructions.");
     }
-    const {modelId, dailyBrief} = input;
+    const {preferredModelId, dailyBrief} = input;
     const topics = watchTopics(input.watchlist);
     if (topics.length && (topics.some(t => !current.settings.watchlist?.includes(t)) ||
         (dailyBrief && current.nextBriefAt === undefined))) {
@@ -1744,10 +1744,11 @@ class OverseerImpl implements AgentHooks {
         throw new Error("Enable Web Search in Connections, then reopen Orbit to use the watchlist.");
       }
     }
-    const chosen = modelId !== null && modelId !== current.settings.modelId;
-    if (dailyBrief || chosen) {
-      const {aiModel} = await this.ownerUserDo().getChatContext(modelId, undefined, "turn");
-      if (chosen && aiModel?.profile.id !== modelId) {
+    // A preference or a brief kept as it was needs no model now: another edit must not lose it.
+    const chosen = preferredModelId !== undefined && preferredModelId !== current.settings.preferredModelId;
+    if (chosen || (dailyBrief && !current.settings.dailyBrief)) {
+      const {aiModel} = await this.ownerUserDo().getChatContext(preferredModelId ?? null, undefined, "turn");
+      if (chosen && aiModel?.profile.id !== preferredModelId) {
         throw new Error("Orbit cannot run on that profile now. Reopen Orbit to see the available ones.");
       }
     }
@@ -1755,7 +1756,8 @@ class OverseerImpl implements AgentHooks {
     if (!this.ownerId || !latest || JSON.stringify(latest) !== JSON.stringify(current)) {
       throw new Error("Orbit changed while saving. Please try again.");
     }
-    const settings: OrbitSettings = {name, instructions, modelId, ...reminderPreferences(input)};
+    const settings: OrbitSettings = {name, instructions,
+      ...(preferredModelId !== undefined && {preferredModelId}), ...reminderPreferences(input)};
     const next: OrbitState = {settings, mainChatId: current.mainChatId, unanswered: 0,
       followUps: current.followUps, memories: current.memories, meetingPrep: current.meetingPrep,
       draftMailbox: current.draftMailbox};
@@ -1908,7 +1910,7 @@ class OverseerImpl implements AgentHooks {
     const id = state.mainChatId;
     const sequence = this.nextChatSequencePeek(id);
     const context = await retryOnDoReset(() => this.ownerUserDo().getChatContext(
-        state.settings.modelId, undefined, "brief"), this.logger);
+        state.settings.preferredModelId ?? null, undefined, "brief"), this.logger);
     // A pause, deletion, turn or decision during model lookup wins. Advance the slot
     // and record any resulting turn without an intervening await, including on alarm retry.
     if (!this.ownerId || JSON.stringify(this.storage.orbit.get()) !== JSON.stringify(state)) return;
@@ -3144,6 +3146,12 @@ class OverseerImpl implements AgentHooks {
       return;
     }
 
+    if (aiModel.profile.id !== record.modelId) {
+      // Orbit moved to another model since the turn began, which the turn is now shown and
+      // recorded as running on.
+      this.storage.activeAgents.put({...record, modelId: aiModel.profile.id});
+      this.storage.chatMeta.put({...this.getChatMetaOrThrow(record.chatId), activeAgent: aiModel.profile});
+    }
     await this.#runAgentTurn(
         record.chatId, aiModel, record.initiator, record.initiatorUserId, record.callbackInitiated,
         liveChat);
@@ -15548,7 +15556,7 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
           this.#initializeNewWorkspace();
           if (meta.isOrbit) {
             this.impl.storage.title.put("Orbit");
-            this.impl.initializeOrbit({name: "Nova", instructions: "", modelId: null});
+            this.impl.initializeOrbit({name: "Nova", instructions: ""});
           }
           return true;
         });
@@ -16962,13 +16970,14 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
 
   async suggestOrbitComputerStep(request: OrbitComputerRequest): Promise<OrbitComputerStep> {
     const {storage, ctx, env} = this.impl;
-    const preferred = storage.orbit.get()?.settings.modelId;
+    const orbit = storage.orbit.get();
+    const preferred = orbit?.settings.preferredModelId;
     const current = () => this.isOwner && this.impl.ownerId === this.clientUserId &&
-        storage.orbit.get()?.settings.modelId === preferred;
-    if (preferred === undefined || !current()) throw new Error("Open Orbit to start a computer task.");
+        storage.orbit.get()?.settings.preferredModelId === preferred;
+    if (!orbit || !current()) throw new Error("Open Orbit to start a computer task.");
     checkComputerRequest(request);
     const owner = this.#owner;
-    const {profile, aiModel} = await owner.getChatContext(preferred, undefined, "turn");
+    const {profile, aiModel} = await owner.getChatContext(preferred ?? null, undefined, "turn");
     // The screen goes only to the profile the owner was shown.
     if (aiModel?.profile.id !== request.modelId || !current()) {
       throw new Error("Open Orbit again: its model profile changed.");
@@ -18176,7 +18185,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
   #turnContext(modelId: string | null, options?: Pick<ChatMessageOptions, "harness">) {
     const orbit = this.impl.storage.orbit.get();
     return retryOnDoReset(() => orbit
-        ? this.#clientUser.getChatContext(orbit.settings.modelId, undefined, "turn")
+        ? this.#clientUser.getChatContext(orbit.settings.preferredModelId ?? null, undefined, "turn")
         : this.#clientUser.getChatContext(modelId, options?.harness), this.impl.logger);
   }
 

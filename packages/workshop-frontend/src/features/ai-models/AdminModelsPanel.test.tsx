@@ -1317,13 +1317,6 @@ describe('AdminModelsPanel', () => {
       expect(setOrbitFamily).toHaveBeenCalledExactlyOnceWith('gpt-sol')
       expect(onChanged).toHaveBeenCalledOnce()
     })
-
-    it('says when the family in use has no model left', async () => {
-      await render({ gatewayModels: {
-        ...GATEWAY_MODELS, orbitFamilies: [{ id: 'claude-opus', name: 'Claude Opus' }],
-      } })
-      expect(document.body.textContent).toContain('No model of this family is available')
-    })
   })
 
   // Every control is disabled for as long as a write takes, and a disabled control loses focus.

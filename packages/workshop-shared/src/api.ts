@@ -1427,7 +1427,7 @@ export interface AuthenticatedApi extends RpcTarget {
   /**
    * Find or reserve the signed-in user's private Orbit workspace, and list the models it can run
    * on, newest first: those of the deployment's Orbit family, whose name is `family`. See
-   * `OrbitSettings.modelId` for which of them it uses.
+   * `OrbitSettings.preferredModelId` for which of them it uses.
    */
   getOrbitWorkspace(): Promise<{id: string, models: AiChatAuthorInfo[], family: string}>;
 
@@ -5958,10 +5958,11 @@ export type OrbitSettings = {
   /** User-supplied context for future turns, at most 2,000 characters. */
   instructions: string;
   /**
-   * The profile the owner prefers, or null for the newest one available. The newest also stands
-   * in for a preferred profile while Orbit cannot run on it.
+   * The profile the owner prefers. Absent, Orbit runs on the newest one available, which also
+   * stands in for a preferred profile while Orbit cannot run on it. Settings stored before this
+   * field may hold a `modelId`, often filled in without the owner choosing it: nothing reads it.
    */
-  modelId: string | null;
+  preferredModelId?: string;
   /** Opt in to one daily check-in at HH:mm in the selected IANA time zone. */
   dailyBrief?: {time: string, timeZone: string};
   /** Public queries explicitly approved for one search each per daily brief, at most three. */

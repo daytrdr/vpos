@@ -704,6 +704,23 @@ describe("decision handoff using the existing execution row", () => {
     expect(requests()).toBe(0);
   });
 
+  it("shows and records the model that stands in for the one a turn began on", async () => {
+    const requests = inference(), s = await scenario();
+    const newest = {...MODEL, profile: {...MODEL.profile, id: "newest"}};
+    await s.visit(async impl => {
+      modelLookup(impl, vi.fn(async () => ({profile: USER, aiModel: newest})));
+      const recorded: string[] = [], shown: (string | undefined)[] = [];
+      const ignore = {add: () => {}, remove: () => {}};
+      impl.storage.activeAgents.subscribe({...ignore, update: (_, now) => { recorded.push(now.modelId); }});
+      impl.storage.chatMeta.subscribe({...ignore, update: (_, now) => { shown.push(now.activeAgent?.id); }});
+      decide(impl, "connection"); impl.resumeAgentAfterDecision(CHAT);
+      await impl.waitForAllAgentsToComplete();
+      expect(recorded.at(-1)).toBe("newest");
+      expect(shown.filter(id => id).at(-1)).toBe("newest");
+    });
+    expect(requests()).toBe(1);
+  });
+
   it("caps lookup failures even when unrelated activity resets the alarm retry count", async () => {
     const s = await scenario();
     const error = Object.assign(new Error("reset"), {durableObjectReset: true});

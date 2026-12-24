@@ -2443,8 +2443,9 @@ function fallbackToStoredModelSelection(
 }
 
 interface ChatInterfaceProps {
-  // Orbit conversations share one owner-selected Opus profile and always use Review.
-  orbit?: { modelId: string | null; name?: string; welcome?: React.ReactNode; seed?: {text: string; nonce: number} };
+  // Orbit conversations share one model, which the server picks, and always use Review. `modelId`
+  // is that model where it is known, and null where there is none to run on.
+  orbit?: { modelId?: string | null; name?: string; welcome?: React.ReactNode; seed?: {text: string; nonce: number} };
   workspaceId: string | undefined;
   overseer: RpcStub<Overseer>;
   // True once the workspace has read restricted data (WorkspaceMetadata.containsRestrictedData),
@@ -2911,8 +2912,9 @@ function ChatInterface({
   // Starts on what this browser last saw, so a new chat's selector doesn't wait on the server.
   const [availableModels, setAvailableModels] = useState<AiChatAuthorInfo[]>(() => getCachedModels(userId));
   const [chatModel, setSelectedModel] = useState<string | null>(null);
-  const selectedModel = orbit ? orbit.modelId : chatModel;
-  const modelBlock = orbit && !selectedModel ? "Orbit has no model available. See Orbit settings." : undefined;
+  const selectedModel = orbit ? orbit.modelId ?? null : chatModel;
+  const modelBlock = orbit?.modelId === null ? "Orbit has no model available. See Orbit settings." : undefined;
+  const cannotRetry = orbit ? modelBlock !== undefined : selectedModel === null;
   const [modelsLoading, setModelsLoading] = useState(true);
   const [sidebarActiveTab, setSidebarActiveTab] = useState<
     "chat" | "connections"
@@ -5204,13 +5206,14 @@ function ChatInterface({
   const handleRetry = async () => {
     if (
       selectedChatId === null ||
-      selectedModel === null
+      cannotRetry
     ) {
       return;
     }
 
     try {
-      await overseer.retryAgent(selectedChatId, selectedModel, orbit ? undefined : harness.options(selectedModel, false));
+      // Only Orbit gets here without one, and there the server picks the model.
+      await overseer.retryAgent(selectedChatId, selectedModel ?? "", orbit ? undefined : harness.options(selectedModel, false));
     } catch (err) {
       console.error("Failed to retry agent:", err);
       harness.reload();
@@ -6986,7 +6989,7 @@ function ChatInterface({
                                       <button
                                         type="button"
                                         onClick={() => handleRetry()}
-                                        disabled={selectedModel === null}
+                                        disabled={cannotRetry}
                                         className="flex flex-shrink-0 cursor-pointer items-center gap-1 rounded-md px-1 py-0.5 text-[13px] leading-4 font-medium text-kumo-default transition-[color,opacity,transform] duration-150 ease-out hover:text-kumo-default-hover focus-visible:text-kumo-default-hover focus-visible:outline-none active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
                                       >
                                         <ArrowsClockwise size={12} weight="bold" />

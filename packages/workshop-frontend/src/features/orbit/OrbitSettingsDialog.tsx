@@ -21,21 +21,22 @@ export const OrbitSettingsDialog = ({ state, models, family, onSave, onClose }: 
   const { settings } = state
   const [name, setName] = useState(settings.name)
   const [instructions, setInstructions] = useState(settings.instructions)
-  const [enabled, setEnabled] = useState(state.nextBriefAt !== undefined)
+  const [enabled, setEnabled] = useState(state.nextBriefAt !== undefined || state.paused === 'model')
   const [time, setTime] = useState(settings.dailyBrief?.time ?? '08:00')
   const [zone, setZone] = useState(settings.timeZone ?? settings.dailyBrief?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
   const [topics, setTopics] = useState(settings.watchlist ?? [])
   const [quiet, setQuiet] = useState(!!settings.quietHours)
   const [start, setStart] = useState(settings.quietHours?.start ?? '22:00')
   const [end, setEnd] = useState(settings.quietHours?.end ?? '07:00')
-  const [modelId, setModelId] = useState(models.find(m => m.id === settings.modelId)?.id ?? null)
+  // Kept even while Orbit cannot run on it, so that saving something else does not forget it.
+  const [preferredModelId, setPreferredModelId] = useState(settings.preferredModelId)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const save = async () => {
     setSaving(true)
     try {
       const timeZone = zone.trim()
-      await onSave({ name, instructions, modelId, timeZone, watchlist: topics, quietHours: quiet ? { start, end } : undefined,
+      await onSave({ name, instructions, preferredModelId, timeZone, watchlist: topics, quietHours: quiet ? { start, end } : undefined,
         dailyBrief: enabled ? { time, timeZone } : undefined })
       onClose()
     } catch (err) {
@@ -59,8 +60,9 @@ export const OrbitSettingsDialog = ({ state, models, family, onSave, onClose }: 
             placeholder="My working hours, priorities, and how I like to get updates…"
             onChange={e => setInstructions(e.target.value)} />
           {models.length > 1 && (
-            <Select label="Model" value={modelId ?? AUTOMATIC} className="w-full"
-              onValueChange={value => setModelId(value === AUTOMATIC ? null : value)}
+            <Select label="Model" className="w-full"
+              value={models.find(m => m.id === preferredModelId)?.id ?? AUTOMATIC}
+              onValueChange={value => setPreferredModelId(value === AUTOMATIC || !value ? undefined : value)}
               renderValue={value => models.find(m => m.id === value)?.name ?? `Automatic (${models[0].name})`}>
               <Select.Option value={AUTOMATIC}>Automatic: always the newest</Select.Option>
               {models.map(m => <Select.Option value={m.id} key={m.id}>{m.name} · {m.id}</Select.Option>)}
@@ -103,7 +105,7 @@ export const OrbitSettingsDialog = ({ state, models, family, onSave, onClose }: 
           </div>
           {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
           <Button type="submit" variant="primary" loading={saving}
-            disabled={saving || !name.trim() || (enabled && !models.length) || topics.some(t => !t.trim())}>Save preferences</Button>
+            disabled={saving || !name.trim() || (enabled && !settings.dailyBrief && !models.length) || topics.some(t => !t.trim())}>Save preferences</Button>
         </form>
       </Dialog>
     </Dialog.Root>

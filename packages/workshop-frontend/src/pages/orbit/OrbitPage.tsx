@@ -17,10 +17,18 @@ export const OrbitPage = () => {
     authenticatedApi.getOrbitWorkspace().then(workspace => {
       if (!stale) setResult({ api: authenticatedApi, workspace })
     }, error => {
-      if (!stale) setResult({ api: authenticatedApi, error: rpcFailureDescription(error) ?? 'Unable to open Orbit.' })
+      const failed = { api: authenticatedApi, error: rpcFailureDescription(error) ?? 'Unable to open Orbit.' }
+      // An open workspace outlives a failed refresh.
+      if (!stale) setResult(current => current?.api === authenticatedApi && current.workspace ? current : failed)
     })
     return () => { stale = true }
   }, [authenticatedApi, isCurrentUserConfirmed, attempt])
+  // The admin may have changed what Orbit can run on, perhaps in another tab.
+  useEffect(() => {
+    const refresh = () => retry(v => v + 1)
+    window.addEventListener('focus', refresh)
+    return () => window.removeEventListener('focus', refresh)
+  }, [])
 
   if (!isCurrentUserConfirmed || result?.api !== authenticatedApi) return <Loading />
   if (!result.workspace) return (

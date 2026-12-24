@@ -75,7 +75,7 @@ export const OrbitWorkspace = ({ id, models, family }: OrbitWorkspaceProps) => {
   )
   if (!overseer || !orbit) return <p role="status" className="p-6 text-sm text-kumo-subtle">Loading conversation…</p>
   // The server picks the same one: the newest unless the owner prefers another that is available.
-  const model = models.find(m => m.id === orbit.settings.modelId) ?? models.at(0)
+  const model = models.find(m => m.id === orbit.settings.preferredModelId) ?? models.at(0)
   const modelId = model?.id ?? null
   const name = orbit.settings.name
   const personalize = () => setSettingsOpen(true)

@@ -879,7 +879,7 @@ function dueOrbitBrief(impl: any, unanswered = 0) {
   fakeUsers(impl);
   impl.users.idFromName = () => OWNER_USER_ID;
   impl.storage.title.put("Orbit");
-  impl.initializeOrbit({name: "Nova", instructions: "", modelId: MODEL.id});
+  impl.initializeOrbit({name: "Nova", instructions: "", preferredModelId: MODEL.id});
   const state = impl.storage.orbit.get();
   state.settings.dailyBrief = {time: "08:00", timeZone: "UTC"};
   impl.storage.orbit.put({...state, unanswered, nextBriefAt: Date.now() - 1});
@@ -955,6 +955,18 @@ describe("Orbit daily brief", () => {
       expect(resumed.nextBriefAt).toBeGreaterThan(Date.now());
     }));
 
+  it("keeps the brief and the preferred model when another setting is saved with no model available", () =>
+    freshImpl(async impl => {
+      dueOrbitBrief(impl);
+      const get = impl.users.get;
+      impl.users.get = () => ({...get(), getChatContext: async () => { throw new Error("Orbit needs a model."); }});
+      const {settings} = impl.storage.orbit.get();
+      await impl.setOrbitSettings({...settings, name: "Sage"});
+      expect(impl.storage.orbit.get()).toMatchObject(
+          {settings: {...settings, name: "Sage"}, nextBriefAt: expect.any(Number)});
+      await expect(impl.setOrbitSettings({...settings, preferredModelId: "other"})).rejects.toThrow("needs a model");
+    }));
+
   it("does not start a turn after a concurrent opt-out", () =>
     freshImpl(async impl => {
       dueOrbitBrief(impl);
@@ -1002,7 +1014,7 @@ describe("Orbit reminders", () => {
   it("delivers one unread batch without a model or a brief, preserving the decision in progress", () =>
     freshImpl(async impl => {
       const id = dueOrbitBrief(impl);
-      await impl.setOrbitSettings({name: "Nova", instructions: "", modelId: null});
+      await impl.setOrbitSettings({name: "Nova", instructions: ""});
       const get = impl.users.get;
       let lookups = 0;
       impl.users.get = () => ({...get(), getChatContext: async () => { lookups++; throw new Error("No model"); }});
