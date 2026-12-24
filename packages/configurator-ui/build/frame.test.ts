@@ -486,7 +486,7 @@ describe("generated configurator frame", () => {
       await expect.poll(() => inView("Dorothy Vaughan")).toBe(true);
       // The host has yet to grow the frame for the last pick's chip: until it does, the frame cuts this
       // row off, and Enter rightly ignores it.
-      const frameHeight = () => input.evaluate(() => window.innerHeight);
+      const frameHeight = () => input.evaluate(field => field.ownerDocument.defaultView!.innerHeight);
       await expect.poll(async () => (await edges(option("Dorothy Vaughan"))).bottom <= await frameHeight() + 1).toBe(true);
       await input.press("Enter");
       expect(await collect(page)).toEqual({ url: "https://chat.example.com/people/ada,margaret,dorothy" });
