@@ -8419,9 +8419,10 @@ export type AiChatHistoryPage = {
 
     /**
      * Summary that replaces the messages before `to` in subsequent model prompts, exposed so the
-     * user can inspect the context kept across the boundary.
+     * user can inspect the context kept across the boundary. Absent when it can repeat the agent's
+     * system prompt: Anthropic wrote it, or an earlier summary it builds on, from the whole request.
      */
-    summary: string;
+    summary?: string;
 
     /**
      * Changes still proposed before `to`, composed into one code change, so the client can show

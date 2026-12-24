@@ -11416,6 +11416,19 @@ class OverseerImpl implements AgentHooks {
     return undefined;
   }
 
+  // Whether clients may read a checkpoint's summary. One Anthropic wrote is made from the whole
+  // request, so it can repeat the system prompt and the admin's instructions in it, and a later
+  // summary of the chat, whichever model writes it, is made from the one before.
+  isChatSummaryShown({chatId, compactedTo}: CompactionCheckpoint): boolean {
+    for (let checkpoint of this.storage.chatCompactions.list({
+      prefix: chatKeyPrefix(chatId),
+      end: chatKey(chatId, compactedTo + 1),
+    })) {
+      if (checkpoint.anthropicCompactionBlock !== undefined) return false;
+    }
+    return true;
+  }
+
   // Returns the newest checkpoint whose boundary is at or before `sequence`. A revert's refold uses
   // the inclusive bound because a checkpoint at `revertFrom` covers only unaffected earlier messages.
   #getChatCompactionAtOrBefore(
@@ -16655,7 +16668,7 @@ function chatHistoryPage(impl: OverseerImpl, chatId: number, beforeSequence?: nu
         .toReversed(),
     compacted: checkpoint && {
       to: checkpoint.compactedTo,
-      summary: checkpoint.summary,
+      ...(impl.isChatSummaryShown(checkpoint) && {summary: checkpoint.summary}),
       proposedChange: checkpoint.proposedChange,
     },
   };

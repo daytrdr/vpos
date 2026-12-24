@@ -532,7 +532,8 @@ for and how much of what is above it the agent still has in full (`DividerItem.k
 `blocks/compactionNote.ts`). It is read as the line opens and kept for the visit
 (`ChatSession.compactionSummary`): the workspace says a summary only with a page of history read
 as compactions bound it (`getChatHistory` with no `limit`), so the page asked for is the one
-before the message after the cut, which holds that one message. One that could not be read says
+before the message after the cut, which holds that one message. One the workspace keeps to itself,
+since it can repeat the agent's private instructions, reads as why. One that could not be read says
 why, with Try again; opened while the connection is down, the line stays shut
 (`ChatItemHandlers.blocked`). Only the chat's latest compaction is marked, as that is the one its
 metadata names (`compactedTo`). The `steer-slash` scenario ends on one.
