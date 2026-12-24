@@ -3,10 +3,12 @@
 // auto-approval verdict; and reads show pending changes as if they had been made.
 
 import { runInDurableObject } from "cloudflare:test";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ActionDescription } from "@gadgets/workshop-shared/gatekeeper";
 import type { WireIncident } from "../../src/pagerduty-normalize";
-import type { PagerDutyIncidentDetails, PagerDutyIncidentSummary, PagerDutyOverride } from "../../src/types";
+import type {
+  PagerDutyIncidentDetails, PagerDutyIncidentFilter, PagerDutyIncidentSummary, PagerDutyOverride,
+} from "../../src/types";
 import {
   ALICE, BOB, OTHER_POLICY, OTHER_SCHEDULE, OTHER_SERVICE, OTHER_TEAM, POLICY, PRIORITY, SCHEDULE, SERVICE, SHIFT_SCHEDULE,
   TEAM,
@@ -499,6 +501,17 @@ describe("simulation", () => {
     await t.run([["getService", OTHER_SERVICE.id], ["createIncident", { title: "Refunds failing" }]]);
     expect(await t.run([["listIncidents", filter]], 1)).toMatchObject([[{ id: "~1", service: { name: "Billing" } }]]);
     expect(await t.reported()).toEqual([new Set([sub(), sub("service", OTHER_SERVICE.id)])]);
+  });
+
+  it("lists an incident a pending action opens in the same millisecond, unless until ends there", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const t = await setup();
+    await t.run([["getService", OTHER_SERVICE.id], ["createIncident", { title: "Refunds failing" }]]);
+    const listed = async (filter: PagerDutyIncidentFilter) =>
+      ids((await t.run([["listIncidents", filter]], 1) as PagerDutyIncidentSummary[][])[0]);
+    expect(await listed({})).toEqual(["~1", t.incident.id]);
+    expect(await listed({ until: new Date().toISOString() })).toEqual([t.incident.id]);
   });
 
   it("asks the gadget to restart when a rejected incident had work built on it", async () => {

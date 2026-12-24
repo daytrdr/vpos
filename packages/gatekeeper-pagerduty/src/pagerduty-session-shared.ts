@@ -430,14 +430,18 @@ function incidentQuery(filter: PagerDutyIncidentFilter | undefined, scope: strin
   // a URL is asked for by team, and `listIncidents` drops rows on services outside `query`.
   const byTeam = teamId !== undefined && (serviceIds?.length ?? 0) > MAX_QUERY_SERVICES;
   let since: string | undefined;
+  // Only an `until` the caller gave ends the simulated window: a pending action may have opened an
+  // incident in this very millisecond, which a window ending now leaves out.
   let until: string | undefined;
+  let end: string | undefined;
   if (!filter?.allTime) {
-    until = time(filter?.until, "until") ?? new Date().toISOString();
-    since = time(filter?.since, "since") ?? new Date(Date.parse(until) - DEFAULT_INCIDENT_DAYS * DAY_MS).toISOString();
+    until = time(filter?.until, "until");
+    end = until ?? new Date().toISOString();
+    since = time(filter?.since, "since") ?? new Date(Date.parse(end) - DEFAULT_INCIDENT_DAYS * DAY_MS).toISOString();
     const limit = new Date(since);
     limit.setUTCMonth(limit.getUTCMonth() + 6);
-    if (Date.parse(until) <= Date.parse(since)) throw new Error("until must be after since.");
-    if (Date.parse(until) > limit.getTime()) {
+    if (Date.parse(end) <= Date.parse(since)) throw new Error("until must be after since.");
+    if (Date.parse(end) > limit.getTime()) {
       throw new Error("since and until can be at most 6 months apart; set allTime to search every incident.");
     }
   }
@@ -445,7 +449,7 @@ function incidentQuery(filter: PagerDutyIncidentFilter | undefined, scope: strin
     statuses, urgencies, serviceIds, since, until, assignedToMe: filter?.assignedToMe === true,
   };
   const params: Query = {
-    statuses, urgencies, since, until,
+    statuses, urgencies, since, until: end,
     ...byTeam ? { team_ids: [teamId] } : { service_ids: serviceIds },
     user_ids: query.assignedToMe ? [me.userId] : undefined,
     date_range: filter?.allTime ? "all" : undefined,
