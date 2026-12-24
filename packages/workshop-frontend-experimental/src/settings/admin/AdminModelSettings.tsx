@@ -135,6 +135,19 @@ const GatewayModels = ({ admin, gateway, reload }: GatewayModelsProps) => {
             }}
           />
         </SettingRow>
+        <SettingRow
+          title="Orbit’s model family"
+          description="The kind of model everyone’s Orbit runs on. Orbit moves to the newest enabled model of this family by itself. It asks for high reasoning, so a model set to another level is left out."
+        >
+          <Select
+            aria-label="Orbit’s model family"
+            value={gateway.orbitFamily}
+            options={gateway.orbitFamilies.map(({ id, name }) => ({ id, label: name }))}
+            onValueChange={(family) => {
+              if (family !== gateway.orbitFamily) void write('change Orbit’s model family', (server) => server.setOrbitFamily(family))
+            }}
+          />
+        </SettingRow>
       </SettingsGroup>
       <SettingsGroup
         title="Providers"

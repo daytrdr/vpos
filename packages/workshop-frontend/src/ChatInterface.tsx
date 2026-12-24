@@ -2912,7 +2912,7 @@ function ChatInterface({
   const [availableModels, setAvailableModels] = useState<AiChatAuthorInfo[]>(() => getCachedModels(userId));
   const [chatModel, setSelectedModel] = useState<string | null>(null);
   const selectedModel = orbit ? orbit.modelId : chatModel;
-  const modelBlock = orbit && !selectedModel ? "Choose an available Opus 5.5 profile in Orbit settings." : undefined;
+  const modelBlock = orbit && !selectedModel ? "Orbit has no model available. See Orbit settings." : undefined;
   const [modelsLoading, setModelsLoading] = useState(true);
   const [sidebarActiveTab, setSidebarActiveTab] = useState<
     "chat" | "connections"

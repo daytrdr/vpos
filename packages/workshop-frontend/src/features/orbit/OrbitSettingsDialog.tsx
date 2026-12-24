@@ -6,9 +6,15 @@ import type { AiChatAuthorInfo, OrbitSettings, OrbitState } from '@gadgets/works
 import { OrbitWatchEditor } from './OrbitWatchEditor'
 import { rpcFailureDescription } from '../../rpcErrors'
 
-export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
+// The Select's value for no preferred model. Kumo shows nothing for an empty one.
+const AUTOMATIC = 'orbit:automatic'
+
+export const OrbitSettingsDialog = ({ state, models, family, onSave, onClose }: {
   state: OrbitState
+  /** The models Orbit can run on, newest first. */
   models: AiChatAuthorInfo[]
+  /** The name of the model family the deployment runs Orbit on. */
+  family: string
   onSave: (settings: OrbitSettings) => Promise<void>
   onClose: () => void
 }) => {
@@ -22,8 +28,7 @@ export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
   const [quiet, setQuiet] = useState(!!settings.quietHours)
   const [start, setStart] = useState(settings.quietHours?.start ?? '22:00')
   const [end, setEnd] = useState(settings.quietHours?.end ?? '07:00')
-  const [modelId, setModelId] = useState(models.find(m => m.id === settings.modelId)?.id
-    ?? (models.length === 1 ? models[0].id : null))
+  const [modelId, setModelId] = useState(models.find(m => m.id === settings.modelId)?.id ?? null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const save = async () => {
@@ -53,16 +58,19 @@ export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
           <InputArea label="Standing instructions" rows={3} maxLength={2000} value={instructions}
             placeholder="My working hours, priorities, and how I like to get updates…"
             onChange={e => setInstructions(e.target.value)} />
-          {models.length ? (
-            <Select label="Opus 5.5 · High" value={modelId ?? ''} placeholder="Choose a model profile"
-              className="w-full" onValueChange={value => setModelId(value || null)}
-              renderValue={value => models.find(m => m.id === value)?.name ?? 'Choose a model profile'}>
+          {models.length > 1 && (
+            <Select label="Model" value={modelId ?? AUTOMATIC} className="w-full"
+              onValueChange={value => setModelId(value === AUTOMATIC ? null : value)}
+              renderValue={value => models.find(m => m.id === value)?.name ?? `Automatic (${models[0].name})`}>
+              <Select.Option value={AUTOMATIC}>Automatic: always the newest</Select.Option>
               {models.map(m => <Select.Option value={m.id} key={m.id}>{m.name} · {m.id}</Select.Option>)}
             </Select>
-          ) : (
+          )}
+          {!models.length && (
             <p className="text-sm text-kumo-subtle">
-              <Link className="text-kumo-link underline" to="/providers">Configure Opus 5.5</Link> through
-              Anthropic, Bedrock Mantle or Azure Foundry, or ask your admin to enable high effort.
+              Orbit needs a {family} model that allows high effort.{' '}
+              <Link className="text-kumo-link underline" to="/providers">Add one under Providers</Link> or
+              ask your admin.
             </p>
           )}
           <Input label="Time zone" value={zone} required placeholder="America/Chicago" onChange={e => setZone(e.target.value)} />
@@ -95,7 +103,7 @@ export const OrbitSettingsDialog = ({ state, models, onSave, onClose }: {
           </div>
           {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
           <Button type="submit" variant="primary" loading={saving}
-            disabled={saving || !name.trim() || (enabled && !modelId) || topics.some(t => !t.trim())}>Save preferences</Button>
+            disabled={saving || !name.trim() || (enabled && !models.length) || topics.some(t => !t.trim())}>Save preferences</Button>
         </form>
       </Dialog>
     </Dialog.Root>
