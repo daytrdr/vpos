@@ -6397,7 +6397,9 @@ function ChatInterface({
                               </p>
                             )}
                             <div className={`min-w-0 text-[13px] leading-[19px] ${styles.markdownContent}`}>
-                              <MarkdownMessage message={entry.boundary.summary} />
+                              {entry.boundary.summary === undefined
+                                ? "The summary isn’t shown, because it can repeat the agent’s private instructions."
+                                : <MarkdownMessage message={entry.boundary.summary} />}
                             </div>
                           </div>
                         );

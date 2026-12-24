@@ -654,7 +654,7 @@ of step 5 pass. Each reads only what the workspace stores:
 
 | Call | Returns |
 | --- | --- |
-| `getChat(chatId, beforeSequence?)` | One page of a chat's messages, paged as a member's `getChatHistory()` pages it, with the compaction summary when the page starts at one. |
+| `getChat(chatId, beforeSequence?)` | One page of a chat's messages, paged as a member's `getChatHistory()` pages it, with the compaction summary when the page starts at one that members are shown. |
 | `readChatAttachment(chatId, id)` | The bytes of one attachment `listChatAttachments()` lists, as a stream. |
 | `readFile(gadgetId, path)` | One file at a permanent gadget's committed head. |
 | `readFileAtCommit(commitId, path)` | One file at any commit the workspace stores. |
