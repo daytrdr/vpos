@@ -374,6 +374,13 @@ describe("admin config gateway models", () => {
     expect(parseAdminConfig('{"defaultReasoning":"off"}').defaultReasoning).toBe("off");
   });
 
+  it("keeps Orbit's stored model family, and falls back to Claude Opus", () => {
+    for (let stored of [null, "{}", '{"orbitFamily":3}', '{"orbitFamily":""}']) {
+      expect(parseAdminConfig(stored).orbitFamily, String(stored)).toBe("claude-opus");
+    }
+    expect(parseAdminConfig('{"orbitFamily":"gpt-sol"}').orbitFamily).toBe("gpt-sol");
+  });
+
   it("round-trips modes and added models", () => {
     let config = parseAdminConfig(serializeAdminConfig(
         { ...DEFAULT_ADMIN_CONFIG, modelModes: { a: "disabled" }, addedModels: [added] }));

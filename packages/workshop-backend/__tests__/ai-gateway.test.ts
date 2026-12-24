@@ -161,10 +161,11 @@ describe("GatewayModels", () => {
     CF_AI_GATEWAY_PROVIDERS: providers,
   });
   type Config = Pick<AdminConfig, "modelModes" | "addedProviders" | "providerOrder" |
-      "addedModels" | "modelOrder" | "userModelsEnabled" | "modelSettings" | "defaultReasoning">;
+      "addedModels" | "modelOrder" | "userModelsEnabled" | "modelSettings" | "defaultReasoning" |
+      "orbitFamily">;
   const NO_CONFIG: Config = {
     modelModes: {}, addedProviders: [], providerOrder: [], addedModels: [], modelOrder: {},
-    userModelsEnabled: true, modelSettings: {}, defaultReasoning: null,
+    userModelsEnabled: true, modelSettings: {}, defaultReasoning: null, orbitFamily: "claude-opus",
   };
   const gatewayModels = (config: Partial<Config> = {}, providers?: string) =>
       new GatewayModels(new AiGatewayConfig(gatewayEnv(providers)), { ...NO_CONFIG, ...config });

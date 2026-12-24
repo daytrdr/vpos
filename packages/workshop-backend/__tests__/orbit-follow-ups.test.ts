@@ -12,14 +12,14 @@ describe("Orbit follow-ups", () => {
     ["2026-11-01T07:29Z", "01:30", "2026-11-01T07:30Z"],
     ["2026-12-31T23:00Z", "08:00", undefined],
   ])("honors overnight quiet hours at %s", (at, end, expected) => {
-    const settings = {name: "Nova", modelId: null, instructions: "", timeZone: zone, quietHours: {start: "22:00", end}};
+    const settings = {name: "Nova", instructions: "", timeZone: zone, quietHours: {start: "22:00", end}};
     const state = {mainChatId: 0, unanswered: 0, settings, followUps: changeFollowUps([], save, 0)};
     expect(nextReminder(state, Date.parse(at))).toBe(expected ? Date.parse(expected) : save.dueAt);
     if (expected) expect(nextReminder(state, Date.parse(expected))).toBe(save.dueAt);
   });
 
   it("rejects invalid settings and stale edits, and stops cancelled and completed items", () => {
-    const settings = {name: "Nova", modelId: null, instructions: "", quietHours: {start: "07:00", end: "07:00"}};
+    const settings = {name: "Nova", instructions: "", quietHours: {start: "07:00", end: "07:00"}};
     expect(() => reminderPreferences(settings)).toThrow();
     expect(() => reminderPreferences({...settings, timeZone: zone})).toThrow();
     const items = changeFollowUps([], save, 0);

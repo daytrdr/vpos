@@ -2390,7 +2390,7 @@ export default function GadgetEditor() {
                   key={id}
                   workspaceId={id}
                   overseer={overseer.stub}
-                  orbit={metadata.orbit && { modelId: metadata.orbit.settings.modelId }}
+                  orbit={metadata.orbit && {}}
                   restricted={metadata?.containsRestrictedData === true}
                   modeReadOnly={isUseOnly}
                   ownsWorkspace={metadata !== null && !metadata.owner}

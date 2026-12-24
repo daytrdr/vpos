@@ -52,7 +52,8 @@ describe("UserDurableObject model editing", () => {
       const config = {provider: "anthropic" as const, model: "claude-opus-5-5", apiToken: "test",
         apiUrl: "https://example.services.ai.azure.com/anthropic"};
       await user.addModel(profile, config);
-      expect(await user.getOrbitWorkspace()).toEqual({id: first.id, models: [profile]});
+      expect(await user.getOrbitWorkspace()).toEqual(
+          {id: first.id, models: [profile], family: "Claude Opus"});
       expect((await user.getChatContext(profile.id, undefined, "turn")).aiModel?.config.reasoning).toBe("high");
       expect((await user.getChatContext(profile.id)).aiModel?.config.reasoning).toBeUndefined();
       await user.deleteWorkspace(first.id);
@@ -197,6 +198,7 @@ const storedModel = (user: UserDurableObject, id: string) =>
 
 describe("UserDurableObject gateway model modes", () => {
   const ENABLED_ID = "claude-opus-5-5";
+  const NEWEST_ID = "claude-opus-5-6";
   const HIDDEN_ID = "claude-opus-5";
   const DISABLED_MESSAGE =
       'The "Claude Opus 5.5" model is disabled on this deployment by an administrator.';
@@ -230,7 +232,7 @@ describe("UserDurableObject gateway model modes", () => {
 
   it("pins Orbit to high without overriding explicit gateway restrictions", async () => {
     await inGatewayUser(async user => {
-      expect((await user.getOrbitWorkspace()).models.map(m => m.id)).toEqual([ENABLED_ID]);
+      expect((await user.getOrbitWorkspace()).models.map(m => m.id)).toEqual([NEWEST_ID, ENABLED_ID]);
       expect((await user.getChatContext(ENABLED_ID, undefined, "turn")).aiModel?.config.reasoning)
           .toBe("high");
       expect((await user.getChatContext(ENABLED_ID, undefined, "brief")).aiModel?.config.reasoning)
@@ -238,9 +240,9 @@ describe("UserDurableObject gateway model modes", () => {
       expect((await user.getChatContext(ENABLED_ID)).aiModel?.config.reasoning).toBe("medium");
     }, {defaultReasoning: "medium"});
     const restricted: Partial<AdminConfig>[] = [
-      DISABLED,
-      {modelModes: {[ENABLED_ID]: "hidden"}},
-      {modelSettings: {[ENABLED_ID]: {reasoning: "medium"}}},
+      {modelModes: {[NEWEST_ID]: "disabled", [ENABLED_ID]: "disabled"}},
+      {modelModes: {[NEWEST_ID]: "hidden", [ENABLED_ID]: "hidden"}},
+      {modelSettings: {[NEWEST_ID]: {reasoning: "medium"}, [ENABLED_ID]: {reasoning: "medium"}}},
     ];
     for (const config of restricted) {
       await inGatewayUser(async user => {
@@ -249,6 +251,31 @@ describe("UserDurableObject gateway model modes", () => {
         expect((await user.getChatContext(ENABLED_ID, undefined, "brief")).aiModel).toBeUndefined();
       }, config);
     }
+  });
+
+  it("runs Orbit on the owner's choice while it is available, else on the newest Opus", async () => {
+    const run = (user: UserDurableObject, id: string | null) =>
+        user.getChatContext(id, undefined, "turn").then(({aiModel}) => aiModel?.profile.id);
+    await inGatewayUser(async user => {
+      expect(await run(user, null)).toBe(NEWEST_ID);
+      expect(await run(user, ENABLED_ID)).toBe(ENABLED_ID);
+      expect(await run(user, HIDDEN_ID)).toBe(NEWEST_ID);
+    });
+    // The admin moved the deployment on from the model Orbit was set to.
+    await inGatewayUser(async user => {
+      expect(await run(user, ENABLED_ID)).toBe(NEWEST_ID);
+      expect((await user.getChatContext(ENABLED_ID, undefined, "brief")).aiModel?.profile.id).toBe(NEWEST_ID);
+      await expect(user.getChatContext(ENABLED_ID)).rejects.toThrow("disabled");
+    }, DISABLED);
+    // The admin moved Orbit to another family.
+    await inGatewayUser(async user => {
+      expect(await run(user, null)).toBe("gpt-6.2-sol");
+      expect(await run(user, NEWEST_ID)).toBe("gpt-6.2-sol");
+      expect(await user.getOrbitWorkspace()).toMatchObject(
+          {family: "GPT Sol", models: [{id: "gpt-6.2-sol"}]});
+      expect((await user.getChatContext(null, undefined, "turn")).aiModel?.config)
+          .toMatchObject({provider: "openai", reasoning: "high"});
+    }, {orbitFamily: "gpt-sol", addedProviders: ["openai"]});
   });
 
   it("runs a turn in a harness only while the deployment offers it", async () => {

@@ -1,22 +1,53 @@
 import {orbitInstant, orbitLocalTime} from "@gadgets/workshop-shared/orbit-time";
-import type { AiModelConfig, OrbitSettings } from "@gadgets/workshop-shared/api";
+import type { AdminModel, AiModelConfig, OrbitModelFamily, OrbitSettings } from "@gadgets/workshop-shared/api";
 
-/** Foundry deployments must use the model name. */
-export const OPUS = "claude-opus-5-5";
-/** Bedrock Mantle uses the Messages API with an AWS-prefixed model id. */
-export const BEDROCK_OPUS = "anthropic.claude-opus-5-5";
+// A model's family is its line with the version left out, read from an ID such as "claude-opus-5-6"
+// or "gpt-6.2-sol". Dated IDs, previews and other shapes have none.
+function modelFamily(provider: string, model: string): {id: string, version: number} | undefined {
+  const pattern = provider === "anthropic" ? /^(?<maker>claude)-(?<line>[a-z]+)-(?<major>[1-9]\d?)(?:-(?<minor>\d\d?))?$/
+      : provider === "openai" ? /^(?<maker>gpt)-(?<major>[1-9]\d?)(?:\.(?<minor>\d\d?))?-(?<line>[a-z]+)$/ : undefined;
+  const parts = pattern?.exec(model)?.groups;
+  return parts && {id: `${parts.maker}-${parts.line}`, version: Number(parts.major) * 100 + Number(parts.minor ?? 0)};
+}
 
-export function supportsOrbit(config: AiModelConfig, gateway: boolean): boolean {
-  if (config.provider !== "anthropic") return false;
-  if (config.model === OPUS) return true;
-  if (config.model !== BEDROCK_OPUS || gateway || !config.apiUrl) return false;
-  try {
-    const url = new URL(config.apiUrl);
-    return url.protocol === "https:" && /^bedrock-mantle\.[\w-]+\.api\.aws$/.test(url.hostname)
-        && /^\/anthropic\/?$/.test(url.pathname);
-  } catch {
-    return false;
+/** What people call a model family: "Claude Opus" for "claude-opus", "GPT Sol" for "gpt-sol". */
+export const familyName = (family: string): string =>
+    family.replace(/^gpt\b/, "GPT").replace(/\b[a-z]/g, letter => letter.toUpperCase()).replaceAll("-", " ");
+
+/**
+ * A number that orders the models of `family` Orbit can run on, or undefined for any other model.
+ * Foundry deployments must use the model name. Bedrock Mantle prefixes it with "anthropic.".
+ */
+export function orbitVersion(family: string, config: AiModelConfig, gateway: boolean): number | undefined {
+  const bedrock = config.provider === "anthropic" && config.model.startsWith("anthropic.");
+  const found = modelFamily(config.provider, bedrock ? config.model.slice("anthropic.".length) : config.model);
+  if (found?.id !== family) return;
+  if (bedrock) {
+    if (gateway || !config.apiUrl) return;
+    try {
+      const url = new URL(config.apiUrl);
+      if (url.protocol !== "https:" || !/^bedrock-mantle\.[\w-]+\.api\.aws$/.test(url.hostname)
+          || !/^\/anthropic\/?$/.test(url.pathname)) return;
+    } catch {
+      return;
+    }
   }
+  return found.version;
+}
+
+/** Whether the admin's settings let Orbit run on a gateway model, which it asks for high effort. */
+export const allowsOrbit = ({mode, settings}: Pick<AdminModel, "mode" | "settings">): boolean =>
+    mode === "enabled" && (settings?.reasoning ?? "high") === "high";
+
+/** The families Orbit could run on, each with its newest model, and `current` even without one. */
+export function orbitFamilies(models: readonly AdminModel[], current: string): OrbitModelFamily[] {
+  const newest = new Map<string, {version: number, name?: string}>([[current, {version: 0}]]);
+  for (const model of models) {
+    const family = modelFamily(model.provider, model.id);
+    if (!family || !allowsOrbit(model) || family.version <= (newest.get(family.id)?.version ?? 0)) continue;
+    newest.set(family.id, {version: family.version, name: model.name});
+  }
+  return [...newest].map(([id, {name}]) => ({id, name: familyName(id), ...(name && {newest: name})}));
 }
 
 export function orbitInstructions({name, instructions, dailyBrief, timeZone}: OrbitSettings): string {

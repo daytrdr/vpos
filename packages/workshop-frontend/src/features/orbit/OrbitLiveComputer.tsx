@@ -86,7 +86,7 @@ export const OrbitLiveComputer = ({ name, control, onBack }: {
         <Input type="password" autoComplete="off" passwordManagerIgnore label="Pairing code" value={code}
           maxLength={32} required onChange={e => setCode(e.target.value)} />
         <Button type="submit" variant="primary" loading={busy} disabled={busy || !control.modelId || !code.trim()}>Pair computer</Button>
-        {!control.modelId && <p role="status">Choose an Opus 5.5 profile in Orbit settings first.</p>}
+        {!control.modelId && <p role="status">Orbit has no model available. See Orbit settings.</p>}
         <span className="text-xs leading-5 text-kumo-subtle">Pairing stays local. Only running a task shares screens with your model.</span>
         {notice && <p role="status" className="rounded-lg bg-kumo-tint p-3">{notice}</p>}
       </form>

@@ -1,6 +1,6 @@
 import {describe, expect, it} from "vitest";
 import {openFakeOverseer} from "./fixtures";
-import {nextOrbitBrief, supportsOrbit} from "../src/orbit";
+import {nextOrbitBrief, orbitVersion} from "../src/orbit";
 
 describe("Orbit", () => {
   it("denies collaborator opens and share links even for individual gadgets", async () => {
@@ -30,13 +30,26 @@ describe("Orbit", () => {
 
   it("checks the underlying provider and wire model, including direct Mantle routes", () => {
     const config = {provider: "anthropic" as const, apiToken: "", model: "claude-opus-5-5"};
-    expect(supportsOrbit(config, true)).toBe(true);
-    expect(supportsOrbit({...config, provider: "openai"}, false)).toBe(false);
-    expect(supportsOrbit({...config, model: "claude-opus-5-5-preview"}, false)).toBe(false);
+    expect(orbitVersion("claude-opus", config, true)).toBeDefined();
+    expect(orbitVersion("claude-opus", {...config, provider: "openai"}, false)).toBeUndefined();
+    for (const model of ["claude-opus-5-5-preview", "claude-sonnet-5-5", "my-claude-opus-5-5"]) {
+      expect(orbitVersion("claude-opus", {...config, model}, false)).toBeUndefined();
+    }
     const mantle = {...config, model: "anthropic.claude-opus-5-5",
       apiUrl: "https://bedrock-mantle.us-east-1.api.aws/anthropic"};
-    expect(supportsOrbit(mantle, false)).toBe(true);
-    expect(supportsOrbit(mantle, true)).toBe(false);
-    expect(supportsOrbit({...mantle, apiUrl: "https://example.org"}, false)).toBe(false);
+    expect(orbitVersion("claude-opus", mantle, false)).toBe(orbitVersion("claude-opus", config, false));
+    expect(orbitVersion("claude-opus", mantle, true)).toBeUndefined();
+    expect(orbitVersion("claude-opus", {...mantle, apiUrl: "https://example.org"}, false)).toBeUndefined();
+  });
+
+  it.each([
+    ["claude-opus", "anthropic", ["claude-opus-5", "claude-opus-5-6", "claude-opus-5-10", "claude-opus-10"]],
+    ["gpt-sol", "openai", ["gpt-6-sol", "gpt-6.2-sol", "gpt-6.10-sol", "gpt-10-sol"]],
+  ] as const)("orders the versions of %s by number, not by text", (family, provider, ids) => {
+    const version = (model: string) => orbitVersion(family, {provider, apiToken: "", model}, true)!;
+    expect(ids.toSorted((a, b) => version(a) - version(b))).toEqual(ids);
+    for (const model of ["claude-sonnet-5-5", "gpt-6-luna", "gpt-image-2.6-sunburst"]) {
+      expect(version(model)).toBeUndefined();
+    }
   });
 });

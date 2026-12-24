@@ -14,6 +14,7 @@ import type {
   AiModelProvider,
   GatewayModelMode,
   GatewayModelSettings,
+  OrbitModelFamily,
   ReasoningLevel,
 } from '@gadgets/workshop-shared/api'
 import type { RpcStub } from 'capnweb'
@@ -32,6 +33,7 @@ const GROUP_HEADING = 'mb-2 text-sm font-semibold text-kumo-default'
 const USER_MODELS_LABEL = 'Users may add their own models'
 const MODELS_DEV_LABEL = 'Suggest models from models.dev'
 const DEFAULT_REASONING_LABEL = 'Default reasoning level'
+const ORBIT_FAMILY_LABEL = 'Orbit’s model family'
 
 // The default-level select's value while the deployment sets no level.
 const BUILT_IN = 'built-in'
@@ -125,6 +127,48 @@ const DefaultReasoningSetting = ({ level, disabled, onChange }: {
         {REASONING_LEVELS.map((option) => (
           <Select.Option key={option} value={option}>{REASONING_LEVEL_LABELS[option]}</Select.Option>
         ))}
+      </Select>
+    </SettingRow>
+  )
+}
+
+const OrbitFamilySetting = ({ family, families, disabled, onChange }: {
+  /** The ID of the family Orbit runs on. */
+  family: string
+  /** The families Orbit could run on, and the one it runs on. */
+  families: OrbitModelFamily[]
+  disabled: boolean
+  onChange: (family: string) => void
+}) => {
+  const help = useId()
+  const current = families.find(({ id }) => id === family)
+  return (
+    <SettingRow
+      label={ORBIT_FAMILY_LABEL}
+      help={{
+        id: help,
+        text: <>
+          The kind of model everyone’s Orbit runs on. Orbit moves to the newest enabled model of this
+          family by itself. It asks for high reasoning, so a model set to another level is left out.{' '}
+          {current?.newest
+            ? `Now: ${current.newest}.`
+            : 'No model of this family is available, so Orbit can’t answer.'}
+        </>,
+      }}
+    >
+      <Select<string>
+        aria-label={ORBIT_FAMILY_LABEL}
+        render={<button aria-describedby={help} />}
+        className="w-36 shrink-0"
+        disabled={disabled}
+        value={family}
+        onValueChange={(value, { reason }) => {
+          // Only a pick sets the family, and not a letter typed while the select is closed.
+          if (reason === 'item-press' && value && value !== family) onChange(value)
+        }}
+        renderValue={(value) => families.find(({ id }) => id === value)?.name ?? value}
+      >
+        {families.map(({ id, name }) => <Select.Option key={id} value={id}>{name}</Select.Option>)}
       </Select>
     </SettingRow>
   )
@@ -231,6 +275,10 @@ export const AdminModelsPanel = ({ admin, gatewayModels, onChanged }: {
       modelTests.clearTests()
     }).catch((err) => reportFailure(`Couldn’t update “${DEFAULT_REASONING_LABEL}”`, err))
 
+  const changeOrbitFamily = (family: string) =>
+    write(() => admin.setOrbitFamily(family))
+      .catch((err) => reportFailure(`Couldn’t update “${ORBIT_FAMILY_LABEL}”`, err))
+
   const changeUserModels = (enabled: boolean) =>
     write(() => admin.setUserModelsEnabled(enabled))
       .catch((err) => reportFailure(`Couldn’t update “${USER_MODELS_LABEL}”`, err))
@@ -328,6 +376,13 @@ export const AdminModelsPanel = ({ admin, gatewayModels, onChanged }: {
         level={defaultReasoning}
         disabled={busy}
         onChange={changeDefaultReasoning}
+      />
+
+      <OrbitFamilySetting
+        family={gatewayModels.orbitFamily}
+        families={gatewayModels.orbitFamilies}
+        disabled={busy}
+        onChange={changeOrbitFamily}
       />
 
       <section className="mb-6">

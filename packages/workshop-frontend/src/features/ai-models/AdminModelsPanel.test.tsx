@@ -59,6 +59,11 @@ const GATEWAY_MODELS: GatewayModels = {
   ],
   models: [SONNET, LEGACY, ADDED],
   defaultReasoning: null,
+  orbitFamily: 'claude-opus',
+  orbitFamilies: [
+    { id: 'claude-opus', name: 'Claude Opus', newest: 'Claude Opus 5.6' },
+    { id: 'gpt-sol', name: 'GPT Sol', newest: 'GPT-6.2 Sol' },
+  ],
   userModelsEnabled: true,
   modelsDevSuggestions: false,
 }
@@ -423,6 +428,7 @@ describe('AdminModelsPanel', () => {
     const setModelsDevSuggestions = vi.fn<AdminApi['setModelsDevSuggestions']>(async () => {})
     const setGatewayModelSettings = vi.fn<AdminApi['setGatewayModelSettings']>(async () => {})
     const setDefaultReasoning = vi.fn<AdminApi['setDefaultReasoning']>(async () => {})
+    const setOrbitFamily = vi.fn<AdminApi['setOrbitFamily']>(async () => {})
     const setGatewayProviderEnabled = vi.fn<AdminApi['setGatewayProviderEnabled']>(async () => {})
     const setGatewayProviderOrder = vi.fn<AdminApi['setGatewayProviderOrder']>(async () => {})
     const setGatewayModelOrder = vi.fn<AdminApi['setGatewayModelOrder']>(async () => {})
@@ -434,7 +440,7 @@ describe('AdminModelsPanel', () => {
     const onChanged = vi.fn<() => Promise<void>>(async () => {})
     const admin = {
       setGatewayModelMode, addGatewayModel, removeGatewayModel, setUserModelsEnabled,
-      setModelsDevSuggestions, setGatewayModelSettings, setDefaultReasoning,
+      setModelsDevSuggestions, setGatewayModelSettings, setDefaultReasoning, setOrbitFamily,
       setGatewayProviderEnabled, setGatewayProviderOrder, setGatewayModelOrder,
       testGatewayProvider, testGatewayModel, testNewGatewayModel,
     } as unknown as RpcStub<AdminApi>
@@ -448,7 +454,7 @@ describe('AdminModelsPanel', () => {
       <AdminModelsPanel admin={admin} gatewayModels={gatewayModels} onChanged={onChanged} />))
     return {
       setGatewayModelMode, addGatewayModel, removeGatewayModel, setUserModelsEnabled,
-      setModelsDevSuggestions, setGatewayModelSettings, setDefaultReasoning,
+      setModelsDevSuggestions, setGatewayModelSettings, setDefaultReasoning, setOrbitFamily,
       setGatewayProviderEnabled, setGatewayProviderOrder, setGatewayModelOrder,
       testGatewayProvider, testGatewayModel, testNewGatewayModel, onChanged, show,
     }
@@ -1295,6 +1301,21 @@ describe('AdminModelsPanel', () => {
 
       expect(modelTestButton('Claude Opus').textContent).toBe('Test')
       expect(modelTestResult('Claude Opus')).toBe(MODEL_TEST_PASSED_TEXT)
+    })
+  })
+
+  describe('Orbit’s model family', () => {
+    const LABEL = 'Orbit’s model family'
+
+    it('names the model in use, and moves Orbit to the family chosen', async () => {
+      const { setOrbitFamily, onChanged } = await render()
+      expect(button(LABEL).textContent).toBe('Claude Opus')
+      expect(document.body.textContent).toContain('Now: Claude Opus 5.6.')
+
+      await choose(LABEL, 'GPT Sol')
+
+      expect(setOrbitFamily).toHaveBeenCalledExactlyOnceWith('gpt-sol')
+      expect(onChanged).toHaveBeenCalledOnce()
     })
   })
 

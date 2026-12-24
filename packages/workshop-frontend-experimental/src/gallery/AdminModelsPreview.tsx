@@ -29,6 +29,8 @@ const GATEWAY: NonNullable<AdminSettingsView['gatewayModels']> = {
   ],
   models: MODELS,
   defaultReasoning: null,
+  orbitFamily: 'claude-opus',
+  orbitFamilies: [{ id: 'claude-opus', name: 'Claude Opus', newest: 'Claude Opus 5.5' }, { id: 'gpt-sol', name: 'GPT Sol', newest: 'GPT-6.2 Sol' }],
   userModelsEnabled: true,
   modelsDevSuggestions: false,
 }
@@ -64,6 +66,7 @@ const fakeFor = (state: State) => {
     setUserModelsEnabled: (enabled) => change((current) => ({ ...current, userModelsEnabled: enabled })),
     setModelsDevSuggestions: (enabled) => change((current) => ({ ...current, modelsDevSuggestions: enabled })),
     setDefaultReasoning: (level) => change((current) => ({ ...current, defaultReasoning: level })),
+    setOrbitFamily: (family) => change((current) => ({ ...current, orbitFamily: family })),
     setGatewayProviderEnabled: (provider, enabled) => change((current) => {
       const providerSettings = current.providerSettings.map((entry) => (entry.provider === provider ? { ...entry, enabledBy: enabled ? 'admin' as const : undefined } : entry))
       return { ...current, providerSettings, providers: providerSettings.filter((entry) => entry.enabledBy).map((entry) => entry.provider) }

@@ -4,10 +4,11 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { Toasty, TooltipProvider } from '@cloudflare/kumo'
-import type { AiChatMessage, OrbitFollowUp, OrbitMemory, OrbitState, Overseer } from '@gadgets/workshop-shared/api'
+import type { AiChatMessage, AuthenticatedApi, OrbitFollowUp, OrbitMemory, OrbitState, Overseer } from '@gadgets/workshop-shared/api'
 import type { GoogleMeetingSession } from '../../../../gatekeeper-google/src/meeting-types'
 import type { GmailDraftsSession } from '../../../../gatekeeper-google/src/gmail-drafts-types'
 import '../../styles.css'
+import { OrbitPage } from './OrbitPage'
 import { OrbitWorkspace } from './OrbitWorkspace'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -50,6 +51,7 @@ const api = vi.hoisted(() => {
     listGatekeeperVendors: async () => [{ id: 'google', description: { displayName: 'Google' },
       supportedResources: [{ id: 'meeting-prep', title: 'Meeting prep', urlPattern: 'https://calendar.google.com/agenda/:calendarId/*' }] }] }
   return { auth, user, model, stub, history, followUps, memories, name: 'Nova', overseer: { stub },
+    preferredModelId: undefined as string | undefined,
     calendar: undefined as OrbitState['meetingPrep'], nextMeeting, dispose,
     mailbox: undefined as OrbitState['draftMailbox'], prepare, status, approvals }
 })
@@ -61,11 +63,15 @@ vi.mock('@tanstack/react-router', async original => ({
   ...await original<typeof import('@tanstack/react-router')>(), useNavigate: () => () => {},
   Link: ({ children }: { children: ReactNode }) => <span>{children}</span>,
 }))
+vi.mock('../../features/notifications/UnreadStateBridge', async original => ({
+  ...await original<typeof import('../../features/notifications/UnreadStateBridge')>(),
+  UnreadStateBridge: ({ children }: { children: ReactNode }) => children,
+}))
 vi.mock('../../useWorkspaceOpen', () => ({
   useWorkspaceOpen: () => ({
     overseer: api.overseer, metadata: { id: 'abc', orbit: { mainChatId: 0, unanswered: 0, followUps: api.followUps,
       memories: api.memories, meetingPrep: api.calendar, draftMailbox: api.mailbox,
-      settings: { name: api.name, instructions: '', modelId: api.model.id,
+      settings: { name: api.name, instructions: '', preferredModelId: api.preferredModelId,
         dailyBrief: api.calendar ? { time: '08:00', timeZone: 'America/Chicago' } : undefined } } },
   }),
 }))
@@ -80,6 +86,7 @@ afterEach(async () => {
   api.followUps.length = 0
   api.memories.length = 0
   api.name = 'Nova'
+  api.preferredModelId = undefined
   api.calendar = undefined
   api.mailbox = undefined
   api.approvals.length = 0
@@ -97,14 +104,15 @@ afterEach(async () => {
   await page.viewport(size.width, size.height)
 })
 
-const render = async (width: number, available = true) => {
+const render = async (width: number, models = [api.model],
+  view = <OrbitWorkspace id="abc" models={models} family="Claude Opus" />) => {
   await page.viewport(width, 780)
   host = document.body.appendChild(document.createElement('div'))
   host.style.height = '780px'
   root = createRoot(host)
   await act(async () => root.render(
     <TooltipProvider><Toasty>
-      <OrbitWorkspace id="abc" models={available ? [api.model] : []} />
+      {view}
     </Toasty></TooltipProvider>,
   ))
 }
@@ -115,7 +123,7 @@ const click = (label: string) => act(async () => {
   button.click()
 })
 
-it('opens the main chat beside the desktop and sends a starter with the pinned profile', async () => {
+it('opens the main chat beside the desktop and sends a starter without a model to choose', async () => {
   await render(1120)
   expect(host.textContent).toContain('Meet Nova')
   expect(host.querySelector('[aria-label="Nova’s computer"]')!.getClientRects()).toHaveLength(1)
@@ -129,7 +137,51 @@ it('opens the main chat beside the desktop and sends a starter with the pinned p
     name.dispatchEvent(new Event('input', { bubbles: true }))
   })
   await click('Save preferences')
-  expect(api.stub.setOrbitSettings).toHaveBeenCalledWith(expect.objectContaining({ name: 'Juniper', modelId: api.model.id }))
+  expect(api.stub.setOrbitSettings).toHaveBeenCalledWith(expect.objectContaining({ name: 'Juniper', preferredModelId: undefined }))
+})
+
+it('runs on the newest model once the preferred one is gone, and offers a way back to automatic', async () => {
+  const newest = { ...api.model, id: 'opus-next', name: 'Opus Next' }
+  api.preferredModelId = 'opus-retired'
+  await render(1120, [newest, api.model])
+  expect(host.querySelector('header')!.textContent).toContain('Opus Next · High')
+  expect(host.querySelector<HTMLTextAreaElement>('textarea')!.disabled).toBe(false)
+
+  await act(async () => root.unmount())
+  host.remove()
+  api.preferredModelId = api.model.id
+  await render(1120, [newest, api.model])
+  expect(host.querySelector('header')!.textContent).toContain('Opus on Azure · High')
+  await click('Personalize Orbit')
+  await act(async () => { await userEvent.click(page.getByRole('combobox', { name: 'Model' })) })
+  await act(async () => { await userEvent.click(page.getByRole('option', { name: 'Automatic: always the newest' })) })
+  expect(document.querySelector('[role="dialog"]')!.textContent).toContain('Automatic (Opus Next)')
+  await click('Save preferences')
+  expect(api.stub.setOrbitSettings).toHaveBeenLastCalledWith(expect.objectContaining({ preferredModelId: undefined }))
+})
+
+it('keeps a preferred model it cannot run on now until the owner goes back to automatic', async () => {
+  api.preferredModelId = 'opus-retired'
+  await render(1120)
+  await click('Personalize Orbit')
+  await click('Save preferences')
+  expect(api.stub.setOrbitSettings).toHaveBeenLastCalledWith(expect.objectContaining({ preferredModelId: 'opus-retired' }))
+  await click('Personalize Orbit')
+  await act(async () => { await userEvent.click(page.getByRole('combobox', { name: 'Model' })) })
+  await act(async () => { await userEvent.click(page.getByRole('option', { name: 'Automatic: always the newest' })) })
+  await click('Save preferences')
+  expect(api.stub.setOrbitSettings).toHaveBeenLastCalledWith(expect.objectContaining({ preferredModelId: undefined }))
+})
+
+it('picks up what the admin changed when the owner comes back to the page', async () => {
+  const getOrbitWorkspace = vi.fn<AuthenticatedApi['getOrbitWorkspace']>(async () => ({ id: 'abc', models: [api.model], family: 'Claude Opus' }))
+    .mockResolvedValueOnce({ id: 'abc', models: [], family: 'Claude Opus' })
+  Object.assign(api.auth, { getOrbitWorkspace })
+  await render(1120, [], <OrbitPage />)
+  expect(host.textContent).toContain('Orbit needs an available Claude Opus model')
+  await act(async () => { window.dispatchEvent(new Event('focus')) })
+  expect(host.querySelector('header')!.textContent).toContain('Opus on Azure · High')
+  expect(host.querySelector<HTMLTextAreaElement>('textarea')!.disabled).toBe(false)
 })
 
 it.each([360, 1120])('keeps both daily brief fields inside the settings dialog at %i px', async width => {
@@ -145,7 +197,8 @@ it.each([360, 1120])('keeps both daily brief fields inside the settings dialog a
 })
 
 it('opens chat first on a phone and blocks sending without an eligible model', async () => {
-  await render(360, false)
+  await render(360, [])
+  expect(host.textContent).toContain('Orbit needs an available Claude Opus model')
   const desktop = host.querySelector('[aria-label="Nova’s computer"]')!
   expect(desktop.getClientRects()).toHaveLength(0)
   expect(host.querySelector<HTMLTextAreaElement>('textarea')!.disabled).toBe(true)

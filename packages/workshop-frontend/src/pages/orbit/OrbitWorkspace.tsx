@@ -15,14 +15,20 @@ import { OrbitComputer } from '../../features/orbit/OrbitComputer'
 import { useWorkpieces } from '../../hooks/useWorkpieces'
 import { useWorkspaceOpen } from '../../useWorkspaceOpen'
 
-export type OrbitWorkspaceProps = { id: string; models: AiChatAuthorInfo[] }
+export type OrbitWorkspaceProps = {
+  id: string
+  /** The models Orbit can run on, newest first. */
+  models: AiChatAuthorInfo[]
+  /** The name of the model family the deployment runs Orbit on. */
+  family: string
+}
 
 const panels = [
   ['chat', ChatCircleDots, 'Chat'], ['tasks', ListChecks, 'Tasks'],
   ['memory', BookOpen, 'Memory'], ['computer', Desktop, 'Computer'],
 ] as const
 
-export const OrbitWorkspace = ({ id, models }: OrbitWorkspaceProps) => {
+export const OrbitWorkspace = ({ id, models, family }: OrbitWorkspaceProps) => {
   const { authenticatedApi } = useAuthenticatedApi()
   const navigate = useNavigate()
   const { overseer, metadata, error, retry } = useWorkspaceOpen({
@@ -68,12 +74,14 @@ export const OrbitWorkspace = ({ id, models }: OrbitWorkspaceProps) => {
     </div>
   )
   if (!overseer || !orbit) return <p role="status" className="p-6 text-sm text-kumo-subtle">Loading conversation…</p>
-  const modelId = models.find(m => m.id === orbit.settings.modelId)?.id ?? null
+  // The server picks the same one: the newest unless the owner prefers another that is available.
+  const model = models.find(m => m.id === orbit.settings.preferredModelId) ?? models.at(0)
+  const modelId = model?.id ?? null
   const name = orbit.settings.name
   const personalize = () => setSettingsOpen(true)
-  const notice = !modelId ? 'Choose an available Opus 5.5 profile to start.'
+  const notice = !modelId ? `Orbit needs an available ${family} model to start.`
     : orbit.paused === 'unanswered' ? 'Daily briefs paused after three unanswered messages.'
-      : orbit.paused ? 'Daily briefs paused. Check your model profile.' : undefined
+      : orbit.paused ? 'Daily briefs paused because no model was available. Send a message to start them again.' : undefined
 
   return (
     <div ref={container} className="@container flex h-full flex-col bg-kumo-base text-kumo-default">
@@ -81,7 +89,7 @@ export const OrbitWorkspace = ({ id, models }: OrbitWorkspaceProps) => {
         <Planet weight="duotone" size={26} className="shrink-0 text-kumo-brand" />
         <div className="min-w-0 flex-1">
           <h1 className="truncate text-sm font-semibold">Orbit <span className="font-normal text-kumo-subtle">/ {name}</span></h1>
-          <p className="text-xs text-kumo-subtle">Opus 5.5 · High</p>
+          <p className="truncate text-xs text-kumo-subtle">{model ? `${model.name} · High` : 'No model available'}</p>
         </div>
         <nav aria-label="Orbit views" className="flex gap-0.5 rounded-xl bg-kumo-tint p-1">
           {panels.map(([key, Icon, label]) => (
@@ -130,7 +138,7 @@ export const OrbitWorkspace = ({ id, models }: OrbitWorkspaceProps) => {
         </div>
       </div>
       </OrbitActions>
-      {settingsOpen && <OrbitSettingsDialog state={orbit} models={models} onClose={() => setSettingsOpen(false)}
+      {settingsOpen && <OrbitSettingsDialog state={orbit} models={models} family={family} onClose={() => setSettingsOpen(false)}
         onSave={settings => overseer.stub.setOrbitSettings(settings)} />}
     </div>
   )
