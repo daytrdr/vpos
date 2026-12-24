@@ -2178,6 +2178,14 @@ describe('ChatSession', () => {
       expect(await session.compactionSummary(6)).toBe('The summary.')
     })
 
+    it('reads as why when the workspace keeps it to itself', async () => {
+      const fake = fakeOverseer(Promise.resolve([{ ...chat(0, 'Chat', 1), compactedTo: 6 }]), { 0: page(userMessage(6, 'recent')) })
+      const session = await started(fake)
+      fake.getChatHistory.mockResolvedValueOnce({ ...page(userMessage(6, 'recent')), compacted: { to: 6 } })
+
+      expect(await session.compactionSummary(6)).toContain('isn’t shown')
+    })
+
     it('is not asked for over a connection that is down', async () => {
       const connection = down()
       connection.down = false

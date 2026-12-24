@@ -74,8 +74,11 @@ export type StepUsage = {
   modelSteps?: number;
 };
 
-/** One compaction checkpoint of a chat: the summary that replaces its messages before `to`. */
-export type ChatCompaction = { to: number; summary: string };
+/**
+ * One compaction checkpoint of a chat: the summary that replaces its messages before `to`, absent
+ * where the Workshop doesn't show it.
+ */
+export type ChatCompaction = { to: number; summary?: string };
 
 /** Canonical state observed after one agent activation ends. */
 export type AgentTurnResult = {

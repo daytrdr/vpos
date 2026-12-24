@@ -1058,6 +1058,31 @@ describe("client delivery of worktree content", () => {
     expect((await client.getChatHistory(999, undefined, 2)).messages).toEqual([]);
   }));
 
+  it("getChatHistory withholds a summary Anthropic wrote, and every later one, which builds on it",
+      () => withClient(async (impl, client) => {
+    addChat(impl, 1);
+    for (let sequence of [0, 1, 2, 3]) {
+      impl.storage.chats.put({chatId: 1, sequence, type: "message", message: `message ${sequence}`,
+        author: USER, timestamp: new Date(sequence)});
+    }
+    let checkpoint = (compactedTo: number, block?: string) => impl.storage.chatCompactions.put({
+      chatId: 1, compactedTo, summary: `summary to ${compactedTo}`,
+      ...(block !== undefined && {anthropicCompactionBlock: block}),
+      ...buildCompactionState(chatMessages(impl, 1), compactedTo, [], undefined),
+    });
+    checkpoint(1);
+    checkpoint(2, JSON.stringify({type: "compaction", content: "summary to 2"}));
+    checkpoint(3);
+    impl.storage.chatMeta.put({...impl.storage.chatMeta.get(1)!, compactedTo: 3});
+
+    let pages = [await client.getChatHistory(1), await client.getChatHistory(1, 3),
+                 await client.getChatHistory(1, 2)];
+    expect(pages.map(page => [page.compacted?.to, page.compacted?.summary]))
+        .toEqual([[3, undefined], [2, undefined], [1, "summary to 1"]]);
+    // The agent still works from it.
+    expect(impl.loadChatHistory(1).checkpoint.summary).toBe("summary to 3");
+  }));
+
   it("bounded history stops a page once its code changes pass the inline budget, keeping one",
       () => withClient(async (impl, client) => {
     addChat(impl, 1);

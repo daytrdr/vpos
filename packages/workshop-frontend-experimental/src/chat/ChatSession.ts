@@ -984,8 +984,9 @@ export class ChatSession {
    * What a compaction left the agent to work from in place of the messages before `compactedTo`
    * (`DividerItem.compactedTo`), as Markdown. The workspace gives it with a page of the history
    * read as compactions bound it (`AiChatHistoryPage.compacted`, without a `limit`): the page
-   * before `compactedTo + 1` is the one message at the cut, so little else comes with it. Read
-   * once for each compaction, and again after a failure, which rejects with why.
+   * before `compactedTo + 1` is the one message at the cut, so little else comes with it. A
+   * summary the workspace keeps to itself reads as why. Read once for each compaction, and again
+   * after a failure, which rejects with why.
    */
   compactionSummary = (compactedTo: number): Promise<string> => {
     const known = this.#summaries.get(compactedTo)
@@ -994,7 +995,7 @@ export class ChatSession {
     if (!overseer || this.options.connection?.down) return Promise.reject(new Error('The workspace can’t be reached right now.'))
     const reading = Promise.resolve(overseer.getChatHistory(this.chatId, compactedTo + 1)).then(({ compacted }) => {
       if (compacted?.to !== compactedTo) throw new Error('That summary is no longer kept.')
-      return compacted.summary
+      return compacted.summary ?? 'The summary isn’t shown, because it can repeat the agent’s private instructions.'
     })
     this.#summaries.set(compactedTo, reading)
     reading.catch(() => {
