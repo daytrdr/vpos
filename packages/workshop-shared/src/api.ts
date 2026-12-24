@@ -5799,6 +5799,7 @@ const SUGGESTED_MODEL_CATALOG = {
   },
   "anthropic": {
     "claude-opus-5-5": {name: "Claude Opus 5.5", contextWindow: 1000000},
+    "claude-opus-5-6": {name: "Claude Opus 5.6", contextWindow: 1000000},
     "claude-sonnet-5-5": {name: "Claude Sonnet 5.5", contextWindow: 1000000},
     "claude-haiku-5-5": {name: "Claude Haiku 5.5", contextWindow: 1000000},
     "claude-fable-5-2": {name: "Claude Fable 5.2", contextWindow: 1000000},
