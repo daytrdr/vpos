@@ -160,6 +160,9 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
   const storedSecretsUsable = source !== null && apiUrl.trim() === (source.config.apiUrl ?? '')
   const effectiveApiToken = apiToken === null && !storedSecretsUsable ? '' : apiToken
 
+  // Only requests to language models use token limits.
+  const takesTokenLimits = selection !== null && modelKind(selection.provider, modelId.trim()) === 'language'
+
   // Reset all state when dialog closes
   useEffect(() => {
     if (!visible) {
@@ -236,10 +239,10 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
       newErrors.apiUrl = 'Please enter the Ollama API URL'
     }
 
-    if (parseTokenLimit(contextWindow) === null) {
+    if (takesTokenLimits && parseTokenLimit(contextWindow) === null) {
       newErrors.contextWindow = 'Please enter a positive whole number of tokens'
     }
-    if (parseTokenLimit(outputLimit) === null) {
+    if (takesTokenLimits && parseTokenLimit(outputLimit) === null) {
       newErrors.outputLimit = 'Please enter a positive whole number of tokens'
     }
 
@@ -279,8 +282,8 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
       }
 
       const extraHeaders = gatewayMode ? undefined : headerRowsToRecord(headerRows)
-      const contextWindowTokens = parseTokenLimit(contextWindow)
-      const outputLimitTokens = parseTokenLimit(outputLimit)
+      const contextWindowTokens = takesTokenLimits && parseTokenLimit(contextWindow)
+      const outputLimitTokens = takesTokenLimits && parseTokenLimit(outputLimit)
       const config: RedactedAiModelConfig = {
         provider: selection!.provider,
         model: finalModelId,
@@ -450,7 +453,7 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
             />
           )}
 
-          {selection && (
+          {selection && (showCredentials || takesTokenLimits) && (
             <Collapsible.Root
               open={advancedOpen}
               onOpenChange={setAdvancedOpen}
@@ -488,26 +491,30 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
                       }}
                     />
                   )}
-                  <Input
-                    label="Context Window"
-                    inputMode="numeric"
-                    placeholder="(default)"
-                    description="The maximum tokens one request may total. Leave blank to use the model's built-in default."
-                    value={contextWindow}
-                    onChange={(e) => { setContextWindow(e.target.value); setErrors(prev => ({ ...prev, contextWindow: '' })) }}
-                    error={errors.contextWindow}
-                    variant={errors.contextWindow ? 'error' : 'default'}
-                  />
-                  <Input
-                    label="Output Limit"
-                    inputMode="numeric"
-                    placeholder="(default)"
-                    description="The maximum tokens in one response, also reserved out of the context window. Leave blank to use the model's built-in default."
-                    value={outputLimit}
-                    onChange={(e) => { setOutputLimit(e.target.value); setErrors(prev => ({ ...prev, outputLimit: '' })) }}
-                    error={errors.outputLimit}
-                    variant={errors.outputLimit ? 'error' : 'default'}
-                  />
+                  {takesTokenLimits && (
+                    <>
+                      <Input
+                        label="Context Window"
+                        inputMode="numeric"
+                        placeholder="(default)"
+                        description="The maximum tokens one request may total. Leave blank to use the model's built-in default."
+                        value={contextWindow}
+                        onChange={(e) => { setContextWindow(e.target.value); setErrors(prev => ({ ...prev, contextWindow: '' })) }}
+                        error={errors.contextWindow}
+                        variant={errors.contextWindow ? 'error' : 'default'}
+                      />
+                      <Input
+                        label="Output Limit"
+                        inputMode="numeric"
+                        placeholder="(default)"
+                        description="The maximum tokens in one response, also reserved out of the context window. Leave blank to use the model's built-in default."
+                        value={outputLimit}
+                        onChange={(e) => { setOutputLimit(e.target.value); setErrors(prev => ({ ...prev, outputLimit: '' })) }}
+                        error={errors.outputLimit}
+                        variant={errors.outputLimit ? 'error' : 'default'}
+                      />
+                    </>
+                  )}
                 </div>
               </Collapsible.DefaultPanel>
             </Collapsible.Root>
