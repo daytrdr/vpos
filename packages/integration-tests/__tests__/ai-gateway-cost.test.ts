@@ -180,6 +180,8 @@ it("an admin's modes, added models and say over users' own decide which models r
         ADDED_VIEW,
       ],
       defaultReasoning: null,
+      orbitFamily: "claude-opus",
+      orbitFamilies: before.orbitFamilies,
       userModelsEnabled: true,
       modelsDevSuggestions: false,
     });
@@ -425,7 +427,11 @@ it("an admin turns on a provider beside the environment's, and tests what one an
         offProvider("openai"), offProvider("google"), offProvider("openrouter"),
       ],
       models: on.models,
+      orbitFamilies: on.orbitFamilies,
     });
+    // Its models give Orbit something to run on.
+    expect(before.orbitFamilies).toEqual([{ id: "claude-opus", name: "Claude Opus" }]);
+    expect(on.orbitFamilies[0]).toMatchObject({ id: "claude-opus", newest: expect.any(String) });
     const added = on.models.slice(before.models.length);
     expect(on.models.slice(0, before.models.length)).toEqual(before.models);
     expect(ids(added)).toEqual(Object.keys(SUGGESTED_MODELS.anthropic));
