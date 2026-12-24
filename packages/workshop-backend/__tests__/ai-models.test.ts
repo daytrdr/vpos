@@ -746,6 +746,7 @@ describe("getModel direct routing (no gateway)", () => {
   });
 
   it.each([
+    ["anthropic", "claude-opus-5-6", "Claude Opus 5.6", 1_000_000],
     ["anthropic", "claude-opus-5-5", "Claude Opus 5.5", 1_000_000],
     ["anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000],
     ["anthropic", "claude-fable-5-2", "Claude Fable 5.2", 1_000_000],
@@ -1401,6 +1402,7 @@ describe("gateway model reasoning levels", () => {
 
   // What an agent's turn asks each catalog model for while no level is set.
   const BUILT_IN: [AiModelConfig["provider"], string, BuiltInReasoning][] = [
+    ["anthropic", "claude-opus-5-6", "adaptive"],
     ["anthropic", "claude-opus-5-5", "adaptive"],
     ["anthropic", "claude-sonnet-5-5", "adaptive"],
     ["anthropic", "claude-haiku-5-5", "adaptive"],
