@@ -30,6 +30,7 @@ export const OrbitSettingsDialog = ({ state, models, family, onSave, onClose }: 
   const [end, setEnd] = useState(settings.quietHours?.end ?? '07:00')
   // Kept even while Orbit cannot run on it, so that saving something else does not forget it.
   const [preferredModelId, setPreferredModelId] = useState(settings.preferredModelId)
+  const retired = models.some(m => m.id === settings.preferredModelId) ? undefined : settings.preferredModelId
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const save = async () => {
@@ -59,12 +60,13 @@ export const OrbitSettingsDialog = ({ state, models, family, onSave, onClose }: 
           <InputArea label="Standing instructions" rows={3} maxLength={2000} value={instructions}
             placeholder="My working hours, priorities, and how I like to get updates…"
             onChange={e => setInstructions(e.target.value)} />
-          {models.length > 1 && (
-            <Select label="Model" className="w-full"
-              value={models.find(m => m.id === preferredModelId)?.id ?? AUTOMATIC}
+          {(models.length > 1 || settings.preferredModelId !== undefined) && (
+            <Select label="Model" className="w-full" value={preferredModelId ?? AUTOMATIC}
               onValueChange={value => setPreferredModelId(value === AUTOMATIC || !value ? undefined : value)}
-              renderValue={value => models.find(m => m.id === value)?.name ?? `Automatic (${models[0].name})`}>
+              renderValue={value => models.find(m => m.id === value)?.name
+                ?? (value === AUTOMATIC ? `Automatic (${models.at(0)?.name ?? 'none available'})` : `${value} (not available now)`)}>
               <Select.Option value={AUTOMATIC}>Automatic: always the newest</Select.Option>
+              {retired && <Select.Option value={retired}>{retired} (not available now)</Select.Option>}
               {models.map(m => <Select.Option value={m.id} key={m.id}>{m.name} · {m.id}</Select.Option>)}
             </Select>
           )}

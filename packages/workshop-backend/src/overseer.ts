@@ -1737,16 +1737,16 @@ class OverseerImpl implements AgentHooks {
     }
     const {preferredModelId, dailyBrief} = input;
     const topics = watchTopics(input.watchlist);
-    if (topics.length && (topics.some(t => !current.settings.watchlist?.includes(t)) ||
-        (dailyBrief && current.nextBriefAt === undefined))) {
+    // A brief that waits for a model is still on, so saving another setting does not start it.
+    const startsBrief = dailyBrief && current.nextBriefAt === undefined && current.paused !== "model";
+    if (topics.length && (startsBrief || topics.some(t => !current.settings.watchlist?.includes(t)))) {
       // On reopen, the ambient facet may still be installing. Validate the grant directly.
       if (!await this.ownerUserDo().canSearchForOrbit()) {
         throw new Error("Enable Web Search in Connections, then reopen Orbit to use the watchlist.");
       }
     }
-    // A preference or a brief kept as it was needs no model now: another edit must not lose it.
     const chosen = preferredModelId !== undefined && preferredModelId !== current.settings.preferredModelId;
-    if (chosen || (dailyBrief && !current.settings.dailyBrief)) {
+    if (chosen || startsBrief) {
       const {aiModel} = await this.ownerUserDo().getChatContext(preferredModelId ?? null, undefined, "turn");
       if (chosen && aiModel?.profile.id !== preferredModelId) {
         throw new Error("Orbit cannot run on that profile now. Reopen Orbit to see the available ones.");

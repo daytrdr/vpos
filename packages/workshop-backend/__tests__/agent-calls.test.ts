@@ -959,8 +959,10 @@ describe("Orbit daily brief", () => {
     freshImpl(async impl => {
       dueOrbitBrief(impl);
       const get = impl.users.get;
-      impl.users.get = () => ({...get(), getChatContext: async () => { throw new Error("Orbit needs a model."); }});
-      const {settings} = impl.storage.orbit.get();
+      impl.users.get = () => ({...get(), canSearchForOrbit: async () => false,
+        getChatContext: async () => { throw new Error("Orbit needs a model."); }});
+      const state = impl.storage.orbit.get(), settings = {...state.settings, watchlist: ["Example Corp"]};
+      impl.storage.orbit.put({...state, settings, nextBriefAt: undefined, paused: "model"});
       await impl.setOrbitSettings({...settings, name: "Sage"});
       expect(impl.storage.orbit.get()).toMatchObject(
           {settings: {...settings, name: "Sage"}, nextBriefAt: expect.any(Number)});

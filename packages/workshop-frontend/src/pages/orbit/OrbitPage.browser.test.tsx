@@ -160,12 +160,17 @@ it('runs on the newest model once the preferred one is gone, and offers a way ba
   expect(api.stub.setOrbitSettings).toHaveBeenLastCalledWith(expect.objectContaining({ preferredModelId: undefined }))
 })
 
-it('keeps a preferred model it cannot run on now when something else is saved', async () => {
+it('keeps a preferred model it cannot run on now until the owner goes back to automatic', async () => {
   api.preferredModelId = 'opus-retired'
   await render(1120)
   await click('Personalize Orbit')
   await click('Save preferences')
   expect(api.stub.setOrbitSettings).toHaveBeenLastCalledWith(expect.objectContaining({ preferredModelId: 'opus-retired' }))
+  await click('Personalize Orbit')
+  await act(async () => { await userEvent.click(page.getByRole('combobox', { name: 'Model' })) })
+  await act(async () => { await userEvent.click(page.getByRole('option', { name: 'Automatic: always the newest' })) })
+  await click('Save preferences')
+  expect(api.stub.setOrbitSettings).toHaveBeenLastCalledWith(expect.objectContaining({ preferredModelId: undefined }))
 })
 
 it('picks up what the admin changed when the owner comes back to the page', async () => {

@@ -301,7 +301,7 @@ export class ComputerTask {
             this.update({ message: 'Checking the desktop again. The last response was unclear.' })
             continue
           }
-          this.pause(reason.includes('profile') ? 'Check the selected Orbit model and reconnect.'
+          this.pause(reason.includes('profile') ? 'Orbit’s model changed or is not available. Reload this page, then reconnect.'
             : reason.includes('Usage limit') ? 'Model usage limit reached. Check your usage before resuming.'
             : 'The model could not read this screen. Check the connection and resume to try again.')
           return
