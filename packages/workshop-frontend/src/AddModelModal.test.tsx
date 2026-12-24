@@ -138,6 +138,26 @@ describe('AddModelModal', () => {
       .toBe(chatModelsOnly)
   })
 
+  it('takes no token limits for a model that is not a language model', async () => {
+    const { addModel } = await render({ type: 'add' })
+    await choose('Other OpenAI...')
+    await click(button('Advanced Settings'))
+    await type(labeledInput('Context Window'), '4096')
+    await type(labeledInput('Output Limit'), 'not a number')
+    await type(labeledInput('Model ID'), 'gpt-image-2.6-sunburst')
+    expect(document.body.textContent).not.toContain('Context Window')
+    expect(document.body.textContent).not.toContain('Output Limit')
+
+    await type(labeledInput('Display Name'), 'GPT Image')
+    await type(labeledInput('API Token'), 'token')
+    await click(button('Add Model'))
+    expect(addModel).toHaveBeenCalledWith(
+      { type: 'agent', id: 'gpt-image-2.6-sunburst', name: 'GPT Image' },
+      { provider: 'openai', model: 'gpt-image-2.6-sunburst', apiToken: 'token' },
+      undefined,
+    )
+  })
+
   it('sends withheld secrets back as null when they are left untouched', async () => {
     const { updateModel } = await render({ type: 'edit', source: { profile: PROFILE, config: CONFIG } })
     expect(labeledInput('API Token').value).toBe('')
