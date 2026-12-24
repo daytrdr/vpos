@@ -43,6 +43,16 @@ it("only the Orbit owner can submit a frame to the selected high-effort model wi
           .rejects.toThrow("Open Orbit");
       await expect(Promise.resolve(ws.suggestOrbitComputerStep({...request, screenshot: "wrong"})))
           .rejects.toThrow("Capture");
+      // The newest Opus runs Orbit until the owner prefers another one it can run on.
+      await api.addModel({id: "older", name: "Older", type: "agent"},
+          {model: "claude-opus-5", provider: "anthropic", apiUrl: "https://orbit-model.example", apiToken: "test"});
+      expect((await api.getOrbitWorkspace()).models.map(m => m.id)).toEqual([request.modelId, "older"]);
+      const settings = {name: "Nova", instructions: ""};
+      await expect(Promise.resolve(ws.setOrbitSettings({...settings, modelId: "missing"})))
+          .rejects.toThrow("Orbit cannot run on that profile");
+      await ws.setOrbitSettings({...settings, modelId: "older"});
+      await expect(Promise.resolve(ws.suggestOrbitComputerStep(request))).rejects.toThrow("Open Orbit");
+      await ws.setOrbitSettings({...settings, modelId: null});
       expect(sent).toHaveLength(0);
       expect(await ws.suggestOrbitComputerStep(request)).toEqual(step);
       expect(sent).toHaveLength(1);

@@ -1,5 +1,5 @@
 import { parseMcpAuthorization } from "@gadgets/workshop-shared/mcp-oauth";
-import { supportsOrbit } from "./orbit.js";
+import { allowsOrbit, familyName, orbitVersion } from "./orbit.js";
 import { RpcStub } from "capnweb";
 import type { BoundHookInfo, ChatReadState, ChatTimelineHead, FrequentVisit, OutputsSubscriber, OwnBlueprintsSubscriber, UnreadStateScope, UnreadStateSubscriber, UserPreferences, UserPreferencesSubscriber, UserPreferencesUpdate, UserUnreadState, UnreadThread, UserUnreadSummary, VisitTarget, WorkpieceId, WorkspaceHooks, WorkspaceHooksSubscriber, WorkspaceSummary, WorkspaceSummarySubscriber, WorkspaceUnreadSummary, WorkspacesSubscriber } from "@gadgets/workshop-shared/api";
 import type { WorkspaceListing } from "./workspace-listing.js";
@@ -22,6 +22,7 @@ import {
 import { chatKey, chatKeyPrefix } from "./storage-schema/overseer-storage.js";
 import { recordAnalytics } from "./analytics";
 import { createWorkshopLogger } from "./observability";
+import { DEFAULT_ADMIN_CONFIG } from "./storage-schema/admin-settings-storage.js";
 import { getGatewayModels, type GatewayModels } from "./ai-gateway.js";
 import { utcDayKey, nextUtcMidnightIso, DailyQuotaResult } from "./ai-gateway-billing/limits/config.js";
 import { isCloudflareLimitsEnabled } from "./ai-gateway-billing/config.js";
@@ -2183,7 +2184,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
   /**
    * Resolve `modelId` for a new turn, run in `harness`. Throws for a harness the deployment does
-   * not offer (see AdminConfig.agentHarnesses).
+   * not offer (see AdminConfig.agentHarnesses). For Orbit, `modelId` is a preference: the newest
+   * available model of the deployment's Orbit family stands in for one that is null or that Orbit
+   * cannot run on now.
    *
    * DO NOT MAKE PUBLIC -- returns API keys. Pure read: call sites replay it across DO resets
    * via retryOnDoReset, so it must stay free of writes and side effects.
@@ -2194,11 +2197,16 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     let result: UserChatContext = {
       profile: this.storage.profile.get()
     };
-    if (orbit && (this.#isBlocked() || !modelId || !this.#orbitModel(modelId, models))) {
-      // Only a confirmed refusal returns a model-less context to a scheduled brief.
-      // Lookup failures must still reach the workspace alarm for retry.
-      if (orbit === "brief") return result;
-      throw new Error("Choose an available Claude Opus 5.5 profile with high effort in Orbit.");
+    if (orbit) {
+      let usable = this.#isBlocked() ? [] : this.#orbitModels(models);
+      modelId = (usable.find(model => model.id === modelId) ?? usable[0])?.id ?? null;
+      if (!modelId) {
+        // Only a confirmed refusal returns a model-less context to a scheduled brief.
+        // Lookup failures must still reach the workspace alarm for retry.
+        if (orbit === "brief") return result;
+        throw new Error(`Orbit needs an available ${familyName(this.#orbitFamily(models))} profile ` +
+            "that allows high effort.");
+      }
     }
     if (modelId) {
       result.aiModel = this.#resolveModel(modelId, models);
@@ -2248,17 +2256,21 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     return models && !models.userModels ? undefined : this.storage.aiModels.get(id);
   }
 
-  #orbitModel(id: string, models: GatewayModels | null): boolean {
-    const gateway = models?.get(id);
-    if (gateway && (gateway.mode !== "enabled" ||
-        (gateway.settings?.reasoning && gateway.settings.reasoning !== "high"))) return false;
-    const record = this.#resolveModel(id, models);
-    return !!record && supportsOrbit(record.config, !!models);
+  // Outside AI Gateway mode the models are the user's own, and Orbit keeps to the default family.
+  #orbitFamily(models: GatewayModels | null): string {
+    return models?.orbitFamily ?? DEFAULT_ADMIN_CONFIG.orbitFamily;
   }
 
-  async #orbitModels(): Promise<AiChatAuthorInfo[]> {
-    const gateway = await getGatewayModels(this.env);
-    return this.#listedModels("language", gateway).filter(model => this.#orbitModel(model.id, gateway));
+  /** The models Orbit can run on, newest first. */
+  #orbitModels(models: GatewayModels | null): AiChatAuthorInfo[] {
+    const version = ({id}: AiChatAuthorInfo): number => {
+      const gateway = models?.get(id);
+      if (gateway && !allowsOrbit(gateway)) return 0;
+      const record = this.#resolveModel(id, models);
+      return (record && orbitVersion(this.#orbitFamily(models), record.config, !!models)) ?? 0;
+    };
+    return this.#listedModels("language", models).filter(model => version(model) > 0)
+        .toSorted((a, b) => version(b) - version(a));
   }
 
   /** Check an existing Web Search grant for an unattended brief without provisioning an account. */
@@ -2271,8 +2283,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     return record?.vendorId === "websearch" && !!record.description.singleton;
   }
 
-  async getOrbitWorkspace(): Promise<{id: string, models: AiChatAuthorInfo[]}> {
-    const models = await this.#orbitModels();
+  async getOrbitWorkspace(): Promise<{id: string, models: AiChatAuthorInfo[], family: string}> {
+    const gateway = await getGatewayModels(this.env);
+    const models = this.#orbitModels(gateway);
     // No await between lookup and registration: concurrent tabs get the same workspace.
     let id = this.storage.orbitWorkspaceId.get();
     if (!id) {
@@ -2280,7 +2293,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       this.storage.gadgets.put({id, title: "Orbit", created: new Date()});
       this.storage.orbitWorkspaceId.put(id);
     }
-    return {id, models};
+    return {id, models, family: familyName(this.#orbitFamily(gateway))};
   }
 
   async listWorkspaces(): Promise<WorkspaceMetadataWithTimestamps[]> {
@@ -2322,13 +2335,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
   /** The stored record of one of the user's workspaces, whose `created` the Overseer reads once to
    * date a workspace older than the directory. */
-  async getWorkspace(id: string): Promise<(GadgetRecord & {orbitModelId?: string | null}) | null> {
+  async getWorkspace(id: string): Promise<(GadgetRecord & {isOrbit?: boolean}) | null> {
     const record = this.storage.gadgets.get(id);
-    if (record && id === this.storage.orbitWorkspaceId.get()) {
-      const models = await this.#orbitModels();
-      return {...record, orbitModelId: models.length === 1 ? models[0].id : null};
-    }
-    return record || null;
+    return record ? {...record, isOrbit: id === this.storage.orbitWorkspaceId.get()} : null;
   }
 
   async newWorkspace(id: string, title: string): Promise<void> {

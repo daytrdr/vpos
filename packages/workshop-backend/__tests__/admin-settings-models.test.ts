@@ -766,6 +766,35 @@ describe("AdminSettings gateway model settings", () => {
     expect(await level()).toEqual({ stored: null, view: null });
     expect(JSON.parse(mirror.current!).defaultReasoning).toBeNull();
   });
+
+  it("moves Orbit only to a family with a model it can run on, and lists those", async () => {
+    const { inDo } = adminSettings({ ...GATEWAY, CF_AI_GATEWAY_PROVIDERS: "anthropic,openai" });
+    const orbit = () => inDo(async admin => {
+      const { orbitFamily, orbitFamilies } = (await admin.getSettings("admin")).gatewayModels!;
+      return { orbitFamily, orbitFamilies };
+    });
+    expect(await orbit()).toEqual({
+      orbitFamily: "claude-opus",
+      orbitFamilies: expect.arrayContaining([
+        { id: "claude-opus", name: "Claude Opus", newest: "Claude Opus 5.6" },
+        { id: "gpt-sol", name: "GPT Sol", newest: "GPT-6.2 Sol" },
+      ]),
+    });
+
+    await inDo(admin => admin.setOrbitFamily("gpt-sol", ACTOR));
+    expect((await orbit()).orbitFamily).toBe("gpt-sol");
+    await expect(inDo(admin => admin.setOrbitFamily("gpt-image", ACTOR))).rejects.toThrow("gpt-image");
+
+    // Orbit asks for high effort, so another level keeps a model out of it. The family in use
+    // stays listed.
+    await inDo(admin => admin.setGatewayModelSettings("gpt-6.2-sol", { reasoning: "low" }, ACTOR));
+    await inDo(admin => admin.setGatewayModelMode("claude-opus-5-6", "disabled", ACTOR));
+    await inDo(admin => admin.setGatewayModelMode("claude-opus-5-5", "hidden", ACTOR));
+    const { orbitFamilies } = await orbit();
+    expect(orbitFamilies).toContainEqual({ id: "gpt-sol", name: "GPT Sol" });
+    expect(orbitFamilies.map(({ id }) => id)).not.toContain("claude-opus");
+    await expect(inDo(admin => admin.setOrbitFamily("claude-opus", ACTOR))).rejects.toThrow("claude-opus");
+  });
 });
 
 describe("AdminSettings added models that behave like another", () => {
@@ -1919,6 +1948,8 @@ describe("AdminSettings outside AI Gateway mode", () => {
         admin.setGatewayModelSettings("claude-test", { reasoning: "low" }, ACTOR)))
         .rejects.toThrow(NOT_GATEWAY);
     await expect(inDo(admin => admin.setDefaultReasoning("low", ACTOR)))
+        .rejects.toThrow(NOT_GATEWAY);
+    await expect(inDo(admin => admin.setOrbitFamily("gpt-sol", ACTOR)))
         .rejects.toThrow(NOT_GATEWAY);
     await expect(inDo(admin => admin.setGatewayProviderEnabled("openai", true, ACTOR)))
         .rejects.toThrow(NOT_GATEWAY);

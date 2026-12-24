@@ -1424,8 +1424,12 @@ export interface AuthenticatedApi extends RpcTarget {
    */
   newWorkspace(): Promise<RpcStub<Overseer>>;
 
-  /** Find or reserve the signed-in user's private Orbit workspace and list eligible model routes. */
-  getOrbitWorkspace(): Promise<{id: string, models: AiChatAuthorInfo[]}>;
+  /**
+   * Find or reserve the signed-in user's private Orbit workspace, and list the models it can run
+   * on, newest first: those of the deployment's Orbit family, whose name is `family`. See
+   * `OrbitSettings.modelId` for which of them it uses.
+   */
+  getOrbitWorkspace(): Promise<{id: string, models: AiChatAuthorInfo[], family: string}>;
 
   /**
    * List metadata about all the user's workspaces, which hold their gadgets. Used to display the
@@ -2225,6 +2229,10 @@ export type AdminSettingsView = {
      * AdminApi.setDefaultReasoning), or null while the deployment sets none.
      */
     defaultReasoning: ReasoningLevel | null;
+    /** The ID of the family Orbit runs on (see AdminApi.setOrbitFamily). */
+    orbitFamily: string;
+    /** The families Orbit could run on now, and the one it is set to even if that has no model. */
+    orbitFamilies: OrbitModelFamily[];
     /** Whether users may add models of their own (see AdminApi.setUserModelsEnabled). */
     userModelsEnabled: boolean;
     /**
@@ -2233,6 +2241,16 @@ export type AdminSettingsView = {
      */
     modelsDevSuggestions: boolean;
   };
+};
+
+/** A line of models without its version, such as every Claude Opus, that Orbit can run on. */
+export type OrbitModelFamily = {
+  /** The model IDs' shared part, such as `"claude-opus"` or `"gpt-sol"`. */
+  id: string;
+  /** What people call the family, such as `"Claude Opus"`. */
+  name: string;
+  /** The name of its newest model Orbit can run on, absent while there is none. */
+  newest?: string;
 };
 
 /**
@@ -2623,7 +2641,7 @@ export const ADMIN_SETTING_METHODS = [
   "setBanner", "setAccentColor", "setBlueprintFeatured", "promoteFormat", "removeFormat",
   "updateFormat", "setFormatOrder", "setGatewayModelMode", "addGatewayModel",
   "removeGatewayModel", "setUserModelsEnabled", "setModelsDevSuggestions",
-  "setGatewayModelSettings", "setDefaultReasoning", "setGatewayProviderEnabled",
+  "setGatewayModelSettings", "setDefaultReasoning", "setOrbitFamily", "setGatewayProviderEnabled",
   "setUpdateChecksEnabled", "setUpdateCheckIntervalMinutes", "setUpdateMinimumAgeHours",
   "setUpdateNoticeSnoozeHours", "setRestrictedWebFetchHosts", "setRestrictedWebFetchApprovals",
   "setAdminWorkspaceAccess", "setAdminAuditRetentionDays", "setFeedbackReportRetentionDays",
@@ -3865,6 +3883,13 @@ export interface AdminApi {
    * model's built-in behaviour. It never applies to a model a user added.
    */
   setDefaultReasoning(level: ReasoningLevel | null): Promise<void>;
+
+  /**
+   * Set the model family everyone's Orbit runs on, by the ID of one of
+   * `AdminSettingsView.gatewayModels.orbitFamilies`. Orbit uses the newest model of the family
+   * unless its owner prefers another of them. Throws for a family with no model it can run on.
+   */
+  setOrbitFamily(family: string): Promise<void>;
 
   /**
    * Turn a provider on or off beside the ones CF_AI_GATEWAY_PROVIDERS lists. On is the same as
@@ -5900,7 +5925,7 @@ export function modelKind(provider: string, model: string): ModelKind {
 
 /** One frame from an owner-started computer task for a single, tool-free inference. */
 export type OrbitComputerRequest = {
-  /** The selected Orbit profile, checked again before sending the frame. */
+  /** The profile Orbit runs on, checked again before sending the frame. */
   modelId: string;
   /** The owner's goal for this session. */
   task: string;
@@ -5932,7 +5957,10 @@ export type OrbitSettings = {
   name: string;
   /** User-supplied context for future turns, at most 2,000 characters. */
   instructions: string;
-  /** Explicit Opus 5.5 profile, or null until configured. */
+  /**
+   * The profile the owner prefers, or null for the newest one available. The newest also stands
+   * in for a preferred profile while Orbit cannot run on it.
+   */
   modelId: string | null;
   /** Opt in to one daily check-in at HH:mm in the selected IANA time zone. */
   dailyBrief?: {time: string, timeZone: string};
@@ -6002,7 +6030,10 @@ export type OrbitState = {
   nextBriefAt?: number;
   /** Consecutive scheduled briefs without a reply in the main conversation. */
   unanswered: number;
-  /** Why the server stopped automatic check-ins, if it did. */
+  /**
+   * Why the server stopped automatic check-ins, if it did. Those stopped for want of a model start
+   * again when the owner next writes in the main conversation.
+   */
   paused?: "unanswered" | "model";
   /** Open commitments and a bounded history of completed or cancelled ones. */
   followUps?: OrbitFollowUp[];

@@ -1744,8 +1744,12 @@ class OverseerImpl implements AgentHooks {
         throw new Error("Enable Web Search in Connections, then reopen Orbit to use the watchlist.");
       }
     }
-    if (dailyBrief || (modelId !== null && modelId !== current.settings.modelId)) {
-      await this.ownerUserDo().getChatContext(modelId, undefined, "turn");
+    const chosen = modelId !== null && modelId !== current.settings.modelId;
+    if (dailyBrief || chosen) {
+      const {aiModel} = await this.ownerUserDo().getChatContext(modelId, undefined, "turn");
+      if (chosen && aiModel?.profile.id !== modelId) {
+        throw new Error("Orbit cannot run on that profile now. Reopen Orbit to see the available ones.");
+      }
     }
     const latest = this.storage.orbit.get();
     if (!this.ownerId || !latest || JSON.stringify(latest) !== JSON.stringify(current)) {
@@ -2930,8 +2934,15 @@ class OverseerImpl implements AgentHooks {
       if (isChatParticipation(message)) {
         this.enrollChatParticipant(message.chatId, message.author.id);
         const orbit = this.storage.orbit.get();
-        if (orbit?.mainChatId === message.chatId && orbit.unanswered) {
-          this.storage.orbit.put({...orbit, unanswered: 0});
+        if (orbit?.mainChatId === message.chatId) {
+          // The owner's turn found a model, so briefs stopped for want of one can go on.
+          if (orbit.paused === "model" && orbit.settings.dailyBrief) {
+            this.storage.orbit.put({...orbit, unanswered: 0, paused: undefined,
+              nextBriefAt: nextOrbitBrief(orbit.settings.dailyBrief, Date.now())});
+            this.#orbitScheduleChanged();
+          } else if (orbit.unanswered) {
+            this.storage.orbit.put({...orbit, unanswered: 0});
+          }
         }
       }
       let counter = this.storage.nextChatSequences.get(message.chatId) ?? {chatId: message.chatId, nextSequence: 0};
@@ -15535,9 +15546,9 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
           this.impl.storage.ownerId.put(userId);
 
           this.#initializeNewWorkspace();
-          if (meta.orbitModelId !== undefined) {
+          if (meta.isOrbit) {
             this.impl.storage.title.put("Orbit");
-            this.impl.initializeOrbit({name: "Nova", instructions: "", modelId: meta.orbitModelId});
+            this.impl.initializeOrbit({name: "Nova", instructions: "", modelId: null});
           }
           return true;
         });
@@ -16951,13 +16962,17 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
 
   async suggestOrbitComputerStep(request: OrbitComputerRequest): Promise<OrbitComputerStep> {
     const {storage, ctx, env} = this.impl;
+    const preferred = storage.orbit.get()?.settings.modelId;
     const current = () => this.isOwner && this.impl.ownerId === this.clientUserId &&
-        storage.orbit.get()?.settings.modelId === request.modelId;
-    if (!current()) throw new Error("Open Orbit and select an available profile.");
+        storage.orbit.get()?.settings.modelId === preferred;
+    if (preferred === undefined || !current()) throw new Error("Open Orbit to start a computer task.");
     checkComputerRequest(request);
     const owner = this.#owner;
-    const {profile, aiModel} = await owner.getChatContext(request.modelId, undefined, "turn");
-    if (!aiModel || !current()) throw new Error("Orbit profile changed.");
+    const {profile, aiModel} = await owner.getChatContext(preferred, undefined, "turn");
+    // The screen goes only to the profile the owner was shown.
+    if (aiModel?.profile.id !== request.modelId || !current()) {
+      throw new Error("Open Orbit again: its model profile changed.");
+    }
     const usage = await checkUsageAndBalance(env, owner);
     if (!usage.allowed || (usage.shouldUseByok && !usage.byokRouting)) {
       throw new Error(usage.reason ?? "Usage limit reached.");

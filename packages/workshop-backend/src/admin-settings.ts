@@ -11,6 +11,7 @@ import { MAX_AGENT_HINT, MAX_ALLOWED_MODELS, adminConfigSeed, assertPermutation,
 import { makeAdminSettingsStorage, type AdminConfig, type AdminSettingsStorage, type FormatCuration } from './storage-schema/admin-settings-storage.js';
 import { getModelTokenLimits } from './agent-compaction.js';
 import { AUTO_ROUTER_PROVIDER_NAMES, AiGatewayConfig, GatewayModels, assertGatewayProvider, gatewayModelConfig, gatewayRunConfig, getAiGatewayConfig, isCatalogModel } from './ai-gateway.js';
+import { orbitFamilies } from './orbit.js';
 import { AgentTurnError, completeText } from './ai-invoke.js';
 import { gatewayBuiltInReasoning, gatewayReasoningLevels, getModel, isRuntimeModel } from './ai-models.js';
 import { SITE_LOGO_R2_KEY, siteLogoImage, validateSiteLogo } from './site-logo.js';
@@ -1021,6 +1022,8 @@ export class AdminSettings extends DurableObject<Cloudflare.Env> {
           };
         }),
         defaultReasoning: config.defaultReasoning,
+        orbitFamily: config.orbitFamily,
+        orbitFamilies: orbitFamilies(models.all, config.orbitFamily),
         userModelsEnabled: models.userModels,
         modelsDevSuggestions: config.modelsDevSuggestions,
       };
@@ -1116,6 +1119,18 @@ export class AdminSettings extends DurableObject<Cloudflare.Env> {
       : Promise<void> {
     this.#requireGateway();
     await this.updateAdminConfig({ defaultReasoning: level }, actor);
+  }
+
+  /** Set the model family Orbit runs on. Throws unless Orbit could run on one of its models now. */
+  async setOrbitFamily(family: string, actor: AdminSettingActor): Promise<void> {
+    await this.#mutateAdminConfig(actor, config => {
+      let models = new GatewayModels(this.#requireGateway(), config).all;
+      if (!orbitFamilies(models, family).some(({ id, newest }) => id === family && newest)) {
+        throw new Error(`Orbit has no "${family}" model to run on: one must be enabled, with its ` +
+            "reasoning level unset or high.");
+      }
+      return { ...config, orbitFamily: family };
+    });
   }
 
   // The model `model` describes, as it is stored once added. Throws outside AI Gateway mode, and
@@ -1770,6 +1785,10 @@ export class AdminApiImpl extends RpcTarget implements AdminApi {
 
   setDefaultReasoning(level: ReasoningLevel | null): Promise<void> {
     return this.admin.setDefaultReasoning(level, this.#actor("setDefaultReasoning"));
+  }
+
+  setOrbitFamily(family: string): Promise<void> {
+    return this.admin.setOrbitFamily(family, this.#actor("setOrbitFamily"));
   }
 
   setGatewayProviderEnabled(provider: AiModelProvider, enabled: boolean): Promise<void> {

@@ -436,6 +436,9 @@ export function normalizeAdminConfig(p: Partial<AdminConfig>): AdminConfig {
     modelOrder,
     modelSettings,
     defaultReasoning: isReasoningLevel(p.defaultReasoning) ? p.defaultReasoning : null,
+    orbitFamily: typeof p.orbitFamily === "string" && p.orbitFamily
+      ? p.orbitFamily
+      : DEFAULT_ADMIN_CONFIG.orbitFamily,
     userModelsEnabled: typeof p.userModelsEnabled === "boolean"
       ? p.userModelsEnabled
       : DEFAULT_ADMIN_CONFIG.userModelsEnabled,
@@ -565,7 +568,7 @@ export function diffAdminConfig(before: AdminConfig, after: AdminConfig): AdminS
  */
 export const ADMIN_CONFIG_SEED_FIELDS = [
   "modelModes", "addedProviders", "providerOrder", "addedModels", "modelOrder", "modelSettings",
-  "defaultReasoning", "userModelsEnabled", "modelsDevSuggestions",
+  "defaultReasoning", "orbitFamily", "userModelsEnabled", "modelsDevSuggestions",
 ] as const satisfies readonly (keyof AdminConfig)[];
 
 /** What ADMIN_CONFIG_SEED may hold. */

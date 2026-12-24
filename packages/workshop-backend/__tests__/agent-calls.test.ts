@@ -941,6 +941,20 @@ describe("Orbit daily brief", () => {
       expect(impl.storage.orbit.get().nextBriefAt).toBeUndefined();
     }));
 
+  it("resumes briefs paused for want of a model once the owner writes, but no others", () =>
+    freshImpl(async impl => {
+      const id = dueOrbitBrief(impl);
+      const write = (paused: string) => {
+        impl.storage.orbit.put({...impl.storage.orbit.get(), nextBriefAt: undefined, paused});
+        impl.addChatMessages(id, OWNER, [{type: "message", message: "Good morning"}]);
+        return impl.storage.orbit.get();
+      };
+      expect(write("unanswered")).toMatchObject({paused: "unanswered", nextBriefAt: undefined});
+      const resumed = write("model");
+      expect(resumed.paused).toBeUndefined();
+      expect(resumed.nextBriefAt).toBeGreaterThan(Date.now());
+    }));
+
   it("does not start a turn after a concurrent opt-out", () =>
     freshImpl(async impl => {
       dueOrbitBrief(impl);

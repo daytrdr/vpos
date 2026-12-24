@@ -96,8 +96,8 @@ follows the ordered ones in catalog order, the added models last.
 
 A deployment can start with Models tab settings already in place: `ADMIN_CONFIG_SEED` is a JSON
 object of the admin config's model fields (`modelModes`, `addedProviders`, `providerOrder`,
-`addedModels`, `modelOrder`, `modelSettings`, `defaultReasoning`, `userModelsEnabled` and
-`modelsDevSuggestions`), set as a secret or a JSON var. It decides those settings until an admin
+`addedModels`, `modelOrder`, `modelSettings`, `defaultReasoning`, `orbitFamily`,
+`userModelsEnabled` and `modelsDevSuggestions`), set as a secret or a JSON var. It decides those settings until an admin
 changes one of them on the Models tab. Until then, a changed seed applies on the next deploy, and
 other admin settings leave it in force. The first change stores the seeded values with it, and from
 then on the tab alone decides. A deployment that had a stored config before the seed was supported

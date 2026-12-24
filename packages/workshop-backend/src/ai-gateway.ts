@@ -203,6 +203,8 @@ export class GatewayModels {
    * false, these are the only models a user can list or run.
    */
   readonly userModels: boolean;
+  /** The model family Orbit runs on (see AdminConfig.orbitFamily). */
+  readonly orbitFamily: string;
   readonly #byId = new Map<string, AdminModel>();
   /** The stored added models, including the ones this table leaves out. */
   readonly #added: readonly GatewayModel[];
@@ -216,7 +218,7 @@ export class GatewayModels {
   constructor(readonly gateway: AiGatewayConfig,
               config: Pick<AdminConfig, "modelModes" | "addedProviders" | "providerOrder" |
                   "addedModels" | "modelOrder" | "userModelsEnabled" | "modelSettings" |
-                  "defaultReasoning">) {
+                  "defaultReasoning" | "orbitFamily">) {
     this.providers = new Set([
       ...gateway.providers,
       ...config.addedProviders.filter(provider => GATEWAY_PROVIDERS.has(provider)),
@@ -227,6 +229,7 @@ export class GatewayModels {
             .map(([id]) => id));
     this.#added = config.addedModels;
     this.userModels = config.userModelsEnabled;
+    this.orbitFamily = config.orbitFamily;
     this.#defaultReasoning = config.defaultReasoning;
     this.#providerOrder = [...new Set([
       ...config.providerOrder, ...Object.keys(SUGGESTED_MODELS) as AiModelProvider[],

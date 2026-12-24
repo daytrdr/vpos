@@ -130,6 +130,11 @@ export type AdminConfig = {
    */
   defaultReasoning: ReasoningLevel | null;
   /**
+   * The model family everyone's Orbit runs on, such as "claude-opus" (the default) or "gpt-sol"
+   * (see modelFamily in orbit.ts). Only meaningful in AI Gateway mode.
+   */
+  orbitFamily: string;
+  /**
    * Whether users may add models of their own (default true), which in AI Gateway mode run through
    * the deployment's gateway. While false, the gateway's models are the only ones a user can list
    * or run; the models users stored are kept. Only meaningful in AI Gateway mode (see GatewayModels
@@ -223,6 +228,7 @@ export const DEFAULT_ADMIN_CONFIG: AdminConfig = {
   modelOrder: {},
   modelSettings: {},
   defaultReasoning: null,
+  orbitFamily: "claude-opus",
   userModelsEnabled: true,
   modelsDevSuggestions: false,
   agentHarnesses: ["pi"],
