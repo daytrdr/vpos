@@ -606,9 +606,11 @@ describe("wrapping a long workflow", () => {
     const lanes = edgeLanes(endsOf(graph), graph.nodes.map(nodeBox));
     // The row's cards reach down to 112. The shortest edge runs nearest them.
     expect(Object.fromEntries(lanes)).toEqual({ "s1-out-s3": 132, "start-out-s3": 144, "s3-out-s1": 156 });
-    // However long the edge, the one card behind it is found.
+    // However long the edge, the one card behind it is found, and however close, it is gone round.
     const far = [node("a", "call", 48, 48), node("b", "call", 560, 48), node("c", "call", 6200, 48)];
     expect(edgeLanes(endsOf({ nodes: far, edges: [edge("a", "c")] }), far.map(nodeBox)).has("a-out-c")).toBe(true);
+    const near = [far[0], node("b", "call", 304, 48), node("c", "call", 900, 48)], nearEnds = endsOf({ nodes: near, edges: [edge("a", "c")] });
+    expect(edgeLegs(nearEnds, edgeLanes(nearEnds, near.map(nodeBox)), near.map(nodeBox)).get("a-out-c")).toBe(300);
   });
 
   it("leaves no edge of a tidied graph running behind a card", () => {

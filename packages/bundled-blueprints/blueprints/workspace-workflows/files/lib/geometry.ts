@@ -41,7 +41,7 @@ const LANE_GAP = 12;
 // How far a routed edge runs straight out of its source and into its target, how far out edges
 // leaving one column turn instead where they would share a line, and its corners' radius.
 const STUB = 24;
-const LEGS = [STUB, 36, 48, 12, 30, 42, 18];
+const LEGS = [STUB, 36, 48, 12, 30, 42, 18, 54, 6];
 const CORNER = 12;
 // How far a placed node keeps from the nodes already there.
 const CLEARANCE = 16;
@@ -236,7 +236,7 @@ export function edgeLanes(edges: EdgeEnds[], boxes: Box[]): Map<string, number> 
       options = around.toSorted((a, b) => length(a) - length(b));
     }
     const strip = options.find((each) =>
-      !blocked(from.x + STUB, from.y, middleOf(each), boxes) && !blocked(to.x - STUB, middleOf(each), to.y, boxes));
+      LEGS.some((out) => !blocked(from.x + out, from.y, middleOf(each), boxes)) && !blocked(to.x - STUB, middleOf(each), to.y, boxes));
     if (!strip) continue;
     const list = using.get(strip);
     if (list) list.push(edge);
@@ -260,12 +260,12 @@ export function edgeLanes(edges: EdgeEnds[], boxes: Box[]): Map<string, number> 
 /**
  * Where each edge with a lane turns towards it (a canvas x), by the edge's id: `STUB` out of its
  * source, or at the first of `LEGS` where its upright leg passes through no node and overlaps none
- * leaving the same column, the shorter leg choosing first. It stays `STUB` out when all are taken.
+ * leaving the same column, the shorter leg choosing first; when all are taken, the first through no node.
  */
 export function edgeLegs(edges: EdgeEnds[], lanes: Map<string, number>, boxes: Box[]): Map<string, number> {
   const legs = edges.flatMap(({ id, from }) => {
     const lane = lanes.get(id);
-    return lane === undefined ? [] : [{ id, from, lane, top: Math.min(from.y, lane), bottom: Math.max(from.y, lane), x: from.x + STUB }];
+    return lane === undefined ? [] : [{ id, from, top: Math.min(from.y, lane), bottom: Math.max(from.y, lane), x: from.x + STUB }];
   });
   legs.sort((a, b) => a.bottom - a.top - (b.bottom - b.top) || compareIds(a.id, b.id));
   legs.forEach((leg, i) => {
@@ -273,8 +273,8 @@ export function edgeLegs(edges: EdgeEnds[], lanes: Map<string, number>, boxes: B
     for (const other of legs.slice(0, i)) {
       if (other.from.x === leg.from.x && other.top < leg.bottom && leg.top < other.bottom) taken.add(other.x);
     }
-    const free = LEGS.map((out) => leg.from.x + out).find((x) => !taken.has(x) && !blocked(x, leg.top, leg.bottom, boxes));
-    leg.x = free ?? leg.x;
+    const clear = LEGS.map((out) => leg.from.x + out).filter((x) => !blocked(x, leg.top, leg.bottom, boxes));
+    leg.x = clear.find((x) => !taken.has(x)) ?? clear[0] ?? leg.x;
   });
   return new Map(legs.map((leg) => [leg.id, leg.x]));
 }
