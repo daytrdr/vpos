@@ -10,7 +10,7 @@ import { ADMIN_CONFIG_KEY, FEATURED_BLUEPRINTS_KEY, isReservedBlueprintKey, pars
 import { MAX_AGENT_HINT, MAX_ALLOWED_MODELS, adminConfigSeed, assertPermutation, changesModelSettings, defaultOutputFormatId, diffAdminConfig, effectiveAdminConfig, isAllowedModelName, isUpdateCheckInterval, isUpdateHours, listPromotedFormats, parseRestrictedWebFetchHosts, reorderFormats, sanitizeAddedModel, sanitizeModelSettings, sanitizeOutputOverrides, serializeAdminConfig, isResourceDisabled, unresolvedResourceRestrictions, adminConnectionEnabled } from './admin-config.js';
 import { makeAdminSettingsStorage, type AdminConfig, type AdminSettingsStorage, type FormatCuration } from './storage-schema/admin-settings-storage.js';
 import { getModelTokenLimits } from './agent-compaction.js';
-import { AUTO_ROUTER_PROVIDER_NAMES, AiGatewayConfig, GatewayModels, assertGatewayProvider, gatewayModelConfig, gatewayRunConfig, getAiGatewayConfig, isCatalogModel } from './ai-gateway.js';
+import { AUTO_ROUTER_PROVIDER_NAMES, AiGatewayConfig, GatewayModels, allowedModelChats, assertCanChat, assertGatewayProvider, gatewayModelConfig, gatewayRunConfig, getAiGatewayConfig, isCatalogModel } from './ai-gateway.js';
 import { orbitFamilies } from './orbit.js';
 import { AgentTurnError, completeText } from './ai-invoke.js';
 import { gatewayBuiltInReasoning, gatewayReasoningLevels, getModel, isRuntimeModel } from './ai-models.js';
@@ -1106,6 +1106,11 @@ export class AdminSettings extends DurableObject<Cloudflare.Env> {
           throw new Error(`"${foreign}" names a provider this deployment hasn't turned on, and ` +
               `Auto Router picks only among those that are on${among && `: ${among}`}.`);
         }
+        let mute = allowed.find(name =>
+            !allowedModelChats(name.trim()) && !stored.includes(name.trim()));
+        if (mute !== undefined) {
+          throw new Error(`"${mute}" can't chat, so Auto Router can't pick it.`);
+        }
       }
       let entries = entriesWithout(config.modelSettings, modelId);
       let clean = sanitizeModelSettings(settings);
@@ -1287,8 +1292,10 @@ export class AdminSettings extends DurableObject<Cloudflare.Env> {
    */
   async testGatewayModel(modelId: string, adminUserId: string): Promise<GatewayModelTest> {
     let gateway = this.#requireGateway();
-    let config = new GatewayModels(gateway, this.#config()).runConfig(modelId);
+    let models = new GatewayModels(gateway, this.#config());
+    let config = models.runConfig(modelId);
     if (!config) throw new Error(`No such model: ${modelId}`);
+    assertCanChat(config, models.get(modelId)!.name);
     return this.#runTest(gateway, config, adminUserId, MODEL_TEST);
   }
 

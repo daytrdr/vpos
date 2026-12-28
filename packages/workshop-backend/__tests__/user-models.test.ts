@@ -589,6 +589,26 @@ describe("UserDurableObject gateway model modes", () => {
     expect(languageIds.filter(id => decisionIds.includes(id))).toEqual([]);
   }, { addedProviders: ["cloudflare"] }));
 
+  it("refuses a model that can't chat wherever a chat would run on it, but not for a model binding",
+      () => inGatewayUser(async user => {
+    const CLEF = "@cf/cloudflare/clef";
+    await user.addModel({ ...PROFILE, id: "my-image", name: "My Image" },
+        { provider: "openai", model: "gpt-image-2.6-sunburst", apiToken: "" });
+    for (const [id, name] of [[CLEF, "Clef (Workers AI)"], ["my-image", "My Image"]] as const) {
+      const refusal = new Error(`The "${name}" model can't chat. Choose another model.`);
+      await expect(user.getChatContext(id)).rejects.toThrow(refusal);
+      await expect(user.setPreferredModel(id)).rejects.toThrow(refusal);
+      await expect(user.setQuickModel(id)).rejects.toThrow(refusal);
+      expect((await user.getBindingModel(id)).aiModel.profile.id).toBe(id);
+    }
+    await expect(user.getBindingModel("nope")).rejects.toThrow(new Error("No such model: nope"));
+
+    // One chosen before it was refused reads back as none.
+    (user as unknown as { storage: { quickModel: { put(id: string): void } } })
+        .storage.quickModel.put(CLEF);
+    expect(await user.getQuickModel()).toBeNull();
+  }, { addedProviders: ["cloudflare", "openai"] }));
+
   it("skips the fallback quick model when an admin disables it, even if Workers AI is off", async () => {
     const addedGemma = [{
       provider: "cloudflare" as const,

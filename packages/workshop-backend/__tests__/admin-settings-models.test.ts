@@ -586,6 +586,8 @@ describe("AdminSettings gateway model settings", () => {
         "anthropic/…, openai/….");
     await refused(AUTO, ["@cf/*/*"],
         '"@cf/*/*" names a provider this deployment hasn\'t turned on');
+    await refused(AUTO, ["anthropic/*", "openai/gpt-image-2.6-sunburst"],
+        '"openai/gpt-image-2.6-sunburst" can\'t chat, so Auto Router can\'t pick it.');
     expect(await settings()).toStrictEqual(stored);
 
     // The list is unset like any other setting: by a write without it.
@@ -1686,6 +1688,8 @@ describe("AdminSettings.testGatewayModel", () => {
         await expect(inDo(admin => admin.testGatewayModel(id, "admin@example.com")))
             .rejects.toThrow(new Error(`No such model: ${id}`));
       }
+      await expect(inDo(admin => admin.testGatewayModel("@cf/cloudflare/clef", "admin@example.com")))
+          .rejects.toThrow('The "Clef (Workers AI)" model can\'t chat.');
       expect(logged).not.toHaveBeenCalled();
     } finally {
       logged.mockRestore();

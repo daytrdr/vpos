@@ -1286,12 +1286,16 @@ export interface AuthenticatedApi extends RpcTarget {
    * Set the model to use for simple quick tasks, like generating chat titles. Set null to
    * disable quick model use (e.g. chats will be titled "New Chat"); in AI Gateway mode, null and
    * a model that no longer resolves leave quick tasks to the deployment's own quick model.
-   * Throws for a model on a deployment that applies Cloudflare usage limits, whose quick tasks
-   * always run on its own quick model, since they count against no limit.
+   * Throws for a model that can't chat (see ModelKind), and for any on a deployment that applies
+   * Cloudflare usage limits, whose quick tasks always run on its own quick model, since they count
+   * against no limit.
    */
   setQuickModel(id: string | null): Promise<void>;
 
-  /** Get the quick model setting: null when unset or when the model no longer resolves. */
+  /**
+   * Get the quick model setting: null when unset, or when the model no longer resolves or can't
+   * chat.
+   */
   getQuickModel(): Promise<null | string>;
 
   /**
@@ -1317,8 +1321,8 @@ export interface AuthenticatedApi extends RpcTarget {
   getPreferredModel(): Promise<string | null>;
 
   /**
-   * Set the user's preferred model: any model ID that resolves, including one hidden from
-   * pickers, or null to clear the saved preference.
+   * Set the user's preferred model: any language model's ID that resolves, including one hidden
+   * from pickers, or null to clear the saved preference.
    */
   setPreferredModel(id: string | null): Promise<void>;
 
@@ -3958,8 +3962,8 @@ export interface AdminApi {
    * under a response cap of at most 2,048 tokens. A level that a model takes as a token budget
    * comes out of that cap, so it is cut to the room the cap leaves and is smaller than a chat's.
    * It works on a model in any mode, hidden and disabled included, and changes nothing. Throws
-   * outside AI Gateway mode and for an ID that names no gateway model; a request that fails is a
-   * result (see GatewayModelTest).
+   * outside AI Gateway mode, for an ID that names no gateway model and for a model that can't chat
+   * (see ModelKind); a request that fails is a result (see GatewayModelTest).
    *
    * A pass says that the model answered that one request. It costs more than
    * testGatewayProvider(), whose quick request is capped at a few tokens.
@@ -5480,8 +5484,9 @@ export type GatewayModelSettings = {
    * (`anthropic/claude-sonnet-5.5`, `openai/gpt-6-luna`, `@cf/*\/*`; `*` matches one segment).
    * Unset, it picks among every model of the enabled providers. Each name must belong to an
    * enabled provider, and a name whose provider is later turned off leaves the pool. The server
-   * refuses the list on any other model, and refuses an empty list or a malformed or foreign
-   * name; a name the gateway does not know fails each request, which the model's test reports.
+   * refuses the list on any other model, and refuses an empty list, a malformed or foreign name,
+   * or that of a suggested model that can't chat (see ModelKind); a name the gateway does not know
+   * fails each request, which the model's test reports.
    */
   allowedModels?: string[];
 };

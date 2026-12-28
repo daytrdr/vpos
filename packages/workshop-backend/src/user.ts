@@ -23,7 +23,7 @@ import { chatKey, chatKeyPrefix } from "./storage-schema/overseer-storage.js";
 import { recordAnalytics } from "./analytics";
 import { createWorkshopLogger } from "./observability";
 import { DEFAULT_ADMIN_CONFIG } from "./storage-schema/admin-settings-storage.js";
-import { getGatewayModels, type GatewayModels } from "./ai-gateway.js";
+import { assertCanChat, getGatewayModels, type GatewayModels } from "./ai-gateway.js";
 import { utcDayKey, nextUtcMidnightIso, DailyQuotaResult } from "./ai-gateway-billing/limits/config.js";
 import { isCloudflareLimitsEnabled } from "./ai-gateway-billing/config.js";
 import type { AdminSettings } from "./admin-settings.js";
@@ -2060,6 +2060,8 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       throw new Error("Quick tasks run on the deployment's own model while it applies " +
           "Cloudflare usage limits.");
     }
+    let model = id !== null && this.#resolveModel(id, await getGatewayModels(this.env));
+    if (model) assertCanChat(model.config, model.profile.name);
     this.storage.quickModel.put(id);
   }
 
@@ -2067,13 +2069,16 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     return this.#chosenQuickModel(await getGatewayModels(this.env))?.profile.id ?? null;
   }
 
-  // The quick model the user chose, while it resolves. A gateway model is not stored here, so
-  // the choice is looked up the way a chat's model is. Quick tasks are counted against no usage
-  // limit, so a deployment that applies Cloudflare limits keeps them on its own quick model.
+  // The quick model the user chose, while it resolves to one that can chat. A gateway model is not
+  // stored here, so the choice is looked up the way a chat's model is. Quick tasks are counted
+  // against no usage limit, so a deployment that applies Cloudflare limits keeps them on its own
+  // quick model.
   #chosenQuickModel(models: GatewayModels | null): UserAiModelRecord | undefined {
     let id = this.storage.quickModel.get();
     if (!id || isCloudflareLimitsEnabled(this.env)) return undefined;
-    return this.#resolveModel(id, models);
+    let model = this.#resolveModel(id, models);
+    return model && modelKind(model.config.provider, model.config.model) === "language"
+        ? model : undefined;
   }
 
   async getPreferredModel(): Promise<string | null> {
@@ -2082,11 +2087,11 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
   async setPreferredModel(id: string | null): Promise<void> {
     if (id !== null) {
-      // Any model that resolves is accepted, hidden ones included (see
+      // Any language model that resolves is accepted, hidden ones included (see
       // AuthenticatedApi.setPreferredModel()).
-      if (!this.#resolveModel(id, await getGatewayModels(this.env))) {
-        throw new Error(`No such model: ${id}`);
-      }
+      let model = this.#resolveModel(id, await getGatewayModels(this.env));
+      if (!model) throw new Error(`No such model: ${id}`);
+      assertCanChat(model.config, model.profile.name);
     }
     this.storage.preferredModel.put(id);
   }
@@ -2183,10 +2188,10 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   /**
-   * Resolve `modelId` for a new turn, run in `harness`. Throws for a harness the deployment does
-   * not offer (see AdminConfig.agentHarnesses). For Orbit, `modelId` is a preference: the newest
-   * available model of the deployment's Orbit family stands in for one that is null or that Orbit
-   * cannot run on now.
+   * Resolve `modelId` for a new turn, run in `harness`. Throws for a model that can't chat, and
+   * for a harness the deployment does not offer (see AdminConfig.agentHarnesses). For Orbit,
+   * `modelId` is a preference: the newest available model of the deployment's Orbit family stands
+   * in for one that is null or that Orbit cannot run on now.
    *
    * DO NOT MAKE PUBLIC -- returns API keys. Pure read: call sites replay it across DO resets
    * via retryOnDoReset, so it must stay free of writes and side effects.
@@ -2209,15 +2214,8 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       }
     }
     if (modelId) {
-      result.aiModel = this.#resolveModel(modelId, models);
-      if (!result.aiModel) {
-        models?.refuseDisabled(modelId);
-        // No gateway model has the ID, so a stored model with it is one the deployment keeps
-        // users from running.
-        let stored = this.storage.aiModels.get(modelId);
-        if (stored) models?.refuseUserModel(stored.profile.name);
-        throw new Error(`No such model: ${modelId}`);
-      }
+      result.aiModel = this.#requireModel(modelId, models);
+      assertCanChat(result.aiModel.config, result.aiModel.profile.name);
       if (orbit) {
         result.aiModel = {...result.aiModel, config: {...result.aiModel.config, reasoning: "high"}};
       }
@@ -2244,6 +2242,31 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       result.aiModel = {...result.aiModel, harness};
     }
     return result;
+  }
+
+  /**
+   * Resolve `modelId`, a model of any kind, to bind it to a gadget as this user.
+   *
+   * DO NOT MAKE PUBLIC -- returns API keys. Pure read, replayed as getChatContext() is.
+   */
+  async getBindingModel(modelId: string)
+      : Promise<{profile: AiChatAuthorInfo, aiModel: UserAiModelRecord}> {
+    return {
+      profile: this.storage.profile.get(),
+      aiModel: this.#requireModel(modelId, await getGatewayModels(this.env)),
+    };
+  }
+
+  /** #resolveModel(), throwing for a model that does not resolve. */
+  #requireModel(id: string, models: GatewayModels | null): UserAiModelRecord {
+    let model = this.#resolveModel(id, models);
+    if (model) return model;
+    models?.refuseDisabled(id);
+    // No gateway model has the ID, so a stored model with it is one the deployment keeps users
+    // from running.
+    let stored = this.storage.aiModels.get(id);
+    if (stored) models?.refuseUserModel(stored.profile.name);
+    throw new Error(`No such model: ${id}`);
   }
 
   /**
