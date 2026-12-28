@@ -141,7 +141,7 @@ it("an owner's computer pairs, connects out and carries out a session, and nobod
     const requests: {id: number, op: string}[] = [];
     url.protocol = "ws:";
     // Node's client takes headers, as the computer's does; a browser's cannot send them.
-    const socket = new WebSocket(url, {headers: headers(key)} as unknown as string[]);
+    const socket = new WebSocket(url.href, {headers: headers(key)} as unknown as string[]);
     try {
       socket.addEventListener("message", event => {
         const request = JSON.parse(String(event.data)) as typeof requests[number];
