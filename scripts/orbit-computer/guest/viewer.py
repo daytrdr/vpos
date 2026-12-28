@@ -1,4 +1,7 @@
-"""Serve the owner over SSH stream forwarding and gate a single local RFB peer."""
+"""Serve the owner over SSH stream forwarding and gate a single local RFB peer.
+
+The peer is let in by the owner's timed share from the viewer, or by the paired link (link.py) for
+the length of one Orbit session. Either way the viewer's Take control ends it."""
 import asyncio
 import contextlib
 import grp
@@ -15,6 +18,7 @@ ROOT = Path(__file__).resolve().parent
 SEAT = "/run/orbit-seat/rfb.sock"
 BRIDGE = Path("/run/orbit-bridge/assistant.sock")
 TASKS = BRIDGE.with_name("tasks.sock")
+HOSTED = BRIDGE.with_name("hosted.sock")
 NAME = Path("/etc/orbit/name")
 LEASE = 600
 
@@ -46,8 +50,12 @@ class Seat:
         self.owner = None
         self.commands = None
         self.peer = None
+        self.hosted = None
         self.expires = 0
         self.timer = None
+
+    def shared(self):
+        return bool(self.hosted or (self.owner and time.monotonic() < self.expires))
 
     def revoke(self):
         self.expires = 0
@@ -58,13 +66,32 @@ class Seat:
             self.commands.cancel()
         if self.peer:
             self.peer.cancel()
+        if self.hosted:
+            self.hosted.cancel()
+
+    async def session(self, reader, writer):
+        """The paired link holds this open for one Orbit session."""
+        if self.hosted or self.peer or self.expires:
+            writer.close()
+            return
+        self.hosted = asyncio.current_task()
+        try:
+            writer.write(b"Orbit/1\n")
+            await writer.drain()
+            await reader.read(1)
+        except OSError:
+            pass
+        finally:
+            self.hosted = None
+            self.revoke()
+            writer.close()
 
     async def bridge(self, reader, writer):
         """Only a local, explicitly enrolled bridge may use this Unix socket."""
         task = asyncio.current_task()
         upstream = None
         try:
-            if not self.owner or self.peer or time.monotonic() >= self.expires:
+            if self.peer or not self.shared():
                 return
             self.peer = task
             source, upstream = await asyncio.open_unix_connection(SEAT)
@@ -84,7 +111,7 @@ class Seat:
         peer = self.peer
 
         def active():
-            return peer and self.peer is peer and self.owner and time.monotonic() < self.expires
+            return peer and self.peer is peer and self.shared()
 
         target = None
         try:
@@ -147,7 +174,7 @@ class Seat:
     async def status(self, request):
         if request.method == "POST":
             if request.path == "/allow" and self.owner:
-                if self.expires:
+                if self.expires or self.hosted:
                     raise web.HTTPConflict()
                 self.expires = time.monotonic() + LEASE
                 self.timer = asyncio.get_running_loop().call_later(LEASE, self.revoke)
@@ -155,7 +182,8 @@ class Seat:
                 self.revoke()
         return web.json_response({
             "name": NAME.read_text().strip()[:48],
-            "remaining": max(0, math.ceil(self.expires - time.monotonic())),
+            # An Orbit session has no set end. The viewer shows it as a full share.
+            "remaining": LEASE if self.hosted else max(0, math.ceil(self.expires - time.monotonic())),
             "attached": self.peer is not None,
         }, headers={"Cache-Control": "no-store"})
 
@@ -202,9 +230,11 @@ async def main():
         raise RuntimeError("Expected a private loopback listener")
     BRIDGE.unlink(missing_ok=True)
     TASKS.unlink(missing_ok=True)
+    HOSTED.unlink(missing_ok=True)
     async with (await asyncio.start_unix_server(seat.bridge, path=BRIDGE) as server,
+                await asyncio.start_unix_server(seat.session, path=HOSTED),
                 await asyncio.start_unix_server(seat.tasks, path=TASKS, limit=32768)):
-        for path in (BRIDGE, TASKS):
+        for path in (BRIDGE, TASKS, HOSTED):
             os.chown(path, -1, grp.getgrnam("orbit-bridge").gr_gid)
             path.chmod(0o660)
         await web.SockSite(runner, listener).start()

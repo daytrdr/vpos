@@ -1,29 +1,37 @@
-#!/usr/bin/env python3
-"""Pair one Orbit browser tab with an explicitly shared Orbit Computer via SSH."""
+"""Keep this computer connected to its owner's Orbit, and carry out one session at a time.
+
+The connection is outbound only. Everything that decides whether an input may still be applied is
+here, beside the screen: a session on the desktop, the frame an input names, and the screen now.
+"""
+import asyncio
+import base64
+import contextlib
 import http.client
-import http.server
 import json
 import os
+from pathlib import Path
 import re
-import urllib.parse
-import urllib.request
 import secrets
 import select
+import socket
 import struct
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 import unicodedata
-import zlib
+import urllib.error
+import urllib.parse
+import urllib.request
 
-ORIGIN = "https://ai.brandondement.net"
-HOST = "127.0.0.1"
-PORT = 6081
 WIDTH, HEIGHT = 1440, 900
 KEYS = {"Enter": 0xff0d, "Escape": 0xff1b, "Tab": 0xff09, "Backspace": 0xff08,
         "Up": 0xff52, "Down": 0xff54, "Left": 0xff51, "Right": 0xff53,
         "Ctrl+a": 97, "Ctrl+l": 108, "Ctrl+s": 115}
+CONFIG = Path("/etc/orbit/link.json")
+BRIDGE = "/run/orbit-bridge/"
+IDLE = 90
+AGENT = "Orbit-Computer/1"
 
 
 def company_name(value):
@@ -161,12 +169,16 @@ def packet(action, *, short_scroll=False):
     raise ValueError()
 
 
-def png(rgb):
-    def chunk(kind, data):
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    rows = b"".join(b"\0" + rgb[i:i + WIDTH * 3] for i in range(0, len(rgb), WIDTH * 3))
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", WIDTH, HEIGHT, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(rows, 2)) + chunk(b"IEND", b""))
+def jpeg(rgb):
+    """The exact image the owner reviews and the model reads, within Orbit's limit for one."""
+    from gi.repository import GdkPixbuf, GLib
+    frame = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(rgb)), GdkPixbuf.Colorspace.RGB,
+                                            False, 8, WIDTH, HEIGHT, WIDTH * 3)
+    for quality in ("90", "70", "50", "25"):
+        encoded = base64.b64encode(frame.save_to_bufferv("jpeg", ["quality"], [quality])[1]).decode()
+        if len(encoded) <= 900000:
+            return encoded
+    raise ValueError()
 
 
 class Workspace:
@@ -211,7 +223,7 @@ class Workspace:
 
 
 class Desktop:
-    """One shared RFB 3.8 client. Only the VM can grant or extend access."""
+    """One shared RFB 3.8 client. Only this computer can grant access."""
     workspace = None
     first_scroll = False
 
@@ -346,152 +358,187 @@ class Desktop:
         self.process.stdout.close()
 
 
-class Link(http.server.HTTPServer):
-    # Serializing requests also makes the one-time pairing and frame checks atomic.
-    timeout = 1
-    desktop = None
-    session = None
-
-    def get_request(self):
-        sock, addr = super().get_request()
-        sock.settimeout(4)
-        return sock, addr
-
-    def expired(self):
-        return self.desktop.process.poll() is not None or time.monotonic() - self.last >= 20
-
-    def unpair(self):
-        if self.desktop:
-            self.desktop.close()
-        self.session = self.desktop = None
-        self.code = secrets.token_urlsafe(18)
-        print("In Orbit → Computer → Connect, enter this single-use code:", self.code, flush=True)
-
-    def handle_error(self, request, client_address):
-        # Never put HTTP headers, action data or codes into error logs.
-        self.unpair()
+def relay(name):
+    return ["/usr/bin/socat", "STDIO", "UNIX-CONNECT:" + BRIDGE + name]
 
 
-class Handler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def permitted(self):
-        return self.headers.get("Host") == f"{HOST}:{PORT}" and self.headers.get("Origin") == ORIGIN
-
-    def reply(self, code, body=b"", version=None):
-        self.send_response(code)
-        if self.permitted():
-            self.send_header("Access-Control-Allow-Origin", ORIGIN)
-            self.send_header("Access-Control-Allow-Methods", "POST")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-            self.send_header("Access-Control-Allow-Private-Network", "true")
-            self.send_header("Access-Control-Expose-Headers", "X-Orbit-Frame, X-Orbit-Workspace, X-Orbit-Preview, X-Orbit-Research")
-            self.send_header("X-Orbit-Preview", "1")
-            if self.server.desktop and self.server.desktop.workspace:
-                self.send_header("X-Orbit-Workspace", "1")
-                self.send_header("X-Orbit-Research", "1")
-        if version:
-            self.send_header("X-Orbit-Frame", version)
-        self.send_header("Content-Type", "image/png" if version else "text/plain")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_OPTIONS(self):
-        self.reply(204 if self.permitted() else 403)
-
-    def do_POST(self):
-        link = self.server
-        pairing = self.path == "/pair"
-        key = link.code if pairing else link.session
-        if not self.permitted() or not key or not secrets.compare_digest(
-                self.headers.get("Authorization", "").encode(), ("Bearer " + key).encode()):
-            return self.reply(403)
-        size = int(self.headers.get("Content-Length", "0"))
-        if not 0 <= size <= 32768 or self.headers.get("Content-Type") != "application/json":
-            return self.reply(400)
-        body = self.rfile.read(size)
-        if pairing:
-            try:
-                link.desktop = Desktop(link.command, link.operations)
-            except (OSError, EOFError, ValueError):
-                return self.reply(409)
-            link.code = None
-            link.session = secrets.token_urlsafe(32)
-            link.last = time.monotonic()
-            return self.reply(200, link.session.encode())
-        desktop = link.desktop
+class Session:
+    """One Orbit session on the desktop. The viewer on this computer can end it at any time."""
+    def __init__(self):
+        self.id = secrets.token_urlsafe(32)
+        self.used = time.monotonic()
+        self.grant = socket.socket(socket.AF_UNIX)
         try:
-            if link.expired():
+            self.grant.settimeout(5)
+            self.grant.connect(BRIDGE + "hosted.sock")
+            if self.grant.recv(16) != b"Orbit/1\n":
                 raise EOFError()
-            if self.path == "/status":
-                # SSH may still be winding down after Take control. Require a
-                # fresh reply from the guest without replacing the review frame.
-                desktop.capture(1, 1)
-                if link.expired():
-                    raise EOFError()
-            link.last = time.monotonic()
-            if self.path == "/preview":
-                return self.reply(200, png(desktop.capture()), "preview")
-            if self.path == "/frame":
-                desktop.frame = desktop.capture()
-                desktop.version = secrets.token_urlsafe(16)
-                return self.reply(200, png(desktop.frame), desktop.version)
-            if self.path == "/apply":
-                data = json.loads(body)
-                receipt = isinstance(data, dict) and desktop.approve(data.get("frame"), data.get("step"), data.get("guided"))
-                if not receipt:
-                    return self.reply(409)
-                if receipt in ("REJECTED", "CHECK_FILES"):
-                    return self.reply(422, receipt.encode())
-                if isinstance(receipt, str):
-                    return self.reply(200, receipt.encode())
-            elif self.path == "/close":
-                link.unpair()
-            elif self.path != "/status":
-                return self.reply(404)
-            return self.reply(204)
-        except (OSError, EOFError, ValueError):
-            link.unpair()
-            self.reply(410)
+            self.desktop = Desktop(relay("assistant.sock"), relay("tasks.sock"))
+        except BaseException:
+            self.grant.close()
+            raise
+
+    def close(self):
+        self.desktop.close()
+        self.grant.close()
 
 
-def run(host, options):
-    if host.startswith("-") or "@" in host:
-        raise SystemExit("Supply an IP address or SSH alias.")
-    with Link((HOST, PORT), Handler) as link, tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        base = ["ssh", "-T", "-a", "-x", "-S", tmp + "/ssh", "-o", "ControlPersist=no",
-                "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]
-        target = "debian@" + host
-        tunnel = subprocess.Popen(base + ["-M", "-N", "-C", "-o", "ExitOnForwardFailure=yes",
-            "-L", "127.0.0.1:6080:127.0.0.1:6080", *options, target])
-        try:
-            while not os.path.exists(tmp + "/ssh"):
-                if tunnel.poll() is not None:
-                    raise SystemExit("Could not open SSH. Close other desktop tunnels and check your key.")
-                time.sleep(.1)
-            link.command = base + ["-o", "BatchMode=yes", "-o", "ProxyCommand=false", *options,
-                target, "sudo -n -u orbit-bridge /usr/bin/socat STDIO UNIX-CONNECT:/run/orbit-bridge/assistant.sock"]
-            link.operations = link.command[:-1] + [link.command[-1].replace("assistant.sock", "tasks.sock")]
-            print("Open http://127.0.0.1:6080/ and choose Share control, then visit " + ORIGIN + "/orbit")
-            link.unpair()
-            while tunnel.poll() is None:
-                link.handle_request()
-                if link.desktop and link.expired():
-                    link.unpair()
-        finally:
-            if link.desktop:
-                link.desktop.close()
-            tunnel.terminate()
-            tunnel.wait()
+class Link:
+    """Answers Orbit's requests, one at a time."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.session = None
+
+    def end(self, idle=0):
+        with self.lock:
+            if self.session and time.monotonic() - self.session.used >= idle:
+                self.finish()
+
+    def finish(self):
+        session, self.session = self.session, None
+        if session:
+            session.close()
+
+    def answer(self, request):
+        with self.lock:
+            try:
+                return {"id": request["id"], **self.perform(request)}
+            except (OSError, EOFError, ValueError, KeyError, TypeError):
+                self.finish()
+                return {"id": request["id"], "error": "ended"}
+
+    def perform(self, request):
+        op = request["op"]
+        if op == "open":
+            self.finish()
+            until = time.monotonic() + 3
+            while True:
+                try:
+                    self.session = Session()
+                    break
+                except (OSError, EOFError):
+                    # The viewer may still be ending the session this one replaces.
+                    if time.monotonic() >= until:
+                        raise
+                    time.sleep(.2)
+            return {"session": self.session.id, "workspaceActions": bool(self.session.desktop.workspace)}
+        session = self.session
+        if not session or request.get("session") != session.id:
+            return {} if op == "close" else {"error": "ended"}
+        session.used = time.monotonic()
+        desktop = session.desktop
+        if op == "close":
+            self.finish()
+        elif op == "check":
+            desktop.capture(1, 1)
+        elif op == "preview":
+            return {"jpeg": jpeg(desktop.capture())}
+        elif op == "capture":
+            desktop.frame = desktop.capture()
+            desktop.version = secrets.token_urlsafe(16)
+            return {"frame": desktop.version, "jpeg": jpeg(desktop.frame)}
+        elif op == "apply":
+            receipt = desktop.approve(request.get("frame"), request.get("step"), request.get("guided"))
+            if receipt in ("REJECTED", "CHECK_FILES"):
+                return {"result": {"status": "rejected" if receipt == "REJECTED" else "unverified"}}
+            if not receipt:
+                return {"result": {"status": "stale"}}
+            return {"result": {"status": "applied", "receipt": receipt if isinstance(receipt, str) else ""}}
+        else:
+            raise ValueError()
+        return {}
+
+
+async def serve(stream, link):
+    """Answer until the connection ends. The session never outlives it."""
+    requests = asyncio.Queue()
+
+    async def work():
+        while True:
+            with contextlib.suppress(asyncio.TimeoutError):
+                request = await asyncio.wait_for(requests.get(), 10)
+                reply = await asyncio.to_thread(link.answer, request)
+                await stream.send_str(json.dumps(reply))
+            await asyncio.to_thread(link.end, IDLE)
+
+    async def receive():
+        # Read while a request is being answered, so that a lost connection is noticed at once.
+        async for message in stream:
+            requests.put_nowait(json.loads(message.data))
+
+    jobs = [asyncio.create_task(work()), asyncio.create_task(receive())]
+    try:
+        await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        await asyncio.to_thread(link.end)
+
+
+async def run():
+    import aiohttp
+    config = json.loads(CONFIG.read_text())
+    headers = {"Authorization": "Bearer " + config["key"], "User-Agent": AGENT}
+    link = Link()
+    wait = 1
+    async with aiohttp.ClientSession(headers=headers) as client:
+        while True:
+            started = time.monotonic()
+            try:
+                async with client.ws_connect(config["url"], heartbeat=30, max_msg_size=65536) as stream:
+                    print("Connected to Orbit", flush=True)
+                    await serve(stream, link)
+                    print("Disconnected from Orbit", flush=True)
+            except aiohttp.WSServerHandshakeError as error:
+                print("Orbit refused the connection:", error.status, flush=True)
+                if error.status in (403, 404):
+                    wait = 300  # Unpaired. `orbit-pair` restarts this service.
+            except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as error:
+                print("Cannot reach Orbit:", type(error).__name__, flush=True)
+            if time.monotonic() - started > 60:
+                wait = 1
+            await asyncio.sleep(wait + secrets.randbelow(1000) / 1000)
+            wait = max(wait, min(wait * 2, 60))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def pair(address):
+    """Exchange the single-use address Orbit shows its owner for this computer's own key."""
+    found = re.fullmatch(r"(https://[A-Za-z0-9.-]+(?::[0-9]+)?|http://(?:localhost|127\.0\.0\.1|10\.0\.2\.2):[0-9]+)"
+                         r"(/api/orbit-computer/[0-9a-f]{64})#([0-9a-f]{64})", address)
+    if not found:
+        raise SystemExit("Copy the whole command that Orbit shows under Computer.")
+    url = found[1] + found[2]
+    request = urllib.request.Request(url, method="POST", data=b"", headers={
+        "Authorization": "Bearer " + found[3], "User-Agent": AGENT})
+    try:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=20) as response:
+            key = json.loads(response.read(4096))["key"]
+    except urllib.error.HTTPError as error:
+        raise SystemExit("This address was used or has expired. Create another in Orbit."
+                         if error.code == 403 else "Orbit answered %d. Try again." % error.code)
+    except OSError:
+        raise SystemExit("Cannot reach Orbit. Check this computer's internet connection.")
+    draft = CONFIG.with_suffix(".new")
+    draft.unlink(missing_ok=True)
+    with open(os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+        json.dump({"url": url, "key": key}, file)
+    subprocess.run(["chown", "root:orbit-bridge", draft], check=True)
+    draft.chmod(0o640)
+    draft.replace(CONFIG)
+    subprocess.run(["systemctl", "restart", "--no-block", "orbit-link.service"], check=True)
+    print("Paired. This computer now connects to Orbit by itself.")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        raise SystemExit("Usage: ./connect-orbit SERVER_IP [-i path/to/key]")
-    try:
-        run(sys.argv[1], sys.argv[2:])
-    except KeyboardInterrupt:
-        pass
+    if sys.argv[1:2] == ["pair"]:
+        if len(sys.argv) != 3 or os.geteuid():
+            raise SystemExit("Usage: sudo orbit-pair 'ADDRESS'")
+        pair(sys.argv[2])
+    else:
+        asyncio.run(run())

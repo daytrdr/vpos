@@ -1,11 +1,13 @@
-"""Offline tests. No VM, credentials, HTTP server or third-party packages required."""
+"""Offline tests. No VM, credentials, network or third-party packages required."""
+import asyncio
 import json
 import runpy
+import threading
 from pathlib import Path
 from unittest import TestCase, main
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
-relay = runpy.run_path(str(Path(__file__).with_name("connect-orbit")))
+relay = runpy.run_path(str(Path(__file__).with_name("guest") / "link.py"))
 
 
 class TestLink(TestCase):
@@ -130,36 +132,87 @@ class TestLink(TestCase):
             with self.assertRaises(ValueError):
                 encode({"action": "type", "text": text})
 
-    def test_status_does_not_renew_an_ended_or_expired_guest(self):
-        for state in ("exited", "expired", "stream closed", "connected"):
-            with self.subTest(state=state), patch("time.monotonic", return_value=100), patch("builtins.print"):
-                handler = object.__new__(relay["Handler"])
-                link = handler.server = object.__new__(relay["Link"])
-                guest = link.desktop = Mock()
-                guest.process.poll.return_value = 0 if state == "exited" else None
-                if state == "stream closed":
-                    guest.capture.side_effect = EOFError()
-                link.session = "session"
-                previous = link.last = 80 if state == "expired" else 99
-                handler.headers = {"Origin": relay["ORIGIN"], "Host": "127.0.0.1:6081",
-                                   "Content-Type": "application/json", "Authorization": "Bearer session"}
-                handler.path = "/status"
-                handler.rfile = Mock()
-                handler.reply = Mock()
-                handler.do_POST()
-                if state == "connected":
-                    handler.reply.assert_called_once_with(204)
-                    self.assertEqual(link.last, 100)
-                    self.assertEqual(link.session, "session")
-                else:
-                    handler.reply.assert_called_once_with(410)
-                    self.assertIsNone(link.session)
-                    self.assertEqual(link.last, previous)
-                    guest.close.assert_called_once()
-                if state in ("expired", "exited"):
-                    guest.capture.assert_not_called()
-                else:
-                    guest.capture.assert_called_once_with(1, 1)
+    def session(self, **desktop):
+        """A link with one open session on a scripted desktop."""
+        link = relay["Link"]()
+        guest = Mock(**desktop)
+        link.session = Mock(id="session", used=100, desktop=guest)
+        return link, link.session, guest
+
+    def test_a_session_ends_with_the_guest_or_when_idle_and_only_answers_its_own_id(self):
+        with patch("time.monotonic", return_value=150):
+            link, session, guest = self.session()
+            self.assertEqual(link.answer({"id": 1, "op": "check", "session": "other"}), {"id": 1, "error": "ended"})
+            self.assertEqual(link.answer({"id": 2, "op": "close", "session": "other"}), {"id": 2})
+            guest.capture.assert_not_called()
+            session.close.assert_not_called()
+            self.assertEqual(link.answer({"id": 3, "op": "check", "session": "session"}), {"id": 3})
+            guest.capture.assert_called_once_with(1, 1)
+            self.assertEqual(session.used, 150)
+            guest.capture.side_effect = EOFError()
+            self.assertEqual(link.answer({"id": 4, "op": "check", "session": "session"}), {"id": 4, "error": "ended"})
+            session.close.assert_called_once()
+            self.assertIsNone(link.session)
+
+            link, session, _ = self.session()
+            link.end(60)
+            session.close.assert_not_called()
+            link.end(50)
+            session.close.assert_called_once()
+            self.assertIsNone(link.session)
+
+    def test_a_new_session_waits_for_the_viewer_to_end_the_last(self):
+        link, last, _ = self.session()
+        opened = Mock(id="next")
+        with (patch.dict(relay["Link"].perform.__globals__, Session=Mock(side_effect=[EOFError(), opened])),
+              patch("time.sleep")):
+            self.assertEqual(link.answer({"id": 1, "op": "open"}), {"id": 1, "session": "next", "workspaceActions": True})
+        last.close.assert_called_once()
+        self.assertIs(link.session, opened)
+
+    def test_a_request_never_reaches_the_desktop_after_the_connection_ends(self):
+        async def scenario():
+            link = Mock()
+            started, finish = asyncio.Event(), threading.Event()
+            loop = asyncio.get_running_loop()
+            order = []
+
+            def answer(request):
+                order.append(request["op"])
+                loop.call_soon_threadsafe(started.set)
+                finish.wait(5)
+                return {}
+            link.answer = answer
+            link.end = lambda *idle: order.append("end")
+
+            class Stream:
+                send_str = AsyncMock()
+
+                async def __aiter__(self):
+                    for op in ("apply", "second"):
+                        yield Mock(data=json.dumps({"id": 1, "op": op}))
+                    await started.wait()
+            serving = asyncio.create_task(relay["serve"](Stream(), link))
+            await started.wait()
+            finish.set()
+            await serving
+            return order
+        self.assertEqual(asyncio.run(scenario()), ["apply", "end"])
+
+    def test_pairing_accepts_only_the_address_orbit_shows(self):
+        good = "https://ai.example/api/orbit-computer/" + "a" * 64 + "#" + "b" * 64
+        with patch("urllib.request.build_opener") as build:
+            for address in [good[:-1], good.replace("https", "http"), good.replace("#", "?"), good + "\n",
+                            good.replace("ai.example", "user@ai.example"), good.replace("orbit-computer", "x/../y")]:
+                with self.subTest(address=address), self.assertRaises(SystemExit):
+                    relay["pair"](address)
+            build.assert_not_called()
+            build.return_value.open.side_effect = OSError()
+            with self.assertRaises(SystemExit):
+                relay["pair"](good)
+            request = build.return_value.open.call_args.args[0]
+        self.assertEqual(request.full_url, good.split("#")[0])
+        self.assertEqual(request.get_header("Authorization"), "Bearer " + "b" * 64)
 
     def test_blinking_caret_requires_the_exact_reviewed_image_to_return(self):
         guest = object.__new__(relay["Desktop"])
@@ -230,39 +283,22 @@ class TestLink(TestCase):
         guest.workspace.apply.assert_called_once()
         guest.write.assert_not_called()
 
-    def test_workspace_rejection_does_not_consume_the_connection(self):
-        handler = object.__new__(relay["Handler"])
-        link = handler.server = object.__new__(relay["Link"])
-        link.session = "session"
-        link.expired = Mock(return_value=False)
-        guest = link.desktop = Mock()
-        guest.approve.side_effect = ["REJECTED", "CHECK_FILES", "Focused Files"]
-        handler.headers = {"Origin": relay["ORIGIN"], "Host": "127.0.0.1:6081",
-                           "Content-Type": "application/json", "Authorization": "Bearer session"}
-        handler.path = "/apply"
-        handler.rfile = Mock()
-        handler.reply = Mock()
-        for index, status in enumerate([422, 422, 200]):
-            handler.rfile.read.return_value = json.dumps({"frame": str(index), "step": {"action": "open", "app": "Files"}})
-            handler.do_POST()
-            self.assertEqual(handler.reply.call_args.args[0], status)
-            self.assertIs(link.desktop, guest)
-        guest.close.assert_not_called()
+    def test_workspace_rejection_does_not_end_the_session(self):
+        link, session, guest = self.session()
+        guest.approve.side_effect = ["REJECTED", "CHECK_FILES", "Focused Files", True, False]
+        step = {"action": "open", "app": "Files"}
+        for result in [{"status": "rejected"}, {"status": "unverified"}, {"status": "applied", "receipt": "Focused Files"},
+                       {"status": "applied", "receipt": ""}, {"status": "stale"}]:
+            answer = link.answer({"id": 1, "op": "apply", "session": "session", "frame": "f", "step": step, "guided": False})
+            self.assertEqual(answer, {"id": 1, "result": result})
+        guest.approve.assert_called_with("f", step, False)
+        session.close.assert_not_called()
 
     def test_wheel_only_sends_the_requested_direction_and_releases_each_tick(self):
         import struct
         for action, bit in [("scrollUp", 8), ("scrollDown", 16)]:
             data = relay["packet"]({"action": action, "x": 51, "y": 32})
             self.assertEqual(list(struct.iter_unpack(">BBHH", data)), [(5, m, 51, 32) for m in (0, bit, 0)] * 4)
-
-    def test_only_exact_origin_and_host(self):
-        handler = object.__new__(relay["Handler"])
-        handler.headers = {"Origin": relay["ORIGIN"], "Host": "127.0.0.1:6081"}
-        self.assertTrue(handler.permitted())
-        handler.headers["Origin"] += ".example.org"
-        self.assertFalse(handler.permitted())
-        handler.headers = {"Origin": relay["ORIGIN"], "Host": "example.org:6081"}
-        self.assertFalse(handler.permitted())
 
 
 if __name__ == "__main__":
