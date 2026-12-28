@@ -17178,7 +17178,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     if (!this.impl.ownerId) return; // Another deletion may have committed while hooks were disabled.
     let readers = new Set([this.impl.ownerId, ...sharing.listCollaborators()
       .map(reader => this.impl.users.idFromName(reader.profile.id).toString())]);
-    if (this.impl.storage.orbit.get()) await this.impl.orbitComputer.unpair();
+    if (this.impl.storage.orbit.get()) await this.impl.orbitComputer.retire();
     this.impl.beginDeletion(readers);
     await this.impl.removeFromDirectory();
     this.impl.recordGadgetAnalytics({

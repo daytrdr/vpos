@@ -38,7 +38,7 @@ const connect = async (research = false, { online = true, paired = true } = {}) 
   root = createRoot(host)
   const suggest = vi.fn<ComputerControl['suggest']>().mockResolvedValue(target)
   const actions: unknown[] = []
-  const status = { online, paired }
+  const status = { online, paired, pairing: false }
   let revoked = false
   const answer = <T,>(value: T) => vi.fn<() => Promise<T>>(async () => {
     if (revoked) throw new Error('The computer ended the session.')
@@ -46,7 +46,10 @@ const connect = async (research = false, { online = true, paired = true } = {}) 
   })
   const computer = {
     getStatus: vi.fn<PairedComputer['getStatus']>(async () => ({ ...status })),
-    createPairingUrl: vi.fn<PairedComputer['createPairingUrl']>(async () => '/api/orbit-computer/id#secret'),
+    createPairingUrl: vi.fn<PairedComputer['createPairingUrl']>(async () => {
+      status.pairing = true
+      return '/api/orbit-computer/id#secret'
+    }),
     unpair: vi.fn<PairedComputer['unpair']>(async () => { status.paired = status.online = false }),
     open: vi.fn<PairedComputer['open']>(async () => ({ workspaceActions: research })),
     check: answer(undefined), preview: answer(jpeg), capture: answer({ id: 'frame-1', jpeg }),
@@ -73,12 +76,17 @@ const connectForTask = async (research = false) => {
   return connected
 }
 
-it('pairs once, then opens the desktop when the computer connects, and leaves it on disconnect', async () => {
-  const { computer, status } = await connect(false, { online: false, paired: false })
-  await click('Pair a computer')
+it('keeps a pairing address until it is used, then opens that computer, and leaves it on disconnect', async () => {
+  const { computer, status } = await connect(false, { online: false, paired: true })
+  await click('Pair another computer')
   await expect.element(page.getByText(`sudo orbit-pair '${location.origin}/api/orbit-computer/id#secret'`)).toBeVisible()
+  // The computer being replaced comes back first.
+  status.online = true
+  const polls = computer.getStatus.mock.calls.length
+  await expect.poll(() => computer.getStatus.mock.calls.length, { timeout: 7000 }).toBeGreaterThan(polls + 1)
   expect(computer.open).not.toHaveBeenCalled()
-  status.paired = status.online = true
+  expect(host.textContent).toContain('secret')
+  status.pairing = false
   await expect.element(page.getByLabelText('Computer task', { exact: true }), { timeout: 5000 }).toBeVisible()
   expect(host.textContent).not.toContain('secret')
   await click('Disconnect')

@@ -8,7 +8,7 @@ import { ComputerSession } from './ComputerSession'
 import { ComputerSetup } from './ComputerSetup'
 
 export type { ComputerControl } from './computerTask'
-export type ComputerStatus = { paired: boolean; online: boolean }
+export type ComputerStatus = { paired: boolean; online: boolean; pairing: boolean }
 
 /** How often the setup view asks whether the computer has connected. */
 const statusInterval = 2500
@@ -26,6 +26,8 @@ export const OrbitLiveComputer = ({ name, control, onBack }: {
   const connection = useRef<{ computer: Promise<RpcStub<OrbitComputer>>; ended: boolean }>(undefined)
   // Opening this view is the request to connect. After a session ends, the owner asks again.
   const wanted = useRef(true)
+  // The computer connected now is not the one wanted while this view's address is still unused.
+  const awaited = useRef(false)
   const fresh = useRef(control)
   fresh.current = control
 
@@ -62,8 +64,11 @@ export const OrbitLiveComputer = ({ name, control, onBack }: {
         const next = await (await current.computer).getStatus()
         if (current.ended) return
         setStatus(next)
-        if (next.online) setAddress('')
-        if (next.online && wanted.current) void connectNow.current()
+        if (!next.pairing) {
+          awaited.current = false
+          setAddress('')
+        }
+        if (next.online && !awaited.current && wanted.current) void connectNow.current()
       } catch {
         if (current.ended) return
         // A deploy or a dropped connection breaks the stub. Ask for another.
@@ -120,12 +125,12 @@ export const OrbitLiveComputer = ({ name, control, onBack }: {
     unavailable={!control.modelId} onConnect={() => void connect()}
     onPair={() => void change(async computer => {
       setAddress(window.location.origin + await computer.createPairingUrl())
-      wanted.current = true
+      wanted.current = awaited.current = true
     })}
     onUnpair={() => void change(async computer => {
       await computer.unpair()
       setAddress('')
-      setStatus({ paired: false, online: false })
+      setStatus({ paired: false, online: false, pairing: false })
     })}>
     <Button size="sm" variant="ghost" onClick={onBack}>Back to preview</Button>
   </ComputerSetup>

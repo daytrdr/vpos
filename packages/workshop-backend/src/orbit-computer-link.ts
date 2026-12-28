@@ -109,8 +109,9 @@ export class OrbitComputerDurableObject extends DurableObject<Cloudflare.Env> {
     this.#drop(socket);
   }
 
-  status(): { paired: boolean, online: boolean } {
+  status(): { paired: boolean, online: boolean, pairing: boolean } {
     return {
+      pairing: (this.ctx.storage.kv.get<Pairing>("pairing")?.expiresAt ?? 0) > Date.now(),
       paired: this.ctx.storage.kv.get<string>("key") !== undefined,
       online: this.#socket() !== undefined,
     };
@@ -118,11 +119,18 @@ export class OrbitComputerDurableObject extends DurableObject<Cloudflare.Env> {
 
   async createPairingUrl(): Promise<string> {
     const { secret, hash } = await newSecretToken();
+    if (this.ctx.storage.kv.get("retired")) throw new Error("This workspace was deleted.");
     this.ctx.storage.kv.put<Pairing>("pairing", { hash, expiresAt: Date.now() + PAIRING_LIFETIME_MS });
     return `${ORBIT_COMPUTER_PATH_PREFIX}${this.ctx.id}#${secret.toHex()}`;
   }
 
-  /** Forgets the computer. Also called when the workspace is deleted. */
+  /** Unpairs for good, as the workspace is deleted: its owner may still hold a client. */
+  async retire(): Promise<void> {
+    this.ctx.storage.kv.put("retired", true);
+    await this.unpair();
+  }
+
+  /** Forgets the computer. */
   async unpair(): Promise<void> {
     this.ctx.storage.kv.delete("pairing");
     this.ctx.storage.kv.delete("key");
@@ -174,7 +182,7 @@ export class OrbitComputerClient extends RpcTarget implements OrbitComputer {
 
   constructor(private computer: OrbitComputerDurableObject) { super(); }
 
-  async getStatus(): Promise<{ paired: boolean, online: boolean }> { return this.computer.status(); }
+  async getStatus(): Promise<{ paired: boolean, online: boolean, pairing: boolean }> { return this.computer.status(); }
   async createPairingUrl(): Promise<string> { return this.computer.createPairingUrl(); }
   async unpair(): Promise<void> { await this.computer.unpair(); }
 

@@ -5975,8 +5975,11 @@ export type OrbitComputerResult =
  * is disposed.
  */
 export interface OrbitComputer extends RpcTarget {
-  /** Whether a computer is paired, and whether it is connected now. */
-  getStatus(): Promise<{paired: boolean, online: boolean}>;
+  /**
+   * Whether a computer is paired, whether it is connected now, and whether a pairing address is
+   * waiting to be used, which can be for a replacement.
+   */
+  getStatus(): Promise<{paired: boolean, online: boolean, pairing: boolean}>;
 
   /**
    * A path on this deployment, with a secret in its fragment, for the computer to pair with. Works

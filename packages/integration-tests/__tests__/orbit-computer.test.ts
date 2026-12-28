@@ -126,7 +126,7 @@ it("an owner's computer pairs, connects out and carries out a session, and nobod
     const {id} = await api.getOrbitWorkspace();
     using ws = await api.openWorkspace(id);
     using computer = await ws.getOrbitComputer();
-    expect(await computer.getStatus()).toEqual({paired: false, online: false});
+    expect(await computer.getStatus()).toEqual({paired: false, online: false, pairing: false});
     await expect(Promise.resolve(computer.open())).rejects.toThrow("offline");
 
     const [path, secret] = (await computer.createPairingUrl()).split("#");
@@ -151,7 +151,7 @@ it("an owner's computer pairs, connects out and carries out a session, and nobod
           apply: {result: {status: "stale"}},
         }[request.op]}));
       });
-      await expect.poll(async () => await computer.getStatus()).toEqual({paired: true, online: true});
+      await expect.poll(async () => await computer.getStatus()).toEqual({paired: true, online: true, pairing: false});
       expect(await computer.open()).toEqual({workspaceActions: true});
       const frame = await computer.capture();
       expect(frame).toEqual({id: "f".repeat(22), jpeg: "/9j/AA=="});

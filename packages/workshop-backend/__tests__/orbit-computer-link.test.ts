@@ -64,9 +64,9 @@ it("pairs once per address, stores neither secret, and lets a new pairing replac
     expect((await stub.fetch(present(path, used, { method: "POST" }))).status).toBe(403);
     expect((await stub.fetch(present(path, used, { headers: { Upgrade: "websocket" } }))).status).toBe(403);
   }
-  expect(await stub.status()).toEqual({ paired: true, online: false });
+  expect(await stub.status()).toEqual({ paired: true, online: false, pairing: false });
   const first = await connect(stub, path, key, () => ({}));
-  expect(await stub.status()).toEqual({ paired: true, online: true });
+  expect(await stub.status()).toEqual({ paired: true, online: true, pairing: false });
 
   const again = await pair(stub);
   await expect.poll(first.closed).toBe(true);
@@ -75,9 +75,12 @@ it("pairs once per address, stores neither secret, and lets a new pairing replac
   const stored = await runInDurableObject(stub, (_, state) => JSON.stringify([...state.storage.kv.list()]));
   for (const plain of [secret, key, again.key]) expect(stored).not.toContain(plain);
 
-  await stub.unpair();
+  await stub.createPairingUrl();
+  expect(await stub.status()).toEqual({ paired: true, online: true, pairing: true });
+  await stub.retire();
+  expect(await failure(stub.createPairingUrl())).toContain("deleted");
   await expect.poll(second.closed).toBe(true);
-  expect(await stub.status()).toEqual({ paired: false, online: false });
+  expect(await stub.status()).toEqual({ paired: false, online: false, pairing: false });
   expect((await stub.fetch(present(path, again.key, { headers: { Upgrade: "websocket" } }))).status).toBe(403);
 });
 
@@ -88,7 +91,7 @@ it("refuses an expired address", async () => {
     storage.kv.put("pairing", { ...storage.kv.get<object>("pairing"), expiresAt: Date.now() - 1 });
   });
   expect((await stub.fetch(present(path, secret, { method: "POST" }))).status).toBe(403);
-  expect(await stub.status()).toEqual({ paired: false, online: false });
+  expect(await stub.status()).toEqual({ paired: false, online: false, pairing: false });
 });
 
 it("runs a session over the connection, and passes on only well-formed answers", async () => {
