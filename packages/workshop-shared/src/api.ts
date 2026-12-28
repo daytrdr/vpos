@@ -5933,7 +5933,7 @@ export type OrbitComputerRequest = {
   screenshot: string;
   /** The paired guest can focus applications, open a web address and create fresh notes. */
   workspaceActions?: boolean;
-  /** The paired launcher supports public lookups scoped to the owner’s request. */
+  /** The paired computer supports public lookups scoped to the owner’s request. */
   publicResearch?: boolean;
   /** Recent actions, observations and guest receipts local to this task. */
   completed: string[];
@@ -5950,6 +5950,68 @@ export type OrbitComputerStep =
   | {action: "visit", url: string, reason: string}
   | {action: "lookup", source: "Yahoo Finance" | "Wikipedia" | "Web", query: string, reason: string}
   | {action: "wait" | "done" | "ask", reason: string};
+
+/** One capture of the owner's computer, which the inputs proposed for it name. */
+export type OrbitComputerFrame = {
+  /** Names this capture to apply(). Only the latest capture's inputs can be applied, once. */
+  id: string;
+  /** Base64 JPEG of the whole display. */
+  jpeg: string;
+};
+
+/** What became of an input sent to the owner's computer. */
+export type OrbitComputerResult =
+  /** Applied; the receipt is the computer's own account of an operation that has one, or empty. */
+  | {status: "applied", receipt: string}
+  /**
+   * `"stale"`: the screen is no longer the one the input was proposed for, so nothing was applied.
+   * `"rejected"`: the computer refused the operation. `"unverified"`: a file may have been written.
+   */
+  | {status: "stale" | "rejected" | "unverified"};
+
+/**
+ * The Linux computer paired with the owner's Orbit, reached through the connection it keeps open
+ * to this deployment. Holding this holds at most one session on its desktop, which ends when it
+ * is disposed.
+ */
+export interface OrbitComputer extends RpcTarget {
+  /** Whether a computer is paired, and whether it is connected now. */
+  getStatus(): Promise<{paired: boolean, online: boolean}>;
+
+  /**
+   * A path on this deployment, with a secret in its fragment, for the computer to pair with. Works
+   * once, within an hour, and replaces any address made before it. The computer that uses it
+   * replaces the one paired now.
+   */
+  createPairingUrl(): Promise<string>;
+
+  /** Forget the paired computer and any unused pairing address, disconnecting it. */
+  unpair(): Promise<void>;
+
+  /**
+   * Start a session, ending any other session on the computer. `workspaceActions` is whether it can
+   * open applications and pages and create notes, as well as take input.
+   */
+  open(): Promise<{workspaceActions: boolean}>;
+
+  /** Throws unless the session is still open. Also keeps it from ending as idle. */
+  check(): Promise<void>;
+
+  /** A base64 JPEG of the display now, leaving the latest capture in place. */
+  preview(): Promise<string>;
+
+  /** Capture the display for the next input. */
+  capture(): Promise<OrbitComputerFrame>;
+
+  /**
+   * Apply one input proposed for `frame`. `guided` lets a scroll through where only unrelated parts
+   * of the screen changed; any other input needs the exact screen.
+   */
+  apply(frame: string, step: OrbitComputerStep, guided: boolean): Promise<OrbitComputerResult>;
+
+  /** End the session. Applications keep running. */
+  close(): Promise<void>;
+}
 
 /** Owner preferences shared by the conversations in one personal assistant workspace. */
 export type OrbitSettings = {
@@ -6853,6 +6915,9 @@ export interface Overseer extends RpcTarget {
   setOrbitDraftMailbox(id: WorkpieceId | null): Promise<void>;
   /** Suggest one step from a private Orbit screenshot without running tools or writing chat history. */
   suggestOrbitComputerStep(request: OrbitComputerRequest): Promise<OrbitComputerStep>;
+
+  /** The computer paired with this Orbit workspace, whether or not there is one. Owner only. */
+  getOrbitComputer(): Promise<RpcStub<OrbitComputer>>;
 
   /**
    * Get metadata describing this workspace and subscribe to changes.
