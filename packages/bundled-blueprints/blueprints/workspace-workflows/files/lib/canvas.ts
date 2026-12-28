@@ -13,6 +13,7 @@ import {
   type Point,
   type Size,
   edgeLanes,
+  edgeLegs,
   edgeMidpoint,
   edgePath,
   fitView,
@@ -251,11 +252,11 @@ export function createCanvas(app: App): Canvas {
       const points = ends(edge);
       return points ? [{ edge, points }] : [];
     });
-    // An edge with a clear strip across the graph between its ends is routed through it.
-    const lanes = edgeLanes(
-      drawn.map(({ edge, points }) => ({ id: edge.id, from: points[0], to: points[1] })),
-      graph.nodes.map((node) => nodeBox(placed(node))),
-    );
+    // An edge between rows, or one whose curve would pass behind a card, is routed around the cards.
+    const edgeEnds = drawn.map(({ edge, points }) => ({ id: edge.id, from: points[0], to: points[1] }));
+    const boxes = graph.nodes.map((node) => nodeBox(placed(node)));
+    const lanes = edgeLanes(edgeEnds, boxes);
+    const legs = edgeLegs(edgeEnds, lanes, boxes);
     for (const { edge, points } of drawn) {
       const lane = lanes.get(edge.id);
       seen.add(edge.id);
@@ -269,7 +270,7 @@ export function createCanvas(app: App): Canvas {
         view = { group, hit, line };
         edgeViews.set(edge.id, view);
       }
-      const path = edgePath(points[0], points[1], lane);
+      const path = edgePath(points[0], points[1], lane, legs.get(edge.id));
       view.hit.setAttribute("d", path);
       view.line.setAttribute("d", path);
       const selected = state.selection?.type === "edge" && state.selection.id === edge.id;

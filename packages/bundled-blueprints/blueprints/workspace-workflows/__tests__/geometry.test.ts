@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   autoLayout,
   edgeLanes,
+  edgeLegs,
   edgeMidpoint,
   edgePath,
   fitView,
@@ -592,6 +593,51 @@ describe("wrapping a long workflow", () => {
     // With a card in the way of every gutter's leg, it is curved.
     const wide = node("w", "call", 288, 120);
     expect(edgeLanes(ends, [a, { ...wide, y: 132 }, c, b].map(nodeBox)).has("ab")).toBe(false);
+  });
+
+  // The ends of each of `graph`'s edges, as the canvas draws them.
+  const endsOf = (graph: Graph) => graph.edges.map((e) => {
+    const [from, to] = [e.from, e.to].map((id) => graph.nodes.find((n) => n.id === id)!);
+    return { id: e.id, from: outputAnchor(from, e.port), to: { x: inputAnchor(to).x - 9, y: inputAnchor(to).y } };
+  });
+
+  it("routes an edge that skips cards in its own row under them, and one between neighbours not at all", () => {
+    const graph = laidOut({ ...chain(3), edges: [...chain(3).edges, edge("start", "s3"), edge("s1", "s3"), edge("s3", "s1")] });
+    const lanes = edgeLanes(endsOf(graph), graph.nodes.map(nodeBox));
+    // The row's cards reach down to 112. The shortest edge runs nearest them.
+    expect(Object.fromEntries(lanes)).toEqual({ "s1-out-s3": 132, "start-out-s3": 144, "s3-out-s1": 156 });
+  });
+
+  it("leaves no edge of a tidied graph running behind a card", () => {
+    const graph = laidOut(reviewRounds());
+    const boxes = graph.nodes.map(nodeBox);
+    const ends = endsOf(graph), lanes = edgeLanes(ends, boxes);
+    // The second round's approval skips the cards between it and the last step, in its own row.
+    const skipping = ends.find((end) => end.id === "review2-approved-final")!;
+    expect(graph.nodes.find((n) => n.id === "review2")!.y).toBe(graph.nodes.find((n) => n.id === "review3")!.y);
+    expect(lanes.has(skipping.id)).toBe(true);
+    for (const end of ends.filter((each) => !lanes.has(each.id))) {
+      const points = curvePoints(edgePath(end.from, end.to));
+      for (let t = 0; t <= 1; t += 0.01) {
+        const p = bezier(points, t);
+        expect(boxes.some((box) => box.x < p.x && p.x < box.x + box.w && box.y < p.y && p.y < box.y + box.h)).toBe(false);
+      }
+    }
+  });
+
+  it("gives edges leaving one column upright legs of their own where they would share a line", () => {
+    const from = (y: number) => ({ x: 288, y });
+    const ends = [
+      { id: "far", from: from(80), to: { x: 39, y: 600 } },
+      { id: "near", from: from(176), to: { x: 39, y: 400 } },
+      { id: "below", from: from(600), to: { x: 39, y: 900 } },
+    ];
+    const lanes = new Map([["far", 500], ["near", 300], ["below", 800]]);
+    // The shorter leg is the inner one, so that neither crosses the other; "below" overlaps neither.
+    expect(Object.fromEntries(edgeLegs(ends, lanes, []))).toEqual({ near: 312, far: 324, below: 312 });
+    expect(edgePath(ends[0].from, ends[0].to, 500, 324)).toContain("Q 324 80 ");
+    // A card where the outer leg would go keeps it on the inner line.
+    expect(edgeLegs(ends, lanes, [{ x: 320, y: 200, w: 240, h: 64 }]).get("far")).toBe(312);
   });
 
   it("draws an edge without a lane as the curve it always was", () => {
