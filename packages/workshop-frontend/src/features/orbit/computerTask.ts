@@ -1,9 +1,12 @@
-import type { OrbitComputerRequest, OrbitComputerStep as Step } from '@gadgets/workshop-shared/api'
+import type { RpcStub } from 'capnweb'
+import type { OrbitComputer, OrbitComputerRequest, OrbitComputerStep as Step } from '@gadgets/workshop-shared/api'
 import type { ComputerFrame, ComputerLink } from './computerLink'
 
 export type ComputerControl = {
   modelId: string | null
   suggest: (request: OrbitComputerRequest, signal?: AbortSignal) => Promise<Step>
+  /** The paired computer, which the caller disposes. */
+  computer: () => Promise<RpcStub<OrbitComputer>>
 }
 
 export const describe = (step: Step) => {
@@ -102,7 +105,7 @@ export const initialVisit = (task: string) => {
 }
 
 /**
- * One runner per pairing. A run is a bounded sequence, never a queue of future inputs.
+ * One runner per session. A run is a bounded sequence, never a queue of future inputs.
  * A new generation invalidates every outstanding read, decision and timer.
  */
 export class ComputerTask {
@@ -125,7 +128,7 @@ export class ComputerTask {
 
   constructor(
     readonly link: ComputerLink,
-    private readonly control: ComputerControl,
+    private readonly control: Pick<ComputerControl, 'modelId' | 'suggest'>,
     private readonly sleep = delay,
   ) {}
 
@@ -150,7 +153,7 @@ export class ComputerTask {
     clearTimeout(this.deadline)
   }
 
-  close = (message = 'Sharing ended. Pair again to continue.') => {
+  close = (message = 'Disconnected from the computer. Connect again to continue.') => {
     if (this.state.phase === 'lost') return
     if (this.writing) message = 'Connection lost during input. Check the desktop before repeating the action.'
     this.cancel()
@@ -242,7 +245,7 @@ export class ComputerTask {
     this.update({ phase: approved ? 'applying' : 'reading', proposal: undefined, message: '' })
     const token = this.generation
     void this.advance(token, approved).catch(() => {
-      if (token === this.generation) this.close('Sharing ended. Check the viewer and reconnect.')
+      if (token === this.generation) this.close('Disconnected from the computer. Connect again to continue.')
     })
   }
 
