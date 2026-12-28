@@ -161,14 +161,17 @@ class TestLink(TestCase):
             session.close.assert_called_once()
             self.assertIsNone(link.session)
 
-    def test_a_new_session_waits_for_the_viewer_to_end_the_last(self):
+    def test_a_new_session_waits_for_the_last_to_end_but_not_past_take_control(self):
         link, last, _ = self.session()
         opened = Mock(id="next")
-        with (patch.dict(relay["Link"].perform.__globals__, Session=Mock(side_effect=[EOFError(), opened])),
-              patch("time.sleep")):
+        # EOFError is a session the viewer granted, then ended before the desktop answered.
+        start = Mock(side_effect=[relay["Busy"](), opened, EOFError()])
+        with patch.dict(relay["Link"].perform.__globals__, Session=start), patch("time.sleep"):
             self.assertEqual(link.answer({"id": 1, "op": "open"}), {"id": 1, "session": "next", "workspaceActions": True})
-        last.close.assert_called_once()
-        self.assertIs(link.session, opened)
+            last.close.assert_called_once()
+            self.assertIs(link.session, opened)
+            self.assertEqual(link.answer({"id": 2, "op": "open"}), {"id": 2, "error": "ended"})
+        self.assertEqual(start.call_count, 3)
 
     def test_a_request_never_reaches_the_desktop_after_the_connection_ends(self):
         async def scenario():

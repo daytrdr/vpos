@@ -6004,8 +6004,9 @@ export interface OrbitComputer extends RpcTarget {
   capture(): Promise<OrbitComputerFrame>;
 
   /**
-   * Apply one input proposed for `frame`. `guided` lets a scroll through where only unrelated parts
-   * of the screen changed; any other input needs the exact screen.
+   * Apply one input proposed for `frame`, the latest capture. Pointer and keyboard input also needs
+   * the screen to still match it exactly, except that `guided` lets a scroll through where only
+   * unrelated parts changed. Opening an application or page and creating a note do not depend on it.
    */
   apply(frame: string, step: OrbitComputerStep, guided: boolean): Promise<OrbitComputerResult>;
 

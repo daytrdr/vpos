@@ -171,6 +171,8 @@ def packet(action, *, short_scroll=False):
 
 def jpeg(rgb):
     """The exact image the owner reviews and the model reads, within Orbit's limit for one."""
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
     from gi.repository import GdkPixbuf, GLib
     frame = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(rgb)), GdkPixbuf.Colorspace.RGB,
                                             False, 8, WIDTH, HEIGHT, WIDTH * 3)
@@ -362,6 +364,10 @@ def relay(name):
     return ["/usr/bin/socat", "STDIO", "UNIX-CONNECT:" + BRIDGE + name]
 
 
+class Busy(EOFError):
+    """The viewer has not granted a session."""
+
+
 class Session:
     """One Orbit session on the desktop. The viewer on this computer can end it at any time."""
     def __init__(self):
@@ -370,9 +376,13 @@ class Session:
         self.grant = socket.socket(socket.AF_UNIX)
         try:
             self.grant.settimeout(5)
-            self.grant.connect(BRIDGE + "hosted.sock")
-            if self.grant.recv(16) != b"Orbit/1\n":
-                raise EOFError()
+            try:
+                self.grant.connect(BRIDGE + "hosted.sock")
+                granted = self.grant.recv(16)
+            except OSError:
+                granted = b""
+            if granted != b"Orbit/1\n":
+                raise Busy()
             self.desktop = Desktop(relay("assistant.sock"), relay("tasks.sock"))
         except BaseException:
             self.grant.close()
@@ -416,8 +426,9 @@ class Link:
                 try:
                     self.session = Session()
                     break
-                except (OSError, EOFError):
-                    # The viewer may still be ending the session this one replaces.
+                except Busy:
+                    # The viewer may still be ending the session this one replaces. A session it
+                    # granted and then ended is the owner taking control, and is not asked for again.
                     if time.monotonic() >= until:
                         raise
                     time.sleep(.2)
@@ -500,11 +511,6 @@ async def run():
                 wait = 1
             await asyncio.sleep(wait + secrets.randbelow(1000) / 1000)
             wait = max(wait, min(wait * 2, 60))
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
 
 
 def pair(address):

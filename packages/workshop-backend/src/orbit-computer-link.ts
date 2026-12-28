@@ -169,6 +169,8 @@ export class OrbitComputerDurableObject extends DurableObject<Cloudflare.Env> {
 @validateRpc()
 export class OrbitComputerClient extends RpcTarget implements OrbitComputer {
   #session: string | undefined;
+  /** Counts the calls that open or close, so that an answer to an earlier open is not kept. */
+  #turn = 0;
 
   constructor(private computer: OrbitComputerDurableObject) { super(); }
 
@@ -177,7 +179,12 @@ export class OrbitComputerClient extends RpcTarget implements OrbitComputer {
   async unpair(): Promise<void> { await this.computer.unpair(); }
 
   async open(): Promise<{ workspaceActions: boolean }> {
+    const turn = ++this.#turn;
     const { session, workspaceActions } = await this.computer.request("open");
+    if (turn !== this.#turn) {
+      await this.computer.request("close", { session });
+      throw new Error("The session was closed.");
+    }
     this.#session = session;
     return { workspaceActions };
   }
@@ -195,6 +202,7 @@ export class OrbitComputerClient extends RpcTarget implements OrbitComputer {
   }
 
   async close(): Promise<void> {
+    ++this.#turn;
     const session = this.#session;
     this.#session = undefined;
     if (session) await this.computer.request("close", { session });

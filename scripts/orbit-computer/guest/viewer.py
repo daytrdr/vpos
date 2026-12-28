@@ -166,7 +166,8 @@ class Seat:
         except OSError:
             raise web.HTTPServiceUnavailable(text="Desktop is starting.")
         finally:
-            self.revoke()
+            if not self.hosted:  # An Orbit session does not depend on this page being open.
+                self.revoke()
             self.owner = None
             if writer:
                 writer.close()

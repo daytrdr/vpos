@@ -76,9 +76,11 @@ COPYFILE_DISABLE=1 tar -C guest -cf - . |
     cd /usr/local/lib/orbit
     test -f desktop/session && test -f viewer.py || exit 1
     sudo -n tar --no-same-owner --no-overwrite-dir -xf -
+    sudo -n chmod -R u=rwX,go=rX .
     sudo -n chmod 755 desktop/launch install-link
     sudo -n ./install-link
-    sudo -n systemctl restart orbit-desktop.service orbit-viewer.service'
+    sudo -n systemctl restart orbit-desktop.service orbit-viewer.service
+    sudo -n systemctl try-restart orbit-link.service'
 ```
 
 ## Verification

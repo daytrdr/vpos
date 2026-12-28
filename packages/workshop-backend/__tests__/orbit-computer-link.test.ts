@@ -119,7 +119,9 @@ it("runs a session over the connection, and passes on only well-formed answers",
 it("fails what is outstanding when the computer goes away, and ends a session with its stub", async () => {
   const stub = fresh();
   const { path, key } = await pair(stub);
-  const answer = ({ op }: Request_) => op === "open" ? { session, workspaceActions: false } : op === "close" ? {} : undefined;
+  let opens = true;
+  const answer = ({ op }: Request_) => op === "open" ? opens ? { session, workspaceActions: false } : undefined
+    : op === "close" ? {} : undefined;
   const first = await connect(stub, path, key, answer);
   const client = await stub.getClient();
   await client.open();
@@ -133,6 +135,16 @@ it("fails what is outstanding when the computer goes away, and ends a session wi
   await client.open();
   client[Symbol.dispose]();
   await expect.poll(() => second.requests.at(-1)).toMatchObject({ op: "close", session });
+
+  // Closed while the computer is still opening the session.
+  opens = false;
+  using late = await stub.getClient();
+  const opening = failure(late.open());
+  await expect.poll(() => second.requests.at(-1)?.op).toBe("open");
+  await late.close();
+  second.socket.send(JSON.stringify({ id: second.requests.at(-1)!.id, session, workspaceActions: false }));
+  expect(await opening).toContain("was closed");
+  expect(second.requests.at(-1)).toMatchObject({ op: "close", session });
 });
 
 it("routes only ids of its own namespace", async () => {
