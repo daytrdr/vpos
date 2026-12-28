@@ -606,6 +606,9 @@ describe("wrapping a long workflow", () => {
     const lanes = edgeLanes(endsOf(graph), graph.nodes.map(nodeBox));
     // The row's cards reach down to 112. The shortest edge runs nearest them.
     expect(Object.fromEntries(lanes)).toEqual({ "s1-out-s3": 132, "start-out-s3": 144, "s3-out-s1": 156 });
+    // However long the edge, the one card behind it is found.
+    const far = [node("a", "call", 48, 48), node("b", "call", 560, 48), node("c", "call", 6200, 48)];
+    expect(edgeLanes(endsOf({ nodes: far, edges: [edge("a", "c")] }), far.map(nodeBox)).has("a-out-c")).toBe(true);
   });
 
   it("leaves no edge of a tidied graph running behind a card", () => {
@@ -636,8 +639,9 @@ describe("wrapping a long workflow", () => {
     // The shorter leg is the inner one, so that neither crosses the other; "below" overlaps neither.
     expect(Object.fromEntries(edgeLegs(ends, lanes, []))).toEqual({ near: 312, far: 324, below: 312 });
     expect(edgePath(ends[0].from, ends[0].to, 500, 324)).toContain("Q 324 80 ");
-    // A card where the outer leg would go keeps it on the inner line.
-    expect(edgeLegs(ends, lanes, [{ x: 320, y: 200, w: 240, h: 64 }]).get("far")).toBe(312);
+    expect(edgeMidpoint(ends[0].from, ends[0].to, 500, 324)).toEqual({ x: (324 + 15) / 2, y: 500 });
+    // With a card where the outer leg would go, it runs down the nearer side of the other.
+    expect(edgeLegs(ends, lanes, [{ x: 320, y: 200, w: 240, h: 64 }]).get("far")).toBe(300);
   });
 
   it("draws an edge without a lane as the curve it always was", () => {

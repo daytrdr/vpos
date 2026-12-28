@@ -258,7 +258,7 @@ export function createCanvas(app: App): Canvas {
     const lanes = edgeLanes(edgeEnds, boxes);
     const legs = edgeLegs(edgeEnds, lanes, boxes);
     for (const { edge, points } of drawn) {
-      const lane = lanes.get(edge.id);
+      const lane = lanes.get(edge.id), leg = legs.get(edge.id);
       seen.add(edge.id);
       let view = edgeViews.get(edge.id);
       if (!view) {
@@ -270,7 +270,7 @@ export function createCanvas(app: App): Canvas {
         view = { group, hit, line };
         edgeViews.set(edge.id, view);
       }
-      const path = edgePath(points[0], points[1], lane, legs.get(edge.id));
+      const path = edgePath(points[0], points[1], lane, leg);
       view.hit.setAttribute("d", path);
       view.line.setAttribute("d", path);
       const selected = state.selection?.type === "edge" && state.selection.id === edge.id;
@@ -281,7 +281,7 @@ export function createCanvas(app: App): Canvas {
       const mark = selected ? "selected" : taken ? "taken" : "";
       view.group.setAttribute("class", `edge ${mark}${run && !taken ? " dim" : ""}`.trim());
       view.line.setAttribute("marker-end", `url(#wf-arrow${mark && "-" + mark})`);
-      if (selected) selectedMiddle = edgeMidpoint(points[0], points[1], lane);
+      if (selected) selectedMiddle = edgeMidpoint(points[0], points[1], lane, leg);
     }
     for (const [id, view] of edgeViews) {
       if (seen.has(id)) continue;
