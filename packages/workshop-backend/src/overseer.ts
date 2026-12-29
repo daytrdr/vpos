@@ -17427,20 +17427,20 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
   }
 
   async newAiModelGatekeeper(modelId: string): Promise<GatekeeperClient<any>> {
-    let chatMeta = await retryOnDoReset(
-        () => this.#clientUser.getChatContext(modelId), this.impl.logger);
+    let {profile, aiModel} = await retryOnDoReset(
+        () => this.#clientUser.getBindingModel(modelId), this.impl.logger);
     let props: AiModelGatekeeperProps = {
-      displayName: chatMeta.aiModel!.profile.name,
-      config: chatMeta.aiModel!.config,
-      initiator: this.impl.gadgetAuthorFor(chatMeta.profile),
+      displayName: aiModel.profile.name,
+      config: aiModel.config,
+      initiator: this.impl.gadgetAuthorFor(profile),
       metadata: { source: "model-binding", gadgetId: this.impl.ctx.id.toString() },
     }
 
     let creationSpec: GatekeeperCreationSpec = {
       type: "aiModel",
       modelId,
-      provider: chatMeta.aiModel!.config.provider,
-      modelName: chatMeta.aiModel!.config.model,
+      provider: aiModel.config.provider,
+      modelName: aiModel.config.model,
     };
 
     let kind = modelKind(props.config.provider, props.config.model);

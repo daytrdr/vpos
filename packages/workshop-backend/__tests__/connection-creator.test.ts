@@ -59,7 +59,7 @@ function fakeUser(userId: string) {
     getGatekeeperClassFor: async () => ({
       class: {}, vendorId: VENDOR_ID, typeUrlPattern: URL_PATTERN,
     }),
-    getChatContext: async () => ({
+    getBindingModel: async () => ({
       profile,
       aiModel: {
         profile: { type: "agent", id: "some-model", name: "Model" },

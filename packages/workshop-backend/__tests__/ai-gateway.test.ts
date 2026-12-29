@@ -431,6 +431,12 @@ describe("GatewayModels", () => {
       expect(listed.get("cloudflare/auto")?.settings).toStrictEqual(settings);
       expect(listed.resolve("cloudflare/auto")?.config.autoRouterPool)
           .toStrictEqual({ models: ["anthropic/*", "@cf/*/*"] });
+      // Nor does it keep a model that can't chat, which a list stored earlier may name.
+      const others = { allowedModels:
+          ["openai/gpt-6-luna", "openai/gpt-image-2.6-sunburst", "@cf/cloudflare/clef"] };
+      expect(gatewayModels({ modelSettings: { "cloudflare/auto": others } },
+          "openai,cloudflare,cloudflare-auto-router").resolve("cloudflare/auto")?.config.autoRouterPool)
+          .toStrictEqual({ models: ["openai/gpt-6-luna"] });
       // With every listed provider off the pool is empty, which getModel() refuses to send.
       const openaiOnly = { allowedModels: ["openai/gpt-6-luna"] };
       expect(gatewayModels({ modelSettings: { "cloudflare/auto": openaiOnly } },

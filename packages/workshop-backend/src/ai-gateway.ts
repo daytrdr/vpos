@@ -180,6 +180,24 @@ export function allowedModelProvider(name: string): AiModelProvider | undefined 
   return undefined;
 }
 
+/** Whether a gateway model name in an Auto Router allow-list is that of a model that can chat. */
+export function allowedModelChats(name: string): boolean {
+  let provider = allowedModelProvider(name);
+  if (provider === undefined) return true;
+  // Workers AI models keep their own names there, and other providers' follow the prefix.
+  let id = provider === "cloudflare"
+      ? name : name.slice(AUTO_ROUTER_PROVIDER_NAMES[provider]!.prefix.length);
+  return modelKind(provider, id) === "language";
+}
+
+/** Throws unless `config`'s model, which users know as `name`, is a language model. */
+export function assertCanChat(config: Pick<AiModelConfig, "provider" | "model">, name: string)
+    : void {
+  if (modelKind(config.provider, config.model) !== "language") {
+    throw new Error(`The "${name}" model can't chat. Choose another model.`);
+  }
+}
+
 /**
  * The models a deployment provides through AI Gateway (`gateway`), each in the mode its admin
  * gave it (see GatewayModelMode): the suggested models of every provider the deployment enables
@@ -339,11 +357,13 @@ export class GatewayModels {
    * The pool an Auto Router model whose admin listed `listed` picks from, or that one with no
    * list picks from when it is undefined: the listed models of enabled providers, or else those
    * providers whole. It never exceeds the enabled providers, so a listed model drops out once its
-   * provider is turned off.
+   * provider is turned off. A listed model that can't chat is left out too.
    */
   autoRouterPool(listed: string[] | undefined): AutoRouterPool {
     if (listed === undefined) return { providers: this.addableProviders };
-    return { models: listed.filter(name => this.enablesProviderOf(name)) };
+    return {
+      models: listed.filter(name => this.enablesProviderOf(name) && allowedModelChats(name)),
+    };
   }
 
   /** Whether a gateway model name belongs to a provider the deployment enables. */
