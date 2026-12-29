@@ -5982,8 +5982,8 @@ export interface OrbitComputer extends RpcTarget {
   getStatus(): Promise<{paired: boolean, online: boolean, pairing: boolean}>;
 
   /**
-   * A path on this deployment, with a secret in its fragment, for the computer to pair with. Works
-   * once, within an hour, and replaces any address made before it. The computer that uses it
+   * A path on this deployment, whose fragment holds a one-time code, for the computer to pair with.
+   * Works once, within an hour, and replaces any address made before it. The computer that uses it
    * replaces the one paired now.
    */
   createPairingUrl(): Promise<string>;
