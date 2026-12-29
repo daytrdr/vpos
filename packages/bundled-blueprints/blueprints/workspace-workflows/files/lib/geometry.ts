@@ -228,14 +228,15 @@ export function edgeLanes(edges: EdgeEnds[], boxes: Box[]): Map<string, number> 
     const high = Math.min(edge.from.y, edge.to.y), low = Math.max(edge.from.y, edge.to.y);
     const between = strips.filter((gutter) => high < gutter.top && gutter.bottom < low);
     if (edge.to.y > edge.from.y) between.reverse();
-    if (boxes.some((box) => curveCrosses(edgeCurve(edge.from, edge.to), box))) {
-      const twice = ({ top, bottom }: Gutter) => Math.abs(top + bottom - 2 * edge.from.y) + Math.abs(top + bottom - 2 * edge.to.y);
-      between.push(...around.toSorted((a, b) => twice(a) - twice(b)));
-    }
-    const gutter = between.find((strip) => {
+    const reached = (strip: Gutter) => {
       const middle = (strip.top + strip.bottom) / 2;
       return clearLegs(edge.from.x, 1, edge.from.y, middle, boxes).length && clearLegs(edge.to.x, -1, middle, edge.to.y, boxes).length;
-    });
+    };
+    let gutter = between.find(reached);
+    if (!gutter && boxes.some((box) => curveCrosses(edgeCurve(edge.from, edge.to), box))) {
+      const twice = ({ top, bottom }: Gutter) => Math.abs(top + bottom - 2 * edge.from.y) + Math.abs(top + bottom - 2 * edge.to.y);
+      gutter = around.toSorted((a, b) => twice(a) - twice(b)).find(reached);
+    }
     if (!gutter) continue;
     const list = using.get(gutter);
     if (list) list.push(edge);
