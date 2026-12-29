@@ -114,3 +114,59 @@ it("only the Orbit owner can submit a frame to the selected high-effort model wi
     network.uninstall();
   }
 });
+
+it("an owner's computer pairs, connects out and carries out a session, and nobody else can", async () => {
+  const harness = await startHarness({gatekeepers: []});
+  try {
+    const [username] = nextUsernames("orbitlink");
+    using connection = connect(harness.url);
+    using api = await signUp(connection, username!);
+    using other = await api.newWorkspace();
+    await expect(Promise.resolve(other.getOrbitComputer())).rejects.toThrow("Unauthorized");
+    const {id} = await api.getOrbitWorkspace();
+    using ws = await api.openWorkspace(id);
+    using computer = await ws.getOrbitComputer();
+    expect(await computer.getStatus()).toEqual({paired: false, online: false, pairing: false});
+    await expect(Promise.resolve(computer.open())).rejects.toThrow("offline");
+
+    const [path, secret] = (await computer.createPairingUrl()).split("#");
+    const url = new URL(path!, harness.url);
+    const headers = (bearer: string) => ({Authorization: `Bearer ${bearer}`});
+    const paired = await fetch(url, {method: "POST", headers: headers(secret!)});
+    const {key} = await paired.json() as {key: string};
+    expect((await fetch(url, {method: "POST", headers: headers(secret!)})).status).toBe(403);
+    expect((await fetch(url, {headers: headers(key)})).status).toBe(426);
+
+    const session = "s".repeat(43);
+    const requests: {id: number, op: string}[] = [];
+    url.protocol = "ws:";
+    // Node's client takes headers, as the computer's does; a browser's cannot send them.
+    const socket = new WebSocket(url.href, {headers: headers(key)} as unknown as string[]);
+    try {
+      socket.addEventListener("message", event => {
+        const request = JSON.parse(String(event.data)) as typeof requests[number];
+        requests.push(request);
+        socket.send(JSON.stringify({id: request.id, ...{
+          open: {session, workspaceActions: true}, capture: {frame: "f".repeat(22), jpeg: "/9j/AA=="},
+          apply: {result: {status: "stale"}},
+        }[request.op]}));
+      });
+      await expect.poll(async () => await computer.getStatus()).toEqual({paired: true, online: true, pairing: false});
+      expect(await computer.open()).toEqual({workspaceActions: true});
+      const frame = await computer.capture();
+      expect(frame).toEqual({id: "f".repeat(22), jpeg: "/9j/AA=="});
+      expect(await computer.apply(frame.id, {action: "click", x: 1, y: 2, reason: "Select"}, false))
+          .toEqual({status: "stale"});
+      expect(requests.at(-1)).toMatchObject({op: "apply", session, frame: frame.id, step: {action: "click", x: 1, y: 2}});
+      computer[Symbol.dispose]();
+      await expect.poll(() => requests.at(-1)).toMatchObject({op: "close", session});
+      const closed = new Promise(resolve => socket.addEventListener("close", resolve));
+      await ws.deleteSelf();
+      await closed;
+    } finally {
+      socket.close();
+    }
+  } finally {
+    await harness.server.close();
+  }
+});

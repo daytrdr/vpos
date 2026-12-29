@@ -15,7 +15,7 @@ import {
   createAccessConfirmationError, createAdminAccessError, createAdminGrantError,
   createFeedbackReportError, createSnapshotSharingError, getAccessConfirmationErrorCode,
   type AccessConfirmationErrorCode, type OrbitSettings, type OrbitState, type OrbitFollowUpChange, isAgentRun,
-  type OrbitMemoryChange, type OrbitSource, type OrbitComputerRequest, type OrbitComputerStep,
+  type OrbitMemoryChange, type OrbitSource, type OrbitComputer, type OrbitComputerRequest, type OrbitComputerStep,
   type AdminAccessExposure, type AdminAccessGrant, type AdminAccessRecord,
   type AdminAutoApproval, type AdminChatState, type AdminFileContent,
   type AdminGatekeeperInfo, type AdminObserver, type AdminPendingChange,
@@ -1833,6 +1833,11 @@ class OverseerImpl implements AgentHooks {
     const followUps = changeFollowUps(state.followUps ?? [], change, Date.now());
     this.storage.orbit.put({...state, followUps});
     this.#orbitScheduleChanged();
+  }
+
+  /** The computer paired with this workspace, if it is an Orbit one and its owner paired one. */
+  get orbitComputer() {
+    return this.ctx.exports.OrbitComputerDurableObject.getByName(this.ctx.id.toString());
   }
 
   #orbitDeadline(): number | undefined {
@@ -17011,6 +17016,12 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     }
   }
 
+  async getOrbitComputer(): Promise<RpcStub<OrbitComputer>> {
+    if (!this.isOwner || !this.impl.storage.orbit.get()) throw new Error("Unauthorized");
+    // @ts-expect-error Bugs in native RPC types make this not work currently.
+    return this.impl.orbitComputer.getClient();
+  }
+
   async setOrbitDraftMailbox(id: WorkpieceId | null): Promise<void> {
     if (!this.isOwner) throw new Error("Unauthorized");
     this.impl.setOrbitDraftMailbox(id);
@@ -17167,6 +17178,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     if (!this.impl.ownerId) return; // Another deletion may have committed while hooks were disabled.
     let readers = new Set([this.impl.ownerId, ...sharing.listCollaborators()
       .map(reader => this.impl.users.idFromName(reader.profile.id).toString())]);
+    if (this.impl.storage.orbit.get()) await this.impl.orbitComputer.retire();
     this.impl.beginDeletion(readers);
     await this.impl.removeFromDirectory();
     this.impl.recordGadgetAnalytics({
@@ -18914,6 +18926,7 @@ class UseOverseerInterface extends RpcTarget implements Overseer {
   async setOrbitCalendar(_id: WorkpieceId | null): Promise<void> { this.#deny(); }
   async setOrbitDraftMailbox(_id: WorkpieceId | null): Promise<void> { this.#deny(); }
   async suggestOrbitComputerStep(_request: OrbitComputerRequest): Promise<OrbitComputerStep> { return this.#deny(); }
+  async getOrbitComputer(): Promise<RpcStub<OrbitComputer>> { this.#deny(); }
   async setTitle(_title: string): Promise<void> { this.#deny(); }
   async setLook(_look: WorkspaceLook): Promise<void> { this.#deny(); }
   async deleteSelf(): Promise<void> { this.#deny(); }

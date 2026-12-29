@@ -119,6 +119,12 @@
       "new_sqlite_classes": [
         "FeedbackReportsDurableObject"
       ]
+    },
+    {
+      "tag": "v8",
+      "new_sqlite_classes": [
+        "OrbitComputerDurableObject"
+      ]
     }
   ]
 }

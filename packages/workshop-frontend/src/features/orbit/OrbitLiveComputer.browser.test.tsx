@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@cloudflare/kumo'
 import { page } from 'vitest/browser'
-import type { OrbitComputerStep } from '@gadgets/workshop-shared/api'
+import type { OrbitComputer as PairedComputer, OrbitComputerStep } from '@gadgets/workshop-shared/api'
 import { OrbitComputer } from './OrbitComputer'
 import type { ComputerControl } from './OrbitLiveComputer'
 import { ComputerTask } from './computerTask'
@@ -30,48 +30,76 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
-const connect = async (research = false) => {
+const jpeg = '/9j/AA=='
+
+const connect = async (research = false, { online = true, paired = true } = {}) => {
   host = document.body.appendChild(document.createElement('div'))
   host.style.cssText = 'height:620px;width:360px'
   root = createRoot(host)
   const suggest = vi.fn<ComputerControl['suggest']>().mockResolvedValue(target)
-  const canvas = document.createElement('canvas')
-  canvas.width = 1440
-  canvas.height = 900
-  const image = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve))
-  vi.stubGlobal('createImageBitmap', async () => Object.assign(canvas, { close: () => {} }))
-  const session = 's'.repeat(43)
   const actions: unknown[] = []
-  let revoked = 0
-  const fetch = vi.fn<(path: string, init: RequestInit) => Promise<Response>>(async (path, init) => {
-    expect(path).toMatch(/^http:\/\/127\.0\.0\.1:6081\//)
-    const pair = path.endsWith('/pair')
-    expect(init.headers).toMatchObject({ Authorization: 'Bearer ' + (pair ? 'test-pairing-code' : session) })
-    if (pair) return new Response(session, { headers: research ? { 'X-Orbit-Workspace': '1', 'X-Orbit-Research': '1' } : {} })
-    if (revoked) return new Response(null, { status: revoked })
-    if (path.endsWith('/frame')) return new Response(image, { headers: { 'X-Orbit-Frame': 'frame-1' } })
-    if (path.endsWith('/apply')) {
-      actions.push(JSON.parse(String(init.body)))
-      if (research) return new Response('Opened https://finance.yahoo.com/quote/MSFT/')
-      return new Response(null, { status: 409 })
-    }
-    return new Response(null, { status: 204 })
+  const status = { online, paired, pairing: false }
+  let revoked = false
+  const answer = <T,>(value: T) => vi.fn<() => Promise<T>>(async () => {
+    if (revoked) throw new Error('The computer ended the session.')
+    return value
   })
-  vi.stubGlobal('fetch', fetch)
+  const computer = {
+    getStatus: vi.fn<PairedComputer['getStatus']>(async () => ({ ...status })),
+    createPairingUrl: vi.fn<PairedComputer['createPairingUrl']>(async () => {
+      status.pairing = true
+      return '/api/orbit-computer/id#secret'
+    }),
+    unpair: vi.fn<PairedComputer['unpair']>(async () => { status.paired = status.online = false }),
+    open: vi.fn<PairedComputer['open']>(async () => ({ workspaceActions: research })),
+    check: answer(undefined), preview: answer(jpeg), capture: answer({ id: 'frame-1', jpeg }),
+    apply: vi.fn<PairedComputer['apply']>(async (frame, step, guided) => {
+      if (revoked) throw new Error('The computer disconnected.')
+      actions.push({ frame, step, guided })
+      return research ? { status: 'applied', receipt: 'Opened https://finance.yahoo.com/quote/MSFT/' } : { status: 'stale' }
+    }),
+    close: vi.fn<PairedComputer['close']>(async () => {}), [Symbol.dispose]: vi.fn<() => void>(),
+  }
   await act(async () => root.render(<TooltipProvider>
-    <OrbitComputer name="Nova" control={{ modelId: 'profile', suggest }} workpieces={[]} onOpen={() => {}} />
+    <OrbitComputer name="Nova" workpieces={[]} onOpen={() => {}} control={{ modelId: 'profile', suggest,
+      computer: async () => computer as unknown as Awaited<ReturnType<ComputerControl['computer']>> }} />
   </TooltipProvider>))
-  expect(fetch).not.toHaveBeenCalled()
+  expect(computer.getStatus).not.toHaveBeenCalled()
   await click('Connect')
-  await fill('Pairing code', 'test-pairing-code')
-  await click('Pair computer')
-  await expect.element(page.getByLabelText('Computer task', { exact: true })).toBeVisible()
-  await fill('Computer task', 'Open Notes')
-  return { suggest, actions, fetch, revoke: (status = 403) => { revoked = status } }
+  return { suggest, actions, computer, status, revoke: () => { revoked = true } }
 }
 
+const connectForTask = async (research = false) => {
+  const connected = await connect(research)
+  await expect.element(page.getByLabelText('Computer task', { exact: true })).toBeVisible()
+  await fill('Computer task', 'Open Notes')
+  return connected
+}
+
+it('keeps a pairing address until it is used, then opens that computer, and leaves it on disconnect', async () => {
+  const { computer, status } = await connect(false, { online: false, paired: true })
+  await click('Pair another computer')
+  await expect.element(page.getByText(`sudo orbit-pair '${location.origin}/api/orbit-computer/id#secret'`)).toBeVisible()
+  // The computer being replaced comes back first.
+  status.online = true
+  const polls = computer.getStatus.mock.calls.length
+  await expect.poll(() => computer.getStatus.mock.calls.length, { timeout: 7000 }).toBeGreaterThan(polls + 1)
+  expect(computer.open).not.toHaveBeenCalled()
+  expect(host.textContent).toContain('secret')
+  status.pairing = false
+  await expect.element(page.getByLabelText('Computer task', { exact: true }), { timeout: 5000 }).toBeVisible()
+  expect(host.textContent).not.toContain('secret')
+  await click('Disconnect')
+  expect(computer.close).toHaveBeenCalledOnce()
+  // Still online, but the owner chose to leave: only they can start another session.
+  await expect.element(page.getByText('Your computer is ready')).toBeVisible()
+  expect(computer.open).toHaveBeenCalledOnce()
+  await click('Unpair')
+  await expect.element(page.getByText('Connect a Linux computer')).toBeVisible()
+})
+
 it('runs the answered public lookup directly after Reply & resume', async () => {
-  const { suggest, actions } = await connect(true)
+  const { suggest, actions } = await connectForTask(true)
   const step: OrbitComputerStep = { action: 'lookup', source: 'Yahoo Finance', query: 'Microsoft', reason: 'Find the listing' }
   suggest.mockResolvedValueOnce({ action: 'ask', reason: 'Which company?' }).mockResolvedValueOnce(step)
   await fill('Computer task', 'Find a company quote on Yahoo Finance')
@@ -79,13 +107,13 @@ it('runs the answered public lookup directly after Reply & resume', async () => 
   expect(actions).toEqual([])
   await fill('Reply or redirect', 'Microsoft')
   await click('Reply & resume')
-  expect(actions).toEqual([{ frame: 'frame-1', step }])
+  expect(actions).toEqual([{ frame: 'frame-1', step, guided: false }])
   expect(host.textContent).not.toContain('Approve & continue')
   await click('Stop')
 })
 
 it('shares just the reviewed JPEG and a task on request, and refuses a stale target', async () => {
-  const { suggest, actions } = await connect()
+  const { suggest, actions } = await connectForTask()
   expect(suggest).not.toHaveBeenCalled()
   await click('Run task')
   const screenshot = host.querySelector('img')!.src.split(',')[1]
@@ -101,7 +129,7 @@ it('shares just the reviewed JPEG and a task on request, and refuses a stale tar
     expect.stringContaining('I can see Notes now'),
   ])
   await click('Approve & continue')
-  expect(actions).toEqual([{ frame: 'frame-1', step: target }])
+  expect(actions).toEqual([{ frame: 'frame-1', step: target, guided: false }])
   expect(host.textContent).toContain('Nothing was applied')
   expect(host.textContent).not.toContain('Approve & continue')
   await expect.element(page.getByRole('button', { name: 'Approve & continue' })).toBeVisible()
@@ -110,35 +138,35 @@ it('shares just the reviewed JPEG and a task on request, and refuses a stale tar
 })
 
 it('clears the frame immediately and skips inference if takeover precedes submission', async () => {
-  const { revoke, suggest, actions } = await connect()
-  revoke(410)
+  const { revoke, suggest, actions } = await connectForTask()
+  revoke()
   await click('Run task')
   expect(suggest).not.toHaveBeenCalled()
   expect(actions).toEqual([])
   expect(host.querySelector('img')).toBeNull()
-  expect(host.textContent).toContain('Sharing ended')
+  expect(host.textContent).toContain('Disconnected from the computer')
 })
 
 it('drops a late proposal after disconnect and clears the local screen', async () => {
-  const { suggest, actions, fetch } = await connect()
+  const { suggest, actions, computer } = await connectForTask()
   const pending = Promise.withResolvers<OrbitComputerStep>()
   suggest.mockReturnValueOnce(pending.promise)
   await click('Run task')
   await click('Disconnect')
   await act(async () => pending.resolve(target))
-  expect(fetch.mock.calls.some(([path]) => path.endsWith('/close'))).toBe(true)
+  expect(computer.close).toHaveBeenCalledOnce()
   expect(host.querySelector('img')).toBeNull()
   expect(host.textContent).not.toContain('Approve & continue')
   expect(actions).toEqual([])
 })
 
 it('clears the preview after takeover and never retries an uncertain write', async () => {
-  const { revoke, actions, fetch } = await connect()
+  const { revoke, actions, computer } = await connectForTask()
   await click('Run task')
-  fetch.mockImplementationOnce(async () => new Response(null, { status: 204 }))
+  computer.check.mockResolvedValueOnce(undefined)
   revoke()
   await click('Approve & continue')
-  expect(fetch.mock.calls.filter(([path]) => path.endsWith('/apply'))).toHaveLength(1)
+  expect(computer.apply).toHaveBeenCalledTimes(1)
   expect(host.querySelector('img')).toBeNull()
   expect(actions).toEqual([])
   expect(host.textContent).toContain('Connection lost')

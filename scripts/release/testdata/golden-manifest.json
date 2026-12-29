@@ -1737,6 +1737,12 @@
             "FeedbackReportsDurableObject"
           ],
           "tag": "v7"
+        },
+        {
+          "new_sqlite_classes": [
+            "OrbitComputerDurableObject"
+          ],
+          "tag": "v8"
         }
       ],
       "modules": [
