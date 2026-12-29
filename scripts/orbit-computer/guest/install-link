@@ -1,0 +1,12 @@
+#!/bin/bash
+# Installs the Orbit link from this guest tree, on a new image or a running computer.
+set -euo pipefail
+lib=/usr/local/lib/orbit
+install -m 644 "$lib/system/orbit-link.service" /etc/systemd/system/orbit-link.service
+cat > /usr/local/sbin/orbit-pair <<'PAIR'
+#!/bin/bash
+exec /usr/bin/python3 -B /usr/local/lib/orbit/link.py pair "$@"
+PAIR
+chmod 755 /usr/local/sbin/orbit-pair
+systemctl daemon-reload
+systemctl enable orbit-link.service

@@ -15,6 +15,7 @@ import {
   edgeLanes,
   edgeMidpoint,
   edgePath,
+  edgeRuns,
   fitView,
   graphBounds,
   inputAnchor,
@@ -241,6 +242,9 @@ export function createCanvas(app: App): Canvas {
     return [outputAnchor(placed(from), edge.port), { x: target.x - ARROW_GAP, y: target.y }];
   }
 
+  // Where each connection drawn around the cards runs, for `fit` to keep in sight.
+  let runs = new Map<string, [Point, Point]>();
+
   function drawEdges(): void {
     const { state } = app;
     const run = viewedRun(state);
@@ -251,13 +255,11 @@ export function createCanvas(app: App): Canvas {
       const points = ends(edge);
       return points ? [{ edge, points }] : [];
     });
-    // An edge with a clear strip across the graph between its ends is routed through it.
-    const lanes = edgeLanes(
-      drawn.map(({ edge, points }) => ({ id: edge.id, from: points[0], to: points[1] })),
-      graph.nodes.map((node) => nodeBox(placed(node))),
-    );
+    // An edge between rows, or one whose curve would pass behind a card, is routed around the cards.
+    const edgeEnds = drawn.map(({ edge, points }) => ({ id: edge.id, from: points[0], to: points[1] }));
+    const boxes = graph.nodes.map((node) => nodeBox(placed(node)));
+    runs = edgeRuns(edgeEnds, edgeLanes(edgeEnds, boxes), boxes);
     for (const { edge, points } of drawn) {
-      const lane = lanes.get(edge.id);
       seen.add(edge.id);
       let view = edgeViews.get(edge.id);
       if (!view) {
@@ -269,7 +271,7 @@ export function createCanvas(app: App): Canvas {
         view = { group, hit, line };
         edgeViews.set(edge.id, view);
       }
-      const path = edgePath(points[0], points[1], lane);
+      const path = edgePath(points[0], points[1], runs.get(edge.id));
       view.hit.setAttribute("d", path);
       view.line.setAttribute("d", path);
       const selected = state.selection?.type === "edge" && state.selection.id === edge.id;
@@ -280,7 +282,7 @@ export function createCanvas(app: App): Canvas {
       const mark = selected ? "selected" : taken ? "taken" : "";
       view.group.setAttribute("class", `edge ${mark}${run && !taken ? " dim" : ""}`.trim());
       view.line.setAttribute("marker-end", `url(#wf-arrow${mark && "-" + mark})`);
-      if (selected) selectedMiddle = edgeMidpoint(points[0], points[1], lane);
+      if (selected) selectedMiddle = edgeMidpoint(points[0], points[1], runs.get(edge.id));
     }
     for (const [id, view] of edgeViews) {
       if (seen.has(id)) continue;
@@ -540,7 +542,7 @@ export function createCanvas(app: App): Canvas {
   /* ── The view ─────────────────────────────────────────────────────────── */
 
   function fit(readable = false): void {
-    const bounds = graphBounds(shownGraph(app.state).nodes);
+    const bounds = graphBounds(shownGraph(app.state).nodes, [...runs.values()].flat());
     const port = viewport();
     const whole = fitView(bounds, port);
     if (!bounds || !readable || whole.scale >= READABLE_ZOOM) return app.setView(whole);

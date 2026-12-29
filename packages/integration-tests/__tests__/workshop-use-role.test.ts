@@ -93,6 +93,7 @@ const DENIED_OVERSEER: Record<Exclude<keyof Overseer, keyof RpcTarget | UseSurfa
   suggestOrbitComputerStep: ws => ws.suggestOrbitComputerStep({
     modelId: "test", task: "Open Notes", screenshot: "", completed: [],
   }),
+  getOrbitComputer: ws => ws.getOrbitComputer(),
   setLook: ws => ws.setLook({ shape: "rocket" }),
   deleteSelf: ws => ws.deleteSelf(),
   getAdminGrant: ws => ws.getAdminGrant(),

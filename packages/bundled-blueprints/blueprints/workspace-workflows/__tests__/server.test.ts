@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { restore } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 import { CUSTOM_STEPS, ExportHandler, Gadget } from "../files/server.ts";
-import { nodeBox } from "../files/lib/geometry.ts";
+import { autoLayout, nodeBox } from "../files/lib/geometry.ts";
 import type { ApprovalDecision, EdgeInput, NodeInput, Run, Surroundings, WorkflowEvent, WorkflowNode } from "../files/lib/protocol.ts";
 
 /* ── Harness ────────────────────────────────────────────────────────────── */
@@ -471,6 +471,22 @@ describe("editing", () => {
     });
 
     expect(workflow.nodes.map(({ id, x, y }) => ({ id, x, y }))).toEqual([{ id: "go", x: 400, y: 40 }, { id: "a", x: 16, y: 800 }]);
+  });
+
+  it("tidies every step to where the layout puts it, changing nothing else, and tells subscribers", async () => {
+    const { gadget } = await open();
+    const { workflow: before } = await gadget.setWorkflow({
+      nodes: [{ kind: "manual", id: "go", x: 400, y: 40 }, { kind: "set", id: "a", x: 16, y: 800 }],
+      edges: [{ from: "go", to: "a" }],
+    });
+    const { callback, events } = subscriber();
+    await gadget.subscribe(callback);
+
+    const { workflow } = await gadget.tidy();
+    const positions = autoLayout(before);
+    expect(workflow.nodes).toEqual(before.nodes.map((node) => ({ ...node, ...positions[node.id] })));
+    expect(workflow.edges).toEqual(before.edges);
+    expect(events).toEqual([expect.objectContaining({ type: "workflow", workflow })]);
   });
 
   // Edits issued together go through the mutation queue one after another, each seeing what the

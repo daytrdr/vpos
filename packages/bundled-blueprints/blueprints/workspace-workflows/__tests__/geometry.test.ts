@@ -5,6 +5,7 @@ import {
   edgeLanes,
   edgeMidpoint,
   edgePath,
+  edgeRuns,
   fitView,
   graphBounds,
   GRID,
@@ -540,23 +541,28 @@ describe("wrapping a long workflow", () => {
         const target = inputAnchor(byId.get(e.to)!);
         return { id: e.id, from: outputAnchor(byId.get(e.from)!, e.port), to: { x: target.x - 9, y: target.y } };
       });
-      const lanes = edgeLanes(ends, boxes);
+      const lanes = edgeLanes(ends, boxes), runs = edgeRuns(ends, lanes, boxes);
       expect(lanes.size).toBeGreaterThan(0);
       for (const end of ends) {
-        const lane = lanes.get(end.id);
-        if (lane === undefined) continue;
-        const d = edgePath(end.from, end.to, lane);
+        const lane = lanes.get(end.id), run = runs.get(end.id);
+        const d = edgePath(end.from, end.to, run);
+        if (lane === undefined || !run) {
+          // An edge left curved passes behind no node, those in its own row included.
+          const on = Array.from({ length: 99 }, (_, i) => bezier(curvePoints(d), (i + 1) / 100));
+          expect(on.some((p) => boxes.some((b) => b.x < p.x && p.x < b.x + b.w && b.y < p.y && p.y < b.y + b.h))).toBe(false);
+          continue;
+        }
         expect(d.startsWith(`M ${end.from.x} ${end.from.y}`)).toBe(true);
         expect(d.endsWith(`L ${end.to.x} ${end.to.y}`)).toBe(true);
         // The route's straight legs, between the corners it rounds, cross no node but its ends'.
-        const corners = [end.from, { x: end.from.x + 24, y: end.from.y }, { x: end.from.x + 24, y: lane }, { x: end.to.x - 24, y: lane }, { x: end.to.x - 24, y: end.to.y }, end.to];
+        const corners = [end.from, { x: run[0].x, y: end.from.y }, ...run, { x: run[1].x, y: end.to.y }, end.to];
         for (let i = 1; i < corners.length; i++) {
           for (const box of boxes) {
             const own = box.x <= end.from.x && end.from.x <= box.x + box.w && box.y <= end.from.y && end.from.y <= box.y + box.h;
             if (!own && i > 1 && i < corners.length - 1) expect(crosses(corners[i - 1], corners[i], box)).toBe(false);
           }
         }
-        const mid = edgeMidpoint(end.from, end.to, lane);
+        const mid = edgeMidpoint(end.from, end.to, run);
         expect(mid.y).toBe(lane);
         expect(routePoints(d).some((p) => Math.abs(p.y - lane) < 0.1)).toBe(true);
       }
@@ -589,9 +595,48 @@ describe("wrapping a long workflow", () => {
     expect(edgeLanes(ends, boxes).get("ab")).toBe(160);
     // With c out of the way, the edge takes the gutter nearest its target.
     expect(edgeLanes(ends, [a, { ...c, x: 640 }, b].map(nodeBox)).get("ab")).toBe(336);
-    // With a card in the way of every gutter's leg, it is curved.
+    // With a card in the way of every gutter's leg, it goes over them all.
     const wide = node("w", "call", 288, 120);
-    expect(edgeLanes(ends, [a, { ...wide, y: 132 }, c, b].map(nodeBox)).has("ab")).toBe(false);
+    expect(edgeLanes(ends, [a, { ...wide, y: 132 }, c, b].map(nodeBox)).get("ab")).toBe(16);
+  });
+
+  // The ends of each of `graph`'s edges, as the canvas draws them.
+  const endsOf = (graph: Graph) => graph.edges.map((e) => {
+    const [from, to] = [e.from, e.to].map((id) => graph.nodes.find((n) => n.id === id)!);
+    return { id: e.id, from: outputAnchor(from, e.port), to: { x: inputAnchor(to).x - 9, y: inputAnchor(to).y } };
+  });
+
+  it("routes an edge that skips cards in its own row under them, and one between neighbours not at all", () => {
+    const graph = laidOut({ ...chain(3), edges: [...chain(3).edges, edge("start", "s3"), edge("s1", "s3"), edge("s3", "s1")] });
+    const lanes = edgeLanes(endsOf(graph), graph.nodes.map(nodeBox));
+    // The row's cards reach down to 112. The shortest edge runs nearest them.
+    expect(Object.fromEntries(lanes)).toEqual({ "s1-out-s3": 132, "start-out-s3": 144, "s3-out-s1": 156 });
+    // However long the edge, the one card behind it is found, and however close, it is gone round.
+    const far = [node("a", "call", 48, 48), node("b", "call", 560, 48), node("c", "call", 6200, 48)];
+    expect(edgeLanes(endsOf({ nodes: far, edges: [edge("a", "c")] }), far.map(nodeBox)).has("a-out-c")).toBe(true);
+    // It is 16 from both others here.
+    const near = [far[0], node("b", "call", 304, 48), node("c", "call", 560, 48)], nearEnds = endsOf({ nodes: near, edges: [edge("a", "c")] });
+    const run = edgeRuns(nearEnds, edgeLanes(nearEnds, near.map(nodeBox)), near.map(nodeBox)).get("a-out-c")!;
+    expect(run).toEqual([{ x: 300, y: 144 }, { x: 545, y: 144 }]);
+    // Fit shows the run too.
+    expect(graphBounds(near, run)).toEqual({ x: 48, y: 48, w: 752, h: 96 });
+  });
+
+  it("gives edges leaving one column upright legs of their own where they would share a line", () => {
+    const from = (y: number) => ({ x: 288, y });
+    const ends = [
+      { id: "far", from: from(80), to: { x: 39, y: 600 } },
+      { id: "near", from: from(176), to: { x: 39, y: 400 } },
+      { id: "below", from: from(600), to: { x: 39, y: 900 } },
+    ];
+    const lanes = new Map([["far", 500], ["near", 300], ["below", 800]]);
+    // The shorter leg is the inner one, so that neither crosses the other; "below" overlaps neither.
+    const runs = edgeRuns(ends, lanes, []);
+    expect([...runs].map(([id, [out]]) => [id, out.x])).toEqual([["near", 312], ["below", 312], ["far", 324]]);
+    expect(edgePath(ends[0].from, ends[0].to, runs.get("far"))).toContain("Q 324 80 ");
+    expect(edgeMidpoint(ends[0].from, ends[0].to, runs.get("far"))).toEqual({ x: (324 + 15) / 2, y: 500 });
+    // With a card where the outer leg would go, it runs down the nearer side of the other.
+    expect(edgeRuns(ends, lanes, [{ x: 320, y: 200, w: 240, h: 64 }]).get("far")![0].x).toBe(300);
   });
 
   it("draws an edge without a lane as the curve it always was", () => {

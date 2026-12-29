@@ -101,4 +101,6 @@ export const migrations: DurableObjectMigration[] = [
   // The deployment-wide store of feedback reports (feedback-reports.ts). Tagged v7 here (upstream
   // tags it v5) because v5 and v6 are already applied on the live deployment.
   { tag: "v7", new_sqlite_classes: ["FeedbackReportsDurableObject"] },
+  // Where an Orbit owner's computer connects, one per Orbit workspace (orbit-computer-link.ts).
+  { tag: "v8", new_sqlite_classes: ["OrbitComputerDurableObject"] },
 ];

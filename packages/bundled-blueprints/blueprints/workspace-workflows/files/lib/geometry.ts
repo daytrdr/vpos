@@ -38,8 +38,10 @@ const BAND_GAP = 96;
 // through it, and the room between two edges' lanes in one.
 const GUTTER_MIN = 64;
 const LANE_GAP = 12;
-// How far a routed edge runs straight out of its source and into its target, and its corners' radius.
+// How far a routed edge runs straight out of its source and into its target, how far instead where
+// a node or another edge is in the way there, and its corners' radius.
 const STUB = 24;
+const LEGS = [STUB, 36, 48, 12, 30, 42, 18, 54, 6];
 const CORNER = 12;
 // How far a placed node keeps from the nodes already there.
 const CLEARANCE = 16;
@@ -120,29 +122,23 @@ function round1(value: number): number {
 
 /**
  * The SVG path data of an edge from an output anchor to an input anchor: the curve, or with a
- * `lane` (a y, from `edgeLanes`) a route with rounded corners that leaves `from` heading right,
- * turns along the lane and comes back in heading right to `to`.
+ * `run` (from `edgeRuns`) a route with rounded corners that leaves `from` heading right, turns to
+ * the run, goes along it and comes back in heading right to `to`.
  */
-export function edgePath(from: Point, to: Point, lane?: number): string {
-  if (lane !== undefined) return roundedPath(laneRoute(from, to, lane));
+export function edgePath(from: Point, to: Point, run?: [Point, Point]): string {
+  if (run) return roundedPath([from, { x: run[0].x, y: from.y }, ...run, { x: run[1].x, y: to.y }, to]);
   const [p0, p1, p2, p3] = edgeCurve(from, to).map((p) => `${round1(p.x)} ${round1(p.y)}`);
   return `M ${p0} C ${p1}, ${p2}, ${p3}`;
 }
 
-/** The point halfway along that curve (t = 0.5), or along a route's lane, where the edge's delete button sits. */
-export function edgeMidpoint(from: Point, to: Point, lane?: number): Point {
-  if (lane !== undefined) return { x: (from.x + to.x) / 2, y: lane };
+/** The point halfway along that curve (t = 0.5), or along a route's run, where the edge's delete button sits. */
+export function edgeMidpoint(from: Point, to: Point, run?: [Point, Point]): Point {
+  if (run) return { x: (run[0].x + run[1].x) / 2, y: run[0].y };
   const [p0, p1, p2, p3] = edgeCurve(from, to);
   return {
     x: (p0.x + 3 * p1.x + 3 * p2.x + p3.x) / 8,
     y: (p0.y + 3 * p1.y + 3 * p2.y + p3.y) / 8,
   };
-}
-
-// The corners of an edge routed along `lane`: out of the source, along the lane, into the target.
-function laneRoute(from: Point, to: Point, lane: number): Point[] {
-  const out = from.x + STUB, back = to.x - STUB;
-  return [from, { x: out, y: from.y }, { x: out, y: lane }, { x: back, y: lane }, { x: back, y: to.y }, to];
 }
 
 const pointText = (p: Point) => `${round1(p.x)} ${round1(p.y)}`;
@@ -192,6 +188,25 @@ function blocked(x: number, y1: number, y2: number, boxes: Box[]): boolean {
   return boxes.some((box) => box.x < x && x < box.x + box.w && box.y < bottom && top < box.y + box.h);
 }
 
+// The places a route may turn, `LEGS` from the end at `x` (to its left for `side` -1), where its
+// upright leg from `y1` to `y2` passes through none of `boxes`.
+function clearLegs(x: number, side: 1 | -1, y1: number, y2: number, boxes: Box[]): number[] {
+  return LEGS.map((leg) => x + side * leg).filter((at) => !blocked(at, y1, y2, boxes));
+}
+
+// Whether the cubic Bézier `curve` passes through `box`: its control points bound it, so each half
+// is looked at in turn for as long as the bounds of its points still reach into the box.
+function curveCrosses(curve: Point[], box: Box): boolean {
+  const xs = curve.map((p) => p.x), ys = curve.map((p) => p.y);
+  const left = Math.min(...xs), right = Math.max(...xs), top = Math.min(...ys), bottom = Math.max(...ys);
+  if (right <= box.x || box.x + box.w <= left || bottom <= box.y || box.y + box.h <= top) return false;
+  if (right - left < 1 && bottom - top < 1) return true;
+  const middle = (a: Point, b: Point) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  const [p0, p1, p2, p3] = curve;
+  const a = middle(p0, p1), b = middle(p1, p2), c = middle(p2, p3), d = middle(a, b), e = middle(b, c), half = middle(d, e);
+  return curveCrosses([p0, a, d, half], box) || curveCrosses([half, e, c, p3], box);
+}
+
 /**
  * The lane (a canvas y) of each edge that has a gutter between its ends, by the edge's id: the
  * edge is routed along it rather than curved across the nodes between. An edge takes the gutter
@@ -199,19 +214,29 @@ function blocked(x: number, y1: number, y2: number, boxes: Box[]): boolean {
  * no node (in a tidied graph they run down the gaps between columns), and is curved as before when
  * there is none. The edges in one gutter share it out `LANE_GAP` apart (closer when they would
  * not fit) about its middle, the one whose target is furthest left on top, so that where they come
- * down to their targets they cross none of the others.
+ * down to their targets they cross none of the others. An edge whose curve would pass behind a
+ * node takes, when there is no such gutter between its ends, the shortest way round it can reach:
+ * along another gutter, or the space above or below the whole graph. Such edges run nearest the
+ * row they go round, the shortest first, on either side of those that cross from row to row.
  */
 export function edgeLanes(edges: EdgeEnds[], boxes: Box[]): Map<string, number> {
   const strips = gutters(boxes);
+  const top = Math.min(...boxes.map((box) => box.y)), bottom = Math.max(...boxes.map((box) => box.y + box.h));
+  const around = [...strips, { top: bottom, bottom: bottom + GUTTER_MIN }, { top: top - GUTTER_MIN, bottom: top }];
   const using = new Map<Gutter, EdgeEnds[]>();
   for (const edge of edges) {
     const high = Math.min(edge.from.y, edge.to.y), low = Math.max(edge.from.y, edge.to.y);
     const between = strips.filter((gutter) => high < gutter.top && gutter.bottom < low);
     if (edge.to.y > edge.from.y) between.reverse();
-    const gutter = between.find((strip) => {
+    const reached = (strip: Gutter) => {
       const middle = (strip.top + strip.bottom) / 2;
-      return !blocked(edge.from.x + STUB, edge.from.y, middle, boxes) && !blocked(edge.to.x - STUB, middle, edge.to.y, boxes);
-    });
+      return clearLegs(edge.from.x, 1, edge.from.y, middle, boxes).length && clearLegs(edge.to.x, -1, middle, edge.to.y, boxes).length;
+    };
+    let gutter = between.find(reached);
+    if (!gutter && boxes.some((box) => curveCrosses(edgeCurve(edge.from, edge.to), box))) {
+      const twice = ({ top, bottom }: Gutter) => Math.abs(top + bottom - 2 * edge.from.y) + Math.abs(top + bottom - 2 * edge.to.y);
+      gutter = around.toSorted((a, b) => twice(a) - twice(b)).find(reached);
+    }
     if (!gutter) continue;
     const list = using.get(gutter);
     if (list) list.push(edge);
@@ -219,23 +244,50 @@ export function edgeLanes(edges: EdgeEnds[], boxes: Box[]): Map<string, number> 
   }
   const lanes = new Map<string, number>();
   for (const [gutter, list] of using) {
-    list.sort((a, b) => a.to.x - b.to.x || compareIds(a.id, b.id));
     const room = gutter.bottom - gutter.top - 2 * CORNER;
     const step = list.length > 1 ? Math.min(LANE_GAP, room / (list.length - 1)) : 0;
     const middle = (gutter.top + gutter.bottom) / 2;
+    // -1 for an edge that goes round the row above, 1 round the row below, 0 from one to the other.
+    const side = ({ from, to }: EdgeEnds) => (from.y < middle && to.y < middle ? -1 : from.y > middle && to.y > middle ? 1 : 0);
+    const span = ({ from, to }: EdgeEnds) => Math.abs(to.x - from.x);
+    list.sort((a, b) =>
+      side(a) - side(b) || (side(a) ? side(a) * (span(b) - span(a)) : a.to.x - b.to.x) || compareIds(a.id, b.id));
     list.forEach((edge, i) => lanes.set(edge.id, middle + (i - (list.length - 1) / 2) * step));
   }
   return lanes;
 }
 
+/**
+ * The stretch of its lane each edge with one runs along, between its two turns, by the edge's id.
+ * It turns `STUB` from its ends, or at the first of `LEGS` where the upright leg passes through no
+ * node and, beside its source, overlaps none leaving the same column, the shorter leg choosing
+ * first; when all are taken there, at the first through no node.
+ */
+export function edgeRuns(edges: EdgeEnds[], lanes: Map<string, number>, boxes: Box[]): Map<string, [Point, Point]> {
+  const legs = edges.flatMap(({ id, from, to }) => {
+    const lane = lanes.get(id);
+    return lane === undefined ? [] : [{ id, from, to, lane, top: Math.min(from.y, lane), bottom: Math.max(from.y, lane), x: from.x + STUB }];
+  });
+  legs.sort((a, b) => a.bottom - a.top - (b.bottom - b.top) || compareIds(a.id, b.id));
+  legs.forEach((leg, i) => {
+    const taken = new Set<number>();
+    for (const other of legs.slice(0, i)) {
+      if (other.from.x === leg.from.x && other.top < leg.bottom && leg.top < other.bottom) taken.add(other.x);
+    }
+    const clear = clearLegs(leg.from.x, 1, leg.top, leg.bottom, boxes);
+    leg.x = clear.find((x) => !taken.has(x)) ?? clear[0] ?? leg.x;
+  });
+  return new Map(legs.map(({ id, to, lane, x }) =>
+    [id, [{ x, y: lane }, { x: clearLegs(to.x, -1, lane, to.y, boxes)[0] ?? to.x - STUB, y: lane }]]));
+}
+
 /* ── View ───────────────────────────────────────────────────────────────── */
 
-/** The box around every node, or null for an empty graph. */
-export function graphBounds(nodes: WorkflowNode[]): Box | null {
+/** The box around every node and the `turns` of the edges routed around them, or null for an empty graph. */
+export function graphBounds(nodes: WorkflowNode[], turns: Point[] = []): Box | null {
   if (!nodes.length) return null;
   let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-  for (const node of nodes) {
-    const box = nodeBox(node);
+  for (const box of [...nodes.map(nodeBox), ...turns.map((turn) => ({ ...turn, w: 0, h: 0 }))]) {
     left = Math.min(left, box.x);
     top = Math.min(top, box.y);
     right = Math.max(right, box.x + box.w);
