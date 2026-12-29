@@ -31,6 +31,7 @@ import { UserDirectoryDurableObject } from "./user-directory.js";
 import { AdminAuditDurableObject } from "./admin-audit.js";
 import { AdminActivityDurableObject } from "./admin-activity.js";
 import { FeedbackReportsDurableObject } from "./feedback-reports.js";
+import { ORBIT_COMPUTER_PATH_PREFIX, OrbitComputerDurableObject } from "./orbit-computer-link.js";
 import { feedbackReportsEnabled } from "./admin-access.js";
 import { DurableObject, RpcStub as NativeRpcStub } from "cloudflare:workers";
 import { recordAnalytics } from "./analytics";
@@ -85,6 +86,9 @@ export { AdminActivityDurableObject };
 
 // Re-export the deployment-wide feedback report store Durable Object.
 export { FeedbackReportsDurableObject };
+
+// Re-export the Durable Object an Orbit owner's computer connects to.
+export { OrbitComputerDurableObject };
 
 // Re-export entrypoint types from user.ts.
 export { UserDurableObject, GatekeeperConnectCallbackImpl, GatekeeperUserSelectionExchangeImpl };
@@ -1313,6 +1317,18 @@ export default {
         }
         return await ctx.exports.UserDurableObject.get(id).consumeDeviceSessionHandoff(state, ticket);
       }, expectedUserDoId);
+    }
+
+    if (url.pathname.startsWith(ORBIT_COMPUTER_PATH_PREFIX)) {
+      const computers = ctx.exports.OrbitComputerDurableObject;
+      let id: DurableObjectId;
+      try {
+        // Refuses any id this namespace did not make, so a stranger's guess creates nothing.
+        id = computers.idFromString(url.pathname.slice(ORBIT_COMPUTER_PATH_PREFIX.length));
+      } catch {
+        return new Response("Not Found", { status: 404 });
+      }
+      return computers.get(id).fetch(req);
     }
 
     const mcp = await handleMcp(req, env, ctx, async (token, resource) => {

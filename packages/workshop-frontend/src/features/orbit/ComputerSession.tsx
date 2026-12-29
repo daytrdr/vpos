@@ -197,7 +197,7 @@ export const ComputerSession = ({ name, runner, onDisconnect, children, sessionL
               {paused && <Button type="button" variant="outline" onClick={() => runner.stop()}>Stop</Button>}
             </div>
           </form>}
-          {active && <p className="mt-auto text-xs leading-5 text-kumo-subtle">Press Esc to pause. {children ? 'Use the desktop to take over.' : 'Take control in the viewer to end sharing.'}</p>}
+          {active && <p className="mt-auto text-xs leading-5 text-kumo-subtle">Press Esc to pause. {children ? 'Use the desktop to take over.' : 'Disconnect to take over.'}</p>}
         </div>
       </div>
     </section>

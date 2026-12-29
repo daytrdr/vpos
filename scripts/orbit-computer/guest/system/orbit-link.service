@@ -1,0 +1,30 @@
+[Unit]
+Description=Orbit link (outbound connection to the owner's Orbit)
+Wants=network-online.target
+After=network-online.target nftables.service orbit-viewer.service
+ConditionPathExists=/etc/orbit/link.json
+
+[Service]
+Type=simple
+User=orbit-bridge
+Group=orbit-bridge
+UMask=0077
+WorkingDirectory=/usr/local/lib/orbit
+ExecStart=/usr/bin/python3 -B /usr/local/lib/orbit/link.py
+Restart=always
+RestartSec=5
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+IPAddressDeny=169.254.0.0/16
+
+[Install]
+WantedBy=multi-user.target
