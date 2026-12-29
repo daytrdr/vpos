@@ -595,9 +595,9 @@ describe("wrapping a long workflow", () => {
     expect(edgeLanes(ends, boxes).get("ab")).toBe(160);
     // With c out of the way, the edge takes the gutter nearest its target.
     expect(edgeLanes(ends, [a, { ...c, x: 640 }, b].map(nodeBox)).get("ab")).toBe(336);
-    // With a card in the way of every gutter's leg, it is curved.
+    // With a card in the way of every gutter's leg, it goes over them all.
     const wide = node("w", "call", 288, 120);
-    expect(edgeLanes(ends, [a, { ...wide, y: 132 }, c, b].map(nodeBox)).has("ab")).toBe(false);
+    expect(edgeLanes(ends, [a, { ...wide, y: 132 }, c, b].map(nodeBox)).get("ab")).toBe(16);
   });
 
   // The ends of each of `graph`'s edges, as the canvas draws them.

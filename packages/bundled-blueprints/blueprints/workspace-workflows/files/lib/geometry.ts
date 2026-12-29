@@ -208,15 +208,15 @@ function curveCrosses(curve: Point[], box: Box): boolean {
 }
 
 /**
- * The lane (a canvas y) of each edge that has a gutter between its ends, by the edge's id: the
- * edge is routed along it rather than curved across the nodes between. An edge takes the gutter
- * nearest its target whose route's upright legs, beside its source and its target, pass through
- * no node (in a tidied graph they run down the gaps between columns), and is curved as before when
- * there is none. The edges in one gutter share it out `LANE_GAP` apart (closer when they would
- * not fit) about its middle, the one whose target is furthest left on top, so that where they come
- * down to their targets they cross none of the others. An edge within one row is routed too when
- * its curve would pass behind a node: along the gutter, or the space above or below the whole
- * graph, that is the shortest way round. Such edges run nearest the row they go round, the
+ * The lane (a canvas y) of each edge that has a gutter between its ends, by the edge's id: the edge
+ * is routed along it rather than curved across the nodes between. An edge takes the gutter nearest
+ * its target whose route's upright legs, beside its source and its target, pass through no node (in
+ * a tidied graph they run down the gaps between columns). The edges in one gutter share it out
+ * `LANE_GAP` apart (closer when they would not fit) about its middle, the one whose target is
+ * furthest left on top, so that where they come down to their targets they cross none of the
+ * others. An edge with no such gutter is routed too when its curve would pass behind a node: along
+ * the gutter, or the space above or below the whole graph, that is the shortest way round it can
+ * reach. It is curved when there is none. Such edges run nearest the row they go round, the
  * shortest first, on either side of those that cross from row to row.
  */
 export function edgeLanes(edges: EdgeEnds[], boxes: Box[]): Map<string, number> {
@@ -228,7 +228,7 @@ export function edgeLanes(edges: EdgeEnds[], boxes: Box[]): Map<string, number> 
     const high = Math.min(edge.from.y, edge.to.y), low = Math.max(edge.from.y, edge.to.y);
     const between = strips.filter((gutter) => high < gutter.top && gutter.bottom < low);
     if (edge.to.y > edge.from.y) between.reverse();
-    if (!between.length && boxes.some((box) => curveCrosses(edgeCurve(edge.from, edge.to), box))) {
+    if (boxes.some((box) => curveCrosses(edgeCurve(edge.from, edge.to), box))) {
       const twice = ({ top, bottom }: Gutter) => Math.abs(top + bottom - 2 * edge.from.y) + Math.abs(top + bottom - 2 * edge.to.y);
       between.push(...around.toSorted((a, b) => twice(a) - twice(b)));
     }
