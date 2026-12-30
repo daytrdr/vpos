@@ -98,19 +98,29 @@ it("runs a session over the connection, and passes on only well-formed answers",
   const stub = fresh();
   const { path, key } = await pair(stub);
   let screen = jpeg;
+  let change: object | null = null;
   const { requests } = await connect(stub, path, key, ({ op }) => ({
-    open: { session, workspaceActions: true }, check: {}, preview: { jpeg: screen },
+    open: { session, workspaceActions: true, takeControl: true }, check: {}, preview: { jpeg: screen },
+    watch: { change }, input: {},
     capture: { frame: "f".repeat(22), jpeg: screen }, apply: { result: { status: "applied", receipt: "Launched Notes" } },
     close: {},
   })[op]);
   using client = await stub.getClient();
   expect(await failure(client.capture())).toContain("Connect to the computer first");
   expect(requests).toEqual([]);
-  expect(await client.open()).toEqual({ workspaceActions: true });
+  expect(await client.open()).toEqual({ workspaceActions: true, takeControl: true });
   expect(await client.capture()).toEqual({ id: "f".repeat(22), jpeg });
   const step = { action: "open", app: "Notes", reason: "Focus Notes" } as const;
   expect(await client.apply("f".repeat(22), step, false)).toEqual({ status: "applied", receipt: "Launched Notes" });
   expect(requests.at(-1)).toMatchObject({ op: "apply", session, frame: "f".repeat(22), step, guided: false });
+  expect(await client.watch()).toBeNull();
+  change = { x: 10, y: 20, jpeg };
+  expect(await client.watch()).toEqual(change);
+  change = { x: -1, y: 20, jpeg };
+  expect(await failure(client.watch())).toContain("unexpected answer");
+  const events = [{ x: 1, y: 2, buttons: 1 }, { key: 97, down: true }];
+  await client.input(events);
+  expect(requests.at(-1)).toMatchObject({ op: "input", session, events });
   for (screen of ["<svg onload=alert(1)>", "/9j/" + "A".repeat(900_000)]) {
     expect(await failure(client.preview())).toContain("unexpected answer");
   }

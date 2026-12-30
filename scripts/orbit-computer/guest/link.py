@@ -31,6 +31,7 @@ KEYS = {"Enter": 0xff0d, "Escape": 0xff1b, "Tab": 0xff09, "Backspace": 0xff08,
 CONFIG = Path("/etc/orbit/link.json")
 BRIDGE = "/run/orbit-bridge/"
 IDLE = 90
+WATCH = .5
 AGENT = "Orbit-Computer/1"
 
 
@@ -169,14 +170,32 @@ def packet(action, *, short_scroll=False):
     raise ValueError()
 
 
-def jpeg(rgb):
+def owner_input(events):
+    """Encode the owner's own pointer and keys, which name no frame: they are watching the screen."""
+    data = bytearray()
+    for event in events:
+        if "key" in event:
+            key, down = event["key"], event["down"]
+            if type(key) is not int or type(down) is not bool or not 0 < key < 1 << 29:
+                raise ValueError()
+            data += struct.pack(">BBHI", 4, down, 0, key)
+        else:
+            x, y, buttons = event["x"], event["y"], event["buttons"]
+            if (any(type(n) is not int for n in (x, y, buttons))
+                    or not (0 <= x < WIDTH and 0 <= y < HEIGHT and 0 <= buttons < 128)):
+                raise ValueError()
+            data += struct.pack(">BBHH", 5, buttons, x, y)
+    return bytes(data)
+
+
+def jpeg(rgb, area=(0, 0, WIDTH, HEIGHT), qualities=("90", "70", "50", "25")):
     """The exact image the owner reviews and the model reads, within Orbit's limit for one."""
     import gi
     gi.require_version("GdkPixbuf", "2.0")
     from gi.repository import GdkPixbuf, GLib
     frame = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(rgb)), GdkPixbuf.Colorspace.RGB,
-                                            False, 8, WIDTH, HEIGHT, WIDTH * 3)
-    for quality in ("90", "70", "50", "25"):
+                                            False, 8, WIDTH, HEIGHT, WIDTH * 3).new_subpixbuf(*area)
+    for quality in qualities:
         encoded = base64.b64encode(frame.save_to_bufferv("jpeg", ["quality"], [quality])[1]).decode()
         if len(encoded) <= 900000:
             return encoded
@@ -228,6 +247,9 @@ class Desktop:
     """One shared RFB 3.8 client. Only this computer can grant access."""
     workspace = None
     first_scroll = False
+    shown = None  # The display as watch() last read it.
+    unseen = ()  # The areas of it that changed since watch() last answered.
+    asked = False  # watch() has asked for the next change, and the answer is still to be read.
 
     def __init__(self, command, operations=None):
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -277,27 +299,64 @@ class Desktop:
         self.process.stdin.write(data)
         self.process.stdin.flush()
 
-    def capture(self, width=WIDTH, height=HEIGHT):
+    def request(self, incremental, x, y, width, height):
+        self.write(struct.pack(">BBHHHH", 3, incremental, x, y, width, height))
+
+    def update(self, rgb, width=WIDTH, height=HEIGHT):
+        """Read one update into `rgb`, and return the areas it covered."""
         self.deadline = time.monotonic() + 12
-        self.write(struct.pack(">BBHHHH", 3, 0, 0, 0, width, height))
-        header = self.read(4)
-        if header[0] != 0:
+        while (kind := self.read(1)[0]) == 2:
+            pass  # A bell.
+        if kind != 0:
             raise ValueError()
-        rgb = bytearray(width * height * 3)
-        pixels = 0
-        for _ in range(int.from_bytes(header[2:], "big")):
+        areas = []
+        for _ in range(int.from_bytes(self.read(3)[1:], "big")):
             x, y, w, h, encoding = struct.unpack(">HHHHi", self.read(12))
-            pixels += w * h
-            if encoding or x + w > width or y + h > height or pixels > width * height:
+            areas.append((x, y, w, h))
+            if (encoding or x + w > width or y + h > height
+                    or sum(w * h for _, _, w, h in areas) > width * height):
                 raise ValueError()
             raw = self.read(w * h * 4)
             for row in range(h):
                 start = ((y + row) * width + x) * 3
                 for channel in range(3):
                     rgb[start+channel:start+w*3:3] = raw[row*w*4+channel:(row+1)*w*4:4]
-        if pixels != width * height:
+        return areas
+
+    def capture(self, width=WIDTH, height=HEIGHT):
+        if self.asked:
+            # The answer to watch() may be on its way already, or come together with this one's.
+            # watch() never asks for the top row, so only an answer to this can hold the first pixel.
+            self.request(0, 0, 0, 1, 1)
+            while self.asked:
+                areas = self.update(self.shown)
+                self.asked = all(y for _, y, _, _ in areas)
+                self.unseen += tuple(area for area in areas if area[1])
+        self.request(0, 0, 0, width, height)
+        rgb = bytearray(width * height * 3)
+        if sum(w * h for _, _, w, h in self.update(rgb, width, height)) != width * height:
             raise ValueError()
+        if (width, height) == (WIDTH, HEIGHT):
+            self.shown = None  # The changes this read are not reported again.
         return rgb
+
+    def watch(self):
+        """The area that changed since the last call, waiting a moment for one. At first, all of it."""
+        if self.shown is None:
+            self.shown = self.capture()
+            self.unseen = ((0, 0, WIDTH, HEIGHT),)
+        elif not self.unseen:
+            if not self.asked:
+                self.request(1, 0, 1, WIDTH, HEIGHT - 1)
+                self.asked = True
+            if select.select([self.process.stdout], [], [], WATCH)[0]:
+                self.unseen = tuple(self.update(self.shown))
+                self.asked = False
+        areas, self.unseen = self.unseen, ()
+        if not areas:
+            return None
+        left, top = min(x for x, _, _, _ in areas), min(y for _, y, _, _ in areas)
+        return (left, top, max(x + w for x, _, w, _ in areas) - left, max(y + h for _, y, _, h in areas) - top)
 
     def approve(self, version, action, guided=False):
         if not self.version or version != self.version:
@@ -394,7 +453,7 @@ class Session:
 
 
 class Link:
-    """Answers Orbit's requests, one at a time."""
+    """Answers Orbit's requests, one at a time, but for the owner's own input."""
     def __init__(self):
         self.lock = threading.Lock()
         self.session = None
@@ -417,6 +476,20 @@ class Link:
                 self.finish()
                 return {"id": request["id"], "error": "ended"}
 
+    def input(self, request):
+        """Apply the owner's own input at once. A watch holds the lock while it waits for the screen."""
+        session = self.session
+        try:
+            if session and request.get("session") == session.id:
+                data = owner_input(request["events"])
+                session.used = time.monotonic()
+                session.desktop.version = None  # Whatever was proposed for the last frame is void.
+                session.desktop.write(data)
+                return {"id": request["id"]}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # The next request finds out whether the session is still there.
+        return {"id": request["id"], "error": "ended"}
+
     def perform(self, request):
         op = request["op"]
         if op == "open":
@@ -432,7 +505,8 @@ class Link:
                     if time.monotonic() >= until:
                         raise
                     time.sleep(.2)
-            return {"session": self.session.id, "workspaceActions": bool(self.session.desktop.workspace)}
+            return {"session": self.session.id, "takeControl": True,
+                    "workspaceActions": bool(self.session.desktop.workspace)}
         session = self.session
         if not session or request.get("session") != session.id:
             return {} if op == "close" else {"error": "ended"}
@@ -448,6 +522,10 @@ class Link:
             desktop.frame = desktop.capture()
             desktop.version = secrets.token_urlsafe(16)
             return {"frame": desktop.version, "jpeg": jpeg(desktop.frame)}
+        elif op == "watch":
+            area = desktop.watch()
+            return {"change": area and {"x": area[0], "y": area[1],
+                                        "jpeg": jpeg(desktop.shown, area, ("80", "50", "25"))}}
         elif op == "apply":
             receipt = desktop.approve(request.get("frame"), request.get("step"), request.get("guided"))
             if receipt in ("REJECTED", "CHECK_FILES"):
@@ -462,7 +540,7 @@ class Link:
 
 async def serve(stream, link):
     """Answer until the connection ends. The session never outlives it."""
-    requests = asyncio.Queue()
+    requests, inputs = asyncio.Queue(), asyncio.Queue()
 
     async def work():
         while True:
@@ -472,12 +550,18 @@ async def serve(stream, link):
                 await stream.send_str(json.dumps(reply))
             await asyncio.to_thread(link.end, IDLE)
 
+    async def control():
+        while True:
+            reply = await asyncio.to_thread(link.input, await inputs.get())
+            await stream.send_str(json.dumps(reply))
+
     async def receive():
         # Read while a request is being answered, so that a lost connection is noticed at once.
         async for message in stream:
-            requests.put_nowait(json.loads(message.data))
+            request = json.loads(message.data)
+            (inputs if request["op"] == "input" else requests).put_nowait(request)
 
-    jobs = [asyncio.create_task(work()), asyncio.create_task(receive())]
+    jobs = [asyncio.create_task(job()) for job in (work, control, receive)]
     try:
         await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
     finally:

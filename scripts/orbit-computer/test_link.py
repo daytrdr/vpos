@@ -2,6 +2,7 @@
 import asyncio
 import json
 import runpy
+import struct
 import threading
 from pathlib import Path
 from unittest import TestCase, main
@@ -167,7 +168,7 @@ class TestLink(TestCase):
         # EOFError is a session the viewer granted, then ended before the desktop answered.
         start = Mock(side_effect=[relay["Busy"](), opened, EOFError()])
         with patch.dict(relay["Link"].perform.__globals__, Session=start), patch("time.sleep"):
-            self.assertEqual(link.answer({"id": 1, "op": "open"}), {"id": 1, "session": "next", "workspaceActions": True})
+            self.assertEqual(link.answer({"id": 1, "op": "open"}), {"id": 1, "session": "next", "takeControl": True, "workspaceActions": True})
             last.close.assert_called_once()
             self.assertIs(link.session, opened)
             self.assertEqual(link.answer({"id": 2, "op": "open"}), {"id": 2, "error": "ended"})
@@ -201,6 +202,68 @@ class TestLink(TestCase):
             await serving
             return order
         self.assertEqual(asyncio.run(scenario()), ["apply", "end"])
+
+    def test_watching_reports_every_change_once_and_never_leaves_an_old_answer_for_a_capture(self):
+        width, height = 1440, 900
+        guest = object.__new__(relay["Desktop"])
+        answers, requests = bytearray(), []
+        guest.process = Mock()
+        guest.write = lambda data: requests.append(struct.unpack(">BBHHHH", data))
+
+        def read(count):
+            data = answers[:count]
+            del answers[:count]
+            return data
+        guest.read = read
+
+        def answer(value, *areas):
+            answers.extend(struct.pack(">BxH", 0, len(areas)))
+            for x, y, w, h in areas:
+                answers.extend(struct.pack(">HHHHi", x, y, w, h, 0) + bytes([value]) * (w * h * 4))
+        whole, corner = (0, 0, width, height), (0, 0, 1, 1)
+        with patch("select.select", side_effect=lambda *_: ([1] if answers else [], [], [])):
+            answer(1, whole)
+            self.assertEqual(guest.watch(), whole)
+            self.assertIsNone(guest.watch())  # Asks for the next change, which has not come yet.
+            self.assertIsNone(guest.watch())
+            self.assertEqual(requests, [(3, 0) + whole, (3, 1, 0, 1, width, height - 1)])
+            answers.extend(b"\x02")  # A bell comes first.
+            answer(2, (10, 20, 5, 5), (30, 40, 10, 10))
+            self.assertEqual(guest.watch(), (10, 20, 30, 30))
+            self.assertEqual(guest.shown[(20 * width + 10) * 3], 2)
+
+            # The awaited change was already on its way when something else needed an answer.
+            self.assertIsNone(guest.watch())
+            answer(3, (50, 60, 2, 2))
+            answer(4, corner)
+            answer(4, corner)
+            guest.capture(1, 1)
+            self.assertFalse(guest.asked)
+            self.assertEqual(guest.watch(), (50, 60, 2, 2))
+            # Or both come together.
+            self.assertIsNone(guest.watch())
+            answer(5, corner, (70, 80, 2, 2))
+            answer(6, whole)
+            self.assertEqual(guest.capture(), bytes([6]) * (width * height * 3))
+            self.assertEqual(answers, b"")
+            # A capture for Orbit is followed by the whole display.
+            answer(7, whole)
+            self.assertEqual(guest.watch(), whole)
+
+    def test_the_owners_input_passes_a_waiting_watch_and_voids_what_was_proposed(self):
+        link, _, guest = self.session()
+        events = [{"x": 1439, "y": 899, "buttons": 1}, {"key": 0xffe3, "down": True}, {"key": 0x0101f600, "down": False}]
+        ask = {"id": 1, "op": "input", "session": "session", "events": events}
+        with link.lock:  # As while a watch waits.
+            self.assertEqual(link.input(ask), {"id": 1})
+            guest.write.assert_called_once_with(struct.pack(">BBHHBBHIBBHI", 5, 1, 1439, 899, 4, 1, 0, 0xffe3, 4, 0, 0, 0x0101f600))
+            self.assertIsNone(guest.version)
+            for bad in [{"x": 1440, "y": 0, "buttons": 0}, {"x": 0, "y": 0, "buttons": 128}, {"x": True, "y": 0, "buttons": 0},
+                        {"key": 0, "down": True}, {"key": 97, "down": 1}, {"key": 97}, {}, 5]:
+                with self.subTest(bad=bad):
+                    self.assertEqual(link.input({**ask, "events": [events[0], bad]}), {"id": 1, "error": "ended"})
+            self.assertEqual(link.input({**ask, "session": "other"}), {"id": 1, "error": "ended"})
+            guest.write.assert_called_once()
 
     def test_pairing_accepts_only_the_address_orbit_shows(self):
         good = "https://ai.example/api/orbit-computer/" + "a" * 64 + "#" + "b" * 64

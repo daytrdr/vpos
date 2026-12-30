@@ -5974,6 +5974,25 @@ export type OrbitComputerResult =
    */
   | {status: "stale" | "rejected" | "unverified"};
 
+/** One input of the owner's own while they control the computer, applied whatever is on screen. */
+export type OrbitComputerInput =
+  /**
+   * The pointer, and the sum of the buttons held down: 1 left, 2 middle, 4 right. The wheel is a
+   * press and release of 8 (up), 16 (down), 32 (left) or 64 (right).
+   */
+  | {x: number, y: number, buttons: number}
+  /** A key going down or up, as an X11 keysym. */
+  | {key: number, down: boolean};
+
+/** An area of the owner's computer's display that changed. */
+export type OrbitComputerChange = {
+  /** Where the area starts on the display. */
+  x: number;
+  y: number;
+  /** Base64 JPEG of the area, at its size on the display. */
+  jpeg: string;
+};
+
 /**
  * The Linux computer paired with the owner's Orbit, reached through the connection it keeps open
  * to this deployment. Holding this holds at most one session on its desktop, which ends when it
@@ -5998,9 +6017,10 @@ export interface OrbitComputer extends RpcTarget {
 
   /**
    * Start a session, ending any other session on the computer. `workspaceActions` is whether it can
-   * open applications and pages and create notes, as well as take input.
+   * open applications and pages and create notes, as well as take input. `takeControl` is whether
+   * it supports `watch()` and `input()`.
    */
-  open(): Promise<{workspaceActions: boolean}>;
+  open(): Promise<{workspaceActions: boolean, takeControl: boolean}>;
 
   /** Throws unless the session is still open. Also keeps it from ending as idle. */
   check(): Promise<void>;
@@ -6017,6 +6037,18 @@ export interface OrbitComputer extends RpcTarget {
    * unrelated parts changed. Opening an application or page and creating a note do not depend on it.
    */
   apply(frame: string, step: OrbitComputerStep, guided: boolean): Promise<OrbitComputerResult>;
+
+  /**
+   * What changed on the display since the last call, or null if nothing did within a moment. The
+   * first answer, and the first after a `capture()` or `preview()`, is the whole display.
+   */
+  watch(): Promise<OrbitComputerChange | null>;
+
+  /**
+   * Apply the owner's own inputs, in order, without waiting for a `watch()`. Nothing proposed for
+   * an earlier frame can be applied after them.
+   */
+  input(events: OrbitComputerInput[]): Promise<void>;
 
   /** End the session. Applications keep running. */
   close(): Promise<void>;
