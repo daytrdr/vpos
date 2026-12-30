@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { Button, Dialog, InputArea, Switch } from '@cloudflare/kumo'
 import {
-  ArrowClockwise, ArrowUpRight, ArrowsIn, ArrowsOut, CheckCircle, Compass, Desktop,
+  ArrowClockwise, ArrowUpRight, ArrowsIn, ArrowsOut, CheckCircle, Compass, CursorClick, Desktop,
   FileText, HandPalm, Lightning, ListChecks, Pause, Planet, Play, Stop, X,
 } from '@phosphor-icons/react'
 import { ComputerTask, describe, initialVisit, maxCalls } from './computerTask'
+import { ComputerDesktop } from './ComputerDesktop'
 import { ComputerScreen } from './ComputerScreen'
 
 const samples = [
@@ -29,10 +30,16 @@ export const ComputerSession = ({ name, runner, onDisconnect, children, sessionL
   const { phase, activity, calls, proposal, message } = state
   const [draft, setDraft] = useState('')
   const [manual, setManual] = useState(false)
-  const [expanded, setExpanded] = useState(false)
   const [answer, setAnswer] = useState('')
   const active = ['reading', 'thinking', 'applying', 'review'].includes(phase)
-  const editable = !active && phase !== 'lost'
+  const control = runner.link.control
+  const [taken, setTaken] = useState<'held' | 'returning'>()
+  // An input Orbit already sent finishes first.
+  const driving = taken && !active && control
+  // Until the owner picks a size, the desktop is large while they use it.
+  const [size, setSize] = useState<'large' | 'small'>()
+  const expanded = size ? size === 'large' : Boolean(driving)
+  const editable = !active && phase !== 'lost' && !taken
   const running = active && !proposal
   const latest = activity.at(-1)
   const saved = activity.find(item => item.note)
@@ -57,12 +64,22 @@ export const ComputerSession = ({ name, runner, onDisconnect, children, sessionL
     }
   }
 
+  const takeControl = () => {
+    runner.pause('Paused while you used the desktop.')
+    setTaken('held')
+  }
+  const returnControl = async () => {
+    setTaken('returning')
+    await runner.refresh()
+    setTaken(undefined)
+  }
+
   useEffect(() => {
     const pauseHidden = () => { if (document.hidden) runner.pause('Paused while this tab was hidden.') }
     const key = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || showNote) return
       if (active) runner.pause()
-      else setExpanded(false)
+      else setSize(undefined)
     }
     document.addEventListener('visibilitychange', pauseHidden)
     window.addEventListener('keydown', key)
@@ -87,15 +104,19 @@ export const ComputerSession = ({ name, runner, onDisconnect, children, sessionL
           {running && <Button variant="outline" size="sm" icon={Pause} onClick={() => runner.pause()}>Pause</Button>}
           <Button variant="secondary-destructive" size="sm" icon={Stop} onClick={() => runner.stop()}>Stop</Button>
         </>}
-        {!children && !active && <Button size="sm" variant="ghost" shape="square" aria-label="Refresh desktop"
+        {control && !taken && <Button size="sm" variant="outline" icon={CursorClick} aria-label="Take control" title="Take control"
+          onClick={takeControl}><span className={active ? 'hidden @lg:inline' : ''}>Take control</span></Button>}
+        {driving && <Button size="sm" variant="primary" loading={taken === 'returning'} onClick={() => void returnControl()}>Hand back control</Button>}
+        {!children && !active && !taken && <Button size="sm" variant="ghost" shape="square" aria-label="Refresh desktop"
           icon={ArrowClockwise} onClick={() => void runner.refresh()} />}
         {!children && <Button size="sm" shape="square" variant="ghost" aria-label={expanded ? 'Exit expanded view' : 'Expand computer'}
-          icon={expanded ? ArrowsIn : ArrowsOut} onClick={() => setExpanded(!expanded)} />}
+          icon={expanded ? ArrowsIn : ArrowsOut} onClick={() => setSize(expanded ? 'small' : 'large')} />}
         <Button size="sm" variant="ghost" shape="square" aria-label="Disconnect" title="Disconnect" icon={X} onClick={onDisconnect} />
       </header>
       <div className="flex min-h-0 flex-1 flex-col overflow-auto @4xl:flex-row">
         <div className="@container/desktop min-h-36 flex-1 [container-type:size] @4xl:min-w-0">
-          <ComputerScreen state={state} runner={runner}>{children}</ComputerScreen>
+          {driving ? <ComputerDesktop name={name} control={control} onLost={() => runner.close()} />
+            : <ComputerScreen state={state} runner={runner}>{children}</ComputerScreen>}
         </div>
         <div className="flex max-h-[62%] shrink-0 flex-col gap-2 overflow-y-auto border-t border-kumo-line px-4 py-3 @4xl:max-h-none @4xl:w-[356px] @4xl:border-t-0 @4xl:border-l @4xl:p-5">
           <div className="flex shrink-0 items-center gap-2" role="status" aria-live="polite">
@@ -103,16 +124,19 @@ export const ComputerSession = ({ name, runner, onDisconnect, children, sessionL
               {phase === 'done' ? <CheckCircle size={19} weight="fill" /> : proposal ? <HandPalm size={17} /> :
                 <Planet size={19} weight="duotone" className={running ? 'motion-safe:animate-pulse' : ''} />}
             </span>
-            <span className="font-semibold">{phases[phase]}</span>
+            <span className="font-semibold">{driving ? 'You are in control' : phases[phase]}</span>
             <span className="ml-auto text-xs text-kumo-subtle tabular-nums">{calls ? `${calls} / ${maxCalls} screens` : modelLabel ?? 'Orbit model'}</span>
           </div>
           <div ref={recent} className="min-h-0 space-y-3 overflow-y-auto @4xl:flex-1">
-            {phase === 'idle' && <div className="hidden py-3 @4xl:block">
+            {driving && <p className="leading-5 text-kumo-subtle">
+              Your mouse and keyboard work on the desktop. Orbit does nothing and sees nothing until you hand back control{paused && ' and resume the task'}. Press Shift+Esc to leave the desktop with the keyboard.
+            </p>}
+            {phase === 'idle' && !driving && <div className="hidden py-3 @4xl:block">
               <h3 className="text-lg font-semibold tracking-tight">What can I do for you?</h3>
               <p className="mt-1 text-sm leading-5 text-kumo-subtle">Give me the outcome. I’ll work through the steps and check the result.</p>
             </div>}
             {state.task && <p className={finished ? 'truncate text-xs text-kumo-subtle' : 'line-clamp-3 break-words text-kumo-subtle'} title={state.task}>{state.task}</p>}
-            {message && <p role="status" className="rounded-xl bg-kumo-tint p-3 leading-5 whitespace-pre-wrap break-words">{message}</p>}
+            {message && !driving && <p role="status" className="rounded-xl bg-kumo-tint p-3 leading-5 whitespace-pre-wrap break-words">{message}</p>}
             {saved?.note && !active && <div className="flex items-center gap-2 rounded-xl border border-kumo-line p-3">
               <FileText size={24} weight="duotone" className="shrink-0 text-kumo-brand" />
               <div className="min-w-0 flex-1">
@@ -156,7 +180,7 @@ export const ComputerSession = ({ name, runner, onDisconnect, children, sessionL
             {running && !message && <p className="text-xs leading-5 text-kumo-subtle">
               {phase === 'thinking' ? latest ? 'Checking the result and deciding what comes next…' : 'Looking at the desktop and planning the first step…' : 'Waiting for the desktop to settle…'}
             </p>}
-            {phase === 'idle' && <div className="hidden flex-col gap-1 @4xl:flex">
+            {phase === 'idle' && !driving && <div className="hidden flex-col gap-1 @4xl:flex">
               {samples.filter((_, i) => native || i === 1).map(([Icon, label, text]) =>
                 <Button key={label} variant="ghost" type="button" className="!h-10 !justify-start" onClick={() => setDraft(text)}>
                   <Icon size={17} className="text-kumo-subtle" />{label}<ArrowUpRight className="ml-auto text-kumo-subtle" />
@@ -197,7 +221,7 @@ export const ComputerSession = ({ name, runner, onDisconnect, children, sessionL
               {paused && <Button type="button" variant="outline" onClick={() => runner.stop()}>Stop</Button>}
             </div>
           </form>}
-          {active && <p className="mt-auto text-xs leading-5 text-kumo-subtle">Press Esc to pause. {children ? 'Use the desktop to take over.' : 'Disconnect to take over.'}</p>}
+          {active && <p className="mt-auto text-xs leading-5 text-kumo-subtle">Press Esc to pause. {children ? 'Use the desktop to take over.' : control ? 'Take control to use the desktop yourself.' : 'Disconnect to take over.'}</p>}
         </div>
       </div>
     </section>

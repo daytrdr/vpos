@@ -3,8 +3,8 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@cloudflare/kumo'
-import { page } from 'vitest/browser'
-import type { OrbitComputer as PairedComputer, OrbitComputerStep } from '@gadgets/workshop-shared/api'
+import { page, userEvent } from 'vitest/browser'
+import type { OrbitComputer as PairedComputer, OrbitComputerChange, OrbitComputerStep } from '@gadgets/workshop-shared/api'
 import { OrbitComputer } from './OrbitComputer'
 import type { ComputerControl } from './OrbitLiveComputer'
 import { ComputerTask } from './computerTask'
@@ -51,7 +51,8 @@ const connect = async (research = false, { online = true, paired = true } = {}) 
       return '/api/orbit-computer/id#secret'
     }),
     unpair: vi.fn<PairedComputer['unpair']>(async () => { status.paired = status.online = false }),
-    open: vi.fn<PairedComputer['open']>(async () => ({ workspaceActions: research })),
+    open: vi.fn<PairedComputer['open']>(async () => ({ workspaceActions: research, takeControl: true })),
+    watch: answer(null as OrbitComputerChange | null), input: vi.fn<PairedComputer['input']>(async () => {}),
     check: answer(undefined), preview: answer(jpeg), capture: answer({ id: 'frame-1', jpeg }),
     apply: vi.fn<PairedComputer['apply']>(async (frame, step, guided) => {
       if (revoked) throw new Error('The computer disconnected.')
@@ -170,6 +171,48 @@ it('clears the preview after takeover and never retries an uncertain write', asy
   expect(host.querySelector('img')).toBeNull()
   expect(actions).toEqual([])
   expect(host.textContent).toContain('Connection lost')
+})
+
+it('hands the desktop to the owner in place of a waiting proposal, and back without running it', async () => {
+  const { computer, suggest, actions } = await connectForTask()
+  const source = document.createElement('canvas')
+  source.width = source.height = 20
+  const paint = source.getContext('2d')!
+  paint.fillStyle = '#f00'
+  paint.fillRect(0, 0, 20, 20)
+  const red = source.toDataURL('image/jpeg').split(',')[1]!
+  // A real computer waits a moment before saying that nothing changed.
+  computer.watch.mockImplementation(async () => { await new Promise(resolve => setTimeout(resolve, 50)); return null })
+  computer.watch.mockResolvedValueOnce({ x: 100, y: 200, jpeg: red })
+  await click('Run task')
+  await expect.element(page.getByRole('button', { name: 'Approve & continue' })).toBeVisible()
+  await click('Take control')
+  const desktop = page.getByRole('application')
+  await expect.element(desktop).toHaveFocus()
+  const canvas = desktop.element() as HTMLCanvasElement
+  await expect.poll(() => canvas.getContext('2d')!.getImageData(110, 210, 1, 1).data[0]).toBeGreaterThan(200)
+  expect(host.textContent).not.toContain('Approve & continue')
+
+  await act(async () => { await desktop.click({ position: { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2 } }) })
+  await act(async () => { await userEvent.keyboard('a{Escape}') })
+  const events = () => computer.input.mock.calls.flatMap(([sent]) => sent)
+  const near = { x: expect.closeTo(720, -1), y: expect.closeTo(450, -1) }
+  expect(events()).toEqual(expect.arrayContaining([{ ...near, buttons: 1 }, { ...near, buttons: 0 }]))
+  expect(events().filter(event => 'key' in event)).toEqual([
+    { key: 97, down: true }, { key: 97, down: false }, { key: 0xff1b, down: true }, { key: 0xff1b, down: false },
+  ])
+  await act(async () => { await userEvent.keyboard('{Shift>}{Escape}{/Shift}') })
+  await expect.element(desktop).not.toHaveFocus()
+  // Leaving let go of Shift, and the Escape was not the computer's.
+  expect(events().slice(-2)).toEqual([{ key: 0xffe1, down: true }, { key: 0xffe1, down: false }])
+
+  const captures = computer.capture.mock.calls.length
+  await click('Hand back control')
+  await expect.element(page.getByRole('button', { name: 'Resume' })).toBeVisible()
+  expect(host.querySelector('canvas')).toBeNull()
+  expect(computer.capture.mock.calls.length).toBe(captures + 1)
+  expect(suggest).toHaveBeenCalledOnce()
+  expect(actions).toEqual([])
 })
 
 const taskSession = async (suggestion: OrbitComputerStep) => {
