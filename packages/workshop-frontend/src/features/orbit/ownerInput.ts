@@ -93,11 +93,10 @@ export class OwnerInput {
 
   keyUp(event: KeyboardEvent) {
     // Keys let go while Command was down went unreported.
-    if (this.mac && event.key === 'Meta') return this.release()
+    if (this.mac && event.key === 'Meta') this.releaseKeys()
     const code = this.held.get(event.code)
-    if (code === undefined) return
+    if (code !== undefined) this.queue.push({ key: code, down: false })
     this.held.delete(event.code)
-    this.queue.push({ key: code, down: false })
     this.flush()
   }
 
@@ -120,10 +119,14 @@ export class OwnerInput {
 
   /** Lets go of everything held, so that nothing stays pressed on the computer. */
   release() {
-    for (const key of this.held.values()) this.queue.push({ key, down: false })
-    this.held.clear()
+    this.releaseKeys()
     if (this.pointer.buttons) this.queue.push(this.pointer = { ...this.pointer, buttons: 0 })
     this.flush()
+  }
+
+  private releaseKeys() {
+    for (const key of this.held.values()) this.queue.push({ key, down: false })
+    this.held.clear()
   }
 
   private flush = () => {

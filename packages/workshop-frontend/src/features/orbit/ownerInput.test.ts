@@ -69,8 +69,10 @@ it('uses Command as Ctrl on a Mac, which never reports the other key coming up',
   const { input, keys } = setup(true)
   input.keyDown(key('Meta', { code: 'MetaLeft', metaKey: true }))
   input.keyDown(key('t', { code: 'KeyT', metaKey: true }))
+  input.point(0, 0, 1)
   input.keyUp(key('Meta', { code: 'MetaLeft' }))
-  expect(keys()).toEqual(['+ffe3', '+74', '-74', '-ffe3'])
+  // A drag goes on.
+  expect(keys()).toEqual(['+ffe3', '+74', '-74', '@1', '-ffe3'])
   expect(input.keyDown(key('Alt', { altKey: true }))).toBe(false)
 })
 

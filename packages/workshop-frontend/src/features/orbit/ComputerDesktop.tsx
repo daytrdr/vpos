@@ -20,7 +20,8 @@ export const ComputerDesktop = ({ name, control, finish, onLost }: {
     const context = element.getContext('2d')!
     const listeners = new AbortController()
     const { signal } = listeners
-    const fail = () => { if (!signal.aborted) lost.current() }
+    // Even once handing back: input that did not arrive may have left a key or button down.
+    const fail = () => lost.current()
     let sent: Promise<unknown> = Promise.resolve()
     const input = new OwnerInput(events => { sent = Promise.all([sent, control.input(events)]).catch(fail) })
 
