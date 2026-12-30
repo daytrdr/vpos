@@ -34,6 +34,7 @@ export const ComputerSession = ({ name, runner, onDisconnect, children, sessionL
   const active = ['reading', 'thinking', 'applying', 'review'].includes(phase)
   const control = runner.link.control
   const [taken, setTaken] = useState<'held' | 'returning'>()
+  const finishControl = useRef<() => Promise<unknown>>(null)
   // An input Orbit already sent finishes first.
   const driving = taken && !active && control
   // Until the owner picks a size, the desktop is large while they use it.
@@ -70,6 +71,7 @@ export const ComputerSession = ({ name, runner, onDisconnect, children, sessionL
   }
   const returnControl = async () => {
     setTaken('returning')
+    await finishControl.current?.()
     await runner.refresh()
     setTaken(undefined)
   }
@@ -115,7 +117,7 @@ export const ComputerSession = ({ name, runner, onDisconnect, children, sessionL
       </header>
       <div className="flex min-h-0 flex-1 flex-col overflow-auto @4xl:flex-row">
         <div className="@container/desktop min-h-36 flex-1 [container-type:size] @4xl:min-w-0">
-          {driving ? <ComputerDesktop name={name} control={control} onLost={() => runner.close()} />
+          {driving ? <ComputerDesktop name={name} control={control} finish={finishControl} onLost={() => runner.close()} />
             : <ComputerScreen state={state} runner={runner}>{children}</ComputerScreen>}
         </div>
         <div className="flex max-h-[62%] shrink-0 flex-col gap-2 overflow-y-auto border-t border-kumo-line px-4 py-3 @4xl:max-h-none @4xl:w-[356px] @4xl:border-t-0 @4xl:border-l @4xl:p-5">

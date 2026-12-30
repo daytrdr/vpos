@@ -1,12 +1,14 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type RefObject } from 'react'
 import type { OrbitComputerChange } from '@gadgets/workshop-shared/api'
 import type { ComputerLink } from './computerLink'
 import { OwnerInput, displayHeight, displayWidth } from './ownerInput'
 
 /** The computer's display while its owner uses it: drawn as it changes, and taking their input. */
-export const ComputerDesktop = ({ name, control, onLost }: {
+export const ComputerDesktop = ({ name, control, finish, onLost }: {
   name: string
   control: NonNullable<ComputerLink['control']>
+  /** Set to what ends the owner's use: resolves once all their input has arrived and nothing is still being watched. */
+  finish: RefObject<(() => Promise<unknown>) | null>
   onLost: () => void
 }) => {
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -19,7 +21,8 @@ export const ComputerDesktop = ({ name, control, onLost }: {
     const listeners = new AbortController()
     const { signal } = listeners
     const fail = () => { if (!signal.aborted) lost.current() }
-    const input = new OwnerInput(events => void control.input(events).catch(fail))
+    let sent: Promise<unknown> = Promise.resolve()
+    const input = new OwnerInput(events => { sent = Promise.all([sent, control.input(events)]).catch(fail) })
 
     let drawn = Promise.resolve()
     const draw = ({ x, y, jpeg }: OrbitComputerChange) => {
@@ -32,16 +35,18 @@ export const ComputerDesktop = ({ name, control, onLost }: {
     const visible = () => new Promise<void>(resolve => {
       if (!document.hidden) return resolve()
       document.addEventListener('visibilitychange', () => resolve(), { once: true, signal })
+      signal.addEventListener('abort', () => resolve())
     })
     const watch = async () => {
       while (!signal.aborted) {
         await visible()
+        if (signal.aborted) return
         const change = await control.watch()
         if (change && !signal.aborted) await draw(change)
       }
     }
     // One change is on its way here while the computer looks for the next.
-    for (let n = 0; n < 2; n++) watch().catch(fail)
+    const watched = Promise.all([watch(), watch()]).catch(fail)
 
     const point = (event: PointerEvent) => {
       const { left, top, width, height } = element.getBoundingClientRect()
@@ -72,11 +77,14 @@ export const ComputerDesktop = ({ name, control, onLost }: {
     }, { signal })
     element.addEventListener('blur', () => input.leave(), { signal })
     element.focus()
-    return () => {
+    const end = () => {
       input.release()
       listeners.abort()
+      return Promise.all([sent, watched])
     }
-  }, [control])
+    finish.current = end
+    return () => void end()
+  }, [control, finish])
 
   return (
     <div className="flex h-full min-h-0 w-full items-center justify-center overflow-hidden bg-kumo-recessed">

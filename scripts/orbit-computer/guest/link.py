@@ -302,20 +302,27 @@ class Desktop:
     def request(self, incremental, x, y, width, height):
         self.write(struct.pack(">BBHHHH", 3, incremental, x, y, width, height))
 
-    def update(self, rgb, width=WIDTH, height=HEIGHT):
-        """Read one update into `rgb`, and return the areas it covered."""
+    def update(self, rgb, width=WIDTH, height=HEIGHT, wait=None):
+        """Read one update into `rgb`, and return the areas it covered. None if `wait` ran out first."""
         self.deadline = time.monotonic() + 12
-        while (kind := self.read(1)[0]) == 2:
-            pass  # A bell.
+        until = self.deadline if wait is None else time.monotonic() + wait
+        kind = 2
+        while kind == 2:  # A bell.
+            if not select.select([self.process.stdout], [], [], max(0, until - time.monotonic()))[0]:
+                if wait is None:
+                    raise TimeoutError()
+                return None
+            kind = self.read(1)[0]
         if kind != 0:
             raise ValueError()
         areas = []
+        pixels = 0
         for _ in range(int.from_bytes(self.read(3)[1:], "big")):
             x, y, w, h, encoding = struct.unpack(">HHHHi", self.read(12))
-            areas.append((x, y, w, h))
-            if (encoding or x + w > width or y + h > height
-                    or sum(w * h for _, _, w, h in areas) > width * height):
+            pixels += w * h
+            if encoding or x + w > width or y + h > height or pixels > width * height:
                 raise ValueError()
+            areas.append((x, y, w, h))
             raw = self.read(w * h * 4)
             for row in range(h):
                 start = ((y + row) * width + x) * 3
@@ -331,7 +338,7 @@ class Desktop:
             while self.asked:
                 areas = self.update(self.shown)
                 self.asked = all(y for _, y, _, _ in areas)
-                self.unseen += tuple(area for area in areas if area[1])
+                self.unseen += tuple(area for area in areas if area != (0, 0, 1, 1))
         self.request(0, 0, 0, width, height)
         rgb = bytearray(width * height * 3)
         if sum(w * h for _, _, w, h in self.update(rgb, width, height)) != width * height:
@@ -349,8 +356,9 @@ class Desktop:
             if not self.asked:
                 self.request(1, 0, 1, WIDTH, HEIGHT - 1)
                 self.asked = True
-            if select.select([self.process.stdout], [], [], WATCH)[0]:
-                self.unseen = tuple(self.update(self.shown))
+            areas = self.update(self.shown, wait=WATCH)
+            if areas is not None:
+                self.unseen = tuple(areas)
                 self.asked = False
         areas, self.unseen = self.unseen, ()
         if not areas:
@@ -456,6 +464,7 @@ class Link:
     """Answers Orbit's requests, one at a time, but for the owner's own input."""
     def __init__(self):
         self.lock = threading.Lock()
+        self.applying = threading.Lock()  # So that no step of Orbit's is under way when input() answers.
         self.session = None
 
     def end(self, idle=0):
@@ -483,8 +492,9 @@ class Link:
             if session and request.get("session") == session.id:
                 data = owner_input(request["events"])
                 session.used = time.monotonic()
-                session.desktop.version = None  # Whatever was proposed for the last frame is void.
-                session.desktop.write(data)
+                with self.applying:
+                    session.desktop.version = None  # Whatever was proposed for the last frame is void.
+                    session.desktop.write(data)
                 return {"id": request["id"]}
         except (OSError, ValueError, KeyError, TypeError):
             pass  # The next request finds out whether the session is still there.
@@ -527,7 +537,8 @@ class Link:
             return {"change": area and {"x": area[0], "y": area[1],
                                         "jpeg": jpeg(desktop.shown, area, ("80", "50", "25"))}}
         elif op == "apply":
-            receipt = desktop.approve(request.get("frame"), request.get("step"), request.get("guided"))
+            with self.applying:
+                receipt = desktop.approve(request.get("frame"), request.get("step"), request.get("guided"))
             if receipt in ("REJECTED", "CHECK_FILES"):
                 return {"result": {"status": "rejected" if receipt == "REJECTED" else "unverified"}}
             if not receipt:

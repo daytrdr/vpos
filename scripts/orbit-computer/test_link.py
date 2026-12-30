@@ -227,7 +227,9 @@ class TestLink(TestCase):
             self.assertIsNone(guest.watch())  # Asks for the next change, which has not come yet.
             self.assertIsNone(guest.watch())
             self.assertEqual(requests, [(3, 0) + whole, (3, 1, 0, 1, width, height - 1)])
-            answers.extend(b"\x02")  # A bell comes first.
+            answers.extend(b"\x02")  # A bell is no change.
+            self.assertIsNone(guest.watch())
+            answers.extend(b"\x02")
             answer(2, (10, 20, 5, 5), (30, 40, 10, 10))
             self.assertEqual(guest.watch(), (10, 20, 30, 30))
             self.assertEqual(guest.shown[(20 * width + 10) * 3], 2)
@@ -242,7 +244,10 @@ class TestLink(TestCase):
             self.assertEqual(guest.watch(), (50, 60, 2, 2))
             # Or both come together.
             self.assertIsNone(guest.watch())
-            answer(5, corner, (70, 80, 2, 2))
+            answer(5, (0, 0, 1, 9), (70, 80, 2, 2))
+            answer(5, corner)
+            guest.capture(1, 1)
+            self.assertEqual(guest.watch(), (0, 0, 72, 82))
             answer(6, whole)
             self.assertEqual(guest.capture(), bytes([6]) * (width * height * 3))
             self.assertEqual(answers, b"")

@@ -206,11 +206,21 @@ it('hands the desktop to the owner in place of a waiting proposal, and back with
   // Leaving let go of Shift, and the Escape was not the computer's.
   expect(events().slice(-2)).toEqual([{ key: 0xffe1, down: true }, { key: 0xffe1, down: false }])
 
+  // Handing back waits for the owner's last input, and for what is still being watched.
+  const typed = Promise.withResolvers<void>()
+  computer.input.mockReturnValueOnce(typed.promise)
+  await desktop.element().focus()
+  await act(async () => { await userEvent.keyboard('b') })
   const captures = computer.capture.mock.calls.length
   await click('Hand back control')
+  await new Promise(resolve => setTimeout(resolve, 200))
+  const watches = computer.watch.mock.calls.length
+  expect(computer.capture.mock.calls.length).toBe(captures)
+  await act(async () => typed.resolve())
   await expect.element(page.getByRole('button', { name: 'Resume' })).toBeVisible()
   expect(host.querySelector('canvas')).toBeNull()
   expect(computer.capture.mock.calls.length).toBe(captures + 1)
+  expect(computer.watch.mock.calls.length).toBe(watches)
   expect(suggest).toHaveBeenCalledOnce()
   expect(actions).toEqual([])
 })

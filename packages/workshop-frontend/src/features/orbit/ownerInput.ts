@@ -77,9 +77,10 @@ export class OwnerInput {
     // which the browser then hands to paste().
     if (letter === 'v' && !this.copied) return false
     if (letter === 'c' || letter === 'x') this.copied = true
-    const code = this.mac && event.key === 'Meta' ? control
+    // A key repeats as what it went down as, even if a modifier has changed its character since.
+    const code = (event.repeat ? this.held.get(event.code) : undefined) ?? (this.mac && event.key === 'Meta' ? control
       : this.mac && event.key === 'Alt' ? undefined // Option composes the character itself.
-      : event.isComposing ? undefined : keysym(event.key)
+      : event.isComposing ? undefined : keysym(event.key))
     if (code === undefined) return false
     if (event.getModifierState('AltGraph')) this.release()
     this.queue.push({ key: code, down: true })
@@ -91,6 +92,8 @@ export class OwnerInput {
   }
 
   keyUp(event: KeyboardEvent) {
+    // Keys let go while Command was down went unreported.
+    if (this.mac && event.key === 'Meta') return this.release()
     const code = this.held.get(event.code)
     if (code === undefined) return
     this.held.delete(event.code)
