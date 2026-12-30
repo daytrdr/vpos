@@ -152,7 +152,8 @@ it("an owner's computer pairs, connects out and carries out a session, and nobod
         }[request.op]}));
       });
       await expect.poll(async () => await computer.getStatus()).toEqual({paired: true, online: true, pairing: false});
-      expect(await computer.open()).toEqual({workspaceActions: true});
+      // A computer from before its owner could take control.
+      expect(await computer.open()).toEqual({workspaceActions: true, takeControl: false});
       const frame = await computer.capture();
       expect(frame).toEqual({id: "f".repeat(22), jpeg: "/9j/AA=="});
       expect(await computer.apply(frame.id, {action: "click", x: 1, y: 2, reason: "Select"}, false))

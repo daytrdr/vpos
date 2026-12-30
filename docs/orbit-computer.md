@@ -46,7 +46,7 @@ The task runs in your Orbit tab, which must stay open and visible. Turn on **Rev
 ## What the connection allows
 
 - Only the owner of the Orbit workspace can pair, open or unpair its computer. Someone signed in as you could therefore use that desktop and any site signed in on it. Avoid sensitive accounts there.
-- A session can see the screen, send pointer and keyboard input, open the three applications, open a page and create a note. It has no shell and no administrator access. The VM checks each input against the screen it was proposed for, and refuses it if the screen has changed.
+- A session can see the screen, send pointer and keyboard input, open the three applications, open a page and create a note. It has no shell and no administrator access. The VM checks each input Orbit proposes against the screen it was proposed for, and refuses it if the screen has changed. Your own input while you have control is not checked, and can use any key the desktop accepts.
 - Screens and inputs pass through the Workshop and are not stored. The Workshop keeps only hashes of the pairing secret and the VM's key.
 - A page can try to mislead the model. Clicks, typing and most links wait for you for that reason.
 
@@ -55,12 +55,23 @@ The task runs in your Orbit tab, which must stay open and visible. Turn on **Rev
 - **Pause** or Escape suspends work. Switching tabs also pauses it. **Skip** declines a proposal. Type a clarification or direction and choose **Reply & resume**, or use **Resume** to recheck the desktop.
 - **Stop** ends the task. An input already sent can finish. If the connection breaks during an input, inspect the desktop before repeating it.
 - **Disconnect** ends the session and leaves applications running. Leaving the Computer panel, closing the tab or losing the connection does the same. The VM ends a session it has not heard from for 90 seconds.
-- To use the desktop yourself, for example to sign in to a site, open the [owner viewer](#owner-viewer). **Take control** there ends an Orbit session at once.
+- **Take control** pauses the task and gives you the desktop, for example to sign in to a site. See [below](#use-the-desktop-yourself).
 - If the VM shows as offline, check it with `systemctl status orbit-link` and `journalctl -u orbit-link`.
+
+## Use the desktop yourself
+
+Choose **Take control** in the Computer panel. The desktop fills the window, and your mouse and keyboard work on it until you choose **Hand back control**. Orbit does nothing and sees nothing meanwhile. A paused task continues when you then choose **Resume**, from the screen as you left it.
+
+- On a Mac, Command works as Ctrl. The browser keeps a few shortcuts for itself, such as the ones that open or close a tab.
+- Pasting types the text you last copied on your device, up to 10,000 characters. After Ctrl+C or Ctrl+X on the desktop, it pastes what you copied there until you click elsewhere. Text copied on the desktop does not reach your device.
+- **Shift+Esc** takes the keyboard off the desktop. Every other key goes to it.
+- Typing needs a hardware keyboard. On a phone or tablet you can only tap and drag.
+
+If the button is missing, [upgrade the VM](#upgrade-a-vm-in-place).
 
 ## Owner viewer
 
-The viewer is reached over SSH and does not need Orbit. Allow inbound SSH from your IP only, run the command below with your VM's address, and open <http://127.0.0.1:6080/>.
+The viewer is reached over SSH and does not need Orbit. **Take control** there ends an Orbit session at once. Allow inbound SSH from your IP only, run the command below with your VM's address, and open <http://127.0.0.1:6080/>.
 
 ```sh
 ssh -N -L 127.0.0.1:6080:127.0.0.1:6080 debian@SERVER_IP
@@ -85,6 +96,6 @@ COPYFILE_DISABLE=1 tar -C guest -cf - . |
 
 ## Verification
 
-Run `test_link.py`, `tests/test_actions.py` and `tests/test_viewer.py` in `scripts/orbit-computer` with `python3`. The frontend tests cover pairing, autonomous and reviewed tasks, stale frames, owner interruption and uncertain writes. The backend and integration tests cover the pairing secrets, the relay and the model request.
+Run `test_link.py`, `tests/test_actions.py` and `tests/test_viewer.py` in `scripts/orbit-computer` with `python3`. The frontend tests cover pairing, autonomous and reviewed tasks, stale frames, owner interruption, taking control and uncertain writes. The backend and integration tests cover the pairing secrets, the relay and the model request.
 
-On a disposable VM, pair it and request a public quote by company name. Verify the destination, title and displayed price. Repeat with **Review every input** and decline the lookup. Choose **Take control** in the viewer with a review open and verify the session ends and the guest receives no input. Reboot the VM and check that it comes back by itself.
+On a disposable VM, pair it and request a public quote by company name. Verify the destination, title and displayed price. Repeat with **Review every input** and decline the lookup. Choose **Take control** in the panel with a review open, type in Notes, hand back control and verify that the proposal is gone. Choose **Take control** in the viewer with a review open and verify the session ends and the guest receives no input. Reboot the VM and check that it comes back by itself.

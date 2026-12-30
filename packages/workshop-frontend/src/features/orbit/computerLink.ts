@@ -1,5 +1,7 @@
 import type { RpcStub } from 'capnweb'
-import type { OrbitComputer, OrbitComputerFrame, OrbitComputerStep } from '@gadgets/workshop-shared/api'
+import type {
+  OrbitComputer, OrbitComputerChange, OrbitComputerFrame, OrbitComputerInput, OrbitComputerStep,
+} from '@gadgets/workshop-shared/api'
 
 export type ComputerFrame = OrbitComputerFrame
 
@@ -12,6 +14,12 @@ export type ComputerLink = {
   close: () => Promise<void>
   active: () => Promise<void>
   preview?: () => Promise<string>
+  /** The owner's own use of the desktop, on a computer that supports it. */
+  control?: {
+    /** What changed since the last call, or null after a moment without a change. */
+    watch: () => Promise<OrbitComputerChange | null>
+    input: (events: OrbitComputerInput[]) => Promise<void>
+  }
   capture: () => Promise<ComputerFrame>
   /** Null when the screen had changed, so that nothing was applied. */
   apply: (frame: string, step: OrbitComputerStep, guided?: boolean) =>
@@ -20,7 +28,7 @@ export type ComputerLink = {
 
 /** Start a session. The caller keeps `computer` until the link is closed. */
 export const openComputer = async (computer: RpcStub<OrbitComputer>): Promise<ComputerLink> => {
-  const { workspaceActions } = await computer.open()
+  const { workspaceActions, takeControl } = await computer.open()
   let closed = false
   const live = async <T>(call: () => Promise<T>) => {
     if (closed) throw new Error('Disconnected')
@@ -38,6 +46,10 @@ export const openComputer = async (computer: RpcStub<OrbitComputer>): Promise<Co
     },
     active: () => live(async () => { await computer.check() }),
     preview: () => live(async () => computer.preview()),
+    ...(takeControl && { control: {
+      watch: () => live(async () => computer.watch()),
+      input: events => live(async () => computer.input(events)),
+    } }),
     capture: () => live(async () => computer.capture()),
     apply: (frame, step, guided = false) => live(async () => {
       const result = await computer.apply(frame, step, guided)

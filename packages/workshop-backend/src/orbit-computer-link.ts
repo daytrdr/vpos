@@ -11,13 +11,15 @@
 //
 // A session is a request at a time, answered by the computer, which holds everything that decides
 // whether an input may still be applied: the frame it was proposed for and the screen as it is now.
+// The owner's own input, once they take control, is the exception: it names no frame.
 
 import { DurableObject } from "cloudflare:workers";
 import { RpcTarget } from "capnweb";
 import { validateRpc } from "capnweb-validate";
 import { z } from "zod";
 import type {
-  OrbitComputer, OrbitComputerFrame, OrbitComputerResult, OrbitComputerStep,
+  OrbitComputer, OrbitComputerChange, OrbitComputerFrame, OrbitComputerInput, OrbitComputerResult,
+  OrbitComputerStep,
 } from "@gadgets/workshop-shared/api";
 import { hashPresentedSecret, newSecretToken } from "./connect-handoff";
 import { createWorkshopLogger } from "./observability";
@@ -35,7 +37,8 @@ const REPLY_TIMEOUT_MS = 25_000;
 const jpeg = z.string().max(900_000).regex(/^\/9j\/[A-Za-z0-9+/]+={0,2}$/);
 const token = z.string().regex(/^[\w-]{16,64}$/);
 const replies = {
-  open: z.object({ session: token, workspaceActions: z.boolean() }),
+  // A computer set up before its owner could take control does not mention it.
+  open: z.object({ session: token, workspaceActions: z.boolean(), takeControl: z.boolean().default(false) }),
   check: z.object({}),
   preview: z.object({ jpeg }),
   capture: z.object({ frame: token, jpeg }),
@@ -43,6 +46,8 @@ const replies = {
     z.object({ status: z.literal("applied"), receipt: z.string().max(1300) }),
     z.object({ status: z.enum(["stale", "rejected", "unverified"]) }),
   ]) }),
+  watch: z.object({ change: z.object({ x: z.int().min(0), y: z.int().min(0), jpeg }).nullable() }),
+  input: z.object({}),
   close: z.object({}),
 };
 type Operation = keyof typeof replies;
@@ -186,15 +191,15 @@ export class OrbitComputerClient extends RpcTarget implements OrbitComputer {
   async createPairingUrl(): Promise<string> { return this.computer.createPairingUrl(); }
   async unpair(): Promise<void> { await this.computer.unpair(); }
 
-  async open(): Promise<{ workspaceActions: boolean }> {
+  async open(): Promise<{ workspaceActions: boolean, takeControl: boolean }> {
     const turn = ++this.#turn;
-    const { session, workspaceActions } = await this.computer.request("open");
+    const { session, ...abilities } = await this.computer.request("open");
     if (turn !== this.#turn) {
       await this.computer.request("close", { session });
       throw new Error("The session was closed.");
     }
     this.#session = session;
-    return { workspaceActions };
+    return abilities;
   }
 
   async check(): Promise<void> { await this.#request("check"); }
@@ -208,6 +213,9 @@ export class OrbitComputerClient extends RpcTarget implements OrbitComputer {
   async apply(frame: string, step: OrbitComputerStep, guided: boolean): Promise<OrbitComputerResult> {
     return (await this.#request("apply", { frame, step, guided })).result;
   }
+
+  async watch(): Promise<OrbitComputerChange | null> { return (await this.#request("watch")).change; }
+  async input(events: OrbitComputerInput[]): Promise<void> { await this.#request("input", { events }); }
 
   async close(): Promise<void> {
     ++this.#turn;
