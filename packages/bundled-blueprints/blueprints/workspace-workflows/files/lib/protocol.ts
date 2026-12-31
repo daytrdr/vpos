@@ -360,6 +360,8 @@ export interface GadgetStub {
   connectSteps(from: string, to: string, port?: string): Promise<EditResult>;
   disconnectSteps(from: string, to: string, port?: string): Promise<EditResult>;
   setWorkflow(graph: { nodes: NodeInput[]; edges?: EdgeInput[] }): Promise<EditResult>;
+  /** Lay every step out again, as the editor's Tidy button does; nothing else about the workflow changes. */
+  tidy(): Promise<EditResult>;
   describe(): Promise<JsonValue>;
   run(options?: RunOptions): Promise<Run>;
   listRuns(): Promise<Run[]>;

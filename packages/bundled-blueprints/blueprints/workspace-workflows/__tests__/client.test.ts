@@ -97,6 +97,7 @@ function fakeGadget(initial: Graph = starterGraph()) {
     connectSteps: unused,
     disconnectSteps: unused,
     setWorkflow: unused,
+    tidy: unused,
     describe: unused,
     cancelRun: unused,
     retryRun: unused,
